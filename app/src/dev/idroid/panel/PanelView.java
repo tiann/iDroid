@@ -63,6 +63,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private final RectF screen = new RectF();
+    private volatile int refreshHz;
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -100,6 +101,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         this.link = link;
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        int hz = refreshHz;
+        if (hz > 0) onRefreshRate(hz);
+    }
+
     // ---- drawing ----
 
     @Override
@@ -110,6 +118,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         placeLayer();  // the layer's alpha before its first frame: hidden while iOS is not up
         DisplayLink.surface(holder.getSurface());
+        int hz = refreshHz;
+        if (hz > 0) onRefreshRate(hz);
         draw();
         keepMoving();
     }
@@ -292,6 +302,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     @Override
     public void onRefreshRate(int hz) {
+        refreshHz = hz;
         DisplayLink.frameRate(hz);
         post(() -> {
             Display display = getDisplay();
@@ -309,8 +320,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
+            if (attrs.preferredDisplayModeId == best.getModeId()
+                    && attrs.preferredRefreshRate == best.getRefreshRate()) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = best.getRefreshRate();
             window.setAttributes(attrs);
         });
     }
