@@ -21,6 +21,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -611,6 +612,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
+      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
@@ -664,6 +666,7 @@ void probes_arm() {
 }
 
 void install_signal_handlers() {
+  isa_compat::init();
   struct sigaction sa{};
   sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;

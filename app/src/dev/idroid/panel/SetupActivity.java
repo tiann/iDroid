@@ -171,11 +171,17 @@ public final class SetupActivity extends Activity {
         text(body, getText(R.string.device_body), 16, WHITE);
         boolean ok = true;
 
-        String missing = Setup.missingCpuFeatures();
+        Setup.CpuCheck cpu = Setup.checkCpu();
+        String missing = cpu.missingRequired;
         ok &= missing == null;
-        item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
-                : missing.isEmpty() ? getString(R.string.device_cpu_not64)
-                : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
+        if (missing != null) {
+            item(R.string.device_cpu, missing.isEmpty() ? getString(R.string.device_cpu_not64)
+                    : getString(R.string.device_cpu_bad, missing), RED);
+        } else if (cpu.emulated != null) {
+            item(R.string.device_cpu, getString(R.string.device_cpu_emulated, cpu.emulated), AMBER);
+        } else {
+            item(R.string.device_cpu, getString(R.string.device_cpu_ok), GREEN);
+        }
 
         boolean kernel = Setup.kernelOk();
         ok &= kernel;

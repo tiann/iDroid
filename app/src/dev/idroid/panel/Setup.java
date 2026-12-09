@@ -34,8 +34,8 @@ final class Setup {
     static final long STORAGE_NEEDED = 50_000_000_000L;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
-    /** The processor's features ikernel needs (README): LSE atomics, RCpc, JSCVT, PAuth. */
-    private static final String[] CPU_FEATURES = {"atomics", "lrcpc", "jscvt", "paca", "pacg"};
+    private static final String[] CPU_REQUIRED = {"atomics", "lrcpc"};
+    private static final String[] CPU_EMULATED = {"jscvt", "paca", "pacg"};
 
     private Setup() { }
 
@@ -68,11 +68,20 @@ final class Setup {
 
     // ---- the device ----
 
-    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
-    static String missingCpuFeatures() {
+    static final class CpuCheck {
+        final String missingRequired;
+        final String emulated;
+
+        CpuCheck(String missingRequired, String emulated) {
+            this.missingRequired = missingRequired;
+            this.emulated = emulated;
+        }
+    }
+
+    static CpuCheck checkCpu() {
         boolean arm64 = false;
         for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
-        if (!arm64) return "";
+        if (!arm64) return new CpuCheck("", null);
         List<String> have = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new FileReader("/proc/cpuinfo"))) {
             for (String line; (line = r.readLine()) != null; ) {
@@ -81,10 +90,15 @@ final class Setup {
                 break;
             }
         } catch (IOException e) {
-            return null;  // not to be told: do not stand in the way
+            return new CpuCheck(null, null);
         }
+        if (have.isEmpty()) return new CpuCheck(null, null);
+        return new CpuCheck(missingFeatures(have, CPU_REQUIRED), missingFeatures(have, CPU_EMULATED));
+    }
+
+    private static String missingFeatures(List<String> have, String[] features) {
         StringBuilder missing = new StringBuilder();
-        for (String f : CPU_FEATURES)
+        for (String f : features)
             if (!have.contains(f)) missing.append(missing.length() > 0 ? ", " : "").append(f);
         return missing.length() > 0 ? missing.toString() : null;
     }
