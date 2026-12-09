@@ -31,11 +31,162 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              );
              device.cmd_pipeline_barrier2(
                  command,
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2264105428cc67bdf82334234e35f8d3346d1af3..bf77dc825edb0009e4c3c35015bf887059632dc5 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -263,6 +263,9 @@ pub(crate) struct Building {
+     /// reaches every later command ([`Reach::Commands`]), whatever the command that pays it
+     /// names.
+     owed_all: bool,
++    /// A render pass ended with [`Metric::PassHomeBarriers`] (`ALL_COMMANDS -> ALL_COMMANDS`),
++    /// and no GPU command, signal, or split has been recorded since.
++    pass_home_ordered: bool,
+     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
+     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
+     /// indirect dispatch after such a write needs one that reaches them.
+@@ -544,6 +547,7 @@ impl CommandBuffer {
+                         stamps: None,
+                         owed: None,
+                         owed_all: false,
++                        pass_home_ordered: false,
+                         args_unordered: false,
+                         bound: None,
+                         views: crate::bound::Held::default(),
+@@ -1259,6 +1263,7 @@ impl Building {
+                 // Its end barrier pays what is owed and starts the hazard sets again.
+                 self.owed = None;
+                 self.owed_all = false;
++                self.pass_home_ordered = false;
+                 self.args_unordered = false;
+                 if let Some(recorder) = &mut self.gpu.recorder {
+                     recorder.hazards.clear();
+@@ -1277,6 +1282,7 @@ impl Building {
+     /// on: one kept after the signal is kept for the command that splits
+     /// ([`keep_texture`](Self::keep_texture)).
+     fn split(&mut self) -> Result<(), Error> {
++        self.pass_home_ordered = false;
+         self.close(&[], None)?;
+         let last = self.last();
+         let mut next = Segment::default();
+@@ -1288,6 +1294,7 @@ impl Building {
+     }
+ 
+     fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
++        self.pass_home_ordered = false;
+         let last = self.last();
+         if last.command.is_some() || !last.signals.is_empty() {
+             self.split()?;
+@@ -1297,6 +1304,7 @@ impl Building {
+     }
+ 
+     fn signal(&mut self, event: &Arc<EventInner>, value: u64) {
++        self.pass_home_ordered = false;
+         let signals = &mut self.last().signals;
+         match signals
+             .iter_mut()
+@@ -1341,6 +1349,7 @@ impl Building {
+         let command = self.current()?;
+         self.owed = None;
+         self.owed_all = false;
++        self.pass_home_ordered = false;
+         self.args_unordered = false;
+         self.hazards().clear();
+         Ok(command)
+@@ -1365,6 +1374,7 @@ impl Building {
+     /// The current segment's command buffer, begun where it has none. Commands after a signal go
+     /// in a new segment.
+     fn current(&mut self) -> Result<vk::CommandBuffer, Error> {
++        self.pass_home_ordered = false;
+         if !self.last().signals.is_empty() {
+             self.split()?;
+         }
+@@ -1511,9 +1521,21 @@ impl Building {
+     /// everything before it: the command that pays it reads them first, to count it by what that
+     /// command depends on.
+     pub(crate) fn owe(&mut self, cause: Owed) {
++        self.pass_home_ordered = false;
+         self.owed = Some(self.owed.map_or(cause, |owed| owed.min(cause)));
+     }
+ 
++    /// Marks that a render pass just ended with `PassHomeBarriers` (`ALL_COMMANDS -> ALL_COMMANDS`),
++    /// so an immediately following render pass needs no duplicate global memory barrier.
++    pub(crate) fn mark_pass_home_ordered(&mut self) {
++        self.pass_home_ordered = true;
++    }
++
++    /// Consumes and returns whether the immediately preceding action was `PassHomeBarriers`.
++    pub(crate) fn take_pass_home_ordered(&mut self) -> bool {
++        std::mem::replace(&mut self.pass_home_ordered, false)
++    }
++
+     /// A render pass ended with no attachment to move home: the barrier that orders it before
+     /// later commands is owed, recorded first by the segment's next command, reaching every later
+     /// command, or paid by the segment's end barrier where none follows. A command buffer that
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..503900f9e10cd48a46393cc21a0289c3e7fdbfb2 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -38,7 +38,7 @@ use std::collections::HashMap;
+ use std::ffi::{c_char, CString};
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
++use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+ 
+@@ -244,6 +244,49 @@ fn role(core: &Arc<Core>) -> Role {
+     }
+ }
+ 
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct ImageFormatKey {
++    format: vk::Format,
++    ty: vk::ImageType,
++    tiling: vk::ImageTiling,
++    usage: vk::ImageUsageFlags,
++    flags: vk::ImageCreateFlags,
++    view_formats: Vec<vk::Format>,
++}
++
++/// Extracts an immutable cache key for `info` when its `p_next` chain contains at most
++/// `VkImageFormatListCreateInfo`. Returns `None` if any other extension struct is chained.
++fn image_format_cache_key(info: &vk::PhysicalDeviceImageFormatInfo2<'_>) -> Option<ImageFormatKey> {
++    let mut view_formats = Vec::new();
++    let mut next = info.p_next as *const vk::BaseInStructure<'_>;
++    while !next.is_null() {
++        // SAFETY: `info.p_next` points to a valid chain of Vulkan input structures for the call.
++        let header = unsafe { &*next };
++        match header.s_type {
++            vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO => {
++                // SAFETY: `s_type` identifies `VkImageFormatListCreateInfo`.
++                let list = unsafe { &*(next.cast::<vk::ImageFormatListCreateInfo<'_>>()) };
++                if list.view_format_count > 0 && !list.p_view_formats.is_null() {
++                    for i in 0..list.view_format_count as usize {
++                        // SAFETY: `p_view_formats` holds `view_format_count` formats.
++                        view_formats.push(unsafe { *list.p_view_formats.add(i) });
++                    }
++                }
++            }
++            _ => return None,
++        }
++        next = header.p_next;
++    }
++    Some(ImageFormatKey {
++        format: info.format,
++        ty: info.ty,
++        tiling: info.tiling,
++        usage: info.usage,
++        flags: info.flags,
++        view_formats,
++    })
++}
++
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
+@@ -266,6 +309,9 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
      unified_memory: bool,
@@ -45,7 +196,17 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -941,6 +944,9 @@ impl Device {
+@@ -430,6 +476,9 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    /// [`Core::image_format_properties`]'s immutable-device answers (`VkPhysicalDeviceImageFormatInfo2`
++    /// with at most `VkImageFormatListCreateInfo` in `p_next`).
++    image_format_cache: RwLock<HashMap<ImageFormatKey, Option<vk::ImageFormatProperties>>>,
+     /// What a texture buffer's offset and width take
+     /// ([`Device::minimum_texture_buffer_alignment`]).
+     pub(crate) texels: crate::texture::TexelLimits,
+@@ -941,6 +990,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -55,7 +216,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,6 +984,7 @@ impl Device {
+@@ -978,6 +1030,7 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -63,7 +224,51 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -1042,6 +1095,7 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            image_format_cache: RwLock::new(HashMap::new()),
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+@@ -1975,15 +2029,33 @@ impl Core {
+         {
+             return None;
+         }
++        let key = image_format_cache_key(info);
++        if let Some(key) = &key {
++            let cache = self
++                .image_format_cache
++                .read()
++                .unwrap_or_else(PoisonError::into_inner);
++            if let Some(&cached) = cache.get(key) {
++                return cached;
++            }
++        }
+         let mut properties = vk::ImageFormatProperties2::default();
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
++        let queried = unsafe {
+             self.instance
+                 .vk()
+                 .get_physical_device_image_format_properties2(self.physical, info, &mut properties)
+         }
+         .ok()
+-        .map(|()| properties.image_format_properties)
++        .map(|()| properties.image_format_properties);
++        if let Some(key) = key {
++            let mut cache = self
++                .image_format_cache
++                .write()
++                .unwrap_or_else(PoisonError::into_inner);
++            cache.insert(key, queried);
++        }
++        queried
+     }
+ 
+     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
+@@ -2031,6 +2103,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -438,6 +643,73 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      Ok(Module {
          module,
          entry,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..692f1cd6d64617315340c78dd643288fb4108829 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1157,6 +1157,7 @@ fn begin(
+     }
+     building.overs_before(overs(), false)?;
+     let opens = building.opens_command_buffer();
++    let already_ordered = building.take_pass_home_ordered();
+     let command = building.ordered_command()?;
+     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
+     // may have split the recording at a signal: the marks are the pass's own segment's
+@@ -1205,18 +1206,34 @@ fn begin(
+     let device = &core.device;
+     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
+     // earlier command buffer on the queue ended with one that orders it before every later
+-    // command.
+-    if !(opens && away.is_empty()) {
+-        // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+-        // texture until it retires; each attachment is in its home layout between commands,
+-        // which the barrier moves to the layout the pass names.
+-        unsafe {
+-            device.cmd_pipeline_barrier2(
+-                command,
+-                &vk::DependencyInfo::default()
+-                    .memory_barriers(&earlier)
+-                    .image_memory_barriers(&away),
+-            );
++    // command. Likewise when the preceding render pass just ended with `PassHomeBarriers`
++    // (`ALL_COMMANDS -> ALL_COMMANDS`) and no commands ran since: a second global memory barrier
++    // is redundant, and layout moves need no additional source cache flush.
++    if !((opens || already_ordered) && away.is_empty()) {
++        if already_ordered {
++            for b in &mut away {
++                b.src_access_mask = vk::AccessFlags2::NONE;
++            }
++            // SAFETY: as below; caches are already available/visible from the preceding pass's
++            // `PassHomeBarriers` global memory barrier.
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default().image_memory_barriers(&away),
++                );
++            }
++        } else {
++            // SAFETY: the command buffer records outside any render pass and keeps each attachment's
++            // texture until it retires; each attachment is in its home layout between commands,
++            // which the barrier moves to the layout the pass names.
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&earlier)
++                        .image_memory_barriers(&away),
++                );
++            }
+         }
+         building.count(Metric::PassStartBarriers);
+     }
+@@ -5176,6 +5193,7 @@ impl RenderCommandEncoder {
+                 );
+             }
+             building.count(Metric::PassHomeBarriers);
++            building.mark_pass_home_ordered();
+         }
+         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
+         // texture's pitch, after the barrier that moved the image home; the barrier that orders
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
