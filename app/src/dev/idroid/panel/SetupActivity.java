@@ -234,6 +234,16 @@ public final class SetupActivity extends Activity {
         }
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES ? GREEN : AMBER);
+        if (gpu != Gpu.Probe.YES) {
+            String detail = Gpu.probeDetail(this, gpu);
+            text(body, detail, 14, GREY);
+            Button copy = button(body, getString(R.string.gpu_copy), null);
+            copy.setOnClickListener(v -> {
+                getSystemService(ClipboardManager.class).setPrimaryClip(
+                        ClipData.newPlainText(getString(R.string.gpu_title), detail));
+                copy.setText(R.string.phantom_copied);
+            });
+        }
     }
 
     private void background() {
