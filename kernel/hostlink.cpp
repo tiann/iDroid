@@ -497,13 +497,14 @@ bool serve_battery(const char* path) {
   auto stale = [&]() {
     struct stat st;
     if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+    // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
     for (int tries = 0; tries < 20; ++tries) {
-      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
       if (probe < 0) return false;
-      const bool answered = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0;
+      const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
       const int err = errno;
       close(probe);
-      if (!answered) return err == ECONNREFUSED;
+      if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
       usleep(50000);
     }
     return false;

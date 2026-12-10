@@ -574,6 +574,26 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
 void kill_port(uint32_t id, bool wake_self = true);
 void destroy_msg(Msg* m);
 
+// The callbacks of a released notifier (key) still queued at its wake port: they go with
+// it, and other registrations' messages on the same port stay.
+void drop_io_callbacks(uint32_t wake, uint64_t key) {
+  if (!wake) return;
+  Port& p = g->ports[wake];
+  Msg* prev = nullptr;
+  for (Msg* m = p.head; m;) {
+    Msg* next = m->next;
+    if (m->io_notifier == key) {
+      (prev ? prev->next : p.head) = next;
+      if (p.tail == m) p.tail = prev;
+      --p.count;
+      destroy_msg(m);
+    } else {
+      prev = m;
+    }
+    m = next;
+  }
+}
+
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
@@ -605,7 +625,9 @@ void drop_send(uint32_t id) {
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);
       if (p.kobj == mig::Kobj::kIoInterest && p.alive) {
         destroy_msg(p.interest_pending);
-        drop_send(port_for_key(p.kobj_data));
+        const uint32_t wake = port_for_key(p.kobj_data);
+        drop_io_callbacks(wake, port_key(id));
+        drop_send(wake);
         drop_send(p.interest_service);
       }
       kill_port(id);
@@ -1098,7 +1120,23 @@ struct CopyoutMeta {
   uint32_t local_name;
   uint32_t seqno;
   uint64_t context;
+  uint64_t io_interest;  // the notifier this registration reply hands over (activate_io_interest)
 };
+
+// The registration reply of a notifier is in its client's buffer: the callbacks may go out,
+// the change held until then first. Earlier, a thread listening on the wake port could get
+// a callback while the registering thread had no notifier yet.
+void activate_io_interest(uint64_t key) {
+  const uint32_t id = port_for_key(key);
+  if (!id) return;
+  Port& notifier = g->ports[id];
+  notifier.interest_active = true;
+  if (Msg* pending = notifier.interest_pending) {
+    notifier.interest_pending = nullptr;
+    if (const uint32_t wake = port_for_key(notifier.kobj_data)) enqueue(wake, pending);
+    else destroy_msg(pending);
+  }
+}
 
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
@@ -1125,16 +1163,8 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
       Desc& d = m->descs[i];
       if (d.type == 0 || d.type == 4) {
         const uint32_t id = d.port;
+        if (m->starts_io_interest) meta.io_interest = port_key(id);
         d.port = insert(id, d.right);
-        if (m->starts_io_interest) {
-          Port& notifier = g->ports[id];
-          notifier.interest_active = true;
-          if (Msg* pending = notifier.interest_pending) {
-            notifier.interest_pending = nullptr;
-            if (const uint32_t wake = port_for_key(notifier.kobj_data)) enqueue(wake, pending);
-            else destroy_msg(pending);
-          }
-        }
       } else if (d.type == 2) {
         for (uint32_t k = 0; k < d.count; ++k) d.ports[k] = insert(d.ports[k], d.rights[k]);
       }
@@ -1308,6 +1338,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     }
     if (got) {
       finish_copyout_msg(got, meta, buf, options);
+      if (meta.io_interest) {
+        IpcHold h;
+        activate_io_interest(meta.io_interest);
+      }
       return MACH_MSG_SUCCESS;
     }
     int64_t left = -1;
