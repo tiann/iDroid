@@ -2165,58 +2165,10 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..70ceba1977f4a3e02b567f8b099ca2e30b893323 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..35aaa4b22cb1697cdfb1574d138db154d640d479 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -1196,6 +1196,47 @@ impl crate::Device {
-     ) -> Result<RenderPipelineState, Error> {
-         refuse(descriptor)?;
-         let core = self.core();
-+        // Drivers without COLOR_ATTACHMENT_BLEND on 32-bit float formats (such as ARM Mali
-+        // for QuartzCore's R32Float path coverage attachment) cannot build blended pipelines over
-+        // them; drop blending on those attachments there so the pass keeps the last coverage value.
-+        #[cfg(target_os = "android")]
-+        let descriptor_owned = {
-+            use metal2vulkan::device::FormatUsage;
-+            use metal2vulkan::metal::PixelFormat;
-+            use metal2vulkan::vk::Format;
-+            let unblendable_float = |pf: PixelFormat| match pf {
-+                PixelFormat::R32Float => Some(Format::R32_SFLOAT),
-+                PixelFormat::RG32Float => Some(Format::R32G32_SFLOAT),
-+                PixelFormat::RGBA32Float | PixelFormat::RGBX32Float => {
-+                    Some(Format::R32G32B32A32_SFLOAT)
-+                }
-+                _ => None,
-+            };
-+            let profile = core.translator.profile();
-+            let needs_fallback = descriptor.color_attachments.iter().any(|c| {
-+                c.as_ref().is_some_and(|a| {
-+                    a.blending_enabled
-+                        && unblendable_float(a.pixel_format).is_some_and(|f| {
-+                            !profile.supports_format(f, FormatUsage::ColorAttachmentBlend)
-+                        })
-+                })
-+            });
-+            needs_fallback.then(|| {
-+                let mut adjusted = descriptor.clone();
-+                for a in adjusted.color_attachments.iter_mut().flatten() {
-+                    if a.blending_enabled
-+                        && unblendable_float(a.pixel_format).is_some_and(|f| {
-+                            !profile.supports_format(f, FormatUsage::ColorAttachmentBlend)
-+                        })
-+                    {
-+                        a.blending_enabled = false;
-+                    }
-+                }
-+                adjusted
-+            })
-+        };
-+        #[cfg(target_os = "android")]
-+        let descriptor = descriptor_owned.as_ref().unwrap_or(descriptor);
-         let key = KernelKey {
-             pipeline: core.translator.queried_render_descriptor_key(descriptor),
-             required: None,
-@@ -2850,6 +2891,15 @@ impl RenderCompiled {
+@@ -2850,6 +2850,15 @@ impl RenderCompiled {
          if let Some(op) = fixed.logic_op {
              blend = blend.logic_op_enable(true).logic_op(op);
          }
@@ -2232,7 +2184,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..70ceba1977f4a3e02b567f8b099ca2e3
          // A state without rasterization takes its discard as dynamic state, which the encoder sets
          // at each bind: a static discard would leave the fragment shader and output state out of
          // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
-@@ -2890,7 +2940,7 @@ impl RenderCompiled {
+@@ -2890,7 +2899,7 @@ impl RenderCompiled {
              _ => (self.pass.as_ref(), self.draws.inputs),
          };
          info = match pass {
@@ -2241,7 +2193,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..70ceba1977f4a3e02b567f8b099ca2e3
              None => info.push_next(&mut rendering),
          };
          let mut info = info
-@@ -2909,12 +2959,37 @@ impl RenderCompiled {
+@@ -2909,12 +2918,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -2281,7 +2233,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..70ceba1977f4a3e02b567f8b099ca2e3
      }
  }
  
-@@ -2973,6 +3048,13 @@ fn stage_module(
+@@ -2973,6 +3007,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;

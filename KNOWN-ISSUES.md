@@ -43,7 +43,7 @@ it ships in the next release after v0.2 (#20).
 | GPU | State |
 | --- | --- |
 | Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | Mali-G720 MC8 (MT6899) supported via optionalized floor features, stand-in null descriptors, and 32-bit float blending fallback; other Mali GPUs remain tracked in #28 (#64, #94). |
+| Mali | Mali-G720 MC8 (MT6899) supported via optionalized floor features and stand-in null descriptors; other Mali GPUs remain tracked in #28 (#64, #94). |
 | PowerVR | Not yet, as above. Tracked in #16. |
 
 That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a

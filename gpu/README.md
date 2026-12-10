@@ -51,8 +51,7 @@ Besides what the top-level README lists:
   features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
   Android 16) and Mali-G720 MC8 (MediaTek MT6899, ARM driver `r49p1-03bet0`, Vulkan
   1.3.278, Android 16). Devices without `VK_EXT_robustness2` are accepted with
-  stand-in null descriptors (`dummies.rs`), optional per-function floor features, and a
-  capability-gated 32-bit float blending fallback (`render.rs`);
+  stand-in null descriptors (`dummies.rs`) and optional per-function floor features;
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
