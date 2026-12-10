@@ -100,6 +100,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void setLink(PanelLink link) {
+        ++navigationGeneration;
+        java.util.Arrays.fill(pointerOfFinger, -1);
+        backFinger = -1;
+        backEnding = false;
         synchronized (lock) { this.link = link; }
         onConnection(link, false);
     }
@@ -391,7 +395,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // iOS has no back key: its back is the swipe in from the left edge (a navigation stack
     // pops, Safari goes back a page). Android's back gesture from the left edge becomes that
     // swipe as it happens (MainActivity passes on the system's progress), so the page follows
-    // the finger. A back with no gesture to follow (the button) does nothing.
+    // the finger. Buttons use the same timed swipe through PanelGestures.
+
+    void goBack() {
+        if (!showsIos() || backHeld()) return;
+        final int f = fingerOf(SYNTHETIC, true);
+        if (f < 0) return;
+        backFinger = f;
+        backEnding = true;
+        final int generation = ++navigationGeneration;
+        final PanelLink connection = link;
+        final long started = System.nanoTime();
+        PanelGestures.Touch touch = (elapsedMillis, phase, x, y) -> {
+            if (navigationGeneration != generation || link != connection || !backHeld()) return;
+            link.touch(started + elapsedMillis * 1_000_000L, f, phase, x, y);
+            if (phase == PanelLink.UP) {
+                pointerOfFinger[f] = -1;
+                backFinger = -1;
+                backEnding = false;
+            }
+        };
+        PanelGestures.Scheduler scheduler = (delay, action) -> postDelayed(action, delay);
+        PanelGestures.back(touch, scheduler);
+    }
 
     /** A finger slot held by the back swipe, not by a pointer. */
     private static final int SYNTHETIC = -2;
@@ -401,6 +427,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long BACK_END_STEP_MS = 12;
     private int backFinger = -1;       // main thread: the slot of the swipe under way
     private boolean backEnding;        // main thread: it is moving to its end
+    private int navigationGeneration;  // invalidates delayed samples across link/gesture changes
     private float backX, backY;        // where it is on the panel, 0..1
 
     /**
@@ -409,10 +436,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     boolean backStart(float touchX, float touchY) {
         if (!showsIos()) return false;
-        if (backFinger >= 0) return true;  // the last one is still ending
+        if (backHeld()) return true;  // the last one is still ending
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger down
         backFinger = f;
+        ++navigationGeneration;
         backEnding = false;
         backX = 0f;
         backY = panelY(touchY);
@@ -442,15 +470,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!backHeld() || backEnding) return;
         backEnding = true;
         final int f = backFinger;
+        final int generation = navigationGeneration;
+        final long endingAt = System.nanoTime();
         final float from = backX, to = commit ? Math.max(backX, BACK_COMMIT_X) : 0f;
         for (int s = 1; s <= BACK_END_STEPS; ++s) {
             final int step = s;
             postDelayed(() -> {
-                if (backFinger != f || !backHeld()) return;
+                if (navigationGeneration != generation || backFinger != f || !backHeld()) return;
                 backX = from + (to - from) * step / BACK_END_STEPS;
-                link.touch(0, f, PanelLink.MOVE, backX, backY);
+                long at = endingAt + step * BACK_END_STEP_MS * 1_000_000L;
+                link.touch(at, f, PanelLink.MOVE, backX, backY);
                 if (step == BACK_END_STEPS) {
-                    link.touch(0, f, PanelLink.UP, backX, backY);
+                    link.touch(at + 1_000_000L, f, PanelLink.UP, backX, backY);
                     pointerOfFinger[f] = -1;
                     backFinger = -1;
                 }

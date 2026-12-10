@@ -1195,7 +1195,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   hand.x = f.x;
   hand.y = f.y;
   hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
+  // backboardd also reads the collection's edge-origin flag when starting a
+  // system gesture; keeping it only on the child makes edge swipes ordinary drags.
+  hand.event_mask = change;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
     auto& g = g_fingers[k];

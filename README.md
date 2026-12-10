@@ -75,6 +75,11 @@ a minute and end at the Home Screen: there is no lock screen (the Android device
 own), the screen stays on, and the side button does not lock. iOS keeps running while the
 app is in the background; force-stopping the app ends it.
 
+Android's back button sends iOS's left-edge navigation swipe, and back gestures from
+either edge become that swipe (a cancelled gesture returns to the edge). At an app's
+root, use iOS's Home gesture or AssistiveTouch to leave it. Some Android vendors require
+a second edge swipe in immersive mode.
+
 ### Building
 
 To build the app yourself:

@@ -56,33 +56,46 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
+    /** A button press becomes iOS's left-edge swipe; with no iOS, leave the app. */
     private void backWithoutGesture() {
-        if (!panel.showsIos()) moveTaskToBack(true);
+        if (panel.showsIos()) panel.goBack();
+        else moveTaskToBack(true);
     }
 
     /**
      * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
      * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
+     * it (PanelView.backStart). Mirror right-edge gestures into the same iOS left-edge swipe.
+     * A button press without touch movement synthesizes the complete swipe.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
                     private boolean following;  // a gesture under way, which iOS takes
+                    private boolean fromRight;
+                    private float startX, startY;
+
+                    private float mirroredX(BackEvent e) {
+                        return fromRight ? panel.getWidth() - e.getTouchX() : e.getTouchX();
+                    }
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        fromRight = e.getSwipeEdge() == BackEvent.EDGE_RIGHT;
+                        startX = e.getTouchX();
+                        startY = e.getTouchY();
+                        following = false;
                     }
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (following) panel.backMove(e.getTouchX(), e.getTouchY());
+                        // Some systems also send onBackStarted(0, 0) for a back key,
+                        // then invoke without movement. Wait for a real horizontal drag
+                        // before giving iOS a finger; otherwise use the button swipe.
+                        if (!following && e.getTouchX() != startX)
+                            following = panel.backStart(fromRight ? panel.getWidth() - startX : startX, startY);
+                        if (following) panel.backMove(mirroredX(e), e.getTouchY());
                     }
 
                     @Override
