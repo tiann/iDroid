@@ -2626,8 +2626,9 @@ class Host {
   // `*copied` is 1 where the window's picture of the surface is in one of its images as this
   // returns: the library drew it (its copy on the GPU is queued, ahead of whatever is committed
   // from here on), so the display needs the surface no more. Presents come one at a time (the
-  // swaps' thread of the compositor's process), each after the picture of the one before, so an
-  // image that comes after this present's post is this present's.
+  // swaps' thread of the compositor's process), each with one image, and each image comes in the
+  // presents' order: this present's image is the one numbered as this present is, so an image
+  // that comes late, for an earlier present, does not stand for this one.
   int32_t present(uint32_t surface, uint64_t* copied) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
@@ -2635,15 +2636,14 @@ class Host {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
-    uint64_t before;
+    uint64_t present;
     {
       std::lock_guard<std::mutex> hold(present_lock_);
       if (surface == refused_surface_) return kIOReturnUnsupported;
-      before = display_out_->drawn();
       post_present(surface);
-      display_out_->note_presented();
+      present = display_out_->note_presented();
     }
-    if (display_out_->wait_drawn(before, kPresentDrawnMs)) *copied = 1;
+    if (display_out_->wait_drawn(present, kPresentDrawnMs)) *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());

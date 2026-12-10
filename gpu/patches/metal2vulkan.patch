@@ -2381,7 +2381,7 @@ index 501fde870372321329312c40629048a296b9b5f9..79ab7e560b69b5b8d8d4035795be51a2
                      true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
                      false => Err(gap(KernelInputKind::ConstexprSampler)),
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2a87a14eb 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..9e5badb97a2fd695b1c1ea353e4b0906fc1d161d 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -370,6 +370,10 @@ pub(crate) struct Draws {
@@ -2426,7 +2426,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
          stencil_bit,
      };
      Ok((draws, (numbered, constexprs)))
-@@ -2075,7 +2089,40 @@ struct Content {
+@@ -2075,7 +2089,47 @@ struct Content {
      mesh: Option<MeshThreads>,
  }
  
@@ -2451,23 +2451,30 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
 +}
 +
  impl RenderCompiled {
-+    /// Whether the fragment function computes its colour attachment's blend from the destination
-+    /// pixel in the shader (`PrecisionNote::ExtendedRangeBlend` beside the unordered fetch the
-+    /// function makes, `Draws::fetched`): Metal orders each of a draw's fragments after the ones
-+    /// before it at its pixel, so a draw of such a function reads what the fragments before it
-+    /// wrote only where the pass takes the rasterization-order feature or runs one triangle at a
-+    /// time (`crate::render_encoder`).
-+    pub(crate) fn blends_from_the_destination(&self) -> bool {
-+        (self.notes.contains(&PrecisionNote::ExtendedRangeBlend))
-+            && self
-+                .notes
-+                .contains(&PrecisionNote::UnorderedFetchWithinDraw)
++    /// The colour attachments whose blend this content's fragment function takes from the
++    /// destination pixel in the shader: each it fetches (`Draws::fetched`) and writes with
++    /// blending enabled in its fixed state. Metal orders each of a draw's fragments after the ones
++    /// before it at its pixel, so such a draw reads what the fragments before it wrote only where
++    /// the pass orders them: the rasterization-order feature on each of these attachments, or one
++    /// triangle at a time (`crate::render_encoder`). A blend the device computes in fixed function
++    /// reads its attachment in the order the device gives it, and a fetch of another attachment
++    /// is no blend of it, so neither is one of these: the attachment's blend state and what the
++    /// function fetches say which attachments they are, not the translator's notes.
++    pub(crate) fn blend_targets(&self) -> Vec<u32> {
++        (self.draws.fetched.iter())
++            .copied()
++            .filter(|&color| {
++                (self.fixed.blends.get(color as usize)).is_some_and(|state| {
++                    state.blend_enable == vk::TRUE && state.color_write_mask.as_raw() != 0
++                })
++            })
++            .collect()
 +    }
 +
      /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
      /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
      /// function fetching the colours of its first through elements holding 2D array views
-@@ -2093,12 +2140,15 @@ impl RenderCompiled {
+@@ -2093,12 +2147,15 @@ impl RenderCompiled {
          let pipeline = translating(core, || translator.compile_render_pipeline(lowered, budget))
              .map_err(Error::translation)?;
          let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
@@ -2489,7 +2496,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
              false => None,
          };
          // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
-@@ -2199,7 +2249,7 @@ impl RenderCompiled {
+@@ -2199,7 +2256,7 @@ impl RenderCompiled {
              .supports_non_zero_first_instance;
          let window = translator.profile().push_window();
          let window = (nonzero_first_instance, window);
@@ -2498,7 +2505,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
              draws(pipeline, window, content.made_for.0, mesh.is_some())?;
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
-@@ -2279,20 +2329,35 @@ impl RenderCompiled {
+@@ -2279,20 +2336,35 @@ impl RenderCompiled {
              let pass = passes.compat(core, &fixed.form(), true)?;
              let bare_pass = passes.compat(core, &fixed.form(), false)?;
              let twin = words.is_some();
@@ -2546,7 +2553,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
          })();
          let (pass, bare) = match made {
              Ok(made) => made,
-@@ -2388,7 +2453,8 @@ impl RenderCompiled {
+@@ -2388,7 +2460,8 @@ impl RenderCompiled {
      ///
      /// Err: as [`new_render_pipeline_state`](crate::Device::new_render_pipeline_state); the
      /// translator's refusal ([`Error::Translation`]) where the function's clip distances and the
@@ -2556,7 +2563,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
      /// with the content, so a later draw answers it again with no lowering.
      fn depth_range_twin(
          &self,
-@@ -2850,6 +2916,15 @@ impl RenderCompiled {
+@@ -2850,6 +2923,15 @@ impl RenderCompiled {
          if let Some(op) = fixed.logic_op {
              blend = blend.logic_op_enable(true).logic_op(op);
          }
@@ -2572,7 +2579,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
          // A state without rasterization takes its discard as dynamic state, which the encoder sets
          // at each bind: a static discard would leave the fragment shader and output state out of
          // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
-@@ -2890,7 +2965,7 @@ impl RenderCompiled {
+@@ -2890,7 +2972,7 @@ impl RenderCompiled {
              _ => (self.pass.as_ref(), self.draws.inputs),
          };
          info = match pass {
@@ -2581,7 +2588,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
              None => info.push_next(&mut rendering),
          };
          let mut info = info
-@@ -2909,12 +2984,32 @@ impl RenderCompiled {
+@@ -2909,12 +2991,32 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -2617,7 +2624,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..4d815ff784fc6d581cb2ebeb191789e2
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f894bb3d09a 100644
+index 5670f10fd7263d7c605e33304cb36f250e90b02d..98514e5844d1e2404e7d12e6161e7380e560ded1 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1474,7 +1474,7 @@ impl RenderCommandEncoder {
@@ -2691,7 +2698,25 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
              return Err(Error::Unsupported(Gap::Draw {
                  kind: DrawKind::Viewports,
              }));
-@@ -2554,10 +2567,10 @@ impl RenderCommandEncoder {
+@@ -2529,6 +2542,17 @@ impl RenderCommandEncoder {
+     /// (`crate::render_pass::Begun::inputs`), on a device without the feedback loop: its draws
+     /// take their contents' `VkPipeline`s of that form and read its colours in place. False on a
+     /// device with the loop, which renders dynamically, and for a pass of the no inputs form.
++    /// Whether each of `targets` is a colour attachment below `IN_PLACE_COLORS` that the pass
++    /// renders as its own input attachment (`crate::render_pass::own_input`): only there does the
++    /// subpass's rasterization order put each fragment's blend after the fragments before it.
++    fn blend_targets_are_own_inputs(&self, targets: &[u32]) -> bool {
++        (targets.iter()).all(|&color| {
++            (self.pass.colors.get(color as usize))
++                .and_then(Option::as_ref)
++                .is_some_and(crate::render_pass::own_input)
++        })
++    }
++
+     fn own_inputs(&self) -> bool {
+         (self.pass.objects.as_ref()).is_some_and(|objects| objects.inputs())
+     }
+@@ -2554,10 +2578,10 @@ impl RenderCommandEncoder {
              .expect("an encoder holds its command buffer's recording until it ends");
          if self.inputs.is_none() {
              let set = building.input_set(core)?;
@@ -2706,7 +2731,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
                  .take(IN_PLACE_COLORS as usize)
                  .enumerate()
                  .filter_map(|(color, t)| {
-@@ -2568,6 +2581,18 @@ impl RenderCommandEncoder {
+@@ -2568,6 +2592,18 @@ impl RenderCommandEncoder {
                      Some((color as u32, [info]))
                  })
                  .collect();
@@ -2725,7 +2750,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
              let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
                  .map(|(color, info)| {
                      vk::WriteDescriptorSet::default()
-@@ -2596,7 +2621,10 @@ impl RenderCommandEncoder {
+@@ -2596,7 +2632,10 @@ impl RenderCommandEncoder {
          let core = &*self.core;
          let building = (self.building.as_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
@@ -2737,7 +2762,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
              let barrier = [vk::MemoryBarrier2::default()
                  .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                  .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-@@ -2616,6 +2644,15 @@ impl RenderCommandEncoder {
+@@ -2616,6 +2655,15 @@ impl RenderCommandEncoder {
          building.count(Metric::AttachmentInPlaceReads);
      }
  
@@ -2753,7 +2778,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
      /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
      /// Managed buffer (`crate::over`) or a move of a heap texture an alias left stale
      /// (`crate::alias`), which may reach an image a draw reads through its shadow: every shadow
-@@ -3606,6 +3643,91 @@ impl RenderCommandEncoder {
+@@ -3606,6 +3654,99 @@ impl RenderCommandEncoder {
                  Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
              }
          };
@@ -2765,8 +2790,11 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
 +        // reading after the one before wrote, through the feedback loop or in place through the
 +        // attachment's input attachment, whose barrier orders them within the rendering. A draw
 +        // that can take neither form is refused.
-+        let blend_order = compiled.blends_from_the_destination();
-+        let ordered_in_hardware = self.core.raster_order && self.own_inputs();
++        let blend_targets = compiled.blend_targets();
++        let blend_order = !blend_targets.is_empty();
++        let ordered_in_hardware = self.core.raster_order
++            && self.own_inputs()
++            && self.blend_targets_are_own_inputs(&blend_targets);
 +        // Without rasterization ordering, preserve the order of framebuffer fetches by
 +        // issuing one triangle at a time so the in-pass barrier can order their reads.
 +        // Restart before the list to store and reload the attachments. On a device without
@@ -2795,11 +2823,13 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
 +                Call::Direct { vertex_start, vertex_count }
 +                    if !draws.reads_draw_bases
 +                        && vertex_count > 3
-+                        && vertex_count.is_multiple_of(3)
 +                        && vertex_start.checked_add(vertex_count).is_some() =>
 +                {
 +                    self.order_fetch_split()?;
-+                    for offset in (0..vertex_count).step_by(3) {
++                    // A last vertex or two that make no triangle draw nothing whole, so the
++                    // triangles before them are the whole of the draw, vertex by vertex.
++                    let whole = vertex_count - vertex_count % 3;
++                    for offset in (0..whole).step_by(3) {
 +                        self.draw(
 +                            (topology, restart),
 +                            Call::Direct {
@@ -2815,14 +2845,17 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
 +                    index_count,
 +                    indices,
 +                    base_vertex,
-+                } if index_count > 3 && index_count.is_multiple_of(3) =>
++                } if index_count > 3 =>
 +                {
 +                    let size = match indices.index_type {
 +                        IndexType::UInt16 => 2,
 +                        IndexType::UInt32 => 4,
 +                    };
 +                    self.order_fetch_split()?;
-+                    for offset in (0..index_count).step_by(3) {
++                    // As for a list of vertices: the indices that make no triangle draw
++                    // nothing whole.
++                    let whole = index_count - index_count % 3;
++                    for offset in (0..whole).step_by(3) {
 +                        let indices = IndexBuffer {
 +                            offset: indices.offset + u64::from(offset) * size,
 +                            ..indices
@@ -2845,7 +2878,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
          let index_buffer = index.map(|(buffer, ..)| buffer);
          // A function of the draw's that uses a texture slot holding a texture of `Memoryless`
          // storage: plain Metal fails the command buffer, and the draw records nothing.
-@@ -4448,6 +4570,11 @@ impl RenderCommandEncoder {
+@@ -4448,6 +4589,11 @@ impl RenderCommandEncoder {
                  .texture(slot)
                  .is_some_and(|t| t.held_as_words())
          });
@@ -2857,7 +2890,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
          let pipeline = compiled.pipeline(topology, self.raster, words, self.own_inputs())?;
          let shapes = indirect.shapes(
              &self.core,
-@@ -4616,6 +4743,9 @@ impl RenderCommandEncoder {
+@@ -4616,6 +4762,9 @@ impl RenderCommandEncoder {
                      kind: DrawKind::FetchedAttachment,
                  }))
              };
@@ -2867,7 +2900,7 @@ index 5670f10fd7263d7c605e33304cb36f250e90b02d..87065dfec11a346038fd3ea007862f89
              let Some(target) = (self.pass.colors.get(color as usize)).and_then(Option::as_ref)
              else {
                  return fetched();
-@@ -4623,12 +4753,22 @@ impl RenderCommandEncoder {
+@@ -4623,12 +4772,22 @@ impl RenderCommandEncoder {
              // Without the loop, a colour the pass renders as its own input attachment, which the
              // function reads through that input where its word says so, is read in place: where
              // its image holds the format itself, so the input, an attachment view, reads what the
@@ -8590,19 +8623,63 @@ index e8764fac0f636984598d41e844f4a5ee7f562eea..e6ccbc3cdb5975017496496e12b66d5c
  vertex_patch_input_user_key.ll	beb985166a8d1ffa	patch_input_user_key	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}
  vertex_stack_return_aggregate.ll	e98505441c76f3ab	stack_return_vertex	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5	8edcd6d8b0df30b5
  vertex_varying_triangle.ll	75962aa5be877e4a	vertex_varying_triangle	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa	b1b77b15ef7ebdfa
+diff --git a/docs/RESOURCE-ID.md b/docs/RESOURCE-ID.md
+index b80f8142ce83c53dd0f7664dfb21cb0050ed4803..577ba340bc3654b8c9378bfd6db91e0a041c915b 100644
+--- a/docs/RESOURCE-ID.md
++++ b/docs/RESOURCE-ID.md
+@@ -76,10 +76,11 @@ texture whose ID holds index `i`, and element `i` of each texel-buffer array the
+ whose ID holds it (a read texture buffer is a uniform texel buffer, a written one a storage texel
+ buffer), so the consumer writes an element once, as it makes the texture, for every pipeline; a
+ texture's texel-buffer elements and a texture buffer's image elements are null. Element 0 is a null
+-descriptor (`nullDescriptor`, which the floor requires): a nil texture sizes 0, reads and samples
++descriptor (`nullDescriptor`, where the device answers it, and the stand-in of its class where it
++does not, `crate::dummies`): a nil texture sizes 0, reads and samples
+ zero, and drops a store, as Metal answers for a nil texture, with no code in the shader. So is every
+ image and texel-buffer element no texture owns: the runtime writes every element at device
+-creation, a null descriptor in each image and texel-buffer array and a default sampler (nearest,
++creation, a null descriptor (or the stand-in) in each image and texel-buffer array and a default sampler (nearest,
+ clamped to the edge, every level reached: `maxLod` is `VK_LOD_CLAMP_NONE`; the comparison array's
+ compares with `NEVER`) in each sampler array, as Vulkan has no null sampler, and writes an element back to that once its owner goes. An index
+ nobody owns, nil, freed or stale, reads as nil and cannot reach a destroyed view or sampler. Each
 diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
-index 91e70971352a63723f1d50fd34a13a06f33c51a8..51706479830a513df283d3e0d2dd1d1bd0ea16fa 100755
+index 91e70971352a63723f1d50fd34a13a06f33c51a8..be79a9b1d2d2eceffa4a04350cc3f79650323f79 100755
 --- a/scripts/regen-device-profiles/regen_device_profiles.py
 +++ b/scripts/regen-device-profiles/regen_device_profiles.py
-@@ -114,9 +114,8 @@ RUNTIME_FLOOR = {
+@@ -103,8 +103,6 @@ REQUIRED_FEATURES_BLOCK = "m2v_required_features"
+ RUNTIME_FLOOR = {
+     "extensions": {
+         "VK_KHR_swapchain": 1,
+-        "VK_EXT_robustness2": 1,
+-        "VK_EXT_calibrated_timestamps": 1,
+         "VK_EXT_line_rasterization": 1,
+     },
+     "features": {
+@@ -114,10 +112,8 @@ RUNTIME_FLOOR = {
              "shaderStorageImageExtendedFormats", "samplerAnisotropy",
              "shaderImageGatherExtended", "shaderInt16", "independentBlend",
              "fragmentStoresAndAtomics", "logicOp", "fullDrawIndexUint32", "imageCubeArray",
 -            "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp", "shaderClipDistance",
 -            "tessellationShader", "shaderTessellationAndGeometryPointSize", "largePoints",
 -            "dualSrcBlend", "sampleRateShading", "vertexPipelineStoresAndAtomics", "multiViewport",
+-            "occlusionQueryPrecise")},
 +            "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp", "tessellationShader",
-+            "largePoints", "dualSrcBlend", "sampleRateShading", "multiViewport",
-             "occlusionQueryPrecise")},
++            "largePoints", "dualSrcBlend", "sampleRateShading", "occlusionQueryPrecise")},
          "VkPhysicalDeviceVulkan11Features": {member: True for member in (
              "storageBuffer16BitAccess", "multiview", "shaderDrawParameters")},
+         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
+@@ -136,14 +132,12 @@ RUNTIME_FLOOR = {
+             "shaderInt8", "storageBuffer8BitAccess", "scalarBlockLayout",
+             "uniformBufferStandardLayout", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope",
+             "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset",
+-            "shaderOutputLayer", "shaderOutputViewportIndex")},
++            "shaderOutputLayer")},
+         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
+             "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
+             "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
+             "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering",
+             "pipelineCreationCacheControl", "maintenance4")},
+-        "VkPhysicalDeviceRobustness2FeaturesEXT": {"nullDescriptor": True,
+-                                                   "robustImageAccess2": True},
+         "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
+     },
+     "properties": {
