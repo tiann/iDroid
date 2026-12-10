@@ -5,9 +5,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"hash/fnv"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -547,9 +549,80 @@ func makeRegistry(devicetree, out string) error {
 	return os.WriteFile(out, s.out, 0o644)
 }
 
+// Bump whenever what buildRegistry makes changes: a root made before is made again at its
+// next boot (refreshRegistry).
+const registryVersion = "1\n"
+
+// Where a root keeps its registry, the stamp of the version that made it, and the device
+// tree it was made from.
+const (
+	registryDir   = "System/Library/Caches/idroid"
+	registryFile  = "registry.bin"
+	registryStamp = "registry.version"
+	registryTree  = "DeviceTree"
+)
+
+// refreshRegistry makes the root's registry again when an older fwprep made it: from the
+// device tree the root keeps, or from `tree` (a root installed before it kept one).
+func refreshRegistry(root, tree string) (bool, error) {
+	dir := filepath.Join(root, registryDir)
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err == nil && string(b) == registryVersion {
+		return false, nil
+	}
+	kept := filepath.Join(dir, registryTree)
+	src := kept
+	if _, err := os.Stat(kept); err != nil {
+		if tree == "" {
+			return false, fmt.Errorf("no device tree in %s and none given", dir)
+		}
+		src = tree
+	}
+	return true, installRegistry(root, src)
+}
+
+// installRegistry makes the root's registry from the device tree, and keeps the tree and
+// the version beside it.
+func installRegistry(root, tree string) error {
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(tree)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, registryFile+".tmp")
+	if err := makeRegistry(tree, tmp); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, registryFile)); err != nil {
+		return err
+	}
+	if kept := filepath.Join(dir, registryTree); tree != kept {
+		if err := os.WriteFile(kept, b, 0o644); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(dir, registryStamp), []byte(registryVersion), 0o644)
+}
+
 func registryCmd(args []string) error {
-	if len(args) != 2 {
+	fl := flag.NewFlagSet("registry", flag.ExitOnError)
+	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
+	fl.Parse(args)
+	if *root != "" {
+		if fl.NArg() > 1 {
+			usage()
+		}
+		made, err := refreshRegistry(*root, fl.Arg(0))
+		if made {
+			fmt.Println("registry: made again")
+		}
+		return err
+	}
+	if fl.NArg() != 2 {
 		usage()
 	}
-	return makeRegistry(args[0], args[1])
+	return makeRegistry(fl.Arg(0), fl.Arg(1))
 }
