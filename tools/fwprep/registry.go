@@ -397,6 +397,22 @@ func buildRegistry(dt *dtNode) *regNode {
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
+	// The battery: the power source powerd matches (an IOPMPowerSource) and reads. Its gauge
+	// is the host's battery: the kernel keeps these properties as the host last measured them
+	// (kernel/battery.h); until it has, no battery is installed. Charges are in mAh (iPhone
+	// 14's design capacity until the host says), CurrentCapacity and MaxCapacity in percent.
+	services = append(services, service("AppleSmartBattery", "AppleSmartBattery", cat(base, "IOPMPowerSource"),
+		vDict{{"IOUserClientClass", vStr("AppleSmartBatteryManagerUserClient")},
+			{"BatteryInstalled", vBool(false)}, {"ExternalConnected", vBool(false)},
+			{"AppleRawExternalConnected", vBool(false)}, {"ExternalChargeCapable", vBool(false)},
+			{"IsCharging", vBool(false)}, {"FullyCharged", vBool(false)}, {"AtCriticalLevel", vBool(false)},
+			{"CurrentCapacity", vNum(0)}, {"MaxCapacity", vNum(100)},
+			{"AppleRawCurrentCapacity", vNum(0)}, {"AppleRawMaxCapacity", vNum(3279)},
+			{"NominalChargeCapacity", vNum(3279)}, {"DesignCapacity", vNum(3279)},
+			{"Voltage", vNum(0)}, {"Amperage", vNum(0)}, {"InstantAmperage", vNum(0)},
+			{"Temperature", vNum(0)}, {"CycleCount", vNum(0)},
+			{"Serial", vStr("F5D2470DQ8YQ0D27")}}, id))
+
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
 		if n.name == name {
@@ -551,7 +567,7 @@ func makeRegistry(devicetree, out string) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "1\n"
+const registryVersion = "2\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.

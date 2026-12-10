@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "commpage.h"
@@ -152,6 +153,8 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  battery::init();  // before the first fork: every guest process reads the same report
+  hostlink::serve_battery();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;

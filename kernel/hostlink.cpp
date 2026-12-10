@@ -21,6 +21,7 @@
 #include <ctime>
 #include <vector>
 
+#include "battery.h"
 #include "log.h"
 
 namespace idroid::hostlink {
@@ -272,6 +273,54 @@ void* listen_main(void*) {
   return nullptr;
 }
 
+// ---- the battery ----
+
+constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+
+// The fuel gauge's readings, from one client at a time, for as long as the system runs.
+void* battery_main(void*) {
+  const int port = g_port + 2;
+  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int one = 1;
+  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(static_cast<uint16_t>(port));
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
+    logf("ikernel: battery link: cannot listen on 127.0.0.1:%d: errno %d", port, errno);
+    if (ls >= 0) close(ls);
+    return nullptr;
+  }
+  logf("ikernel: battery link on 127.0.0.1:%d", port);
+  while (true) {
+    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    uint8_t record[4 + sizeof(battery::Report)];
+    size_t have = 0;
+    while (true) {
+      ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) break;
+      have += static_cast<size_t>(r);
+      if (have < sizeof record) continue;
+      have = 0;
+      uint32_t magic;
+      memcpy(&magic, record, 4);
+      if (magic != kBatteryMagic) break;
+      battery::Report reading;
+      memcpy(&reading, record + 4, sizeof reading);
+      battery::report(reading);
+    }
+    close(fd);
+  }
+  close(ls);
+  return nullptr;
+}
+
 // ---- the speaker ----
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
@@ -406,6 +455,16 @@ void start() {
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   create_host_thread(&t, &attr, listen_main, nullptr);
+  pthread_attr_destroy(&attr);
+}
+
+void serve_battery() {
+  if (g_port <= 0) return;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  create_host_thread(&t, &attr, battery_main, nullptr);
   pthread_attr_destroy(&attr);
 }
 

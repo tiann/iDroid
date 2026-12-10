@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -411,6 +412,7 @@ struct Node {
 
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
+int g_battery = -1;  // the power source (kernel/battery.h)
 bool g_loaded = false;
 
 int add_node(const Value& v, int parent) {
@@ -470,6 +472,8 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+bool conforms(const Node& n, const std::string& cls);
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -493,7 +497,60 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   add_accelerator();
+  for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
+    if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
+}
+
+// The battery's readings into its properties, as the gauge last gave them.
+void read_battery() {
+  battery::Report r;
+  if (!battery::current(&r)) return;
+  Value& props = g_nodes[g_battery].props;
+  auto put = [&](const char* key, Value v) {
+    for (auto& kv : props.dict)
+      if (kv.first == key) { kv.second = std::move(v); return; }
+    props.dict.emplace_back(key, std::move(v));
+  };
+  auto flag = [&](const char* key, bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    put(key, std::move(v));
+  };
+  auto number = [&](const char* key, int64_t n) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = static_cast<uint64_t>(n);
+    put(key, std::move(v));
+  };
+  const bool external = r.plugged != 0;
+  flag("BatteryInstalled", r.present != 0);
+  flag("ExternalConnected", external);
+  flag("AppleRawExternalConnected", external);
+  flag("ExternalChargeCapable", external);
+  flag("IsCharging", r.status == battery::kStatusCharging);
+  flag("FullyCharged", r.status == battery::kStatusFull);
+  flag("AtCriticalLevel", r.percent <= 1);
+  number("CurrentCapacity", r.percent);
+  // Android tells the charge left, not the battery's capacity: the full charge is what the
+  // charge left and the percent make, and that is the design capacity too (the health the
+  // host does not tell is whole).
+  if (r.charge >= 0 && r.percent > 0) {
+    const int64_t full = static_cast<int64_t>(r.charge) * 100 / r.percent;
+    number("AppleRawCurrentCapacity", r.charge);
+    number("AppleRawMaxCapacity", full);
+    number("NominalChargeCapacity", full);
+    number("DesignCapacity", full);
+  } else {
+    const Value* design = props.get("DesignCapacity");
+    number("AppleRawCurrentCapacity", static_cast<int64_t>(design->num) * r.percent / 100);
+  }
+  number("Voltage", r.voltage);
+  number("Amperage", r.current);
+  number("InstantAmperage", r.current);
+  number("Temperature", static_cast<int64_t>(r.temperature) * 10);  // 0.01 degrees Celsius
+  if (r.cycles >= 0) number("CycleCount", r.cycles);
 }
 
 bool conforms(const Node& n, const std::string& cls) {
@@ -1351,6 +1408,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  if (node >= 0 && node == g_battery) read_battery();
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -1429,11 +1487,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.ports.push_back(iterator_port(found));
       return true;
     }
-    case 2850: case 2869:  // io_service_add_interest_notification(_64)
-      // The notification object: nothing here changes state, so it never fires. A null
-      // object reads as a failure (IORegisterForSystemPower's callers give up).
+    case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
+      // The notification object. Of the services here only the battery changes: its
+      // clients hear of every new reading. A null object reads as a failure
+      // (IORegisterForSystemPower's callers give up).
+      std::string type = rd.cstr();
+      if (node >= 0 && node == g_battery && type == "IOGeneralInterest" && rq.nports) {
+        uint64_t refs[8] = {};
+        const uint32_t n = std::min(rd.u32(), 8u);
+        for (uint32_t k = 0; k < n; ++k) refs[k] = rq.id == 2869 ? rd.u64() : rd.u32();
+        battery::add_interest(rq.ports[0], refs, ipc::kobject_port(Kobj::kIoObject, static_cast<uint64_t>(node)));
+      }
       out.ports.push_back(iterator_port({}));
       return true;
+    }
     case 2809: {  // io_registry_entry_from_path
       std::string p = rd.cstr();
       int i = from_path(p);
