@@ -103,6 +103,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 	}{
 		{name: "local IPSW without a version"},
 		{name: "version 2 without a retained tree", stamp: "2\n", hasBattery: true},
+		{name: "version 3 without a retained tree", stamp: "3\n", hasBattery: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -116,6 +117,14 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			}
 			legacy := buildRegistry(dt, false)
 			platform := legacy.children[0]
+			// Registries before version 4 have no motion sensors.
+			kept := platform.children[:0]
+			for _, service := range platform.children {
+				if service.name != "accel" && service.name != "gyro" && service.name != "compass" {
+					kept = append(kept, service)
+				}
+			}
+			platform.children = kept
 			var batteryID uint64
 			for i, service := range platform.children {
 				if service.class != "AppleSmartBattery" {
@@ -157,9 +166,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			}
 			_, services, _ := registryNodes(children[0])
 			found := 0
+			motion := map[value]int{}
 			for _, service := range services {
 				node, _, _ := registryNodes(service)
 				class, _ := node.get("class")
+				name, _ := node.get("name")
+				motion[name]++
 				if class != vStr("AppleSmartBattery") {
 					continue
 				}
@@ -173,6 +185,11 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			}
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
+			}
+			for _, name := range []string{"accel", "gyro", "compass"} {
+				if motion[vStr(name)] != 1 {
+					t.Fatalf("found %d %s services", motion[vStr(name)], name)
+				}
 			}
 			if made, err := refreshRegistry(root, ""); err != nil || made {
 				t.Fatalf("second refresh: made %v, err %v", made, err)
@@ -231,5 +248,32 @@ func TestFuseStateIsThePhonesAlone(t *testing.T) {
 	}
 	if v, ok := get(watch, "display-scale"); !ok || !bytes.Equal([]byte(v.(vData)), u32(2)) {
 		t.Errorf("watch: display-scale = %v, want 2", v)
+	}
+}
+
+// The motion sensors' services are the phone's: nothing feeds a watch's.
+func TestMotionServicesAreThePhonesAlone(t *testing.T) {
+	tree := func(model string) *dtNode {
+		return &dtNode{props: []dtProp{{name: "model", value: []byte(model + "\x00")}}}
+	}
+	var count func(n *regNode) int
+	count = func(n *regNode) int {
+		c := 0
+		for _, m := range motionServices(&ids{}) {
+			if n.name == m.name && n.class == m.class {
+				c++
+			}
+		}
+		for _, child := range n.children {
+			c += count(child)
+		}
+		return c
+	}
+	want := len(motionServices(&ids{}))
+	if n := count(buildRegistry(tree("iPhone14,7"), false)); n != want {
+		t.Errorf("phone: %d motion services, want %d", n, want)
+	}
+	if n := count(buildRegistry(tree("Watch7,1"), false)); n != 0 {
+		t.Errorf("watch: %d motion services, want none", n)
 	}
 }

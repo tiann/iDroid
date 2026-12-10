@@ -68,7 +68,7 @@ public final class MainActivity extends Activity {
         audio = getSystemService(android.media.AudioManager.class);
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         panel = new PanelView(this);
-        link = new PanelLink(panel);
+        link = new PanelLink(panel, this);
         panel.setLink(link);
         watch = Device.current(this) == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
@@ -335,7 +335,7 @@ public final class MainActivity extends Activity {
         sound.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
-        link = new PanelLink(panel);
+        link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();
     }
