@@ -224,7 +224,15 @@ one per line, which replaces the host's `-v` for that boot.
   threadgroup memory and barriers). Its blurs are switched to render passes for that; the
   backdrop's capture and the variable blur still run as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
-- **Garbage where a shader reads the attachment it draws into.** The Today View's widget
+- **Attachment-read artifacts on Qualcomm's driver.** The runtime patch now sends
+  `[[color(n)]]` reads through its existing shadow-copy form on the proprietary Qualcomm
+  driver where the pass has no attachment feedback loop. Texture-slot reads keep their
+  existing path. On an SM8650 device with Android 15, Contacts' list cards no longer
+  showed the coloured corners below, and repeated Home Screen page drags submitted
+  roughly 60 to 70 frames a second during the moving portion. This is a workaround for
+  the input-attachment path, not a claim of full Metal ordering within a draw.
+
+  The original investigation: the Today View's widget
   corners show coloured speckle and the App Library's folders noise behind them; software
   rendering has neither. Both come from one path, found by turning parts of it off one at
   a time and comparing the App Library against a known-clean picture of the same scene
@@ -258,8 +266,9 @@ one per line, which replaces the host's `-v` for that boot.
   find why the read itself is wrong — both paths end in the same `OpImageRead` of the
   input attachment, so the fault is likely in how the draws are ordered or in the
   descriptor, not in the read — and to fix it in a form that can ship: the switches used
-  here are `M2V_DIAG_*` environment variables in a working copy, which metal2vulkan's
-  rules do not allow on a product path.
+  here were `M2V_DIAG_*` environment variables in a working copy. The shipped workaround
+  selects the existing copy form without those diagnostic switches; the underlying
+  input-attachment ordering/descriptor issue remains to be isolated.
 - Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
   of the `RGB84442P` plane format are refused.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the
