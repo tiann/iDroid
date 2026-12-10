@@ -240,10 +240,13 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
-// KERN_PROC_PID: one process's kinfo_proc (648 bytes on arm64), the fields programs read:
+// KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
+// Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
+// as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
 // the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
 // A pid not in the table reads as no process: length 0.
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   constexpr size_t kSize = 648;
   char path[256];
   uint64_t len = proc::path_of(pid, path, sizeof path) ? kSize : 0;
@@ -266,10 +269,10 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
     put(404, cr.svgid);
     put(420, cr.euid);  // e_ucred.cr_uid
     put(560, static_cast<uint32_t>(proc::ppid_of(pid)));  // e_ppid
-    put(564, static_cast<uint32_t>(pid));                 // e_pgid
+    put(564, proc::kProcessGroup);                       // e_pgid
     memcpy(reinterpret_cast<void*>(oldp), b, kSize);
   }
-  if (oldlenp) memcpy(reinterpret_cast<void*>(oldlenp), &len, 8);
+  memcpy(reinterpret_cast<void*>(oldlenp), &len, 8);
   return Sys::ok();
 }
 

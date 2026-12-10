@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,7 +28,7 @@ func TestRefreshRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A root without a kept tree, and none given: nothing to make it from.
+	// A root without a device tree or an existing registry cannot be refreshed.
 	if _, err := refreshRegistry(root, ""); err == nil {
 		t.Fatal("refresh without a device tree succeeded")
 	}
@@ -56,5 +57,90 @@ func TestRefreshRegistry(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, registryStamp)); string(b) != registryVersion {
 		t.Fatalf("stamp %q", b)
+	}
+}
+
+func TestMigrateLegacyBatteryRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name, stamp string
+		hasBattery  bool
+	}{
+		{name: "local IPSW without a version"},
+		{name: "version 2 without a retained tree", stamp: "2\n", hasBattery: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, registryDir)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dt, err := parseDT(tinyTree())
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := buildRegistry(dt)
+			platform := legacy.children[0]
+			var batteryID uint64
+			for i, service := range platform.children {
+				if service.class != "AppleSmartBattery" {
+					continue
+				}
+				if tc.hasBattery {
+					batteryID = service.id
+					service.props.set("Serial", vStr("legacy-serial"))
+				} else {
+					platform.children = append(platform.children[:i], platform.children[i+1:]...)
+				}
+				break
+			}
+			path := filepath.Join(dir, registryFile)
+			if err := os.WriteFile(path, serializeRegistry(nodeValue(legacy)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stamp != "" {
+				if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte(tc.stamp), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if made, err := refreshRegistry(root, ""); err != nil || !made {
+				t.Fatalf("migration: made %v, err %v", made, err)
+			}
+
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := registryReader{data: b[4:]}
+			migrated, err := r.value(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, children, _ := registryNodes(migrated)
+			if !bytes.Equal(serializeRegistry(children[1]), serializeRegistry(nodeValue(legacy.children[1]))) {
+				t.Fatal("migration changed the device tree")
+			}
+			_, services, _ := registryNodes(children[0])
+			found := 0
+			for _, service := range services {
+				node, _, _ := registryNodes(service)
+				class, _ := node.get("class")
+				if class != vStr("AppleSmartBattery") {
+					continue
+				}
+				found++
+				id, _ := node.get("id")
+				props, _ := node.get("props")
+				serial, _ := props.(vDict).get("Serial")
+				if serial != vStr("IDROIDBATTERY001") || (tc.hasBattery && id != vNum(batteryID)) {
+					t.Fatalf("unexpected battery identity: id %v, serial %v", id, serial)
+				}
+			}
+			if found != 1 {
+				t.Fatalf("found %d battery services", found)
+			}
+			if made, err := refreshRegistry(root, ""); err != nil || made {
+				t.Fatalf("second refresh: made %v, err %v", made, err)
+			}
+		})
 	}
 }

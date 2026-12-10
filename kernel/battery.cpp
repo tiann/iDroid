@@ -5,6 +5,7 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -95,6 +96,17 @@ void* watch_main(void*) {
 
 void init() {
   g_shared = new (shm::alloc(sizeof(Shared))) Shared();
+}
+
+bool wait_for_report() {
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::seconds(2);
+  while (g_shared->generation.load(std::memory_order_acquire) == 0) {
+    const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
+    if (left <= 0) return false;
+    shm::wait(&g_shared->generation, 0, left);
+  }
+  return true;
 }
 
 void report(const Report& r) {

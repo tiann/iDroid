@@ -27,6 +27,9 @@ inline constexpr int32_t kStatusCharging = 2, kStatusFull = 5;  // BatteryManage
 // The reading every process shares: made once, before the first fork.
 void init();
 
+// Wait briefly for the Android provider before the first guest program runs.
+bool wait_for_report();
+
 // A new reading (the battery link's thread).
 void report(const Report& r);
 

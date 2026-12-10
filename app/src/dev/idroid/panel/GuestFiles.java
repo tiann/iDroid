@@ -39,7 +39,7 @@ final class GuestFiles {
     /**
      * The IOKit registry of this build's fwprep: `fwprep registry -root` makes it again when an
      * older one made it, from the device tree the root keeps, or, in a root installed before
-     * it kept one, from the download's.
+     * it kept one, from the download's or by updating the existing registry in place.
      */
     private static void registry(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");

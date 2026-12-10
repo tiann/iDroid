@@ -6,13 +6,14 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.BatteryManager;
 import android.os.Build;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -24,7 +25,6 @@ import java.nio.ByteOrder;
  * changing there.
  */
 final class BatteryLink {
-    static final int PORT = PanelLink.PORT + 2;
     private static final int MAGIC = 0x54424449;  // 'IDBT'
     private static BatteryLink instance;
 
@@ -32,11 +32,15 @@ final class BatteryLink {
     private final Object lock = new Object();
     private byte[] last;    // the latest report
     private boolean fresh;  // `last` is not yet sent over the connection there is
-    private Socket socket;  // the connection, under `lock`
+    private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
 
     private BatteryLink(Context c) {
         app = c;
+    }
+
+    static File socketPath(Context c) {
+        return new File(Kernel.home(c), "battery.sock");
     }
 
     static synchronized void start(Context c) {
@@ -107,7 +111,7 @@ final class BatteryLink {
     private void run() {
         while (true) {
             byte[] report;
-            Socket s;
+            LocalSocket s;
             synchronized (lock) {
                 while (!fresh) {
                     try {
@@ -136,11 +140,12 @@ final class BatteryLink {
         }
     }
 
-    private Socket connect() throws IOException {
-        Socket s = new Socket();
+    private LocalSocket connect() throws IOException {
+        LocalSocket s = new LocalSocket();
         try {
-            s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-            s.setTcpNoDelay(true);
+            s.connect(new LocalSocketAddress(socketPath(app).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
+                throw new IOException("unexpected battery socket peer");
         } catch (IOException e) {
             s.close();
             throw e;
@@ -162,7 +167,7 @@ final class BatteryLink {
     }
 
     /** The connection `s` (or none yet) is gone: the latest report goes over the next. */
-    private void lost(Socket s) {
+    private void lost(LocalSocket s) {
         synchronized (lock) {
             if (socket != s) return;  // an older one's
             socket = null;

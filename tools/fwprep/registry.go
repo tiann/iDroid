@@ -397,27 +397,7 @@ func buildRegistry(dt *dtNode) *regNode {
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
-	// The battery: the power source powerd matches (an IOPMPowerSource) and reads. Its gauge
-	// is the host's battery: the kernel keeps these properties as the host last measured them
-	// (kernel/battery.h); until it has, no battery is installed. Every property it changes is
-	// here, BatteryData's too: it changes their values in place, under readers. Charges are in
-	// mAh (iPhone 14's design capacity until the host says), CurrentCapacity and MaxCapacity
-	// in percent.
-	services = append(services, service("AppleSmartBattery", "AppleSmartBattery", cat(base, "IOPMPowerSource"),
-		vDict{{"IOUserClientClass", vStr("AppleSmartBatteryManagerUserClient")},
-			{"BatteryInstalled", vBool(false)}, {"ExternalConnected", vBool(false)},
-			{"AppleRawExternalConnected", vBool(false)}, {"ExternalChargeCapable", vBool(false)},
-			{"IsCharging", vBool(false)}, {"FullyCharged", vBool(false)}, {"AtCriticalLevel", vBool(false)},
-			{"CurrentCapacity", vNum(0)}, {"MaxCapacity", vNum(100)},
-			{"AppleRawCurrentCapacity", vNum(0)}, {"AppleRawMaxCapacity", vNum(3279)},
-			{"NominalChargeCapacity", vNum(3279)}, {"DesignCapacity", vNum(3279)},
-			{"Voltage", vNum(0)}, {"Amperage", vNum(0)}, {"InstantAmperage", vNum(0)},
-			{"Temperature", vNum(0)}, {"CycleCount", vNum(0)},
-			{"BatteryData", vDict{{"DesignCapacity", vNum(3279)}, {"NominalChargeCapacity", vNum(3279)},
-				{"FullAvailableCapacity", vNum(3279)}, {"AppleRawMaxCapacity", vNum(3279)},
-				{"AppleRawCurrentCapacity", vNum(0)}, {"StateOfCharge", vNum(0)},
-				{"Voltage", vNum(0)}, {"CycleCount", vNum(0)}}},
-			{"Serial", vStr("F5D2470DQ8YQ0D27")}}, id))
+	services = append(services, batteryService(id))
 
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
@@ -478,6 +458,27 @@ func buildRegistry(dt *dtNode) *regNode {
 			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
+}
+
+// powerd matches this IOPMPowerSource. The kernel overlays one host reading per
+// request. Capacities are in mAh, except CurrentCapacity and MaxCapacity (percent).
+func batteryService(id *ids) *regNode {
+	return service("AppleSmartBattery", "AppleSmartBattery", cat(base, "IOPMPowerSource"),
+		vDict{{"IOUserClientClass", vStr("AppleSmartBatteryManagerUserClient")},
+			{"BatteryInstalled", vBool(false)}, {"ExternalConnected", vBool(false)},
+			{"AppleRawExternalConnected", vBool(false)}, {"ExternalChargeCapable", vBool(false)},
+			{"IsCharging", vBool(false)}, {"FullyCharged", vBool(false)}, {"AtCriticalLevel", vBool(false)},
+			{"CurrentCapacity", vNum(0)}, {"MaxCapacity", vNum(100)},
+			{"AppleRawCurrentCapacity", vNum(0)}, {"AppleRawMaxCapacity", vNum(3279)},
+			{"NominalChargeCapacity", vNum(3279)}, {"DesignCapacity", vNum(3279)},
+			{"Voltage", vNum(0)}, {"Amperage", vNum(0)}, {"InstantAmperage", vNum(0)},
+			{"Temperature", vNum(0)}, {"CycleCount", vNum(0)},
+			{"BatteryData", vDict{{"DesignCapacity", vNum(3279)}, {"NominalChargeCapacity", vNum(3279)},
+				{"FullAvailableCapacity", vNum(3279)}, {"AppleRawMaxCapacity", vNum(3279)},
+				{"AppleRawCurrentCapacity", vNum(0)}, {"StateOfCharge", vNum(0)},
+				{"Voltage", vNum(0)}, {"CycleCount", vNum(0)}}},
+			// Stable synthetic serial: Android's gauge does not report a battery serial.
+			{"Serial", vStr("IDROIDBATTERY001")}}, id)
 }
 
 // ---- OSSerializeBinary ----
@@ -551,6 +552,12 @@ func nodeValue(n *regNode) value {
 		{"id", vNum(n.id)}, {"planes", vNum(n.planes)}, {"props", n.props}, {"children", children}}
 }
 
+func serializeRegistry(root value) []byte {
+	s := &ser{out: []byte{0xd3, 0, 0, 0}}
+	s.value(root, true)
+	return s.out
+}
+
 // makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
 func makeRegistry(devicetree, out string) error {
 	b, err := os.ReadFile(devicetree)
@@ -566,14 +573,12 @@ func makeRegistry(devicetree, out string) error {
 	if err != nil {
 		return err
 	}
-	s := &ser{out: []byte{0xd3, 0, 0, 0}}
-	s.value(nodeValue(buildRegistry(dt)), true)
-	return os.WriteFile(out, s.out, 0o644)
+	return os.WriteFile(out, serializeRegistry(nodeValue(buildRegistry(dt))), 0o644)
 }
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "2\n"
+const registryVersion = "3\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -585,21 +590,31 @@ const (
 )
 
 // refreshRegistry makes the root's registry again when an older fwprep made it: from the
-// device tree the root keeps, or from `tree` (a root installed before it kept one).
+// kept device tree, from a downloaded tree, or by updating the battery service in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
-	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err == nil && string(b) == registryVersion {
+	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
+	if err == nil && string(stamp) == registryVersion {
 		return false, nil
 	}
-	kept := filepath.Join(dir, registryTree)
-	src := kept
-	if _, err := os.Stat(kept); err != nil {
-		if tree == "" {
-			return false, fmt.Errorf("no device tree in %s and none given", dir)
-		}
-		src = tree
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
 	}
-	return true, installRegistry(root, src)
+	kept := filepath.Join(dir, registryTree)
+	if _, err := os.Stat(kept); err == nil {
+		return true, installRegistry(root, kept)
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	if tree != "" {
+		return true, installRegistry(root, tree)
+	}
+	switch string(stamp) {
+	case "", "1\n", "2\n":
+		return true, migrateBatteryRegistry(dir)
+	default:
+		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
+	}
 }
 
 // installRegistry makes the root's registry from the device tree, and keeps the tree and

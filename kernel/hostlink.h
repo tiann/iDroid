@@ -34,8 +34,8 @@
 // gets the 16 bytes, then the samples as they are played. One that does not keep up loses
 // whole cycles, never part of one.
 //
-// The battery's fuel gauge ends at a third socket, on the port after the speaker's: the
-// host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
+// The battery's fuel gauge uses a Unix socket in the Android app's private directory.
+// The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
 // record whenever it changes: u32 'IDBT', then i32 each: percent, BatteryManager status,
 // plugged (BatteryManager.BATTERY_PLUGGED_* bits), present, temperature (0.1 degrees
 // Celsius), millivolts, milliamps (into the battery: negative while it discharges), the
@@ -67,7 +67,7 @@ void set_input_sink(InputSink sink);
 // Serves the battery link from the first process, which lives as long as the system: the
 // gauge has its first reading before the processes that read it start. Readings go to
 // kernel/battery.h.
-void serve_battery();
+bool serve_battery(const char* path);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);

@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -277,27 +278,31 @@ void* listen_main(void*) {
 
 constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
 
+bool valid_battery_report(const battery::Report& r) {
+  return r.percent >= 0 && r.percent <= 100 &&
+         r.status >= 1 && r.status <= battery::kStatusFull &&
+         r.plugged >= 0 && (r.present == 0 || r.present == 1) &&
+         r.temperature >= -2731 && r.temperature <= 2000 &&
+         r.voltage >= 0 && r.voltage <= 100000 &&
+         r.current >= -100000 && r.current <= 100000 &&
+         r.charge >= -1 && r.cycles >= -1;
+}
+
 // The fuel gauge's readings, from one client at a time, for as long as the system runs.
-void* battery_main(void*) {
-  const int port = g_port + 2;
-  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  int one = 1;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_port = htons(static_cast<uint16_t>(port));
-  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-    logf("ikernel: battery link: cannot listen on 127.0.0.1:%d: errno %d", port, errno);
-    if (ls >= 0) close(ls);
-    return nullptr;
-  }
-  logf("ikernel: battery link on 127.0.0.1:%d", port);
+void* battery_main(void* arg) {
+  int ls = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  const uid_t uid = getuid();
   while (true) {
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
       if (errno == EINTR) continue;
       break;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.uid != uid) {
+      close(fd);
+      continue;
     }
     uint8_t record[4 + sizeof(battery::Report)];
     size_t have = 0;
@@ -313,7 +318,7 @@ void* battery_main(void*) {
       if (magic != kBatteryMagic) break;
       battery::Report reading;
       memcpy(&reading, record + 4, sizeof reading);
-      battery::report(reading);
+      if (valid_battery_report(reading)) battery::report(reading);
     }
     close(fd);
   }
@@ -458,14 +463,34 @@ void start() {
   pthread_attr_destroy(&attr);
 }
 
-void serve_battery() {
-  if (g_port <= 0) return;
+bool serve_battery(const char* path) {
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof addr.sun_path) {
+    logf("ikernel: battery link: socket path is too long");
+    return false;
+  }
+  strcpy(addr.sun_path, path);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0 || (unlink(path) != 0 && errno != ENOENT) ||
+      bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(fd, 1) != 0) {
+    logf("ikernel: battery link: cannot listen on %s: errno %d", path, errno);
+    if (fd >= 0) close(fd);
+    return false;
+  }
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  create_host_thread(&t, &attr, battery_main, nullptr);
+  int err = create_host_thread(&t, &attr, battery_main, reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
   pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: battery link: cannot start listener: errno %d", err);
+    close(fd);
+    unlink(path);
+    return false;
+  }
+  return true;
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

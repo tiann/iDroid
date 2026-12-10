@@ -509,17 +509,14 @@ Value& battery_prop(Value& dict, const char* key) {
   fatal("IOKit registry: the battery has no %s", key);
 }
 
-// The battery's readings into its properties, as the gauge last gave them. Other threads
-// of the process read the registry meanwhile (with no lock: serve, disk_node): a reading
-// only stores new values into the properties there are, and nothing they read moves.
-void read_battery() {
+// Overlay one reading on the caller's private copy of the registry template.
+void read_battery(Value& props) {
   battery::Report r;
   if (!battery::current(&r)) return;
-  Value& props = g_nodes[g_battery].props;
   Value& data = battery_prop(props, "BatteryData");
-  auto flag = [&](const char* key, bool b) { __atomic_store_n(&battery_prop(props, key).b, b, __ATOMIC_RELAXED); };
+  auto flag = [&](const char* key, bool b) { battery_prop(props, key).b = b; };
   auto set = [](Value& dict, const char* key, int64_t n) {
-    __atomic_store_n(&battery_prop(dict, key).num, static_cast<uint64_t>(n), __ATOMIC_RELAXED);
+    battery_prop(dict, key).num = static_cast<uint64_t>(n);
   };
   auto number = [&](const char* key, int64_t n) { set(props, key, n); };
   const bool external = r.plugged != 0;
@@ -534,15 +531,14 @@ void read_battery() {
   // Android tells the charge left, not the battery's capacity: the full charge is what the
   // charge left and the percent make, and that is the design capacity too (the health the
   // host does not tell is whole).
-  int64_t full = static_cast<int64_t>(__atomic_load_n(&battery_prop(props, "DesignCapacity").num, __ATOMIC_RELAXED));
-  int64_t left = full * r.percent / 100;
-  if (r.charge >= 0 && r.percent > 0) {
+  int64_t full = static_cast<int64_t>(battery_prop(props, "DesignCapacity").num);
+  if (r.charge > 0 && r.percent > 0) {
     full = static_cast<int64_t>(r.charge) * 100 / r.percent;
-    left = r.charge;
     number("AppleRawMaxCapacity", full);
     number("NominalChargeCapacity", full);
     number("DesignCapacity", full);
   }
+  const int64_t left = r.charge >= 0 ? r.charge : full * r.percent / 100;
   number("AppleRawCurrentCapacity", left);
   number("Voltage", r.voltage);
   number("Amperage", r.current);
@@ -557,6 +553,14 @@ void read_battery() {
   set(data, "StateOfCharge", r.percent);
   set(data, "Voltage", r.voltage);
   if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
+}
+
+const Value& node_properties(int node, Value& snapshot) {
+  const Value& props = g_nodes[node].props;
+  if (node != g_battery) return props;
+  snapshot = props;
+  read_battery(snapshot);
+  return snapshot;
 }
 
 bool conforms(const Node& n, const std::string& cls) {
@@ -649,9 +653,9 @@ std::string path_of(int i, const std::string& plane) {
 
 bool matches(int i, const Value& m);
 
-bool prop_match(const Node& n, const Value& want) {
+bool prop_match(const Value& props, const Value& want) {
   for (const auto& kv : want.dict) {
-    const Value* have = n.props.get(kv.first.c_str());
+    const Value* have = props.get(kv.first.c_str());
     if (!have || !equal(*have, kv.second)) return false;
   }
   return true;
@@ -671,11 +675,13 @@ bool matches(int i, const Value& m) {
     for (const auto& x : v->arr) any = any || name_matches(n, x.s);
     if (!any) return false;
   }
+  Value snapshot;
+  const Value& props = node_properties(i, snapshot);
   if (const Value* v = m.get("IOPropertyMatch")) {
-    if (v->t == Value::kDict && !prop_match(n, *v)) return false;
+    if (v->t == Value::kDict && !prop_match(props, *v)) return false;
     if (v->t == Value::kArray) {
       bool any = false;
-      for (const auto& x : v->arr) any = any || prop_match(n, x);
+      for (const auto& x : v->arr) any = any || prop_match(props, x);
       if (!any) return false;
     }
   }
@@ -708,7 +714,7 @@ bool matches(int i, const Value& m) {
     if (special) continue;
     if (kv.first == "IOLocationMatch") return false;
     const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
-    const Value* have = n.props.get(key);
+    const Value* have = props.get(key);
     if (!have || !equal(*have, kv.second)) return false;
   }
   return true;
@@ -1414,7 +1420,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
-  if (node >= 0 && node == g_battery) read_battery();
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -1586,7 +1591,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       std::string nm = rd.cstr();
       uint32_t cap = rd.u32();
-      const Value* v = g_nodes[node].props.get(nm.c_str());
+      Value snapshot;
+      const Value* v = node_properties(node, snapshot).get(nm.c_str());
       std::string bytes;
       if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
       if (bytes.size() > cap) bytes.resize(cap);
@@ -1607,8 +1613,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         options = rd.u32();
       }
       const Value* v = nullptr;
+      Value snapshot;
       for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
-        v = g_nodes[c].props.get(nm.c_str());
+        v = node_properties(c, snapshot).get(nm.c_str());
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -1645,6 +1652,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
       Value all = g_nodes[node].props;
+      if (node == g_battery) read_battery(all);
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {
