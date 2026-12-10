@@ -60,6 +60,7 @@ struct Msg {
   uint32_t reply_port;
   uint8_t reply_right;
   uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
+  bool starts_io_interest;  // the first descriptor owns the registration right
   uint32_t ndesc;
   Desc* descs;
   uint8_t* body;
@@ -91,6 +92,8 @@ struct Port {
   mig::Kobj kobj;
   uint64_t kobj_data;
   uint32_t interest_service;  // retained provider port for kIoInterest
+  bool interest_active;       // the registration reply has been received
+  Msg* interest_pending;      // latest change waiting for that reply
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   Msg* head;
   Msg* tail;
@@ -569,6 +572,7 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
 }
 
 void kill_port(uint32_t id, bool wake_self = true);
+void destroy_msg(Msg* m);
 
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
 // its own to them): the port goes with its last send right.
@@ -600,6 +604,7 @@ void drop_send(uint32_t id) {
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);
       if (p.kobj == mig::Kobj::kIoInterest && p.alive) {
+        destroy_msg(p.interest_pending);
         drop_send(port_for_key(p.kobj_data));
         drop_send(p.interest_service);
       }
@@ -1119,7 +1124,17 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
     for (uint32_t i = 0; i < m->ndesc; ++i) {
       Desc& d = m->descs[i];
       if (d.type == 0 || d.type == 4) {
-        d.port = insert(d.port, d.right);
+        const uint32_t id = d.port;
+        d.port = insert(id, d.right);
+        if (m->starts_io_interest) {
+          Port& notifier = g->ports[id];
+          notifier.interest_active = true;
+          if (Msg* pending = notifier.interest_pending) {
+            notifier.interest_pending = nullptr;
+            if (const uint32_t wake = port_for_key(notifier.kobj_data)) enqueue(wake, pending);
+            else destroy_msg(pending);
+          }
+        }
       } else if (d.type == 2) {
         for (uint32_t k = 0; k < d.count; ++k) d.ports[k] = insert(d.ports[k], d.rights[k]);
       }
@@ -2199,7 +2214,7 @@ bool port_is_receive(uint32_t name) {
   return e && (e->recv || e->pset);
 }
 
-uint32_t io_interest_create(uint32_t wake_port, uint64_t service_node, uint64_t* key) {
+uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   IpcHold h;
   Entry* wake = entry(wake_port);
   if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
@@ -2215,15 +2230,19 @@ uint32_t io_interest_create(uint32_t wake_port, uint64_t service_node, uint64_t*
   notifier.kobj_data = port_key(wake->port);
   notifier.interest_service = service;
   notifier.srights = 1;
-  *key = port_key(id);
-  return insert(id, R_SEND);
+  return port_key(id);
+}
+
+void io_interest_cancel(uint64_t key) {
+  IpcHold h;
+  drop_send(port_for_key(key));
 }
 
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
   IpcHold h;
   const uint32_t id = port_for_key(key);
   if (!id) return false;
-  const Port& notifier = g->ports[id];
+  Port& notifier = g->ports[id];
   const uint32_t dest = port_for_key(notifier.kobj_data);
   if (!dest) return false;
   const uint32_t service = notifier.interest_service;
@@ -2241,23 +2260,23 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->body_len = size;
   m->body = static_cast<uint8_t*>(shm::alloc(size));
   memcpy(m->body, body, size);
-  enqueue(dest, m);
+  if (notifier.interest_active) {
+    enqueue(dest, m);
+  } else {
+    destroy_msg(notifier.interest_pending);
+    notifier.interest_pending = m;
+  }
   return true;
 }
 
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
-                     uint32_t reply_owned_port) {
+                     uint64_t reply_notifier) {
   IpcHold h;
-  auto discard_reply_right = [&] {
-    uint32_t id;
-    uint8_t right;
-    if (reply_owned_port && copyin(reply_owned_port, 17 /*MOVE_SEND*/, &id, &right))
-      release_right(id, right);
-  };
+  const uint32_t notifier = port_for_key(reply_notifier);
   uint32_t dest_id;
   uint8_t right;
   if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
-    discard_reply_right();
+    drop_send(notifier);
     return MACH_SEND_INVALID_DEST;
   }
   uint32_t bits, id;
@@ -2266,12 +2285,16 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
   if (r) {
-    discard_reply_right();
+    drop_send(notifier);
     return r;
   }
   m->sender_pid = 0;
   m->sender_uid = m->sender_gid = 0;
   m->dest_right = right;
+  if (notifier) {
+    m->descs[0].port = notifier;
+    m->starts_io_interest = true;
+  }
   enqueue(dest_id, m);
   return MACH_MSG_SUCCESS;
 }
@@ -2318,12 +2341,12 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
       uint8_t reply[4096];
       uint32_t rsize = 0;
-      uint32_t reply_owned_port = 0;
-      mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_owned_port);
+      uint64_t reply_notifier = 0;
+      mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if ((a.local && rsize) || reply_owned_port) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_owned_port);
+      if ((a.local && rsize) || reply_notifier) {
+        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
         if (r && a.local && rsize) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY

@@ -558,18 +558,24 @@ func serializeRegistry(root value) []byte {
 	return s.out
 }
 
-// makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
-func makeRegistry(devicetree, out string) error {
-	b, err := os.ReadFile(devicetree)
+func readDeviceTree(path string) (*dtNode, []byte, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	b := raw
 	if len(b) > 0 && b[0] == 0x30 {
 		if b, err = im4pPayload(b); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	dt, err := parseDT(b)
+	return dt, raw, err
+}
+
+// makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
+func makeRegistry(devicetree, out string) error {
+	dt, _, err := readDeviceTree(devicetree)
 	if err != nil {
 		return err
 	}
@@ -600,14 +606,15 @@ func refreshRegistry(root, tree string) (bool, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
-	kept := filepath.Join(dir, registryTree)
-	if _, err := os.Stat(kept); err == nil {
-		return true, installRegistry(root, kept)
-	} else if !os.IsNotExist(err) {
-		return false, err
+	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
+	if keptErr == nil {
+		return true, writeRegistry(dir, dt, nil)
 	}
 	if tree != "" {
 		return true, installRegistry(root, tree)
+	}
+	if !os.IsNotExist(keptErr) {
+		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
 	switch string(stamp) {
 	case "", "1\n", "2\n":
@@ -620,28 +627,52 @@ func refreshRegistry(root, tree string) (bool, error) {
 // installRegistry makes the root's registry from the device tree, and keeps the tree and
 // the version beside it.
 func installRegistry(root, tree string) error {
+	dt, raw, err := readDeviceTree(tree)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Join(root, registryDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	b, err := os.ReadFile(tree)
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir, registryFile+".tmp")
-	if err := makeRegistry(tree, tmp); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Join(dir, registryFile)); err != nil {
-		return err
-	}
-	if kept := filepath.Join(dir, registryTree); tree != kept {
-		if err := os.WriteFile(kept, b, 0o644); err != nil {
+	return writeRegistry(dir, dt, raw)
+}
+
+func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
+	if keepTree != nil {
+		if err := writeRegistryFile(filepath.Join(dir, registryTree), keepTree); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(filepath.Join(dir, registryStamp), []byte(registryVersion), 0o644)
+	return writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt)))
+}
+
+func writeRegistryAndStamp(dir string, v value) error {
+	if err := writeRegistryFile(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
+		return err
+	}
+	return writeRegistryFile(filepath.Join(dir, registryStamp), []byte(registryVersion))
+}
+
+func writeRegistryFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func registryCmd(args []string) error {

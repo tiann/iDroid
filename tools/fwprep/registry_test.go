@@ -60,6 +60,42 @@ func TestRefreshRegistry(t *testing.T) {
 	}
 }
 
+func TestRefreshWithTruncatedRetainedTree(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	tree := filepath.Join(t.TempDir(), "DeviceTree.d27ap.im4p")
+	original := tinyTree()
+	if err := os.WriteFile(tree, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	stamp := filepath.Join(dir, registryStamp)
+	if err := os.WriteFile(stamp, []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(dir, registryTree)
+	if err := os.WriteFile(kept, original[:10], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := refreshRegistry(root, ""); err == nil {
+		t.Fatal("refresh accepted a truncated retained tree")
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != "2\n" {
+		t.Fatalf("failed refresh changed the stamp: %q, %v", b, err)
+	}
+	if made, err := refreshRegistry(root, tree); !made || err != nil {
+		t.Fatalf("fallback refresh: made %v, err %v", made, err)
+	}
+	if b, err := os.ReadFile(kept); err != nil || !bytes.Equal(b, original) {
+		t.Fatalf("retained tree was not repaired: %v", err)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != registryVersion {
+		t.Fatalf("stamp after fallback: %q, %v", b, err)
+	}
+}
+
 func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 	for _, tc := range []struct {
 		name, stamp string

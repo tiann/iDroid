@@ -512,7 +512,8 @@ Value& battery_prop(Value& dict, const char* key) {
 // Overlay one reading on the caller's private copy of the registry template.
 void read_battery(Value& props) {
   battery::Report r;
-  if (!battery::current(&r)) return;
+  int64_t full;
+  if (!battery::current(&r, &full)) return;
   Value& data = battery_prop(props, "BatteryData");
   auto flag = [&](const char* key, bool b) { battery_prop(props, key).b = b; };
   auto set = [](Value& dict, const char* key, int64_t n) {
@@ -531,12 +532,12 @@ void read_battery(Value& props) {
   // Android tells the charge left, not the battery's capacity: the full charge is what the
   // charge left and the percent make, and that is the design capacity too (the health the
   // host does not tell is whole).
-  int64_t full = static_cast<int64_t>(battery_prop(props, "DesignCapacity").num);
-  if (r.charge > 0 && r.percent > 0) {
-    full = static_cast<int64_t>(r.charge) * 100 / r.percent;
+  if (full) {
     number("AppleRawMaxCapacity", full);
     number("NominalChargeCapacity", full);
     number("DesignCapacity", full);
+  } else {
+    full = static_cast<int64_t>(battery_prop(props, "DesignCapacity").num);
   }
   const int64_t left = r.charge >= 0 ? r.charge : full * r.percent / 100;
   number("AppleRawCurrentCapacity", left);
@@ -1526,13 +1527,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
-        uint32_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
+        uint64_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
         if (!notifier) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
-        out.ports.push_back(notifier);
-        out.reply_owned_port = notifier;
+        out.ports.push_back(0);  // IPC transfers the kernel-owned right into this descriptor.
+        out.reply_notifier = notifier;
         return true;
       }
       out.ports.push_back(iterator_port({}));

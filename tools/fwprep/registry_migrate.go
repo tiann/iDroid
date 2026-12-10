@@ -150,25 +150,12 @@ func migrateBatteryRegistry(dir string) error {
 					return fmt.Errorf("invalid battery registry ID")
 				}
 				services[i] = nodeValue(batteryService(&ids{uint64(id)}))
-				return writeMigratedRegistry(dir, v)
+				return writeRegistryAndStamp(dir, v)
 			}
 		}
 		// The children key already exists on the parsed node.
 		platform.set("children", append(services, nodeValue(batteryService(&ids{maxRegistryID(v) + 1}))))
-		return writeMigratedRegistry(dir, v)
+		return writeRegistryAndStamp(dir, v)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
-}
-
-func writeMigratedRegistry(dir string, v value) error {
-	path := filepath.Join(dir, registryFile)
-	tmp := path + ".tmp"
-	defer os.Remove(tmp)
-	if err := os.WriteFile(tmp, serializeRegistry(v), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, registryStamp), []byte(registryVersion), 0o644)
 }

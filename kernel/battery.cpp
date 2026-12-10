@@ -25,6 +25,7 @@ struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> generation{0};
   Report report{};
+  int64_t full_charge = 0;  // mAh, or 0 until a report can estimate it
 };
 Shared* g_shared = nullptr;
 
@@ -99,6 +100,8 @@ void report(const Report& r) {
     shm::Hold hold(g_shared->lock);
     first = g_shared->generation.load(std::memory_order_relaxed) == 0;
     g_shared->report = r;
+    if (r.charge > 0 && r.percent > 0)
+      g_shared->full_charge = static_cast<int64_t>(r.charge) * 100 / r.percent;
     g_shared->generation.fetch_add(1, std::memory_order_release);
   }
   shm::futex_wake_all(&g_shared->generation);
@@ -107,25 +110,26 @@ void report(const Report& r) {
          r.plugged ? "external power" : "on battery", r.status, r.voltage, r.current, r.charge, r.cycles);
 }
 
-bool current(Report* out) {
+bool current(Report* out, int64_t* full_charge) {
   shm::Hold hold(g_shared->lock);
   if (g_shared->generation.load(std::memory_order_relaxed) == 0) return false;
   *out = g_shared->report;
+  *full_charge = g_shared->full_charge;
   return true;
 }
 
-uint32_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_node) {
+uint64_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_node) {
   std::lock_guard<std::mutex> hold(g_clients_lock);
   Client c{};
-  const uint32_t notifier = ipc::io_interest_create(port, service_node, &c.notifier);
-  if (!notifier) return 0;
   c.generation = g_shared->generation.load(std::memory_order_acquire);
+  c.notifier = ipc::io_interest_create(port, service_node);
+  if (!c.notifier) return 0;
   if (!g_watching) {
     pthread_t thread;
     void* baseline = reinterpret_cast<void*>(static_cast<uintptr_t>(c.generation));
     if (int err = create_host_thread(&thread, nullptr, watch_main, baseline)) {
       logf("ikernel: no thread for the battery (errno %d)", err);
-      ipc::port_deallocate(notifier);
+      ipc::io_interest_cancel(c.notifier);
       return 0;
     }
     pthread_detach(thread);
@@ -133,7 +137,7 @@ uint32_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_no
   }
   memcpy(c.refs, refs, sizeof c.refs);
   g_clients.push_back(c);
-  return notifier;
+  return c.notifier;
 }
 
 void before_fork() { g_clients_lock.lock(); }
