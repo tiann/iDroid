@@ -18,7 +18,7 @@
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 SOURCES="reims-vgpu https://github.com/steelbrain/reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7
-metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5
+metal2vulkan https://github.com/steelbrain/metal2vulkan 652e9fefbfd3094d0940082eb5c9e36885f38b6c
 libadrenotools https://github.com/bylaws/libadrenotools 8fae8ce254dfc1344527e05301e43f37dea2df80
 mesa https://gitlab.freedesktop.org/mesa/mesa.git fe24cbaefe403aad62f8f4705612a68cbf68cc9a"
 status=0
