@@ -1,5 +1,5 @@
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..0419e4dbb9890e9dee7f33ac6563a1fb03ce625e 100644
+index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..c707ff480aa8a63877316e208ca3f194c7c55ff8 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -7137,7 +7137,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -76,7 +76,7 @@ index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..0419e4dbb9890e9dee7f33ac6563a1fb
 +
 +| Null-descriptor feature | Structure | Used for |
 +|---|---|---|
-+| `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | every texture element no texture owns: a nil, freed or unowned index reads zeros, sizes 0 and drops writes, as Metal's nil texture does. The robust buffer access beside it stays off Enabled where the device lists `VK_EXT_robustness2` and reports it (`floor::Capabilities::null_descriptors`). Where it does not hold, such a descriptor holds the device's stand-in of its class (`src/dummies.rs`): a 1×1 image of zeros, a buffer of zeros, whose size and texture type differ from a null descriptor's as that module's documentation says. |
++| `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | every texture element no texture owns: a nil, freed or unowned index reads zeros, sizes 0 and drops writes, as Metal's nil texture does. The robust buffer access beside it stays off Enabled where the device lists `VK_EXT_robustness2` and reports it (`floor::Capabilities::null_descriptors`). Where it does not hold, such a descriptor holds the device's stand-in of its class (`src/dummies.rs`): a 1×1 image of zeros, a buffer of zeros, whose size and texture type differ from a null descriptor's as that module's documentation says. The classes a function only reads and the ones it may write take stand-ins that share no memory, so a write through an unbound element never changes what an unbound read-only element reads. |
 +
 +### Robust images
 +
@@ -859,10 +859,10 @@ index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c03516329
 +}
 diff --git a/crates/metal2vulkan-runtime/src/dummies.rs b/crates/metal2vulkan-runtime/src/dummies.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a732fdd662
+index 0000000000000000000000000000000000000000..bd0c575905a6160b4283b5f20991a9c6c12dbc70
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/dummies.rs
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,847 @@
 +//! The stand-ins of a device without `nullDescriptor` (`floor::Capabilities::null_descriptors`):
 +//! what a descriptor nothing is bound to holds there, in place of the null handle the runtime
 +//! writes on every device ([`update`]).
@@ -872,8 +872,16 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +//! null descriptor: it reads zeros, answers 0 to its size and level queries and drops its writes.
 +//! A device without the extension has no such descriptor, so there each takes the stand-in of its
 +//! class ([`Dummies`]): a 1×1 image of zeros read as a sampled image, as a storage image or as an
-+//! input attachment, a buffer of zeros read as a texture buffer, and a buffer of zeros as a
-+//! storage buffer.
++//! input attachment, a buffer of zeros read as a uniform buffer or a uniform texture buffer, and
++//! a second buffer, of its own memory, written and read as a storage buffer or a storage texture
++//! buffer.
++//!
++//! The classes a function only reads (a sampled image, an input attachment, a uniform buffer, a
++//! uniform texture buffer) and the classes it may write (a storage image, a storage buffer, a
++//! storage texture buffer) take stand-ins that share no memory, and the writable ones each a
++//! range of their own: a write through an element nothing is bound to never changes what an
++//! element of a read-only class reads, which stays zeros, nor what an element of another writable
++//! class reads.
 +//!
 +//! What a stand-in answers differs from a null descriptor's:
 +//!
@@ -882,11 +890,13 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +//!   that reads an element no object owns through a texture of another type (a 3D, a cube or an
 +//!   arrayed one) reads what the device makes of a view of another type, which Vulkan leaves
 +//!   undefined, where the element holds a texture of the function's type whenever an object owns
-+//!   the index, as Metal's argument types require;
++//!   the index, as Metal's argument types require (the Metal Shading Language leaves every member
++//!   function of a null texture undefined, section 6.13.18, `crate::arrays`);
 +//! - its storage image and its texture buffers are of one format, where a null descriptor's are
 +//!   none: a typed read of another format through them is undefined in the same way;
-+//! - a write or an atomic through it reaches the stand-in, which nothing reads, where a null
-+//!   descriptor's are dropped.
++//! - a write or an atomic through a writable class reaches that class's stand-in, which a later
++//!   read through an unbound element of the same class may see, where a null descriptor's writes
++//!   are dropped.
 +
 +use crate::counters::{Counters, Gauge, Metric};
 +use crate::error::Error;
@@ -902,12 +912,14 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +    pub(crate) storage: vk::ImageView,
 +    /// The input attachment: 1×1, zeros, shader-read-only.
 +    pub(crate) input: vk::ImageView,
-+    /// The uniform texture buffer: zeros.
++    /// The uniform texture buffer: zeros, in the read-only buffer.
 +    pub(crate) uniform_texel: vk::BufferView,
-+    /// The storage texture buffer: zeros.
++    /// The storage texture buffer: its own range of the writable buffer.
 +    pub(crate) storage_texel: vk::BufferView,
-+    /// The storage buffer: zeros.
-+    pub(crate) buffer: vk::Buffer,
++    /// The uniform buffer: zeros, which nothing writes.
++    pub(crate) uniform_buffer: vk::Buffer,
++    /// The storage buffer: the writable buffer's first [`BUFFER`] bytes.
++    pub(crate) storage_buffer: vk::Buffer,
 +}
 +
 +/// The stand-ins of a device without `nullDescriptor`, and what keeps them: their images, their
@@ -917,13 +929,23 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +    made: Made,
 +}
 +
-+/// The bytes of the buffer: a kernel that reaches a buffer argument nothing is bound to may index
-+/// into it before its reads run past the stand-in's end.
++/// The bytes of the storage-buffer stand-in: a kernel that reaches a buffer argument nothing is
++/// bound to may index into it before its reads run past the stand-in's end.
 +pub(crate) const BUFFER: vk::DeviceSize = 4 << 20;
 +
 +/// The byte range of the two `R32_UINT` texel buffer views: 16,384 texels, within Vulkan's least
 +/// `maxTexelBufferElements` (65,536).
 +const TEXEL_BUFFER_RANGE: vk::DeviceSize = 64 << 10;
++
++/// The range a uniform-buffer stand-in is written with: Vulkan's least `maxUniformBufferRange`.
++const UNIFORM_RANGE: vk::DeviceSize = 16 << 10;
++
++/// The bytes of the read-only buffer: the uniform buffer's range and the uniform texel view's.
++const READ_ONLY_BUFFER: vk::DeviceSize = TEXEL_BUFFER_RANGE;
++
++/// The bytes of the writable buffer: the storage buffer's [`BUFFER`], then the storage texel
++/// view's range, from [`BUFFER`], an offset every `minTexelBufferOffsetAlignment` divides.
++const WRITABLE_BUFFER: vk::DeviceSize = BUFFER + TEXEL_BUFFER_RANGE;
 +
 +/// The format of the three images: sampled, a storage image and a colour attachment on every
 +/// device above the floor.
@@ -1001,9 +1023,10 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +    /// The images' one allocation.
 +    image_memory: vk::DeviceMemory,
 +    views: [Option<vk::ImageView>; 3],
-+    buffer: Option<vk::Buffer>,
-+    /// The buffer's allocation.
-+    buffer_memory: vk::DeviceMemory,
++    /// The read-only buffer, then the writable one.
++    buffers: [Option<vk::Buffer>; 2],
++    /// The buffers' allocations, each its own.
++    buffer_memory: [vk::DeviceMemory; 2],
 +    texels: [Option<vk::BufferView>; 2],
 +}
 +
@@ -1063,21 +1086,31 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +            // SAFETY: the image is the device's.
 +            needs[at] = unsafe { device.get_image_memory_requirements(image) };
 +        }
-+        let info = vk::BufferCreateInfo::default()
-+            .size(BUFFER)
-+            .usage(
-+                vk::BufferUsageFlags::STORAGE_BUFFER
-+                    | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
-+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
-+                    | vk::BufferUsageFlags::TRANSFER_DST,
-+            )
-+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-+        // SAFETY: the caller's contract; the create info is complete.
-+        let buffer = unsafe { device.create_buffer(&info, None) }
-+            .map_err(Error::vulkan("vkCreateBuffer"))?;
-+        self.buffer = Some(buffer);
-+        // SAFETY: the buffer is the device's.
-+        let buffer_needs = unsafe { device.get_buffer_memory_requirements(buffer) };
++        let mut buffer_needs = [vk::MemoryRequirements::default(); 2];
++        for (at, (size, usage)) in [
++            (
++                READ_ONLY_BUFFER,
++                vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER,
++            ),
++            (
++                WRITABLE_BUFFER,
++                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER,
++            ),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let info = vk::BufferCreateInfo::default()
++                .size(size)
++                .usage(usage | vk::BufferUsageFlags::TRANSFER_DST)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE);
++            // SAFETY: the caller's contract; the create info is complete.
++            let buffer = unsafe { device.create_buffer(&info, None) }
++                .map_err(Error::vulkan("vkCreateBuffer"))?;
++            self.buffers[at] = Some(buffer);
++            // SAFETY: the buffer is the device's.
++            buffer_needs[at] = unsafe { device.get_buffer_memory_requirements(buffer) };
++        }
 +
 +        let mut size = 0;
 +        let mut offsets = [0; 3];
@@ -1094,13 +1127,15 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +        self.image_memory =
 +            unsafe { memory::allocate(device, counters, max_allocations, &info, None) }?;
 +        counters.count(Metric::BlocksMade);
-+        let info = vk::MemoryAllocateInfo::default()
-+            .allocation_size(buffer_needs.size)
-+            .memory_type_index(memory_type(buffer_needs.memory_type_bits, private));
-+        // SAFETY: as above.
-+        self.buffer_memory =
-+            unsafe { memory::allocate(device, counters, max_allocations, &info, None) }?;
-+        counters.count(Metric::BlocksMade);
++        for at in 0..2 {
++            let info = vk::MemoryAllocateInfo::default()
++                .allocation_size(buffer_needs[at].size)
++                .memory_type_index(memory_type(buffer_needs[at].memory_type_bits, private));
++            // SAFETY: as above.
++            self.buffer_memory[at] =
++                unsafe { memory::allocate(device, counters, max_allocations, &info, None) }?;
++            counters.count(Metric::BlocksMade);
++        }
 +        for at in 0..3 {
 +            let image = self.images[at].expect("made above");
 +            // SAFETY: the caller's contract; the image and the memory are the device's, and the
@@ -1118,16 +1153,25 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +                    .map_err(Error::vulkan("vkCreateImageView"))?,
 +            );
 +        }
-+        // SAFETY: the caller's contract; the buffer and the memory are the device's.
-+        unsafe { device.bind_buffer_memory(buffer, self.buffer_memory, 0) }
-+            .map_err(Error::vulkan("vkBindBufferMemory"))?;
++        let buffers = [
++            self.buffers[0].expect("made above"),
++            self.buffers[1].expect("made above"),
++        ];
 +        for at in 0..2 {
++            // SAFETY: the caller's contract; the buffer and the memory are the device's.
++            unsafe { device.bind_buffer_memory(buffers[at], self.buffer_memory[at], 0) }
++                .map_err(Error::vulkan("vkBindBufferMemory"))?;
++        }
++        // The uniform texel view reads the read-only buffer; the storage texel view its own range
++        // of the writable one, past the storage buffer's.
++        for (at, (buffer, offset)) in [(buffers[0], 0), (buffers[1], BUFFER)].into_iter().enumerate() {
 +            let info = vk::BufferViewCreateInfo::default()
 +                .buffer(buffer)
 +                .format(TEXEL_FORMAT)
-+                .offset(0)
++                .offset(offset)
 +                .range(TEXEL_BUFFER_RANGE);
-+            // SAFETY: the caller's contract; the buffer was made with the texel-buffer usages.
++            // SAFETY: the caller's contract; the buffer was made with the texel-buffer usage of
++            // its view, and the range lies in it.
 +            self.texels[at] = Some(
 +                unsafe { device.create_buffer_view(&info, None) }
 +                    .map_err(Error::vulkan("vkCreateBufferView"))?,
@@ -1139,14 +1183,15 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +            self.images[2].expect("made above"),
 +        ];
 +        // SAFETY: the caller's contract; the family's first queue takes nothing else.
-+        unsafe { settle(device, family, images, range, buffer) }?;
++        unsafe { settle(device, family, images, range, buffers) }?;
 +        Ok(StandIns {
 +            sampled: self.views[0].expect("made above"),
 +            storage: self.views[1].expect("made above"),
 +            input: self.views[2].expect("made above"),
 +            uniform_texel: self.texels[0].expect("made above"),
 +            storage_texel: self.texels[1].expect("made above"),
-+            buffer,
++            uniform_buffer: buffers[0],
++            storage_buffer: buffers[1],
 +        })
 +    }
 +
@@ -1171,10 +1216,10 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +                    device.destroy_image(*image, None);
 +                }
 +            }
-+            if let Some(buffer) = self.buffer {
-+                device.destroy_buffer(buffer, None);
++            for buffer in self.buffers.iter().flatten() {
++                device.destroy_buffer(*buffer, None);
 +            }
-+            for allocation in [self.image_memory, self.buffer_memory] {
++            for allocation in [self.image_memory, self.buffer_memory[0], self.buffer_memory[1]] {
 +                if allocation != vk::DeviceMemory::null() {
 +                    memory::free(device, allocation);
 +                    counters.fall(Gauge::Blocks);
@@ -1184,10 +1229,10 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +    }
 +}
 +
-+/// Clears the three images and the buffer once, through the family's first queue, and leaves each
-+/// image in [`LAYOUTS`]'s: a command buffer that records the moves and the clears, submitted with
-+/// a fence of its own and waited for, so each image is in its layout and each holds zeros when
-+/// this returns.
++/// Clears the three images and the two buffers once, through the family's first queue, and leaves
++/// each image in [`LAYOUTS`]'s: a command buffer that records the moves and the clears, submitted
++/// with a fence of its own and waited for, so each image is in its layout and each holds zeros
++/// when this returns.
 +///
 +/// Err: what the pool, the recording, the submission or the wait returns.
 +///
@@ -1195,20 +1240,20 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +///
 +/// `device` is live, made with a queue of `family` on which nothing else is submitted; the images
 +/// were made with the transfer-destination usage and are bound to memory nothing else wrote, and
-+/// the buffer with the transfer-destination usage.
++/// the buffers with the transfer-destination usage.
 +unsafe fn settle(
 +    device: &ash::Device,
 +    family: u32,
 +    images: [vk::Image; 3],
 +    range: vk::ImageSubresourceRange,
-+    buffer: vk::Buffer,
++    buffers: [vk::Buffer; 2],
 +) -> Result<(), Error> {
 +    let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
 +    // SAFETY: the caller's contract.
 +    let pool = unsafe { device.create_command_pool(&info, None) }
 +        .map_err(Error::vulkan("vkCreateCommandPool"))?;
 +    // SAFETY: the pool is destroyed below, with every command buffer of it.
-+    let settled = unsafe { record_and_submit(device, pool, family, images, range, buffer) };
++    let settled = unsafe { record_and_submit(device, pool, family, images, range, buffers) };
 +    // SAFETY: the submission has ended, by the wait or by nothing having been submitted.
 +    unsafe { device.destroy_command_pool(pool, None) };
 +    settled
@@ -1223,16 +1268,16 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +    family: u32,
 +    images: [vk::Image; 3],
 +    range: vk::ImageSubresourceRange,
-+    buffer: vk::Buffer,
++    buffers: [vk::Buffer; 2],
 +) -> Result<(), Error> {
 +    let info = vk::CommandBufferAllocateInfo::default()
 +        .command_pool(pool)
 +        .level(vk::CommandBufferLevel::PRIMARY)
 +        .command_buffer_count(1);
 +    // SAFETY: the caller's contract; the pool is the device's.
-+    let buffers = unsafe { device.allocate_command_buffers(&info) }
++    let allocated = unsafe { device.allocate_command_buffers(&info) }
 +        .map_err(Error::vulkan("vkAllocateCommandBuffers"))?;
-+    let command = buffers[0];
++    let command = allocated[0];
 +    // SAFETY: the caller's contract; the command buffer is new.
 +    unsafe {
 +        device.begin_command_buffer(
@@ -1286,7 +1331,9 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +                )]),
 +            );
 +        }
-+        device.cmd_fill_buffer(command, buffer, 0, vk::WHOLE_SIZE, 0);
++        for buffer in buffers {
++            device.cmd_fill_buffer(command, buffer, 0, vk::WHOLE_SIZE, 0);
++        }
 +        device.end_command_buffer(command)
 +    }
 +    .map_err(Error::vulkan("vkEndCommandBuffer"))?;
@@ -1396,8 +1443,11 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +                vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
 +                    fixed.texels(&mut write, stand_ins.storage_texel)
 +                }
-+                vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
-+                    fixed.buffers(&mut write, stand_ins.buffer)
++                vk::DescriptorType::STORAGE_BUFFER => {
++                    fixed.buffers(&mut write, stand_ins.storage_buffer, BUFFER)
++                }
++                vk::DescriptorType::UNIFORM_BUFFER => {
++                    fixed.buffers(&mut write, stand_ins.uniform_buffer, UNIFORM_RANGE)
 +                }
 +                _ => {}
 +            }
@@ -1445,8 +1495,13 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +        self.images.push(infos);
 +    }
 +
-+    /// `write`'s buffer infos, a null buffer holding `stand_in`.
-+    fn buffers(&mut self, write: &mut vk::WriteDescriptorSet<'a>, stand_in: vk::Buffer) {
++    /// `write`'s buffer infos, a null buffer holding the first `range` bytes of `stand_in`.
++    fn buffers(
++        &mut self,
++        write: &mut vk::WriteDescriptorSet<'a>,
++        stand_in: vk::Buffer,
++        range: vk::DeviceSize,
++    ) {
 +        let count = write.descriptor_count as usize;
 +        let at = write.p_buffer_info;
 +        // SAFETY: a write of this type names `count` buffer infos at its pointer, and each is
@@ -1463,7 +1518,7 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +                    vk::DescriptorBufferInfo::default()
 +                        .buffer(stand_in)
 +                        .offset(0)
-+                        .range(vk::WHOLE_SIZE)
++                        .range(range)
 +                } else {
 +                    *info
 +                }
@@ -1514,7 +1569,8 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +            input: image(13),
 +            uniform_texel: vk::BufferView::from_raw(14),
 +            storage_texel: vk::BufferView::from_raw(15),
-+            buffer: vk::Buffer::from_raw(16),
++            uniform_buffer: vk::Buffer::from_raw(16),
++            storage_buffer: vk::Buffer::from_raw(18),
 +        }
 +    }
 +
@@ -1589,8 +1645,8 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +        assert_eq!(fixed.writes[2].p_image_info, given);
 +        // SAFETY: the write names two buffer infos.
 +        let buffers = at(fixed.writes[3].p_buffer_info, 2);
-+        assert_eq!(buffers[0].buffer, stand_ins.buffer);
-+        assert_eq!((buffers[0].offset, buffers[0].range), (0, vk::WHOLE_SIZE));
++        assert_eq!(buffers[0].buffer, stand_ins.storage_buffer);
++        assert_eq!((buffers[0].offset, buffers[0].range), (0, super::BUFFER));
 +        assert_eq!(buffers[1].buffer, vk::Buffer::from_raw(17));
 +        assert_eq!((buffers[1].offset, buffers[1].range), (256, 512));
 +        // SAFETY: the write names two buffer views.
@@ -1599,6 +1655,59 @@ index 0000000000000000000000000000000000000000..feeb82823af5d56a89f7541e06cf82a7
 +            texels,
 +            [stand_ins.uniform_texel, vk::BufferView::from_raw(9)]
 +        );
++    }
++
++    /// A null uniform buffer and a null storage buffer take different stand-ins, so a write
++    /// through the one never reaches what the other reads; the uniform one within Vulkan's least
++    /// `maxUniformBufferRange`. The uniform and storage texel buffers take different views.
++    #[test]
++    fn read_only_and_writable_classes_share_no_stand_in() {
++        let stand_ins = stand_ins();
++        let mut uniform = [vk::DescriptorBufferInfo::default().buffer(vk::Buffer::null())];
++        let mut storage = [vk::DescriptorBufferInfo::default().buffer(vk::Buffer::null())];
++        let uniform_texels = [vk::BufferView::null()];
++        let storage_texels = [vk::BufferView::null()];
++        let writes = [
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
++                .buffer_info(&mut uniform),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
++                .buffer_info(&mut storage),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
++                .texel_buffer_view(&uniform_texels),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
++                .texel_buffer_view(&storage_texels),
++        ];
++        let fixed = Fixed::new(&writes, stand_ins);
++        // SAFETY: each write names one info.
++        let (u, s, ut, st) = unsafe {
++            (
++                *fixed.writes[0].p_buffer_info,
++                *fixed.writes[1].p_buffer_info,
++                *fixed.writes[2].p_texel_buffer_view,
++                *fixed.writes[3].p_texel_buffer_view,
++            )
++        };
++        assert_eq!(u.buffer, stand_ins.uniform_buffer);
++        assert_eq!(s.buffer, stand_ins.storage_buffer);
++        assert_ne!(u.buffer, s.buffer);
++        assert_eq!(u.range, super::UNIFORM_RANGE);
++        assert!(u.range <= 16384);
++        assert_eq!(s.range, super::BUFFER);
++        assert_eq!((ut, st), (stand_ins.uniform_texel, stand_ins.storage_texel));
++        assert_ne!(ut, st);
++    }
++
++    /// The storage texel view's range lies past the storage buffer's in the writable buffer, and
++    /// the read-only buffer holds the uniform range and the uniform texel view's.
++    #[test]
++    fn the_writable_ranges_do_not_overlap() {
++        assert!(super::BUFFER + super::TEXEL_BUFFER_RANGE <= super::WRITABLE_BUFFER);
++        assert!(super::UNIFORM_RANGE <= super::READ_ONLY_BUFFER);
++        assert!(super::TEXEL_BUFFER_RANGE <= super::READ_ONLY_BUFFER);
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
@@ -1982,58 +2091,162 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..72582aa00707b3084915fe77c5a0ae98f1ce1897 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..0bb212deb9a1ed7db9d9c45fb9607f1f00ff26b9 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -1196,6 +1196,47 @@ impl crate::Device {
+@@ -1196,6 +1196,18 @@ impl crate::Device {
      ) -> Result<RenderPipelineState, Error> {
          refuse(descriptor)?;
          let core = self.core();
-+        // Drivers without COLOR_ATTACHMENT_BLEND on 32-bit float formats (such as ARM Mali-G925
-+        // for QuartzCore's R32Float path coverage attachment) cannot build blended pipelines over
-+        // them; drop blending on those attachments there so the pass keeps the last coverage value.
-+        #[cfg(target_os = "android")]
-+        let descriptor_owned = {
++        // A device without `COLOR_ATTACHMENT_BLEND` on a 32-bit float format (ARM's Mali-G925 has
++        // none) builds no blended pipeline over it. Where an attachment's blend is a source write
++        // (`source_write_blend`), blending it off draws the same values, so it is turned off
++        // there; any other blend reads the destination and stays as asked, which link refuses
++        // for the format as it always did.
++        let profile = core.translator.profile();
++        let descriptor_owned = unblended_source_writes(descriptor, |format| {
 +            use metal2vulkan::device::FormatUsage;
-+            use metal2vulkan::metal::PixelFormat;
-+            use metal2vulkan::vk::Format;
-+            let unblendable_float = |pf: PixelFormat| match pf {
-+                PixelFormat::R32Float => Some(Format::R32_SFLOAT),
-+                PixelFormat::RG32Float => Some(Format::R32G32_SFLOAT),
-+                PixelFormat::RGBA32Float | PixelFormat::RGBX32Float => {
-+                    Some(Format::R32G32B32A32_SFLOAT)
-+                }
-+                _ => None,
-+            };
-+            let profile = core.translator.profile();
-+            let needs_fallback = descriptor.color_attachments.iter().any(|c| {
-+                c.as_ref().is_some_and(|a| {
-+                    a.blending_enabled
-+                        && unblendable_float(a.pixel_format).is_some_and(|f| {
-+                            !profile.supports_format(f, FormatUsage::ColorAttachmentBlend)
-+                        })
-+                })
-+            });
-+            needs_fallback.then(|| {
-+                let mut adjusted = descriptor.clone();
-+                for a in adjusted.color_attachments.iter_mut().flatten() {
-+                    if a.blending_enabled
-+                        && unblendable_float(a.pixel_format).is_some_and(|f| {
-+                            !profile.supports_format(f, FormatUsage::ColorAttachmentBlend)
-+                        })
-+                    {
-+                        a.blending_enabled = false;
-+                    }
-+                }
-+                adjusted
-+            })
-+        };
-+        #[cfg(target_os = "android")]
++            float32_format(format)
++                .is_some_and(|f| !profile.supports_format(f, FormatUsage::ColorAttachmentBlend))
++        });
 +        let descriptor = descriptor_owned.as_ref().unwrap_or(descriptor);
          let key = KernelKey {
              pipeline: core.translator.queried_render_descriptor_key(descriptor),
              required: None,
-@@ -2909,12 +2950,37 @@ impl RenderCompiled {
+@@ -1718,6 +1730,132 @@ fn draws(
+     Ok((draws, (numbered, constexprs)))
+ }
+ 
++/// The Vulkan format of a 32-bit float colour format, the formats a device may hold without
++/// `COLOR_ATTACHMENT_BLEND`; `None` for any other.
++fn float32_format(format: metal2vulkan::metal::PixelFormat) -> Option<metal2vulkan::vk::Format> {
++    use metal2vulkan::metal::PixelFormat;
++    use metal2vulkan::vk::Format;
++    match format {
++        PixelFormat::R32Float => Some(Format::R32_SFLOAT),
++        PixelFormat::RG32Float => Some(Format::R32G32_SFLOAT),
++        PixelFormat::RGBA32Float | PixelFormat::RGBX32Float => Some(Format::R32G32B32A32_SFLOAT),
++        _ => None,
++    }
++}
++
++/// Whether `attachment`'s blend draws what blending off draws: it writes no channel, or each
++/// equation the format stores takes the source whole and the destination not at all (`One`,
++/// `Zero`, by `Add` or `Subtract`: `s·1 ± d·0`). A single- or two-channel float format stores no
++/// alpha, so its alpha equation is not asked. Any other blend reads the destination (`Min`, `Max`,
++/// a destination factor that is not `Zero`) or scales the source, and is not one.
++///
++/// The one difference is IEEE arithmetic's `0·∞`: a destination holding an infinity or a NaN
++/// makes `d·0` a NaN in a blend that computes it, where a write keeps the source. Metal leaves
++/// blending's arithmetic on such values to the device as well.
++pub(crate) fn source_write_blend(attachment: &metal2vulkan::pipeline::ColorAttachmentDescriptor) -> bool {
++    use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask, PixelFormat};
++    if !attachment.blending_enabled {
++        return true;
++    }
++    let a = attachment.specialized();
++    if a.write_mask == ColorWriteMask::NONE {
++        return true;
++    }
++    let writes_source = |src: BlendFactor, dst: BlendFactor, op: BlendOperation| {
++        src == BlendFactor::One
++            && dst == BlendFactor::Zero
++            && matches!(op, BlendOperation::Add | BlendOperation::Subtract)
++    };
++    let stores_alpha = !matches!(a.pixel_format, PixelFormat::R32Float | PixelFormat::RG32Float);
++    writes_source(
++        a.source_rgb_blend_factor,
++        a.destination_rgb_blend_factor,
++        a.rgb_blend_operation,
++    ) && (!stores_alpha
++        || writes_source(
++            a.source_alpha_blend_factor,
++            a.destination_alpha_blend_factor,
++            a.alpha_blend_operation,
++        ))
++}
++
++/// `descriptor` with blending off on each attachment whose format `unblendable` names and whose
++/// blend is a source write ([`source_write_blend`]); `None` where no attachment is one, so the
++/// descriptor is used as it is. An attachment whose blend reads the destination keeps it.
++pub(crate) fn unblended_source_writes(
++    descriptor: &RenderPipelineDescriptor,
++    unblendable: impl Fn(metal2vulkan::metal::PixelFormat) -> bool,
++) -> Option<RenderPipelineDescriptor> {
++    let turned_off = |a: &metal2vulkan::pipeline::ColorAttachmentDescriptor| {
++        a.blending_enabled && unblendable(a.pixel_format) && source_write_blend(a)
++    };
++    if !descriptor.color_attachments.iter().flatten().any(|a| turned_off(a)) {
++        return None;
++    }
++    let mut adjusted = descriptor.clone();
++    for a in adjusted.color_attachments.iter_mut().flatten() {
++        if turned_off(a) {
++            a.blending_enabled = false;
++        }
++    }
++    Some(adjusted)
++}
++
++#[cfg(test)]
++mod source_write_blend_tests {
++    use super::source_write_blend;
++    use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask, PixelFormat};
++    use metal2vulkan::pipeline::ColorAttachmentDescriptor;
++
++    fn blended(format: PixelFormat) -> ColorAttachmentDescriptor {
++        let mut a = ColorAttachmentDescriptor::new(format);
++        a.blending_enabled = true;
++        a
++    }
++
++    /// `One`/`Zero` by `Add` or `Subtract` is a source write, as is a blend that writes no
++    /// channel; one that reads the destination or scales the source is not, so it keeps its
++    /// blend and link refuses it where the format cannot blend.
++    #[test]
++    fn only_a_blend_that_writes_the_source_is_turned_off() {
++        let plain = blended(PixelFormat::RGBA32Float);
++        assert!(source_write_blend(&plain));
++        let mut subtract = blended(PixelFormat::RGBA32Float);
++        subtract.rgb_blend_operation = BlendOperation::Subtract;
++        subtract.alpha_blend_operation = BlendOperation::Subtract;
++        assert!(source_write_blend(&subtract));
++
++        let mut additive = blended(PixelFormat::R32Float);
++        additive.destination_rgb_blend_factor = BlendFactor::One;
++        assert!(!source_write_blend(&additive));
++        let mut max = blended(PixelFormat::R32Float);
++        max.rgb_blend_operation = BlendOperation::Max;
++        assert!(!source_write_blend(&max));
++        let mut over = blended(PixelFormat::RGBA32Float);
++        over.source_rgb_blend_factor = BlendFactor::SourceAlpha;
++        over.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++        assert!(!source_write_blend(&over));
++        let mut reverse = blended(PixelFormat::RGBA32Float);
++        reverse.rgb_blend_operation = BlendOperation::ReverseSubtract;
++        assert!(!source_write_blend(&reverse));
++
++        let mut masked = over;
++        masked.write_mask = ColorWriteMask::NONE;
++        assert!(source_write_blend(&masked));
++    }
++
++    /// A format that stores no alpha is not asked its alpha equation; one that does is.
++    #[test]
++    fn the_alpha_equation_counts_where_the_format_stores_alpha() {
++        let mut r = blended(PixelFormat::R32Float);
++        r.destination_alpha_blend_factor = BlendFactor::One;
++        assert!(source_write_blend(&r));
++        let mut rgba = blended(PixelFormat::RGBA32Float);
++        rgba.destination_alpha_blend_factor = BlendFactor::One;
++        assert!(!source_write_blend(&rgba));
++    }
++}
++
+ /// What the descriptor asks that the runtime does not build. Its tessellation state is not
+ /// among them: Metal reads it only for a post-tessellation vertex function, and ignores it for any
+ /// other, as the translator does; the translation states such a function (`unbuilt`).
+@@ -2909,12 +3047,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -2073,7 +2286,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..72582aa00707b3084915fe77c5a0ae98
      }
  }
  
-@@ -2973,6 +3039,13 @@ fn stage_module(
+@@ -2973,6 +3136,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -2088,7 +2301,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..72582aa00707b3084915fe77c5a0ae98
          module,
          entry,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..623e640742529e17ed7f025fd3abcf8e1ead5d11 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..e07afe3cc8d2b65c838937165e10be6983a07919 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -2050,6 +2050,10 @@ impl RenderCommandEncoder {
@@ -2102,43 +2315,17 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..623e640742529e17ed7f025fd3abcf8e
          if count != self.viewport_count {
              self.viewport_count = count;
              self.push_filled = false;
-@@ -4573,19 +4577,12 @@ impl RenderCommandEncoder {
-             else {
-                 return fetched();
-             };
--            // Without the loop, a colour the pass renders as its own input attachment, which the
--            // function reads through that input where its word says so, is read in place: where
--            // its image holds the format itself, so the input, an attachment view, reads what the
+@@ -4576,7 +4580,9 @@ impl RenderCommandEncoder {
+             // Without the loop, a colour the pass renders as its own input attachment, which the
+             // function reads through that input where its word says so, is read in place: where
+             // its image holds the format itself, so the input, an attachment view, reads what the
 -            // element reads (or its alpha in red, which the read moves to alpha).
-+            // The subpass input can still serve a colour that has no usable sampled view.
++            // element reads (or its alpha in red, which the read moves to alpha). The read in
++            // place keeps the order Metal gives a draw's overlapping primitives, which a copy made
++            // before the draw cannot (`metalfetch`'s OVERLAP case): it is taken whenever it can be.
              let held = target.texture.emulation();
--            if self.own_inputs()
-+            let can_read_in_place = self.own_inputs()
+             if self.own_inputs()
                  && draws.in_place_colors.binary_search(&color).is_ok()
-                 && crate::render_pass::own_input(target)
--                && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
--            {
--                found.in_place.colors.push(color);
--                continue;
--            }
-+                && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed);
-             let texture = &target.texture;
-             let a = &target.attachment;
-             let hazard = texture.hazard_id();
-@@ -4609,6 +4606,13 @@ impl RenderCommandEncoder {
-                     .filter(|t| t.texture.hazard_id() == hazard)
-                     .count()
-                     == 1 + planes;
-+            let fetches_plane = draws.planes_fetched.binary_search(&color).is_ok();
-+            // On the subpass path, prefer a synchronized copy for [[color(n)]] reads. Reading
-+            // the same attachment in place can return garbage around partially covered pixels.
-+            if can_read_in_place && (!readable || fetches_plane) {
-+                found.in_place.colors.push(color);
-+                continue;
-+            }
-             if !readable {
-                 return fetched();
-             }
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs

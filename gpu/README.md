@@ -50,11 +50,11 @@ Besides what the top-level README lists:
   features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
   Android 16). Devices without `VK_EXT_robustness2` (such as ARM Mali / Immortalis-G925
   on MediaTek Dimensity 9400) are also accepted: per-function features are optional,
-  unbound descriptor slots are backed by typed zero stand-ins (`dummies.rs`), 32-bit
-  float attachments without `COLOR_ATTACHMENT_BLEND` fall back to unblended writes
-  (`render.rs`), and `[[color(n)]]` fetches on the subpass path prefer a synchronized
-  shadow copy (`render_encoder.rs`). On-device rendering on Mali-G925 still needs
-  verification;
+  and unbound descriptor slots are backed by zero stand-ins (`dummies.rs`), the read-only
+  classes and the writable ones in separate memory. A blend on a 32-bit float attachment
+  without `COLOR_ATTACHMENT_BLEND` is turned off only where it equals a source write
+  (`render.rs`); a blend that reads the destination is still refused. On-device rendering
+  on Mali-G925 still needs verification;
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
@@ -260,10 +260,12 @@ one per line, which replaces the host's `-v` for that boot.
   Reading every `[[color(n)]]` through the copy form instead costs no frame rate that the
   measurements separate: flinging the Home Screen gave 57 and 79 frames a second with the
   path on and 68 and 43 with it off, four boots interleaved, while taking *every*
-  attachment read through the copy form gave 42 to 49 against 60 to 66. `render_encoder.rs`
-  now uses the synchronized shadow copy for `[[color(n)]]` reads when a sampled copy is
-  available on the subpass path; the exact driver cause of the in-place input-attachment
-  garbage remains unknown.
+  attachment read through the copy form gave 42 to 49 against 60 to 66. What is left is to
+  find why the read itself is wrong — both paths end in the same `OpImageRead` of the
+  input attachment, so the fault is likely in how the draws are ordered or in the
+  descriptor, not in the read — and to fix it in a form that can ship: the switches used
+  here are `M2V_DIAG_*` environment variables in a working copy, which metal2vulkan's
+  rules do not allow on a product path.
 - Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
   of the `RGB84442P` plane format are refused.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the

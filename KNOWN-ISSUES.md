@@ -43,7 +43,7 @@ it ships in the next release after v0.2 (#20).
 | GPU | State |
 | --- | --- |
 | Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | Experimental (Immortalis-G925 / Dimensity 9400): `metal2vulkan.patch` relaxes the floor, adds typed zero stand-ins for missing `nullDescriptor`, falls back to unblended `R32Float` for QuartzCore path coverage, and uses shadow copies on the subpass path (alongside `CAEnableDeepFramebuffer=false`). Needs APK rebuild and on-device verification (#28, #64). |
+| Mali | Experimental (Immortalis-G925 / Dimensity 9400): `metal2vulkan.patch` relaxes the floor and backs unbound descriptors with zero stand-ins where `nullDescriptor` is missing (read-only and writable classes share no memory). A blend on a 32-bit float attachment the driver cannot blend is turned off only where it is a source write; any other blend is still refused. `[[color(n)]]` reads keep the in-place path. Needs on-device verification (#28, #64). |
 | PowerVR | Not yet, as above. Tracked in #16. |
 
 That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a
