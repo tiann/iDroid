@@ -874,6 +874,17 @@ int32_t ppid_of(int32_t pid) {
   return p ? p->ppid : -1;
 }
 
+bool info_of_pid(int32_t pid, Info* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  snprintf(out->path, sizeof out->path, "%s", p->path);
+  out->ppid = p->ppid;
+  out->cred = p->cred;
+  out->exited = p->exited;
+  return true;
+}
+
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }
 
 trap::Sys suspend_resume(int32_t pid, bool suspend) {

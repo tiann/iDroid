@@ -3,6 +3,7 @@
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory.
 #include <sys/sysinfo.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -10,6 +11,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "memobj.h"
 #include "proc.h"
 #include "trap.h"
 
@@ -245,28 +247,41 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
 // as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
 // the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
 // A pid not in the table reads as no process: length 0.
+// The guest's memory as XNU's copyin/copyout reach it: an address not mapped (writable, for
+// a write) is EFAULT for the caller, not a fault in ikernel. A copy-on-write snapshot is
+// write-protected until written (memobj::prepare_write).
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  auto write = [&] { return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n); };
+  return write() || (memobj::prepare_write(dst, n) && write());
+}
+
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   constexpr size_t kSize = 648;
-  char path[256];
-  uint64_t len = proc::path_of(pid, path, sizeof path) ? kSize : 0;
+  proc::Info info;
+  uint64_t len = proc::info_of_pid(pid, &info) ? kSize : 0;
   if (oldp && len) {
     uint64_t cap;
-    memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
     if (cap < kSize) {
       len = 0;
-      memcpy(reinterpret_cast<void*>(oldlenp), &len, sizeof len);
+      if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
       return Sys::fail(d::ENOMEM_);
     }
     uint8_t b[kSize] = {};
     auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
-    put(32, 0x4);  // p_flag: P_LP64
-    b[36] = 2;     // p_stat: SRUN
+    put(32, 0x4);                   // p_flag: P_LP64
+    b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
     put(40, static_cast<uint32_t>(pid));
-    const char* name = strrchr(path, '/');
-    strncpy(reinterpret_cast<char*>(b + 243), name ? name + 1 : path, 16);  // p_comm
-    proc::Cred cr{};
-    proc::cred_of_pid(pid, &cr);
+    const char* name = strrchr(info.path, '/');
+    strncpy(reinterpret_cast<char*>(b + 243), name ? name + 1 : info.path, 16);  // p_comm
+    const proc::Cred& cr = info.cred;
     put(392, cr.ruid);  // e_pcred
     put(396, cr.svuid);
     put(400, cr.rgid);
@@ -275,11 +290,11 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
     const uint16_t group_count = 1;
     memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
     put(428, cr.egid);  // e_ucred.cr_groups[0]
-    put(560, static_cast<uint32_t>(proc::ppid_of(pid)));  // e_ppid
-    put(564, proc::kProcessGroup);                       // e_pgid
-    memcpy(reinterpret_cast<void*>(oldp), b, kSize);
+    put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
+    put(564, proc::kProcessGroup);              // e_pgid
+    if (!copy_out(oldp, b, kSize)) return Sys::fail(d::EFAULT_);
   }
-  memcpy(reinterpret_cast<void*>(oldlenp), &len, 8);
+  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 

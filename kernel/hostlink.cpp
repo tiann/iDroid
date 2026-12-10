@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -489,9 +490,28 @@ bool serve_battery(const char* path) {
     return false;
   }
   strcpy(addr.sun_path, path);
+  auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };
+  // A socket left by an ikernel that is gone is in the way; anything else at the path (a
+  // file, a socket that answers) stays. The app kills the last system just before it boots
+  // this one, so a socket that answers gets a second to stop.
+  auto stale = [&]() {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+    for (int tries = 0; tries < 20; ++tries) {
+      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (probe < 0) return false;
+      const bool answered = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0;
+      const int err = errno;
+      close(probe);
+      if (!answered) return err == ECONNREFUSED;
+      usleep(50000);
+    }
+    return false;
+  };
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (fd < 0 || (unlink(path) != 0 && errno != ENOENT) ||
-      bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(fd, 1) != 0) {
+  bool ok = fd >= 0 && bound(fd);
+  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && unlink(path) == 0) ok = bound(fd);
+  if (!ok || listen(fd, 1) != 0) {
     logf("ikernel: battery link: cannot listen on %s: errno %d", path, errno);
     if (fd >= 0) close(fd);
     return false;
