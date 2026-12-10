@@ -882,10 +882,12 @@ index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c03516329
 +}
 diff --git a/crates/metal2vulkan-runtime/src/dummies.rs b/crates/metal2vulkan-runtime/src/dummies.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a641086746
+index 0000000000000000000000000000000000000000..b8cb81dd511a223d3d819fe3f4285bef4bb9e54c
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/dummies.rs
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,866 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
 +//! The stand-ins of a device without `nullDescriptor` (`floor::Capabilities::null_descriptors`):
 +//! what a descriptor nothing is bound to holds there, in place of the null handle the runtime
 +//! writes on every device ([`update`]).
@@ -1272,9 +1274,8 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +            vk::PipelineStageFlags2::TRANSFER,
 +            vk::AccessFlags2::TRANSFER_WRITE,
 +        );
-+        let shader_stages = vk::PipelineStageFlags2::VERTEX_SHADER
-+            | vk::PipelineStageFlags2::FRAGMENT_SHADER
-+            | vk::PipelineStageFlags2::COMPUTE_SHADER;
++        let shader_stages =
++            vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER;
 +        let image_ready = [
 +            (shader_stages, vk::AccessFlags2::SHADER_READ),
 +            (
@@ -1377,8 +1378,74 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +        .subresource_range(range)
 +}
 +
++/// Returns whether `write` names any null image view.
++///
++/// # Safety
++///
++/// `write` satisfies `vkUpdateDescriptorSets`'s pointer/count contract for an image write.
++unsafe fn write_has_null_image(write: &vk::WriteDescriptorSet<'_>) -> bool {
++    let count = write.descriptor_count as usize;
++    let at = write.p_image_info;
++    if count == 0 || at.is_null() {
++        return false;
++    }
++    // SAFETY: the caller's contract.
++    (0..count).any(|i| unsafe { (*at.add(i)).image_view == vk::ImageView::null() })
++}
++
++/// Returns whether `write` names any null buffer.
++///
++/// # Safety
++///
++/// `write` satisfies `vkUpdateDescriptorSets`'s pointer/count contract for a buffer write.
++unsafe fn write_has_null_buffer(write: &vk::WriteDescriptorSet<'_>) -> bool {
++    let count = write.descriptor_count as usize;
++    let at = write.p_buffer_info;
++    if count == 0 || at.is_null() {
++        return false;
++    }
++    // SAFETY: the caller's contract.
++    (0..count).any(|i| unsafe { (*at.add(i)).buffer == vk::Buffer::null() })
++}
++
++/// Returns whether `write` names any null texel buffer view.
++///
++/// # Safety
++///
++/// `write` satisfies `vkUpdateDescriptorSets`'s pointer/count contract for a texel buffer write.
++unsafe fn write_has_null_texel(write: &vk::WriteDescriptorSet<'_>) -> bool {
++    let count = write.descriptor_count as usize;
++    let at = write.p_texel_buffer_view;
++    if count == 0 || at.is_null() {
++        return false;
++    }
++    // SAFETY: the caller's contract.
++    (0..count).any(|i| unsafe { *at.add(i) == vk::BufferView::null() })
++}
++
++/// Returns whether any write in `writes` names a null handle in a replaceable descriptor class.
++///
++/// # Safety
++///
++/// Every write in `writes` satisfies `vkUpdateDescriptorSets`'s pointer/count contract.
++unsafe fn has_null(writes: &[vk::WriteDescriptorSet<'_>]) -> bool {
++    writes.iter().any(|write| match write.descriptor_type {
++        vk::DescriptorType::SAMPLED_IMAGE
++        | vk::DescriptorType::STORAGE_IMAGE
++        | vk::DescriptorType::INPUT_ATTACHMENT => unsafe { write_has_null_image(write) },
++        vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
++            unsafe { write_has_null_texel(write) }
++        }
++        vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => unsafe {
++            write_has_null_buffer(write)
++        },
++        _ => false,
++    })
++}
++
 +/// Writes `writes` to their sets: as they are where the device has `nullDescriptor` (`stand_ins`
-+/// `None`), else through [`Fixed`], each null handle holding its class's stand-in.
++/// `None`) or where no write names a null handle, else through [`Fixed`], each null handle holding
++/// its class's stand-in.
 +///
 +/// # Safety
 +///
@@ -1394,6 +1461,12 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +        unsafe { device.update_descriptor_sets(writes, &[]) };
 +        return;
 +    };
++    // SAFETY: the caller's contract for `vkUpdateDescriptorSets`.
++    if !unsafe { has_null(writes) } {
++        // SAFETY: as above; every handle in `writes` is non-null.
++        unsafe { device.update_descriptor_sets(writes, &[]) };
++        return;
++    }
 +    let fixed = Fixed::new(writes, stand_ins);
 +    // SAFETY: the caller's contract; each handle is live and of the device.
 +    unsafe { device.update_descriptor_sets(&fixed.writes, &[]) };
@@ -1459,18 +1532,15 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +        stand_in: vk::ImageView,
 +        layout: vk::ImageLayout,
 +    ) {
++        // SAFETY: `Fixed::new` receives valid `vkUpdateDescriptorSets` writes.
++        if !unsafe { write_has_null_image(write) } {
++            return;
++        }
 +        let count = write.descriptor_count as usize;
 +        let at = write.p_image_info;
-+        if count == 0 || at.is_null() {
-+            return;
-+        }
-+        // SAFETY: a write of this type names `count` image infos at its non-null pointer.
-+        if !(0..count).any(|i| unsafe { (*at.add(i)).image_view == vk::ImageView::null() }) {
-+            return;
-+        }
 +        let infos: Vec<vk::DescriptorImageInfo> = (0..count)
 +            .map(|i| {
-+                // SAFETY: as above.
++                // SAFETY: `write_has_null_image` confirmed `count > 0` and non-null `at`.
 +                let info = unsafe { *at.add(i) };
 +                if info.image_view == vk::ImageView::null() {
 +                    vk::DescriptorImageInfo::default()
@@ -1488,18 +1558,15 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +
 +    /// `write`'s buffer infos, a null buffer holding `stand_in`.
 +    fn buffers(&mut self, write: &mut vk::WriteDescriptorSet<'a>, stand_in: vk::Buffer) {
++        // SAFETY: `Fixed::new` receives valid `vkUpdateDescriptorSets` writes.
++        if !unsafe { write_has_null_buffer(write) } {
++            return;
++        }
 +        let count = write.descriptor_count as usize;
 +        let at = write.p_buffer_info;
-+        if count == 0 || at.is_null() {
-+            return;
-+        }
-+        // SAFETY: a write of this type names `count` buffer infos at its non-null pointer.
-+        if !(0..count).any(|i| unsafe { (*at.add(i)).buffer == vk::Buffer::null() }) {
-+            return;
-+        }
 +        let infos: Vec<vk::DescriptorBufferInfo> = (0..count)
 +            .map(|i| {
-+                // SAFETY: as above.
++                // SAFETY: `write_has_null_buffer` confirmed `count > 0` and non-null `at`.
 +                let info = unsafe { *at.add(i) };
 +                if info.buffer == vk::Buffer::null() {
 +                    vk::DescriptorBufferInfo::default()
@@ -1517,18 +1584,15 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +
 +    /// `write`'s buffer views, a null one holding `stand_in`.
 +    fn texels(&mut self, write: &mut vk::WriteDescriptorSet<'a>, stand_in: vk::BufferView) {
++        // SAFETY: `Fixed::new` receives valid `vkUpdateDescriptorSets` writes.
++        if !unsafe { write_has_null_texel(write) } {
++            return;
++        }
 +        let count = write.descriptor_count as usize;
 +        let at = write.p_texel_buffer_view;
-+        if count == 0 || at.is_null() {
-+            return;
-+        }
-+        // SAFETY: a write of this type names `count` buffer views at its non-null pointer.
-+        if !(0..count).any(|i| unsafe { *at.add(i) == vk::BufferView::null() }) {
-+            return;
-+        }
 +        let views: Vec<vk::BufferView> = (0..count)
 +            .map(|i| {
-+                // SAFETY: as above.
++                // SAFETY: `write_has_null_texel` confirmed `count > 0` and non-null `at`.
 +                let view = unsafe { *at.add(i) };
 +                if view == vk::BufferView::null() {
 +                    stand_in
@@ -1643,6 +1707,49 @@ index 0000000000000000000000000000000000000000..0e5668d25eab0f1f66e36ccc318f55a6
 +            texels,
 +            [stand_ins.uniform_texel, vk::BufferView::from_raw(9)]
 +        );
++    }
++
++    /// `has_null` skips empty or fully populated writes and catches any null image view, buffer,
++    /// or texel buffer view.
++    #[test]
++    fn has_null_detects_only_null_handles() {
++        let own_img = [vk::DescriptorImageInfo::default().image_view(image(8))];
++        let own_buf = [vk::DescriptorBufferInfo::default().buffer(vk::Buffer::from_raw(17))];
++        let own_tex = [vk::BufferView::from_raw(9)];
++        let empty = vk::WriteDescriptorSet::default()
++            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE);
++        let all_non_null = [
++            empty,
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
++                .image_info(&own_img),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
++                .buffer_info(&own_buf),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
++                .texel_buffer_view(&own_tex),
++        ];
++        // SAFETY: each write names live slices or zero count.
++        assert!(!unsafe { super::has_null(&all_non_null) });
++
++        let null_img = [vk::DescriptorImageInfo::default().image_view(vk::ImageView::null())];
++        let null_buf = [vk::DescriptorBufferInfo::default().buffer(vk::Buffer::null())];
++        let null_tex = [vk::BufferView::null()];
++        for write in [
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
++                .image_info(&null_img),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
++                .buffer_info(&null_buf),
++            vk::WriteDescriptorSet::default()
++                .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
++                .texel_buffer_view(&null_tex),
++        ] {
++            // SAFETY: each write names a live single-element slice.
++            assert!(unsafe { super::has_null(&[write]) });
++        }
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
