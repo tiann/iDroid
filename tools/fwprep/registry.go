@@ -569,11 +569,17 @@ func hidService(id *ids, name, product string, page, usage uint64, extra vDict) 
 }
 
 // Motion: the AOP's sensors with the usage pairs the DeviceTree gives them (device-usage-page,
-// device-usage of aop/iop-aop-nub/accel, gyro, compass), fed by the host's sensors.
+// device-usage of aop/iop-aop-nub/accel, gyro, compass), and what the AOP works out from them
+// itself, as locationd looks it up: device motion on Apple's motion page (whose latest sample
+// locationd reads through IOHIDLib's FastPath) and the sensor page's device orientation. All
+// fed by the host's sensors.
 func motionServices(id *ids) []*regNode {
 	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
 		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
-		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil)}
+		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil),
+		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, vDict{
+			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}),
+		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
 }
 
 func (s *ser) bytes(b []byte) {
@@ -669,7 +675,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "4\n"
+const registryVersion = "5\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -718,7 +724,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n":
+	case "", "1\n", "2\n", "3\n", "4\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

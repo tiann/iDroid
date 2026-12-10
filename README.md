@@ -70,8 +70,8 @@ Android phones and iPhones share the arm64 architecture, so iDroid replaces only
   [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`, with CPU
   rendering as fallback.
 - **Hardware described, not emulated.** The display, touch, volume keys, speaker, and motion
-  sensors (accelerometer, gyroscope, magnetometer) are exposed directly to iOS as its own
-  devices.
+  sensors (accelerometer, gyroscope, magnetometer, with device motion and which way up the
+  phone is held, so the screen turns with it) are exposed directly to iOS as its own devices.
 
 For technical details, see [docs/architecture.md](docs/architecture.md) and
 [gpu/README.md](gpu/README.md).

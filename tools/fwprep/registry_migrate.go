@@ -131,12 +131,12 @@ func migrateRegistry(dir string) error {
 			continue
 		}
 		next := &ids{maxRegistryID(v) + 1}
-		battery, motion := false, false
+		battery, names := false, map[value]bool{}
 		for i, service := range services {
 			node, _, _ := registryNodes(service)
 			class, _ := node.get("class")
 			name, _ := node.get("name")
-			motion = motion || name == vStr("accel")
+			names[name] = true
 			if class == vStr("AppleSmartBattery") {
 				entryID, _ := node.get("id")
 				id, ok := entryID.(vNum)
@@ -150,8 +150,9 @@ func migrateRegistry(dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		if !motion {
-			for _, n := range motionServices(next) {
+		for _, n := range motionServices(&ids{}) {
+			if !names[vStr(n.name)] {
+				n.id = next.take()
 				services = append(services, nodeValue(n))
 			}
 		}

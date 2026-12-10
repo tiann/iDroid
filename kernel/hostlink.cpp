@@ -44,6 +44,7 @@ constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
+constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -70,6 +71,18 @@ bool write_all(int fd, const void* p, size_t n) {
     if (w <= 0) return false;
     b += w;
     n -= static_cast<size_t>(w);
+  }
+  return true;
+}
+
+bool read_all(int fd, void* p, size_t n) {
+  uint8_t* b = static_cast<uint8_t*>(p);
+  while (n) {
+    ssize_t r = recv(fd, b, n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    b += r;
+    n -= static_cast<size_t>(r);
   }
   return true;
 }
@@ -109,6 +122,13 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[1], 4);
       memcpy(&in.y, &w[2], 4);
       memcpy(&in.z, &w[3], 4);
+      in.time_ns = at;
+    } else if (magic == kDeviceMotionMagic) {
+      uint8_t rest[28];
+      if (!read_all(fd, rest, sizeof rest)) break;
+      in.kind = Input::kDeviceMotion;
+      memcpy(in.motion, w, 16);
+      memcpy(in.motion + 4, rest, 24);
       in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;

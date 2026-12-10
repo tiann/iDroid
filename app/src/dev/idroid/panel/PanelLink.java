@@ -27,6 +27,7 @@ final class PanelLink {
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
+    private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     /** HID consumer page usages of the phone's buttons. */
@@ -90,13 +91,27 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
-        // A stalled writer must not build a backlog of samples ahead of touches.
+        // A stalled writer must not build a backlog of samples ahead of touches. The
+        // orientation is sent only when it changes: never left out.
+        if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
+        time(nanos);
+        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
+    }
+
+    /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
+    synchronized void deviceMotion(long nanos, float[] m) {
         if (outgoing.size() > 8) return;
+        time(nanos);
+        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
+        for (float v : m) b.putFloat(v);
+        send(b.putInt(0));
+    }
+
+    private void time(long nanos) {
         if (nanos != touchTime) {
             touchTime = nanos;
             send(packet(TIME).putLong(nanos).putLong(0));
         }
-        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
     }
 
     void key(int usage, boolean down) {

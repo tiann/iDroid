@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -100,10 +101,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 	for _, tc := range []struct {
 		name, stamp string
 		hasBattery  bool
+		motion      []string // the motion services it has
 	}{
 		{name: "local IPSW without a version"},
 		{name: "version 2 without a retained tree", stamp: "2\n", hasBattery: true},
 		{name: "version 3 without a retained tree", stamp: "3\n", hasBattery: true},
+		{name: "version 4 without a retained tree", stamp: "4\n", hasBattery: true, motion: []string{"accel", "gyro", "compass"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -117,10 +120,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			}
 			legacy := buildRegistry(dt, false)
 			platform := legacy.children[0]
-			// Registries before version 4 have no motion sensors.
+			// Registries before version 4 have no motion sensors, version 4 no device motion
+			// or orientation.
 			kept := platform.children[:0]
 			for _, service := range platform.children {
-				if service.name != "accel" && service.name != "gyro" && service.name != "compass" {
+				motion := slices.ContainsFunc(motionServices(&ids{}), func(m *regNode) bool { return m.name == service.name })
+				if !motion || slices.Contains(tc.motion, service.name) {
 					kept = append(kept, service)
 				}
 			}
@@ -186,7 +191,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
