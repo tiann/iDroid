@@ -399,8 +399,10 @@ func buildRegistry(dt *dtNode) *regNode {
 
 	// The battery: the power source powerd matches (an IOPMPowerSource) and reads. Its gauge
 	// is the host's battery: the kernel keeps these properties as the host last measured them
-	// (kernel/battery.h); until it has, no battery is installed. Charges are in mAh (iPhone
-	// 14's design capacity until the host says), CurrentCapacity and MaxCapacity in percent.
+	// (kernel/battery.h); until it has, no battery is installed. Every property it changes is
+	// here, BatteryData's too: it changes their values in place, under readers. Charges are in
+	// mAh (iPhone 14's design capacity until the host says), CurrentCapacity and MaxCapacity
+	// in percent.
 	services = append(services, service("AppleSmartBattery", "AppleSmartBattery", cat(base, "IOPMPowerSource"),
 		vDict{{"IOUserClientClass", vStr("AppleSmartBatteryManagerUserClient")},
 			{"BatteryInstalled", vBool(false)}, {"ExternalConnected", vBool(false)},
@@ -411,6 +413,10 @@ func buildRegistry(dt *dtNode) *regNode {
 			{"NominalChargeCapacity", vNum(3279)}, {"DesignCapacity", vNum(3279)},
 			{"Voltage", vNum(0)}, {"Amperage", vNum(0)}, {"InstantAmperage", vNum(0)},
 			{"Temperature", vNum(0)}, {"CycleCount", vNum(0)},
+			{"BatteryData", vDict{{"DesignCapacity", vNum(3279)}, {"NominalChargeCapacity", vNum(3279)},
+				{"FullAvailableCapacity", vNum(3279)}, {"AppleRawMaxCapacity", vNum(3279)},
+				{"AppleRawCurrentCapacity", vNum(0)}, {"StateOfCharge", vNum(0)},
+				{"Voltage", vNum(0)}, {"CycleCount", vNum(0)}}},
 			{"Serial", vStr("F5D2470DQ8YQ0D27")}}, id))
 
 	var find func(n *regNode, name string) *regNode

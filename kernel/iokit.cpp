@@ -502,28 +502,26 @@ void load() {
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
-// The battery's readings into its properties, as the gauge last gave them.
+// One of the battery's properties a reading changes: registry.go makes every one.
+Value& battery_prop(Value& dict, const char* key) {
+  for (auto& kv : dict.dict)
+    if (kv.first == key) return kv.second;
+  fatal("IOKit registry: the battery has no %s", key);
+}
+
+// The battery's readings into its properties, as the gauge last gave them. Other threads
+// of the process read the registry meanwhile (with no lock: serve, disk_node): a reading
+// only stores new values into the properties there are, and nothing they read moves.
 void read_battery() {
   battery::Report r;
   if (!battery::current(&r)) return;
   Value& props = g_nodes[g_battery].props;
-  auto put = [&](const char* key, Value v) {
-    for (auto& kv : props.dict)
-      if (kv.first == key) { kv.second = std::move(v); return; }
-    props.dict.emplace_back(key, std::move(v));
+  Value& data = battery_prop(props, "BatteryData");
+  auto flag = [&](const char* key, bool b) { __atomic_store_n(&battery_prop(props, key).b, b, __ATOMIC_RELAXED); };
+  auto set = [](Value& dict, const char* key, int64_t n) {
+    __atomic_store_n(&battery_prop(dict, key).num, static_cast<uint64_t>(n), __ATOMIC_RELAXED);
   };
-  auto flag = [&](const char* key, bool b) {
-    Value v;
-    v.t = Value::kBool;
-    v.b = b;
-    put(key, std::move(v));
-  };
-  auto number = [&](const char* key, int64_t n) {
-    Value v;
-    v.t = Value::kNumber;
-    v.num = static_cast<uint64_t>(n);
-    put(key, std::move(v));
-  };
+  auto number = [&](const char* key, int64_t n) { set(props, key, n); };
   const bool external = r.plugged != 0;
   flag("BatteryInstalled", r.present != 0);
   flag("ExternalConnected", external);
@@ -536,21 +534,29 @@ void read_battery() {
   // Android tells the charge left, not the battery's capacity: the full charge is what the
   // charge left and the percent make, and that is the design capacity too (the health the
   // host does not tell is whole).
+  int64_t full = static_cast<int64_t>(__atomic_load_n(&battery_prop(props, "DesignCapacity").num, __ATOMIC_RELAXED));
+  int64_t left = full * r.percent / 100;
   if (r.charge >= 0 && r.percent > 0) {
-    const int64_t full = static_cast<int64_t>(r.charge) * 100 / r.percent;
-    number("AppleRawCurrentCapacity", r.charge);
+    full = static_cast<int64_t>(r.charge) * 100 / r.percent;
+    left = r.charge;
     number("AppleRawMaxCapacity", full);
     number("NominalChargeCapacity", full);
     number("DesignCapacity", full);
-  } else {
-    const Value* design = props.get("DesignCapacity");
-    number("AppleRawCurrentCapacity", static_cast<int64_t>(design->num) * r.percent / 100);
   }
+  number("AppleRawCurrentCapacity", left);
   number("Voltage", r.voltage);
   number("Amperage", r.current);
   number("InstantAmperage", r.current);
   number("Temperature", static_cast<int64_t>(r.temperature) * 10);  // 0.01 degrees Celsius
   if (r.cycles >= 0) number("CycleCount", r.cycles);
+  // The gauge's own readings, which the battery's readers (powerlog's battery table among
+  // them) take from BatteryData, not from the keys above.
+  for (const char* key : {"DesignCapacity", "NominalChargeCapacity", "FullAvailableCapacity", "AppleRawMaxCapacity"})
+    set(data, key, full);
+  set(data, "AppleRawCurrentCapacity", left);
+  set(data, "StateOfCharge", r.percent);
+  set(data, "Voltage", r.voltage);
+  if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
 }
 
 bool conforms(const Node& n, const std::string& cls) {
