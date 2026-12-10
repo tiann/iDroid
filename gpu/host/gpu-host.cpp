@@ -2747,21 +2747,29 @@ int main(int argc, char** argv) {
     say("cannot listen on %s: %s", path, strerror(errno));
     return 1;
   }
-  // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them
-  // (blocked in every other, from here).
+  // SIGUSR1 (the rings), SIGUSR2 (the threads), and SIGTERM/SIGINT (quiesce & flush the
+  // Vulkan pipeline cache before exit) are taken by one thread (blocked in every other).
   sigset_t dump_set;
   sigemptyset(&dump_set);
   sigaddset(&dump_set, SIGUSR1);
   sigaddset(&dump_set, SIGUSR2);
+  sigaddset(&dump_set, SIGTERM);
+  sigaddset(&dump_set, SIGINT);
   pthread_sigmask(SIG_BLOCK, &dump_set, nullptr);
   threads::install();
   static Host host;
   static DisplayOut display(say);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
-  std::thread([dump_set] {
+  std::thread([dump_set, listener] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {
+        if (sig == SIGTERM || sig == SIGINT) {
+          say("stopping on signal %d", sig);
+          close(listener);
+          rvg_quiesce_for_exit(1500);
+          _exit(0);
+        }
         if (sig == SIGUSR2) threads::dump_all();
         else host.dump();
       }

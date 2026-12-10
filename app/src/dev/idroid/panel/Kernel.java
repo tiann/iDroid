@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.File;
@@ -108,6 +109,7 @@ final class Kernel {
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
+        java.util.List<Integer> hosts = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -118,6 +120,10 @@ final class Kernel {
             if (pid == self) continue;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
+                if (exe.endsWith("/libgpuhost.so")) {
+                    hosts.add(pid);
+                    continue;
+                }
                 boolean ours = exe.endsWith("/libikernel.so");
                 for (String program : Gpu.PROGRAMS) ours |= exe.endsWith("/" + program);
                 if (ours) android.os.Process.killProcess(pid);
@@ -125,5 +131,20 @@ final class Kernel {
                 // not ours, or gone
             }
         }
+        if (hosts.isEmpty()) return;
+        // Give gpu-host a chance to quiesce and flush its Vulkan pipeline cache to disk.
+        for (int pid : hosts) {
+            try { Os.kill(pid, OsConstants.SIGTERM); } catch (ErrnoException ignored) { }
+        }
+        long deadline = android.os.SystemClock.uptimeMillis() + 1500;
+        while (!hosts.isEmpty() && android.os.SystemClock.uptimeMillis() < deadline) {
+            hosts.removeIf(pid -> {
+                try { Os.kill(pid, 0); return false; } catch (ErrnoException x) { return true; }
+            });
+            if (!hosts.isEmpty()) {
+                try { Thread.sleep(25); } catch (InterruptedException x) { break; }
+            }
+        }
+        for (int pid : hosts) android.os.Process.killProcess(pid);
     }
 }
