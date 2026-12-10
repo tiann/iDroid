@@ -10,6 +10,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "proc.h"
 #include "trap.h"
 
 namespace idroid::trap {
@@ -239,6 +240,39 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+// KERN_PROC_PID: one process's kinfo_proc (648 bytes on arm64), the fields programs read:
+// the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
+// A pid not in the table reads as no process: length 0.
+Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
+  constexpr size_t kSize = 648;
+  char path[256];
+  uint64_t len = proc::path_of(pid, path, sizeof path) ? kSize : 0;
+  if (oldp && len) {
+    uint64_t cap;
+    memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+    if (cap < kSize) return Sys::fail(d::ENOMEM_);
+    uint8_t b[kSize] = {};
+    auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
+    put(32, 0x4);  // p_flag: P_LP64
+    b[36] = 2;     // p_stat: SRUN
+    put(40, static_cast<uint32_t>(pid));
+    const char* name = strrchr(path, '/');
+    strncpy(reinterpret_cast<char*>(b + 243), name ? name + 1 : path, 16);  // p_comm
+    proc::Cred cr{};
+    proc::cred_of_pid(pid, &cr);
+    put(392, cr.ruid);  // e_pcred
+    put(396, cr.svuid);
+    put(400, cr.rgid);
+    put(404, cr.svgid);
+    put(420, cr.euid);  // e_ucred.cr_uid
+    put(560, static_cast<uint32_t>(proc::ppid_of(pid)));  // e_ppid
+    put(564, static_cast<uint32_t>(pid));                 // e_pgid
+    memcpy(reinterpret_cast<void*>(oldp), b, kSize);
+  }
+  if (oldlenp) memcpy(reinterpret_cast<void*>(oldlenp), &len, 8);
+  return Sys::ok();
+}
+
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -304,6 +338,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+    if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
+      return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
