@@ -37,58 +37,42 @@ constexpr uint32_t kOSNotificationMessageID = 53;
 constexpr uint32_t kIOServiceMessageNotificationType = 160;
 constexpr uint32_t kIOPMMessageBatteryStatusHasChanged = 0xe0024100;  // iokit_family_msg(sub_iokit_pmu, 0x100)
 
-struct __attribute__((packed)) InterestMessage {
-  uint32_t bits, size, remote, local, voucher, id;
-  uint32_t descriptors;
-  uint32_t service, pad1;
-  uint16_t pad2;
-  uint8_t disposition, type;  // the port descriptor
+struct __attribute__((packed)) InterestBody {
   uint32_t content_size, notification_type;
   uint64_t refs[8];
   uint32_t message;
   uint64_t argument;
 };
-static_assert(sizeof(InterestMessage) == 124);
+static_assert(sizeof(InterestBody) == 84);
 
-// This process's clients: their ports are names in its space.
 struct Client {
-  uint32_t port, service;
+  uint64_t notifier;
+  uint32_t generation;
   uint64_t refs[8];
 };
 std::mutex g_clients_lock;
 std::vector<Client> g_clients;
-std::atomic<bool> g_watching{false};
-
-void notify() {
-  std::lock_guard<std::mutex> hold(g_clients_lock);
-  for (const Client& c : g_clients) {
-    InterestMessage m{};
-    m.bits = 0x80000000u | 20;  // complex; the remote port: MAKE_SEND (kernel_send's)
-    m.size = sizeof m;
-    m.remote = c.port;
-    m.id = kOSNotificationMessageID;
-    m.descriptors = 1;
-    m.service = c.service;
-    m.disposition = 19;  // MACH_MSG_TYPE_COPY_SEND
-    m.type = 0;          // MACH_MSG_PORT_DESCRIPTOR
-    m.content_size = sizeof m.message + sizeof m.argument;
-    m.notification_type = kIOServiceMessageNotificationType;
-    memcpy(m.refs, c.refs, sizeof m.refs);
-    m.message = kIOPMMessageBatteryStatusHasChanged;
-    if (uint64_t r = ipc::kernel_send(c.port, 20, reinterpret_cast<const uint8_t*>(&m), sizeof m))
-      ILOG(kMissing, "battery: notification to port %#x failed: %#llx", c.port, (unsigned long long)r);
-  }
-}
+bool g_watching = false;
 
 // Tells this process's clients of every reading after the one they registered at.
-void* watch_main(void*) {
-  uint32_t seen = g_shared->generation.load(std::memory_order_acquire);
+void* watch_main(void* arg) {
+  uint32_t seen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
   while (true) {
     shm::wait(&g_shared->generation, seen, -1);
+    std::lock_guard<std::mutex> hold(g_clients_lock);
     const uint32_t now = g_shared->generation.load(std::memory_order_acquire);
     if (now == seen) continue;
     seen = now;
-    notify();
+    std::erase_if(g_clients, [&](Client& c) {
+      if (c.generation == now) return false;
+      c.generation = now;
+      InterestBody body{};
+      body.content_size = sizeof body.message + sizeof body.argument;
+      body.notification_type = kIOServiceMessageNotificationType;
+      memcpy(body.refs, c.refs, sizeof body.refs);
+      body.message = kIOPMMessageBatteryStatusHasChanged;
+      return !ipc::io_interest_notify(c.notifier, kOSNotificationMessageID, &body, sizeof body);
+    });
   }
 }
 
@@ -130,20 +114,36 @@ bool current(Report* out) {
   return true;
 }
 
-void add_interest(uint32_t port, const uint64_t refs[8], uint32_t service) {
-  {
-    std::lock_guard<std::mutex> hold(g_clients_lock);
-    Client c{port, service, {}};
-    memcpy(c.refs, refs, sizeof c.refs);
-    g_clients.push_back(c);
+uint32_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_node) {
+  std::lock_guard<std::mutex> hold(g_clients_lock);
+  Client c{};
+  const uint32_t notifier = ipc::io_interest_create(port, service_node, &c.notifier);
+  if (!notifier) return 0;
+  c.generation = g_shared->generation.load(std::memory_order_acquire);
+  if (!g_watching) {
+    pthread_t thread;
+    void* baseline = reinterpret_cast<void*>(static_cast<uintptr_t>(c.generation));
+    if (int err = create_host_thread(&thread, nullptr, watch_main, baseline)) {
+      logf("ikernel: no thread for the battery (errno %d)", err);
+      ipc::port_deallocate(notifier);
+      return 0;
+    }
+    pthread_detach(thread);
+    g_watching = true;
   }
-  if (g_watching.exchange(true)) return;
-  pthread_t t;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  if (int e = create_host_thread(&t, &attr, watch_main, nullptr)) logf("ikernel: no thread for the battery (errno %d)", e);
-  pthread_attr_destroy(&attr);
+  memcpy(c.refs, refs, sizeof c.refs);
+  g_clients.push_back(c);
+  return notifier;
+}
+
+void before_fork() { g_clients_lock.lock(); }
+
+void after_fork(bool child) {
+  if (child) {
+    g_clients.clear();
+    g_watching = false;
+  }
+  g_clients_lock.unlock();
 }
 
 }  // namespace idroid::battery

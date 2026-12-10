@@ -59,6 +59,7 @@ struct Msg {
   uint32_t dest_right;
   uint32_t reply_port;
   uint8_t reply_right;
+  uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
   uint32_t ndesc;
   Desc* descs;
   uint8_t* body;
@@ -89,6 +90,7 @@ struct Port {
   Kind kind;
   mig::Kobj kobj;
   uint64_t kobj_data;
+  uint32_t interest_service;  // retained provider port for kIoInterest
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   Msg* head;
   Msg* tail;
@@ -336,6 +338,16 @@ uint32_t alloc_port(Kind kind) {
   fatal("ipc: out of ports");
 }
 
+uint64_t port_key(uint32_t id) {
+  return (uint64_t{g->ports[id].gen} << 32) | id;
+}
+
+uint32_t port_for_key(uint64_t key) {
+  const uint32_t id = static_cast<uint32_t>(key);
+  if (!id || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
+  return id;
+}
+
 uint32_t alloc_name_in(int t, uint32_t want = 0) {
   Entry* tbl = names(t);
   Task& tk = g->tasks[t];
@@ -562,6 +574,7 @@ void kill_port(uint32_t id, bool wake_self = true);
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
+         k == mig::Kobj::kIoInterest ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher;
 }
@@ -586,6 +599,10 @@ void drop_send(uint32_t id) {
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);
+      if (p.kobj == mig::Kobj::kIoInterest && p.alive) {
+        drop_send(port_for_key(p.kobj_data));
+        drop_send(p.interest_service);
+      }
       kill_port(id);
     }
   }
@@ -1083,6 +1100,14 @@ struct CopyoutMeta {
 CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   CopyoutMeta meta{};
   meta.size = msg_size(m);
+  if (m->io_notifier) {
+    // Queued messages must not keep a released registration alive. IOKit checks
+    // for an outstanding user reference before invoking the callback.
+    const uint32_t id = port_for_key(m->io_notifier);
+    if (id) g->ports[id].srights++;
+    m->reply_port = id ? id : kDead;
+    m->reply_right = R_SEND;
+  }
   meta.reply_name = insert(m->reply_port, m->reply_right);
   m->reply_port = 0;
   Port& dp = g->ports[dest_id];
@@ -2172,6 +2197,52 @@ bool port_is_receive(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
   return e && (e->recv || e->pset);
+}
+
+uint32_t io_interest_create(uint32_t wake_port, uint64_t service_node, uint64_t* key) {
+  IpcHold h;
+  Entry* wake = entry(wake_port);
+  if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
+      g->ports[wake->port].kind != Kind::kNormal) return 0;
+  g->ports[wake->port].srights++;
+  const uint32_t service = alloc_port(Kind::kKobj);
+  g->ports[service].kobj = mig::Kobj::kIoObject;
+  g->ports[service].kobj_data = service_node;
+  g->ports[service].srights = 1;
+  const uint32_t id = alloc_port(Kind::kKobj);
+  Port& notifier = g->ports[id];
+  notifier.kobj = mig::Kobj::kIoInterest;
+  notifier.kobj_data = port_key(wake->port);
+  notifier.interest_service = service;
+  notifier.srights = 1;
+  *key = port_key(id);
+  return insert(id, R_SEND);
+}
+
+bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return false;
+  const Port& notifier = g->ports[id];
+  const uint32_t dest = port_for_key(notifier.kobj_data);
+  if (!dest) return false;
+  const uint32_t service = notifier.interest_service;
+  g->ports[service].srights++;
+  Msg* m = shm::make<Msg>();
+  m->id = msg_id;
+  m->bits = 0x80000000u;
+  m->dest_right = R_SEND;
+  m->io_notifier = key;
+  m->ndesc = 1;
+  m->descs = shm::make<Desc>();
+  m->descs[0].type = 0;
+  m->descs[0].port = service;
+  m->descs[0].right = R_SEND;
+  m->body_len = size;
+  m->body = static_cast<uint8_t*>(shm::alloc(size));
+  memcpy(m->body, body, size);
+  enqueue(dest, m);
+  return true;
 }
 
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size) {

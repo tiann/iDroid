@@ -2,7 +2,9 @@
 
 #include "proc.h"
 
+#include "battery.h"
 #include "gpu.h"
+#include "hostlink.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -42,6 +44,17 @@ namespace {
 
 namespace d = idroid::darwin;
 constexpr int kMaxProcs = 512;
+
+pid_t fork_guest() {
+  battery::before_fork();
+  hostlink::battery_before_fork();
+  pid_t child = ::fork();
+  const int saved_errno = errno;
+  hostlink::battery_after_fork(child == 0);
+  battery::after_fork(child == 0);
+  errno = saved_errno;
+  return child;
+}
 
 struct Proc {
   bool used;
@@ -514,7 +527,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  pid_t host = setexec ? 0 : ::fork();
+  pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) return trap::Sys::fail(d::err(errno));
   if (host > 0) {
     {
@@ -618,7 +631,7 @@ trap::Sys fork() {
     self().forks++;
     shm::wake_all(&g->events);
   }
-  pid_t host = ::fork();
+  pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
     shm::Hold h(g->lock);

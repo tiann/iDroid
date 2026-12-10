@@ -68,6 +68,8 @@ void set_input_sink(InputSink sink);
 // gauge has its first reading before the processes that read it start. Readings go to
 // kernel/battery.h.
 bool serve_battery(const char* path);
+void battery_before_fork();
+void battery_after_fork(bool child);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);

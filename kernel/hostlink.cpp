@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -277,6 +278,9 @@ void* listen_main(void*) {
 // ---- the battery ----
 
 constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+std::mutex g_battery_fds_lock;
+int g_battery_listener = -1;
+int g_battery_client = -1;
 
 bool valid_battery_report(const battery::Report& r) {
   return r.percent >= 0 && r.percent <= 100 &&
@@ -289,40 +293,54 @@ bool valid_battery_report(const battery::Report& r) {
 }
 
 // The fuel gauge's readings, from one client at a time, for as long as the system runs.
-void* battery_main(void* arg) {
-  int ls = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+void* battery_main(void*) {
+  const int ls = g_battery_listener;
   const uid_t uid = getuid();
   while (true) {
-    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
+    int fd;
+    {
+      // The listener is nonblocking so fork only waits for the descriptor
+      // to be recorded, never for a client to connect.
+      std::lock_guard<std::mutex> hold(g_battery_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_battery_client = fd;
+    }
     ucred peer{};
     socklen_t len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.uid != uid) {
-      close(fd);
-      continue;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+      uint8_t record[4 + sizeof(battery::Report)];
+      size_t have = 0;
+      while (true) {
+        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        have += static_cast<size_t>(r);
+        if (have < sizeof record) continue;
+        have = 0;
+        uint32_t magic;
+        memcpy(&magic, record, 4);
+        if (magic != kBatteryMagic) break;
+        battery::Report reading;
+        memcpy(&reading, record + 4, sizeof reading);
+        if (valid_battery_report(reading)) battery::report(reading);
+      }
     }
-    uint8_t record[4 + sizeof(battery::Report)];
-    size_t have = 0;
-    while (true) {
-      ssize_t r = recv(fd, record + have, sizeof record - have, 0);
-      if (r < 0 && errno == EINTR) continue;
-      if (r <= 0) break;
-      have += static_cast<size_t>(r);
-      if (have < sizeof record) continue;
-      have = 0;
-      uint32_t magic;
-      memcpy(&magic, record, 4);
-      if (magic != kBatteryMagic) break;
-      battery::Report reading;
-      memcpy(&reading, record + 4, sizeof reading);
-      if (valid_battery_report(reading)) battery::report(reading);
-    }
+    std::lock_guard<std::mutex> hold(g_battery_fds_lock);
     close(fd);
+    g_battery_client = -1;
   }
+  std::lock_guard<std::mutex> hold(g_battery_fds_lock);
   close(ls);
+  g_battery_listener = -1;
   return nullptr;
 }
 
@@ -471,7 +489,7 @@ bool serve_battery(const char* path) {
     return false;
   }
   strcpy(addr.sun_path, path);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0 || (unlink(path) != 0 && errno != ENOENT) ||
       bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(fd, 1) != 0) {
     logf("ikernel: battery link: cannot listen on %s: errno %d", path, errno);
@@ -482,15 +500,28 @@ bool serve_battery(const char* path) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  int err = create_host_thread(&t, &attr, battery_main, reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+  g_battery_listener = fd;
+  int err = create_host_thread(&t, &attr, battery_main, nullptr);
   pthread_attr_destroy(&attr);
   if (err != 0) {
     logf("ikernel: battery link: cannot start listener: errno %d", err);
     close(fd);
+    g_battery_listener = -1;
     unlink(path);
     return false;
   }
   return true;
+}
+
+void battery_before_fork() { g_battery_fds_lock.lock(); }
+
+void battery_after_fork(bool child) {
+  if (child) {
+    if (g_battery_client >= 0) close(g_battery_client);
+    if (g_battery_listener >= 0) close(g_battery_listener);
+    g_battery_client = g_battery_listener = -1;
+  }
+  g_battery_fds_lock.unlock();
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

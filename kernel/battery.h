@@ -39,6 +39,8 @@ bool current(Report* out);
 // A client's interest in the battery: its notification port, the references the
 // notification carries back and the service's port in its space. The process's clients
 // hear of every reading from then on.
-void add_interest(uint32_t port, const uint64_t refs[8], uint32_t service);
+uint32_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_node);
+void before_fork();
+void after_fork(bool child);
 
 }  // namespace idroid::battery

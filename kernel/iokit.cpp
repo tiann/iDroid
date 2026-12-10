@@ -1507,7 +1507,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         uint64_t refs[8] = {};
         const uint32_t n = std::min(rd.u32(), 8u);
         for (uint32_t k = 0; k < n; ++k) refs[k] = rq.id == 2869 ? rd.u64() : rd.u32();
-        battery::add_interest(rq.ports[0], refs, ipc::kobject_port(Kobj::kIoObject, static_cast<uint64_t>(node)));
+        uint32_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
+        if (!notifier) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        out.ports.push_back(notifier);
+        return true;
       }
       out.ports.push_back(iterator_port({}));
       return true;

@@ -268,6 +268,9 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
     put(400, cr.rgid);
     put(404, cr.svgid);
     put(420, cr.euid);  // e_ucred.cr_uid
+    const uint16_t group_count = 1;
+    memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
+    put(428, cr.egid);  // e_ucred.cr_groups[0]
     put(560, static_cast<uint32_t>(proc::ppid_of(pid)));  // e_ppid
     put(564, proc::kProcessGroup);                       // e_pgid
     memcpy(reinterpret_cast<void*>(oldp), b, kSize);
