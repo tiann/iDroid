@@ -283,8 +283,7 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
     put(32, 0x4);                   // p_flag: P_LP64
     b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
     put(40, static_cast<uint32_t>(pid));
-    const char* name = strrchr(info.path, '/');
-    strncpy(reinterpret_cast<char*>(b + 243), name ? name + 1 : info.path, 16);  // p_comm
+    memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
     const proc::Cred& cr = info.cred;
     put(392, cr.ruid);  // e_pcred
     put(396, cr.svuid);

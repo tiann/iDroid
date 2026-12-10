@@ -94,6 +94,7 @@ struct Port {
   uint32_t interest_service;  // retained provider port for kIoInterest
   bool interest_active;       // the registration reply has been received
   Msg* interest_pending;      // latest change waiting for that reply
+  bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   Msg* head;
   Msg* tail;
@@ -656,6 +657,10 @@ void release_right(uint32_t id, uint8_t right) {
 
 void destroy_msg(Msg* m) {
   if (!m) return;
+  if (m->io_notifier) {
+    // An unread callback gone: the next change sends another.
+    if (const uint32_t id = port_for_key(m->io_notifier)) g->ports[id].interest_queued = false;
+  }
   release_right(m->reply_port, m->reply_right);
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
@@ -1133,8 +1138,12 @@ void activate_io_interest(uint64_t key) {
   notifier.interest_active = true;
   if (Msg* pending = notifier.interest_pending) {
     notifier.interest_pending = nullptr;
-    if (const uint32_t wake = port_for_key(notifier.kobj_data)) enqueue(wake, pending);
-    else destroy_msg(pending);
+    if (const uint32_t wake = port_for_key(notifier.kobj_data)) {
+      notifier.interest_queued = true;
+      enqueue(wake, pending);
+    } else {
+      destroy_msg(pending);
+    }
   }
 }
 
@@ -1147,7 +1156,10 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
     // Queued messages must not keep a released registration alive. IOKit checks
     // for an outstanding user reference before invoking the callback.
     const uint32_t id = port_for_key(m->io_notifier);
-    if (id) g->ports[id].srights++;
+    if (id) {
+      g->ports[id].srights++;
+      g->ports[id].interest_queued = false;  // read: the next change sends another
+    }
     m->reply_port = id ? id : kDead;
     m->reply_right = R_SEND;
   }
@@ -2279,6 +2291,9 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   Port& notifier = g->ports[id];
   const uint32_t dest = port_for_key(notifier.kobj_data);
   if (!dest) return false;
+  // Every callback says the same (the gauge changed: read it), so one unread is enough,
+  // even while its receiver is suspended.
+  if (notifier.interest_queued) return true;
   const uint32_t service = notifier.interest_service;
   g->ports[service].srights++;
   Msg* m = shm::make<Msg>();
@@ -2295,6 +2310,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->body = static_cast<uint8_t*>(shm::alloc(size));
   memcpy(m->body, body, size);
   if (notifier.interest_active) {
+    notifier.interest_queued = true;
     enqueue(dest, m);
   } else {
     destroy_msg(notifier.interest_pending);

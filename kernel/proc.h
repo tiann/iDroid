@@ -85,7 +85,7 @@ bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
-  char path[256];
+  char comm[17];  // the executable's name (p_comm)
   int32_t ppid;
   Cred cred;
   bool exited;

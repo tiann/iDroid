@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -494,8 +495,8 @@ bool serve_battery(const char* path) {
   // A socket left by an ikernel that is gone is in the way; anything else at the path (a
   // file, a socket that answers) stays. The app kills the last system just before it boots
   // this one, so a socket that answers gets a second to stop.
+  struct stat st;
   auto stale = [&]() {
-    struct stat st;
     if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
     // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
     for (int tries = 0; tries < 20; ++tries) {
@@ -509,11 +510,29 @@ bool serve_battery(const char* path) {
     }
     return false;
   };
+  // The socket it found stale is the one it removes: same device and inode.
+  auto still_there = [&]() {
+    struct stat now;
+    return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
+  };
+  // Two ikernels starting on the same path take turns from the stale check to listen(), so
+  // neither removes the socket the other has just made. The lock file stays beside it.
+  char lock_path[sizeof addr.sun_path + 8];
+  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+    logf("ikernel: battery link: cannot lock %s: errno %d", lock_path, errno);
+    if (lock >= 0) close(lock);
+    return false;
+  }
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   bool ok = fd >= 0 && bound(fd);
-  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && unlink(path) == 0) ok = bound(fd);
-  if (!ok || listen(fd, 1) != 0) {
-    logf("ikernel: battery link: cannot listen on %s: errno %d", path, errno);
+  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
+  ok = ok && listen(fd, 1) == 0;
+  const int listen_errno = errno;
+  close(lock);  // closing it unlocks
+  if (!ok) {
+    logf("ikernel: battery link: cannot listen on %s: errno %d", path, listen_errno);
     if (fd >= 0) close(fd);
     return false;
   }

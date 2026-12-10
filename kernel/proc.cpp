@@ -69,6 +69,7 @@ struct Proc {
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   char path[256];
+  char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   bool task_gone;                 // its task (port space) has been destroyed
@@ -88,6 +89,13 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// p_comm as XNU sets it at exec: the last component of the full path, before `path` may
+// cut it off.
+void set_comm(Proc& p, const char* full_path) {
+  const char* base = strrchr(full_path, '/');
+  snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
+}
 
 // An exec of a running process (not a spawned child's first image): NOTE_EXEC.
 void note_exec() {
@@ -254,6 +262,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
+  set_comm(self(), path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -507,6 +516,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     snprintf(p.path, sizeof p.path, "%s", gpath);
+    set_comm(p, gpath);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
@@ -628,6 +638,7 @@ trap::Sys fork() {
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
+    memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
     shm::wake_all(&g->events);
   }
@@ -878,7 +889,7 @@ bool info_of_pid(int32_t pid, Info* out) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return false;
-  snprintf(out->path, sizeof out->path, "%s", p->path);
+  memcpy(out->comm, p->comm, sizeof out->comm);
   out->ppid = p->ppid;
   out->cred = p->cred;
   out->exited = p->exited;
