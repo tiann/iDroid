@@ -253,7 +253,11 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   if (oldp && len) {
     uint64_t cap;
     memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
-    if (cap < kSize) return Sys::fail(d::ENOMEM_);
+    if (cap < kSize) {
+      len = 0;
+      memcpy(reinterpret_cast<void*>(oldlenp), &len, sizeof len);
+      return Sys::fail(d::ENOMEM_);
+    }
     uint8_t b[kSize] = {};
     auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
     put(32, 0x4);  // p_flag: P_LP64

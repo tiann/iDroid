@@ -754,7 +754,7 @@ uint32_t iterator_port(std::vector<int> items) {
 
 class Reader {
  public:
-  explicit Reader(const Request& rq) : p_(rq.data) {}
+  explicit Reader(const Request& rq) : p_(rq.data), end_(rq.data + rq.data_size) {}
   uint32_t u32() { uint32_t v; memcpy(&v, p_, 4); p_ += 4; return v; }
   uint64_t u64() { uint64_t v; memcpy(&v, p_, 8); p_ += 8; return v; }
   std::string cstr() {  // c_string[*:N]: offset, count, bytes (count includes the NUL)
@@ -779,8 +779,25 @@ class Reader {
     return v;
   }
 
+  bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
+    if (end_ - p_ < 8) return false;
+    const uint32_t offset = u32();
+    const uint32_t size = u32();
+    const uint64_t padded = (uint64_t{size} + 3) & ~uint64_t{3};
+    if (offset || !size || padded + 4 > static_cast<uint64_t>(end_ - p_) || p_[size - 1] != 0)
+      return false;
+    type.assign(reinterpret_cast<const char*>(p_), size - 1);
+    p_ += padded;
+    const uint32_t count = u32();
+    const uint32_t width = wide ? sizeof(uint64_t) : sizeof(uint32_t);
+    if (count > std::size(refs) || end_ - p_ < count * width) return false;
+    for (uint32_t i = 0; i < count; ++i) refs[i] = wide ? u64() : u32();
+    return true;
+  }
+
  private:
   const uint8_t* p_;
+  const uint8_t* end_;
 };
 
 bool parse_matching(const std::string& s, Value* m) {
@@ -1502,17 +1519,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // The notification object. Of the services here only the battery changes: its
       // clients hear of every new reading. A null object reads as a failure
       // (IORegisterForSystemPower's callers give up).
-      std::string type = rd.cstr();
-      if (node >= 0 && node == g_battery && type == "IOGeneralInterest" && rq.nports) {
-        uint64_t refs[8] = {};
-        const uint32_t n = std::min(rd.u32(), 8u);
-        for (uint32_t k = 0; k < n; ++k) refs[k] = rq.id == 2869 ? rd.u64() : rd.u32();
+      std::string type;
+      uint64_t refs[8] = {};
+      if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
+      if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         uint32_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
         if (!notifier) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
         out.ports.push_back(notifier);
+        out.reply_owned_port = notifier;
         return true;
       }
       out.ports.push_back(iterator_port({}));

@@ -116,7 +116,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 // Sends a message the kernel built (a MIG reply, a notification, a timer expiry) to
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a
 // complete message with header; port descriptors carry names in the task's space.
-uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size);
+uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
+                     uint32_t reply_owned_port = 0);
 
 // The returned send right owns the registration. The watcher holds only a port key.
 uint32_t io_interest_create(uint32_t wake_port, uint64_t service_node, uint64_t* key);

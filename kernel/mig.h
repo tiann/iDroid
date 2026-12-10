@@ -23,12 +23,13 @@ struct Request {
   // port names carried by port descriptors (in order).
   uint64_t kobj_data = 0;  // the destination kernel object's data (task index, ...)
   const uint8_t* data = nullptr;
+  uint32_t data_size = 0;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
 };
 
 // Locates the inline data and the port descriptors of a request.
-void parse(Request& rq);
+bool parse(Request& rq);
 
 // A reply other modules describe: simple (ret + payload) when ret != 0 or there are no
 // descriptors; otherwise complex (port descriptors, then an OOL descriptor, then NDR +
@@ -37,6 +38,7 @@ struct ReplySpec {
   int32_t ret = 0;
   std::vector<uint32_t> ports;  // names in the caller's space
   uint32_t port_disposition = 17;  // MOVE_SEND
+  uint32_t reply_owned_port = 0;  // release this send right if the reply cannot be sent
   const void* ool = nullptr;
   uint32_t ool_len = 0;
   bool has_ool = false;
@@ -56,6 +58,6 @@ struct ReplySpec {
 // Builds the reply for a kernel-object request into out (capacity cap). Returns
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
-               uint32_t* out_size);
+               uint32_t* out_size, uint32_t* reply_owned_port);
 
 }  // namespace idroid::mig

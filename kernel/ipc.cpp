@@ -2245,18 +2245,30 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   return true;
 }
 
-uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size) {
+uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
+                     uint32_t reply_owned_port) {
   IpcHold h;
+  auto discard_reply_right = [&] {
+    uint32_t id;
+    uint8_t right;
+    if (reply_owned_port && copyin(reply_owned_port, 17 /*MOVE_SEND*/, &id, &right))
+      release_right(id, right);
+  };
+  uint32_t dest_id;
+  uint8_t right;
+  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
+    discard_reply_right();
+    return MACH_SEND_INVALID_DEST;
+  }
   uint32_t bits, id;
   memcpy(&bits, msg, 4);
   memcpy(&id, msg + 20, 4);
-  uint32_t dest_id;
-  uint8_t right;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead)
-    return MACH_SEND_INVALID_DEST;
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
-  if (r) return r;
+  if (r) {
+    discard_reply_right();
+    return r;
+  }
   m->sender_pid = 0;
   m->sender_uid = m->sender_gid = 0;
   m->dest_right = right;
@@ -2303,15 +2315,16 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
-      mig::parse(rq);
+      if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
       uint8_t reply[4096];
       uint32_t rsize = 0;
-      mig::serve(c, kind, rq, reply, sizeof reply, &rsize);
+      uint32_t reply_owned_port = 0;
+      mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_owned_port);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if (a.local && rsize) {
-        uint64_t r = kernel_send(a.local, local_disp, reply, rsize);
-        if (r) {
+      if ((a.local && rsize) || reply_owned_port) {
+        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_owned_port);
+        if (r && a.local && rsize) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY
         }
