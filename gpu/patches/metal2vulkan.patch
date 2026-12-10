@@ -1,5 +1,5 @@
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..0419e4dbb9890e9dee7f33ac6563a1fb03ce625e 100644
+index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..9442245e9e4673f23d56d448fc7cc285169bfe74 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -7137,7 +7137,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -7,7 +7,7 @@ index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..0419e4dbb9890e9dee7f33ac6563a1fb
  | `VK_KHR_surface` | instance | presenting |
  | `VK_KHR_swapchain` | device | presenting |
 -| `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
-+| `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device, through the null-descriptor and the robust-image features below; ARM's Mali drivers list none, where the device is above the floor without it |
++| `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device, through the null-descriptor and the robust-image features below; omitted by some mobile drivers (such as Mali-G720 MC8 r49p1-03bet0), where the device is above the floor without it |
  | `VK_EXT_calibrated_timestamps` | device | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`) |
  | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
  | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
@@ -52,37 +52,37 @@ index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..0419e4dbb9890e9dee7f33ac6563a1fb
 +
 +| Clip-distance feature | Structure | Used for |
 +|---|---|---|
-+| `shaderClipDistance` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's `[[clip_distance]]` Enabled where the device reports it, and the translator refuses a vertex or post-tessellation vertex function's `[[clip_distance]]` on a device without it (`Feature::ShaderClipDistance`). ARM's Mali drivers report none: such a function is refused there. |
++| `shaderClipDistance` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's `[[clip_distance]]`. Enabled where the device reports it, and the translator refuses a vertex or post-tessellation vertex function's `[[clip_distance]]` on a device without it (`Feature::ShaderClipDistance`). Omitted by some mobile drivers (such as Mali-G720 MC8 r49p1-03bet0): such a function is refused there. |
 +
 +### Patch point size
 +
 +| Patch-point-size feature | Structure | Used for |
 +|---|---|---|
-+| `shaderTessellationAndGeometryPointSize` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's `[[point_size]]`; without it the device draws every such point at size 1 Enabled where the device reports it, and the translator refuses a post-tessellation vertex function's `[[point_size]]` on a device without it (`Feature::ShaderTessellationAndGeometryPointSize`). ARM's Mali drivers report none. |
++| `shaderTessellationAndGeometryPointSize` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's `[[point_size]]`; without it the device draws every such point at size 1. Enabled where the device reports it, and the translator refuses a post-tessellation vertex function's `[[point_size]]` on a device without it (`Feature::ShaderTessellationAndGeometryPointSize`). Omitted by some mobile drivers (such as Mali-G720 MC8 r49p1-03bet0). |
 +
 +### Vertex stores
 +
 +| Vertex-store feature | Structure | Used for |
 +|---|---|---|
-+| `vertexPipelineStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's writes and atomics on device memory Enabled where the device reports it, and the translator refuses a vertex or post-tessellation vertex function's writes and atomics on device memory on a device without it (`Feature::VertexPipelineStoresAndAtomics`). ARM's Mali drivers report none. |
++| `vertexPipelineStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's writes and atomics on device memory. Enabled where the device reports it, and the translator refuses a vertex or post-tessellation vertex function's writes and atomics on device memory on a device without it (`Feature::VertexPipelineStoresAndAtomics`). Omitted by some mobile drivers (such as Mali-G720 MC8 r49p1-03bet0). |
 +
 +### Viewports
 +
 +| Viewport feature | Structure | Used for |
 +|---|---|---|
-+| `multiViewport` | `VkPhysicalDeviceFeatures` | several viewports and scissor rectangles (`set_viewports`, `set_scissor_rects`); every venue's driver reports it Enabled where the device reports it, and the encoder's viewports are as many as Metal's; elsewhere the first alone is taken (`floor::Capabilities::viewports`), and the translator refuses a function whose viewport index the capability is asked of. ARM's Mali drivers report none. |
++| `multiViewport` | `VkPhysicalDeviceFeatures` | several viewports and scissor rectangles (`set_viewports`, `set_scissor_rects`). Enabled where the device reports it, and the encoder's viewports are as many as Metal's; elsewhere the first alone is taken (`floor::Capabilities::viewports`), and the translator refuses a function whose viewport index the capability is asked of. Omitted by some mobile drivers (such as Mali-G720 MC8 r49p1-03bet0). |
 +
 +### Null descriptors
 +
 +| Null-descriptor feature | Structure | Used for |
 +|---|---|---|
-+| `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | every texture element no texture owns: a nil, freed or unowned index reads zeros, sizes 0 and drops writes, as Metal's nil texture does. The robust buffer access beside it stays off Enabled where the device lists `VK_EXT_robustness2` and reports it (`floor::Capabilities::null_descriptors`). Where it does not hold, such a descriptor holds the device's stand-in of its class (`src/dummies.rs`): a 1×1 image of zeros, a buffer of zeros, whose size and texture type differ from a null descriptor's as that module's documentation says. |
++| `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | every texture element no texture owns: a nil, freed or unowned index reads zeros, sizes 0 and drops writes, as Metal's nil texture does. The robust buffer access beside it stays off. Enabled where the device lists `VK_EXT_robustness2` and reports it (`floor::Capabilities::null_descriptors`). Where it does not hold, such a descriptor holds the device's stand-in of its class (`src/dummies.rs`): a 1×1 image of zeros, a buffer of zeros, whose size and texture type differ from a null descriptor's as that module's documentation says. |
 +
 +### Robust images
 +
 +| Robust-image feature | Structure | Used for |
 +|---|---|---|
-+| `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; a texel buffer's read is still checked in the shader Enabled where the device lists `VK_EXT_robustness2` and reports it; elsewhere the translator's shaders take the forms they take on MoltenVK. |
++| `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; a texel buffer's read is still checked in the shader. Enabled where the device lists `VK_EXT_robustness2` and reports it; elsewhere the translator's shaders take the forms they take on MoltenVK. |
 +
  ### Portability features
  
@@ -1835,7 +1835,7 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..12a79ff507c4da0e4b180464b17e26b138e89524 100644
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..e0da4246be8f821f6bb302777796bb6943070076 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -24,17 +24,23 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
@@ -1859,7 +1859,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..12a79ff507c4da0e4b180464b17e26b1
 +/// The device extension of the null descriptor and of the image read out of range answering
 +/// Metal's texel (`VK_EXT_robustness2`): required and enabled where the device lists it, with the
 +/// features it reports of [`NULL_DESCRIPTORS`] and [`ROBUST_IMAGES`], and neither where it does not
-+/// (ARM's Mali drivers list none), where [`Capabilities::null_descriptors`] is false, a
++/// (such as Mali-G720 MC8 r49p1-03bet0), where [`Capabilities::null_descriptors`] is false, a
 +/// descriptor nothing is bound to holds the device's stand-in of its class (`crate::dummies`),
 +/// and the translator takes its forms without `Feature::RobustImageAccess2`.
 +pub const ROBUSTNESS2: &CStr = ash::ext::robustness2::NAME;
@@ -1973,16 +1973,16 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..12a79ff507c4da0e4b180464b17e26b1
 +/// The feature device creation enables where the device reports it, for a vertex or
 +/// post-tessellation vertex function's `[[clip_distance]]`, which the translator builds in one
 +/// form, the device's own clipping distances, and refuses on a device without it
-+/// (`Feature::ShaderClipDistance`). No answer chooses a second form. ARM's Mali drivers do not
-+/// report it: such a function is refused there, and the rest of a system draws.
++/// (`Feature::ShaderClipDistance`). No answer chooses a second form. Drivers that omit it
++/// (such as Mali-G720 MC8 r49p1-03bet0) refuse such a function while the rest of a system draws.
 +pub(crate) const CLIP_DISTANCE: &[Feature] =
 +    &[feature!(core.shader_clip_distance => ShaderClipDistance)];
 +
 +/// The feature device creation enables where the device reports it, for a post-tessellation
 +/// vertex function's `[[point_size]]`, which a point draw of its patches takes: without it the
 +/// device draws every such point at size 1, so the translator refuses the function
-+/// (`Feature::ShaderTessellationAndGeometryPointSize`). No answer chooses a second form. Not
-+/// reported by ARM's Mali drivers.
++/// (`Feature::ShaderTessellationAndGeometryPointSize`). No answer chooses a second form. Omitted by some
++/// mobile drivers (such as Mali-G720 MC8 r49p1-03bet0).
 +pub(crate) const PATCH_POINT_SIZE: &[Feature] = &[feature!(
 +    core.shader_tessellation_and_geometry_point_size => ShaderTessellationAndGeometryPointSize
 +)];
@@ -1990,8 +1990,8 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..12a79ff507c4da0e4b180464b17e26b1
 +/// The feature device creation enables where the device reports it, for a vertex or
 +/// post-tessellation vertex function that writes and atomically updates device memory, as
 +/// Metal's may, which the translator refuses on a device without it
-+/// (`Feature::VertexPipelineStoresAndAtomics`). No answer chooses a second form. Not reported by
-+/// ARM's Mali drivers.
++/// (`Feature::VertexPipelineStoresAndAtomics`). No answer chooses a second form. Omitted by some
++/// mobile drivers (such as Mali-G720 MC8 r49p1-03bet0).
 +pub(crate) const VERTEX_STORES: &[Feature] = &[feature!(
 +    core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics
 +)];
@@ -2000,7 +2000,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..12a79ff507c4da0e4b180464b17e26b1
 +/// device reports it, and the encoder's viewports are as many as Metal's
 +/// ([`Capabilities::viewports`]); else the encoder takes the first alone, and the translator
 +/// refuses a function whose viewport index the capability is asked of (`Feature::MultiViewport`).
-+/// Not reported by ARM's Mali drivers.
++/// Omitted by some mobile drivers (such as Mali-G720 MC8 r49p1-03bet0).
 +pub(crate) const VIEWPORTS: &[Feature] = &[feature!(core.multi_viewport => MultiViewport)];
 +
 +/// `nullDescriptor`, of [`ROBUSTNESS2`]: read and enabled where the device lists the extension
@@ -2066,7 +2066,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..12a79ff507c4da0e4b180464b17e26b1
 +    pub raster_order: bool,
 +    /// `nullDescriptor` ([`NULL_DESCRIPTORS`]): a descriptor nothing is bound to is the null
 +    /// handle, which reads zeros, answers 0 to its size queries and drops its writes. Where it is
-+    /// false (a device without `VK_EXT_robustness2`, as ARM's Mali drivers), such a descriptor
++    /// false (a device without `VK_EXT_robustness2`, such as Mali-G720 MC8 r49p1-03bet0), such a descriptor
 +    /// holds the device's stand-in of its class (`crate::dummies`).
 +    pub null_descriptors: bool,
 +    /// `multiViewport` ([`VIEWPORTS`]): the encoder's viewports and scissors are as many as
@@ -2642,7 +2642,7 @@ index ecc34d18a14bea646f2938679f31ec18086e1222..62725f66c3e31f07bfcc9e3faa0e8db3
                  // SAFETY: nothing used the set; destroying the pool frees it.
                  unsafe { core.device.destroy_descriptor_pool(pool, None) };
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 945e7bf920e5e959858539e5310fac73acf213fc..16dc3f07d4eb2d1f965ecf2f6a4dc20ad7a2b522 100644
+index 945e7bf920e5e959858539e5310fac73acf213fc..e7dbc939f0d794c0f836949677391904e483622e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -7,12 +7,13 @@
@@ -2785,8 +2785,8 @@ index 945e7bf920e5e959858539e5310fac73acf213fc..16dc3f07d4eb2d1f965ecf2f6a4dc20a
  }
  
 +/// A device without `shaderClipDistance`, `shaderTessellationAndGeometryPointSize`,
-+/// `vertexPipelineStoresAndAtomics` or `multiViewport` is above the floor (ARM's Mali drivers
-+/// report none of the four): neither it nor the translator's description is given the feature, so
++/// `vertexPipelineStoresAndAtomics` or `multiViewport` is above the floor (for example, Mali-G720 MC8
++/// r49p1-03bet0 reports none of the four): neither it nor the translator's description is given the feature, so
 +/// the translator refuses the function that asks for it, and the encoder takes one viewport; a
 +/// device that reports each is given it, and the translator sees it.
 +#[test]
@@ -2830,7 +2830,7 @@ index 945e7bf920e5e959858539e5310fac73acf213fc..16dc3f07d4eb2d1f965ecf2f6a4dc20a
 +    assert!(asked.iter().all(|name| enables.features.contains(name)));
 +}
 +
-+/// A device without `VK_EXT_robustness2` (ARM's Mali drivers) is above the floor: the extension is
++/// A device without `VK_EXT_robustness2` (for example, Mali-G720 MC8 r49p1-03bet0) is above the floor: the extension is
 +/// not enabled, `null_descriptors` is false, and the translator's description is given neither the
 +/// extension nor `RobustImageAccess2`. A device that lists it without `nullDescriptor` enables it
 +/// for the image read alone.
