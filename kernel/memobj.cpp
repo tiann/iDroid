@@ -568,6 +568,18 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
     return 0;
   }
 
+  // A shared destination must receive the bytes in its original backing file.
+  // Replacing it with a private CoW mapping loses writes to the icon store.
+  for (uint64_t cursor = dst; cursor < dst + size;) {
+    MapInfo destination;
+    if (!map_info(cursor, &destination) || destination.shared) {
+      prepare_write(dst, size);
+      memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
+      return 0;
+    }
+    cursor = std::min(destination.hi, dst + size);
+  }
+
   ensure_table();
 
   // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.

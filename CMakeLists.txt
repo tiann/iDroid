@@ -42,3 +42,12 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+
+option(IDROID_BUILD_HOST_TESTS "Build Android host-side regression tests" OFF)
+if(IDROID_BUILD_HOST_TESTS)
+  get_target_property(host_test_sources ikernel SOURCES)
+  list(REMOVE_ITEM host_test_sources kernel/main.cpp)
+  add_executable(vmcopytest tests/host/vmcopytest.cpp ${host_test_sources})
+  target_include_directories(vmcopytest PRIVATE kernel)
+  target_link_options(vmcopytest PRIVATE -static)
+endif()
