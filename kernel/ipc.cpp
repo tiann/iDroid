@@ -1401,21 +1401,13 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
 bool g_watch_started = false;
 ReadyHook g_hook = nullptr;
 
-uint64_t now_abs() {
-  uint64_t t;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  uint64_t off;
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
-}
-
 void* timer_main(void*) {
   while (true) {
     uint32_t seq = g_timer_seq.load();
     uint64_t next = UINT64_MAX;
     {
       IpcHold h;
-      uint64_t now = now_abs();
+      uint64_t now = commpage::absolute_time();
       if (g_timers_all) {
         for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
       } else {
@@ -1427,8 +1419,8 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
-      uint64_t now = now_abs();
-      uint64_t ns = next > now ? (next - now) * commpage::g_timebase_numer / commpage::g_timebase_denom : 0;
+      uint64_t now = commpage::absolute_time();
+      uint64_t ns = next > now ? (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom : 0;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -2407,7 +2399,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
-      uint8_t reply[4096];
+      uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
