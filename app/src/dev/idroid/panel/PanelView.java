@@ -808,8 +808,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
         float band = RIM_MM / 25.4f * dpi;
         synchronized (lock) {
-            if (py >= screen.bottom - band) return screen.bottom;
-            if (py <= screen.top + band) return screen.top;
+            // An iPad's panel ends in the middle of this screen, with nothing of the glass's
+            // edge about it: a finger comes down there where it is, on the Dock, and only an
+            // edge of the panel that is this screen's own (the panel made larger) is a rim.
+            boolean bottomRim = !zoomable || screen.bottom >= getHeight() - band;
+            boolean topRim = !zoomable || screen.top <= band;
+            if (bottomRim && py >= screen.bottom - band) return screen.bottom;
+            if (topRim && py <= screen.top + band) return screen.top;
             return py;
         }
     }
