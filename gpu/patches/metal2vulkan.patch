@@ -3461,10 +3461,43 @@ index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..b4afd9d3fdad82abccdfdfd92dff45eb
          },
          "VkPhysicalDeviceLineRasterizationFeaturesEXT": {
            "bresenhamLines": true
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index a5f161a1a662fcea108741d142f8acabb8c3f7cf..3ce0f37c60ca401a25f5a4060026ee851fe674f2 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-62f4dd0f0b1a807a6deaa8e7bde98aa30231bb90ced5ff24cb83969ca33ea841
++afa2b5e30482e1b5e75870c93cb3ef1301c02c4293d5d5a6f2c115df560a886c
 diff --git a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
-index 2667b9b6cfd75975ab6d04e3ac2277017a31b336..a9de9ad4ed973545909a0eb1a394cd7fc8dee0ef 100644
+index 2667b9b6cfd75975ab6d04e3ac2277017a31b336..32dbbb36e3e8f475922851282e2bc992ecacb0cc 100644
 --- a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
 +++ b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
+@@ -4,10 +4,10 @@ amd-780m-radv device 95e8c0f359d5cfcf31363cd5813c3caf79e3b8e55f0078c25aa5571d899
+ amd-780m-radv restricted 789f341ac795a21c3233c81cf020de88647aa7fd014f78d28f54d937b7bd027c members=84 extensions=13
+ amd-rdna2-apu-radv device 95e8c0f359d5cfcf31363cd5813c3caf79e3b8e55f0078c25aa5571d899301ff members=86 extensions=25
+ amd-rdna2-apu-radv restricted 789f341ac795a21c3233c81cf020de88647aa7fd014f78d28f54d937b7bd027c members=84 extensions=13
+-gate-lavapipe device 43eb8ee770c181b6a5d2124b4dce6d3ee3c886fd2378f466dfe69c957b232c0c members=84 extensions=23
+-gate-lavapipe restricted 3aa019d050a64bda1d351f6b056e647d4fba43d45f4cb80cda66a039c16c35ad members=82 extensions=11
+-gate-lavapipe-x86_64 device 43eb8ee770c181b6a5d2124b4dce6d3ee3c886fd2378f466dfe69c957b232c0c members=84 extensions=23
+-gate-lavapipe-x86_64 restricted 3aa019d050a64bda1d351f6b056e647d4fba43d45f4cb80cda66a039c16c35ad members=82 extensions=11
++gate-lavapipe device f4dc3db61ef6353cf3feef843cfd00b7fc10cd5c82ccd0e48b97cb6187294621 members=85 extensions=24
++gate-lavapipe restricted ee19b71f74b88e429b8b4c2d747b70c65812eedd7978423fbaca254f8ccc4a0b members=83 extensions=12
++gate-lavapipe-x86_64 device f4dc3db61ef6353cf3feef843cfd00b7fc10cd5c82ccd0e48b97cb6187294621 members=85 extensions=24
++gate-lavapipe-x86_64 restricted ee19b71f74b88e429b8b4c2d747b70c65812eedd7978423fbaca254f8ccc4a0b members=83 extensions=12
+ intel-arl-anv device f8c7e75ee7cf9673e0ed617c6a4e5cecf586d3c3b137a4be4bc05cecc16a715c members=84 extensions=24
+ intel-arl-anv restricted 194c479f071823fbd61a27a91f81259cd6647843956d7dbd47d2413b1871f08d members=82 extensions=12
+ intel-irisxe-anv device 5efa5dba61fe2b8250cd96ed7158a4d99bd1f28420638529a8a46fec33b05d95 members=80 extensions=23
+@@ -16,8 +16,8 @@ intel-irisxe-rplp-anv device 5efa5dba61fe2b8250cd96ed7158a4d99bd1f28420638529a8a
+ intel-irisxe-rplp-anv restricted 5e20e707e07ab8f7c2ac590f56c3e0e4cd621c8981f92f588432c1b8d38b1a91 members=78 extensions=11
+ intel-uhd770-rpls-anv device 5efa5dba61fe2b8250cd96ed7158a4d99bd1f28420638529a8a46fec33b05d95 members=80 extensions=23
+ intel-uhd770-rpls-anv restricted 5e20e707e07ab8f7c2ac590f56c3e0e4cd621c8981f92f588432c1b8d38b1a91 members=78 extensions=11
+-lavapipe device 43eb8ee770c181b6a5d2124b4dce6d3ee3c886fd2378f466dfe69c957b232c0c members=84 extensions=23
+-lavapipe restricted 3aa019d050a64bda1d351f6b056e647d4fba43d45f4cb80cda66a039c16c35ad members=82 extensions=11
++lavapipe device f4dc3db61ef6353cf3feef843cfd00b7fc10cd5c82ccd0e48b97cb6187294621 members=85 extensions=24
++lavapipe restricted ee19b71f74b88e429b8b4c2d747b70c65812eedd7978423fbaca254f8ccc4a0b members=83 extensions=12
+ moltenvk-m3 device 0c4b55ee5a6a4d072d45373ef257437c35f6dc2de0ae3c8a33a05d94ba6b82f7 members=83 extensions=21
+ moltenvk-m3 restricted 35b0bd1e4875d96dd84177fb4f474d447b5f249234669abde0a1afaabd9a433e members=81 extensions=9
+ nvidia-pascal-linux device b54556941039f74a15d8f2f30e6eeb5e9dc020c3bfe9cc8144acd1baa23e8cde members=78 extensions=19
 @@ -26,5 +26,5 @@ nvidia-rtx50-linux device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129
  nvidia-rtx50-linux restricted a367f5d78d692ee7066e5f78f0879e5d092c6fc67b9503c20c444e55331d67e0 members=83 extensions=12
  nvidia-rtx5080-laptop device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129d229c13a5a members=85 extensions=24
@@ -3590,7 +3623,7 @@ index b47f824f56d0ebb5174aa571c8bcfbf1de880d59..0864216c90ffb7a58d72e19839d86f04
      ExtendedRange {
          Bgr10 { srgb }, Bgra10 { srgb }, Planes { srgb }, R10X6, Rg10X12, R10X6Srgb, Rg10X12Srgb,
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d7e51033c8ddd41330ad71dea4641ce2750312bc..3229ec94483cdbcc8d9f3c806d0e4728a524166c 100644
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..16254cadd6583354d3a156a9d9766c44cc261119 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -3602,6 +3635,24 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..3229ec94483cdbcc8d9f3c806d0e4728
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2423;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 624;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 625;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 624;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2595;
++pub const RUNTIME_VERSION: u32 = 2596;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/device/enables.rs b/crates/metal2vulkan/src/device/enables.rs
 index b4c2207444bc6eed99c3b6914c266b75b1e716c1..70e5c380b3bdb674af5deb736e7820e9209bdba1 100644
 --- a/crates/metal2vulkan/src/device/enables.rs
