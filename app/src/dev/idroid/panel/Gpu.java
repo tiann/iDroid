@@ -315,13 +315,14 @@ final class Gpu {
     private static List<String> options(Context c, File home) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
-        // Not cameracaptured, ISP provider or not: it creates compute and render pipelines
-        // the runtime refuses (StyleEngine's argument-buffer textures, a YCbCr transform's
-        // format) and retries the creation hundreds of times a second, each attempt a full
-        // translation in the host. Measured on SM-S731N that alone held the GPU host near
-        // two busy cores. Capture and preview do not need its GPU: the frames come from the
-        // ISP provider and the Camera app draws through backboardd like every other app.
-        Collections.addAll(o, "--gpu-not", "cameracaptured");
+        // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
+        // device is what preview draws through, and excluding it crash-loops the daemon
+        // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
+        // creations a second, each a full translation in the host) is handled host-side,
+        // where gpu-host caches refused pipeline creates instead of re-translating them.
+        File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
+        if (!cameraProvider.isFile())
+            Collections.addAll(o, "--gpu-not", "cameracaptured");
         Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
