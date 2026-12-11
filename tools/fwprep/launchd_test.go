@@ -190,8 +190,10 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
-	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
-		t.Error("poster extension still pruned")
+	// No poster is chosen in this root, so the re-prune takes the unused poster extensions
+	// out again (chosenPosterKeeps keeps the chosen one; see TestPruneLaunchdCache).
+	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; ok {
+		t.Error("unused poster extension kept in AppExtensions")
 	}
 	var disabled map[string]any
 	raw, _ = os.ReadFile(filepath.Join(db, "disabled.plist"))

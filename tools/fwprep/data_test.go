@@ -165,7 +165,10 @@ func TestPruneLaunchdCache(t *testing.T) {
 		"VersionNumber": uint64(42),
 		"AppExtensions": map[string]any{
 			"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex": map[string]any{"_executablePath": "mercury"},
-			"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex":   map[string]any{"_executablePath": "photos"},
+			"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex": map[string]any{
+				"_executablePath": "photos",
+				"_infoPlist":      map[string]any{"CFBundleIdentifier": "com.apple.PhotosUIPrivate.PhotosPosterProvider"},
+			},
 		},
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
@@ -223,8 +226,37 @@ func TestPruneLaunchdCache(t *testing.T) {
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex"]; !ok {
 		t.Fatalf("default MercuryPosterExtension was unexpectedly removed")
 	}
+	// No chosen poster in the (absent) Data volume yet: the prunable poster extensions go,
+	// so PosterBoard does not start a process for each at boot.
+	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; ok {
+		t.Fatalf("PhotosPosterProvider kept in AppExtensions though no poster is chosen")
+	}
+	// Once the Data volume names it the chosen wallpaper, its extension stays.
+	prefsDir := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	if err := os.MkdirAll(prefsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(prefsDir, "com.apple.PosterBoard.plist"), map[string]any{
+		"chosen": map[string]any{"poster": "com.apple.PhotosUIPrivate.PhotosPosterProvider"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(xpcDir, ".launchd.pruned")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache (chosen poster): %v", err)
+	}
+	b, err = os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plist.Unmarshal(b, &got); err != nil {
+		t.Fatalf("unmarshal re-pruned: %v", err)
+	}
+	appex = got["AppExtensions"].(map[string]any)
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; !ok {
-		t.Fatalf("PhotosPosterProvider was removed from AppExtensions: a chosen poster needs its extension")
+		t.Fatalf("chosen PhotosPosterProvider was removed from AppExtensions: its wallpaper would not draw")
 	}
 	lds := got["LaunchDaemons"].(map[string]any)
 
