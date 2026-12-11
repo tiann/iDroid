@@ -24,8 +24,10 @@ app and links are structured, and where everything lives in the repository.
   experimental).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
-  framebuffer service that Core Animation's software renderer draws into; touch and buttons
-  are HID event services. With GPU acceleration, Metal runs over Vulkan on the phone's GPU
+  framebuffer service that Core Animation's software renderer draws into; touch, buttons,
+  the phone's accelerometer, gyroscope and magnetometer, and the device motion and device
+  orientation its motion coprocessor would report are HID event services. With GPU
+  acceleration, Metal runs over Vulkan on the phone's GPU
   ([gpu/README.md](../gpu/README.md)). Speaker output is handled by iDroid's own driver
   inside iOS (`guest/audio`), loaded by iOS's audio server as a third-party plugin.
 - **The Android app is the phone.** The app packages `ikernel` (and `fwprep` / `gpu-host`
@@ -52,8 +54,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    defined in `tools/fwprep/cache.go`.
 4. **IOKit registry (`fwprep registry`).** Compiles the device tree into
    `System/Library/Caches/idroid/registry.bin`. The app refreshes older registries at boot.
-   For local IPSW installs without a retained tree, fwprep updates the battery service in
-   the existing registry and leaves the Data volume in place.
+   For local IPSW installs without a retained tree, fwprep updates the battery and motion
+   sensor services in the existing registry and leaves the Data volume in place.
 5. **Data volume (`fwprep data`).** Creates what a restore leaves on an iPhone: Data volume
    directories, persona manifest, finished Setup Assistant state, missing-hardware daemons
    disabled, lock screen switched off (`SBDontLockEver` as a managed preference; keep it
@@ -116,6 +118,16 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward directly
   to iOS (Home, Control Center); Android briefly overlays system bars when a swipe starts at
   an edge.
+- **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
+  magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
+  sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
+  link in iOS's units and with their times. What the iPhone's motion coprocessor would work
+  out comes from Android's sensor fusion: device motion (attitude from the game rotation
+  vector, rotation rate, user acceleration), which `locationd` reads through IOHIDLib's
+  FastPath from a latest sample shared between processes, and which way up the phone is
+  held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
+  to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
+  registry has no motion services).
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -156,8 +168,9 @@ the app's network access:
 
 - **Panel link (`kernel/hostlink.h`).** A TCP socket on `127.0.0.1:27042` served by the
   guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
-  most 30 FPS on the CPU path) and panel power state go out; touches and button events come
-  in. Serves multiple clients simultaneously (both the Android app and `tools/panel.py`).
+  most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
+  touches, button events and sensor samples come in. Serves multiple clients simultaneously
+  (both the Android app and `tools/panel.py`).
 - **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing one output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to

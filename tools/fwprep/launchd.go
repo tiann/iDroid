@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v6\n"
+const launchdPruneVersion = "p1-2-v7\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -182,8 +182,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Location / Routine / Find My / Maps Push / Health.
-	"com.apple.locationd",
+	// Routine / Find My / Maps Push / Health.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.findmy.findmylocated",
@@ -264,6 +263,10 @@ var launchdDisabledLabels = []string{
 //	com.apple.chronod: WidgetKit's timelines. Without it no widget has an entry to draw, and
 //	the Home Screen's and Today View's widgets stay blank (the GPU is not the cause: SwiftUI's
 //	RenderBox draws them on the CPU, RB_DISABLE_GPU=1). Started on demand only (no RunAtLoad).
+//	com.apple.locationd: CoreMotion's daemon. It serves apps' device motion (from the
+//	device motion HID service) and tells backboardd's orientation manager which way up the
+//	phone is held (from the device orientation one): without it the screen never turns with
+//	the phone and the Level does not move.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -271,6 +274,7 @@ var launchdReenabledLabels = []string{
 	"com.apple.dasd",
 	"com.apple.assistantd",
 	"com.apple.chronod",
+	"com.apple.locationd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -406,9 +410,11 @@ var watchOwnLabels = map[string]bool{
 }
 
 // Disabled on a watch only: healthlited asserts the Mach timebase is the Apple chips' 125/3,
-// and here the guest reads the host's counter, whose rate is the host's.
+// and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
+// registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
 	"com.apple.healthlited",
+	"com.apple.locationd",
 }
 
 // isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).

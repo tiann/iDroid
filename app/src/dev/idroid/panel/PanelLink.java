@@ -12,8 +12,9 @@ import java.nio.ByteOrder;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
- * The client end of ikernel's panel link (kernel/hostlink.h): frames and the panel's power
- * state come in, touches and button changes go out. Reconnects for as long as it runs.
+ * The client end of ikernel's panel link (kernel/hostlink.h): frames, the panel's power
+ * state and the motion sensors iOS wants come in, touches, button changes and the sensors'
+ * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
     static final int PORT = 27042;
@@ -24,6 +25,9 @@ final class PanelLink {
     private static final int WHEEL = 0x52434449;  // 'IDCR'
     private static final int TIME = 0x4D544449;   // 'IDTM'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
+    private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
+    private static final int SENSOR = 0x4E534449;       // 'IDSN'
+    private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     /** HID consumer page usages of the phone's buttons. */
@@ -41,17 +45,21 @@ final class PanelLink {
     }
 
     private final Listener listener;
+    private final android.content.Context context;
+    private MotionSensors sensors;
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile Socket socket;
-    private long touchTime;  // the time the server has for the touches that follow
+    private long touchTime;  // the time the server has for the touches and samples that follow
     private Thread reader, writer;
 
-    PanelLink(Listener listener) {
+    PanelLink(Listener listener, android.content.Context context) {
         this.listener = listener;
+        this.context = context;
     }
 
     void start() {
+        sensors = new MotionSensors(context, this);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -66,6 +74,7 @@ final class PanelLink {
         }
         reader.interrupt();
         writer.interrupt();
+        sensors.quit();
     }
 
     /**
@@ -78,6 +87,31 @@ final class PanelLink {
             send(packet(TIME).putLong(nanos).putLong(0));
         }
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
+    synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
+        // A stalled writer must not build a backlog of samples ahead of touches. The
+        // orientation is sent only when it changes: never left out.
+        if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
+        time(nanos);
+        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
+    }
+
+    /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
+    synchronized void deviceMotion(long nanos, float[] m) {
+        if (outgoing.size() > 8) return;
+        time(nanos);
+        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
+        for (float v : m) b.putFloat(v);
+        send(b.putInt(0));
+    }
+
+    private void time(long nanos) {
+        if (nanos != touchTime) {
+            touchTime = nanos;
+            send(packet(TIME).putLong(nanos).putLong(0));
+        }
     }
 
     void key(int usage, boolean down) {
@@ -120,6 +154,8 @@ final class PanelLink {
                     if (magic == POWER) {
                         if (b > 0) listener.onRefreshRate(b);
                         listener.onPower(a != 0);
+                    } else if (magic == SENSOR_RATE) {
+                        sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         int size = a * b * 4;
                         if (pixels == null || pixels.capacity() != size) pixels = ByteBuffer.allocate(size);
@@ -133,6 +169,7 @@ final class PanelLink {
             } catch (IOException e) {
                 // Not running yet, or gone: try again.
             } finally {
+                sensors.off();
                 if (socket != null) {
                     socket = null;
                     listener.onConnection(this, false);

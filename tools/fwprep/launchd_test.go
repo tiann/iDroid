@@ -349,3 +349,24 @@ func TestReplacedWordsAreKeptBesideTheCache(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+// locationd, back on for the phone's motion sensors, stays off on a watch, which has none.
+func TestLocationdIsThePhonesAlone(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+		if err := disableDaemons(db, watch); err != nil {
+			t.Fatal(err)
+		}
+		var disabled map[string]any
+		raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+			t.Fatal(err)
+		}
+		if _, off := disabled["com.apple.locationd"]; off != watch {
+			t.Errorf("watch %t: locationd disabled %t", watch, off)
+		}
+	}
+}

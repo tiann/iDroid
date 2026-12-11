@@ -115,8 +115,9 @@ func maxRegistryID(v value) uint64 {
 }
 
 // Legacy local IPSW installs only have the generated registry. Replace or add the
-// battery service under AppleARMPE while preserving every other registry entry.
-func migrateBatteryRegistry(dir string) error {
+// battery service and add the motion sensors' services under AppleARMPE while preserving
+// every other registry entry.
+func migrateRegistry(dir string) error {
 	path := filepath.Join(dir, registryFile)
 	v, err := readRegistry(path)
 	if err != nil {
@@ -129,9 +130,13 @@ func migrateBatteryRegistry(dir string) error {
 		if !ok || class != vStr("AppleARMPE") {
 			continue
 		}
+		next := &ids{maxRegistryID(v) + 1}
+		battery, names := false, map[value]bool{}
 		for i, service := range services {
 			node, _, _ := registryNodes(service)
 			class, _ := node.get("class")
+			name, _ := node.get("name")
+			names[name] = true
 			if class == vStr("AppleSmartBattery") {
 				entryID, _ := node.get("id")
 				id, ok := entryID.(vNum)
@@ -139,11 +144,20 @@ func migrateBatteryRegistry(dir string) error {
 					return fmt.Errorf("invalid battery registry ID")
 				}
 				services[i] = nodeValue(batteryService(&ids{uint64(id)}))
-				return writeRegistryAndStamp(dir, v, registryVersion)
+				battery = true
+			}
+		}
+		if !battery {
+			services = append(services, nodeValue(batteryService(next)))
+		}
+		for _, n := range motionServices(&ids{}) {
+			if !names[vStr(n.name)] {
+				n.id = next.take()
+				services = append(services, nodeValue(n))
 			}
 		}
 		// The children key already exists on the parsed node.
-		platform.set("children", append(services, nodeValue(batteryService(&ids{maxRegistryID(v) + 1}))))
+		platform.set("children", services)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")

@@ -42,6 +42,9 @@ constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
+constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
+constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -50,6 +53,7 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
@@ -67,6 +71,18 @@ bool write_all(int fd, const void* p, size_t n) {
     if (w <= 0) return false;
     b += w;
     n -= static_cast<size_t>(w);
+  }
+  return true;
+}
+
+bool read_all(int fd, void* p, size_t n) {
+  uint8_t* b = static_cast<uint8_t*>(p);
+  while (n) {
+    ssize_t r = recv(fd, b, n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    b += r;
+    n -= static_cast<size_t>(r);
   }
   return true;
 }
@@ -100,6 +116,20 @@ void* touch_main(void* arg) {
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
       continue;
+    } else if (magic == kSensorMagic) {
+      in.kind = Input::kSensor;
+      in.a = w[0];
+      memcpy(&in.x, &w[1], 4);
+      memcpy(&in.y, &w[2], 4);
+      memcpy(&in.z, &w[3], 4);
+      in.time_ns = at;
+    } else if (magic == kDeviceMotionMagic) {
+      uint8_t rest[28];
+      if (!read_all(fd, rest, sizeof rest)) break;
+      in.kind = Input::kDeviceMotion;
+      memcpy(in.motion, w, 16);
+      memcpy(in.motion + 4, rest, 24);
+      in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
@@ -220,21 +250,34 @@ void* serve_client(void* arg) {
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
+  auto sensor_changed = [&]() {
+    for (int s = 1; s <= kSensors; ++s)
+      if (sent_sensor_us[s] != g_sensor_us[s]) return s;
+    return 0;
+  };
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power) pthread_cond_wait(&g_cond, &g_lock);
+    while (!client.gone && g_changes == seen && sent_power == g_power && !sensor_changed())
+      pthread_cond_wait(&g_cond, &g_lock);
     bool gone = client.gone;
     bool power_changed = !gone && sent_power != g_power;
+    const int sensor = gone || power_changed ? 0 : sensor_changed();
     if (power_changed) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+    } else if (sensor) {
+      sent_sensor_us[sensor] = g_sensor_us[sensor];
+      hdr[0] = kSensorRateMagic;
+      hdr[1] = static_cast<uint32_t>(sensor);
+      hdr[2] = g_sensor_us[sensor];
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
-    if (power_changed) {
+    if (power_changed || sensor) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
@@ -807,6 +850,13 @@ void set_input_sink(InputSink sink) { g_sink.store(sink); }
 void power(bool on) {
   pthread_mutex_lock(&g_lock);
   g_power = on;
+  pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
+
+void sensor_interval(Sensor sensor, uint32_t us) {
+  pthread_mutex_lock(&g_lock);
+  g_sensor_us[sensor] = us;
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
 }

@@ -292,11 +292,12 @@ func disableDaemons(dir string, watch bool) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	for _, label := range disabledLabels(watch) {
-		disabled[label] = true
-	}
+	// What an earlier prune disabled, back on; then this device's, which a watch keeps of them.
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
+	}
+	for _, label := range disabledLabels(watch) {
+		disabled[label] = true
 	}
 	b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
 	if err != nil {

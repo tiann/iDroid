@@ -30,6 +30,7 @@ import zlib
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 WHEEL = 0x52434449
+SENSOR_RATE = 0x52534449
 AUDIO = 0x55414449
 
 
@@ -44,8 +45,11 @@ def recv_exact(s, n):
 
 
 def read_message(s):
-    """('frame', (w, h, seq, rgba)) or ('power', on)."""
+    """('frame', (w, h, seq, rgba)) or ('power', on). Motion sensor rates (this has no
+    sensors to send samples of) are passed over."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
+    while magic == SENSOR_RATE:
+        magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)
     assert magic == FRAME, hex(magic)
