@@ -111,6 +111,15 @@ jobs:
               git -C $d status --short | head -20
               git -C $d log --oneline -30 | cat || true
             done
+            # A failed fetch may leave an initialized repository with no HEAD.
+            # Clear those partial checkouts before the retry; valid checkouts stay intact.
+            for d in work/src/*; do
+              [ -d "$d/.git" ] || continue
+              if ! git -C "$d" rev-parse --verify HEAD >/dev/null 2>&1; then
+                echo "Removing incomplete GPU source checkout: $d"
+                rm -rf "$d"
+              fi
+            done
             find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
             scripts/gpu-sources.sh
           fi

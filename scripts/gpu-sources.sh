@@ -206,7 +206,23 @@ while read -r name url rev; do
         mkdir -p "$dir"
         git -C "$dir" init -q
         git -C "$dir" remote add origin "$url"
-        git -C "$dir" fetch -q --depth 1 origin "$rev"
+        # Network failures (notably transient HTTP 500s from GitLab) must not leave
+        # an empty .git directory that the next run mistakes for a valid checkout.
+        fetched=
+        for attempt in 1 2 3; do
+            if git -C "$dir" fetch -q --depth 1 origin "$rev"; then
+                fetched=1
+                break
+            fi
+            echo "$name: fetch failed (attempt $attempt/3); retrying" >&2
+            if [ "$attempt" -lt 3 ]; then sleep 5; fi
+        done
+        if [ -z "$fetched" ]; then
+            echo "$name: could not fetch ${rev:0:7} after 3 attempts; removing incomplete checkout" >&2
+            rm -rf "$dir"
+            status=1
+            continue
+        fi
         if [ -d "$p" ]; then
             if apply "$name" "$dir" "$rev"; then
                 echo "$name: $rev with gpu/patches/$name, in $dir"
