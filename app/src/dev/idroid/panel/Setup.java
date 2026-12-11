@@ -257,7 +257,8 @@ final class Setup {
         return c.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(c.getPackageName());
     }
 
-    private static String property(String name) {
+    /** A system property's value, or null where it cannot be read; shared with Gpu's driver choice. */
+    static String property(String name) {
         try {
             Process p = new ProcessBuilder("/system/bin/getprop", name).redirectErrorStream(true).start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {

@@ -166,20 +166,42 @@ final class Gpu {
 
     /**
      * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first where the last host that took a device had it, with
-     * this package and this system (`home`'s record, stamped: an update of either can change
-     * which driver takes the device, the device's own first again then; none given: the device's
-     * own first).
+     * where the package carries it and it can run here ([`turnipRunsHere`]); first where the
+     * last host that took a device had it, with this package and this system (`home`'s record,
+     * stamped: an update of either can change which driver takes the device, the device's own
+     * first again then; none given: the device's own first).
      */
     private static List<Boolean> drivers(Context c, File home) {
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
-        boolean carried = new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+        boolean carried = new File(libs, TURNIP).exists() && new File(libs, SHIM).exists()
+                && turnipRunsHere();
         boolean last = carried && home != null
                 && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
         List<Boolean> order = new ArrayList<>();
         order.add(last);
         if (carried) order.add(!last);
         return order;
+    }
+
+    /**
+     * Whether Turnip can run here at all. It is Mesa's freedreno driver on KGSL, Qualcomm's
+     * kernel driver (`scripts/build-gpu.sh` builds it `-Dfreedreno-kmds=kgsl`): on a device of
+     * another maker — Samsung's Exynos (Xclipse or Mali), MediaTek, Google — there is no KGSL
+     * for it to open, so loading it can only fail, and trying it is a host started, a listen
+     * poll waited out, and an end, before the CPU fallback. KGSL's device node, or the SoC's
+     * maker (`ro.soc.manufacturer`, "Qualcomm" on a Snapdragon), says whether it can; where
+     * neither can be read, Turnip is tried as before.
+     */
+    private static boolean turnipRunsHere() {
+        return turnipFor(Setup.property("ro.soc.manufacturer"), new File("/dev/kgsl-3d0").exists());
+    }
+
+    /** [`turnipRunsHere`]'s answer from what the device says of itself: its maker's name, and whether KGSL's node is there. */
+    static boolean turnipFor(String maker, boolean kgsl) {
+        if (kgsl) return true;
+        if (maker == null || maker.trim().isEmpty()) return true;  // unread: try as before
+        String m = maker.trim().toLowerCase(java.util.Locale.ROOT);
+        return m.contains("qualcomm") || m.contains("qti");
     }
 
     /**
