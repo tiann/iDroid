@@ -460,12 +460,28 @@ Sys psynch_cvsignal(const uint64_t* a) {
   // pthread_cond_signal_thread_np does not advance U before entering the kernel.
   // Publish the signaller's L before waking: a waiter may have released its
   // mutex and sampled U without having reached FUTEX_WAIT yet.
-  uint32_t* u = cv_useq(a[0]);
+  if (!vm::range_in_guest(a[0], 48)) return Sys::fail(d::EFAULT_);
+  uint32_t bits = 0;
+  iovec local{&bits, sizeof bits}, remote{reinterpret_cast<void*>(a[0] + 12), sizeof bits};
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof bits) return Sys::fail(d::EFAULT_);
+  uint64_t u_addr = a[0] + (((bits >> 29) & 1) ? 24 : 32);
+  if ((u_addr & 3) || !vm::range_in_guest(u_addr, 4)) return Sys::fail(d::EFAULT_);
+  uint32_t* u = reinterpret_cast<uint32_t*>(u_addr);
+
   uint32_t seen = static_cast<uint32_t>(a[2]);
   uint32_t limit = static_cast<uint32_t>(a[1]) & ~0xffu;
-  while (static_cast<int32_t>(limit - seen) > 0 &&
-         !__atomic_compare_exchange_n(u, &seen, limit, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-  return psynch_cvwake(a[0], true);
+  for (int faults = 0; static_cast<int32_t>(limit - seen) > 0;) {
+    int r = idroid_guest_cas32(u, &seen, limit);
+    if (r > 0) break;
+    if (r < 0) {
+      // Retry briefly in case another thread concurrently restored a CoW snapshot page
+      // right before our fault reached memobj::on_write_fault().
+      if (++faults >= 3) return Sys::fail(d::EFAULT_);
+      sched_yield();
+    }
+  }
+  syscall(SYS_futex, u, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+  return Sys::ok(0);
 }
 
 // psynch mutexes (fairshare and firstfit policies, chosen per mutex). The userspace side
