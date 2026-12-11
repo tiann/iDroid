@@ -94,6 +94,7 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
+        if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) homeReady = new HomeReady(this, panel);
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
@@ -469,6 +470,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
     }
 
     /**
@@ -538,6 +540,8 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        else if (request == LocationLink.REQUEST && Device.current(this).ios())
+            LocationLink.start(this);
     }
 
     /**
@@ -565,6 +569,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        LocationLink.stop(this);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
