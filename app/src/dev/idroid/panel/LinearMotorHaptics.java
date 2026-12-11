@@ -22,13 +22,10 @@ import java.lang.reflect.Method;
 final class LinearMotorHaptics extends Haptics {
     private static final int CLICK = 1;  // EFFECT_WEAK_SHORT_VIBRATE_ONCE: over in 8 ms
     private static final int WEAKEST = 800, STRONGEST = 2400;  // its force is in proportion between the two
-    private static final float STRONG = 0.55f, NOT_STRONG = 0.4f;
 
     private final Object motor;
     private final Constructor<?> builder;
     private final Method type, strength, setting, async, build, vibrate;
-    private final RichTapHaptics weak;  // null: none
-    private Haptics vibrating;          // what plays the vibration under way; this: the plain motor
     private boolean failed;
 
     /** Null where the device has no such motor. */
@@ -58,7 +55,6 @@ final class LinearMotorHaptics extends Haptics {
         async = b.getMethod("setAsynchronous", boolean.class);
         build = b.getMethod("build");
         vibrate = motor.getClass().getMethod("vibrate", effect);
-        weak = RichTapHaptics.create(c);
     }
 
     /** Most of iOS's taps are of 0.4 to 0.9 and clear ones on a phone: the motor's upper half. */
@@ -79,28 +75,10 @@ final class LinearMotorHaptics extends Haptics {
             setting.invoke(b, false);  // this strength, not the one of Android's touch feedback
             async.invoke(b, true);
             vibrate.invoke(motor, build.invoke(b));
-        } catch (ReflectiveOperationException | RuntimeException e) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             Log.w(TAG, "linear motor", e);
             failed = true;
             super.tap(s, hz);
         }
-    }
-
-    /**
-     * The plain motor has one force, its full one: a vibration that starts weak is RichTap's,
-     * which has a strength, and stays so as it grows. A change of hands is a gap that is felt.
-     */
-    @Override
-    public void sustain(float s, float hz) {
-        Haptics by = weak == null || vibrating != weak && s > (vibrating == this ? NOT_STRONG : STRONG) ? this : weak;
-        if (vibrating != by) sustainEnd();
-        vibrating = by;
-        if (by == this) super.sustain(s, hz); else by.sustain(s, hz);
-    }
-
-    @Override
-    public void sustainEnd() {
-        if (vibrating == this) super.sustainEnd(); else if (vibrating != null) vibrating.sustainEnd();
-        vibrating = null;
     }
 }

@@ -65,7 +65,7 @@ class Haptics implements HapticDetector.Sink {
         }
     }
 
-    static int amplitude(float strength) {
+    private static int amplitude(float strength) {
         return Math.max(1, Math.min(255, Math.round(255 * strength)));
     }
 
