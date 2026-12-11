@@ -85,6 +85,24 @@ struct Value {
       if (kv.first == key) return &kv.second;
     return nullptr;
   }
+
+  // The number as an integer. IOKit's serializer marks a floating-point CFNumber by its size,
+  // 63 bits for a double and 31 for a float, and sends its bits as they are (Flutter gives an
+  // IOSurface's width and height as doubles): such a number is truncated toward zero here, and
+  // one out of range (or NaN) is 0.
+  uint64_t integer() const {
+    double d;
+    if (bits == 63) {
+      memcpy(&d, &num, 8);
+    } else if (bits == 31) {
+      float f;
+      memcpy(&f, &num, 4);
+      d = f;
+    } else {
+      return num;
+    }
+    return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : 0;
+  }
 };
 
 bool equal(const Value& a, const Value& b) {
@@ -103,7 +121,7 @@ bool equal(const Value& a, const Value& b) {
     return bytes(a, &x) && bytes(b, &y) && x == y;
   }
   switch (a.t) {
-    case Value::kNumber: return a.num == b.num;
+    case Value::kNumber: return a.integer() == b.integer();
     case Value::kBool: return a.b == b.b;
     case Value::kString: case Value::kData: return a.s == b.s;
     case Value::kArray: case Value::kSet:
@@ -1660,8 +1678,8 @@ void motion_properties(int node, const Request& rq) {
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
-  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->num);
-  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->num));
+  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
+  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
 void input_from_host(const hostlink::Input& in) {
@@ -1717,7 +1735,7 @@ bool accepting(const std::string& cls) {
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
-  return v && v->t == Value::kNumber ? v->num : 0;
+  return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {
