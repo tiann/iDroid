@@ -4,9 +4,9 @@
 // (mDNSResponder's queries, #210): the port binds, both ends see 127.0.0.1 addresses, an
 // answer wakes a kqueue registered before the first query, and a new server takes the port
 // once the last one is gone. A client may ask before the server is there and again on the
-// same socket, be bound already, have a receive time limit, or read its answer through a
-// duplicate of the socket; a loopback port of the host's own stays the host's. Every wait
-// is bounded.
+// same socket, be bound already, have a receive time limit, read its answer through a
+// duplicate of the socket (made before or after its query), or stay connected across its
+// server's restart; a loopback port of the host's own stays the host's. Every wait is bounded.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -14,7 +14,9 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <signal.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static struct sockaddr_in loopback(int port) {
@@ -162,32 +164,43 @@ static int bound_client(int srv) {
 }
 
 // A client's receive time limit, set before its query, ends a wait for an answer that does
-// not come.
+// not come. The wait runs in a child the test ends after 5 seconds, should the limit be gone.
 static int time_limit(int srv) {
   int ok = 0;
   int cl = socket(AF_INET, SOCK_DGRAM, 0);
   struct timeval limit = {0, 300000};
   struct sockaddr_in from;
   socklen_t from_len;
-  char buf[8];
   if (cl >= 0 && setsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) == 0 &&
       send_to(cl, "silent", 53) && take(srv, cl, "silent", &from, &from_len)) {
-    struct timeval got = {0}, start, end;
+    struct timeval got = {0};
     socklen_t got_len = sizeof got;
-    int kept = getsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, &got, &got_len) == 0 && got.tv_sec == 0 && got.tv_usec == 300000;
-    if (!kept)
+    int fds[2];
+    pid_t child;
+    if (getsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, &got, &got_len) != 0 || got.tv_sec != 0 || got.tv_usec != 300000) {
       printf("client: SO_RCVTIMEO reads %ld.%06d\n", (long)got.tv_sec, (int)got.tv_usec);
-    // A limit that has gone would leave this waiting: the alarm ends the test instead. A
-    // signal may end the wait before the limit does (EINTR), as on any timed socket.
-    alarm(5);
-    gettimeofday(&start, NULL);
-    ssize_t n = recv(cl, buf, sizeof buf, 0);
-    int e = errno;
-    gettimeofday(&end, NULL);
-    alarm(0);
-    long ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_usec - start.tv_usec) / 1000;
-    if (n >= 0 || (e != EAGAIN && e != EINTR)) printf("client: recv %zd errno %d after %ld ms\n", n, e, ms);
-    else ok = kept;
+    } else if (pipe(fds) != 0 || (child = fork()) < 0) {
+      printf("client: no child: errno %d\n", errno);
+    } else if (child == 0) {
+      // A signal may end the wait before the limit does (EINTR), as on any timed socket.
+      char buf[8];
+      ssize_t n = recv(cl, buf, sizeof buf, 0);
+      char result = n < 0 && (errno == EAGAIN || errno == EINTR) ? 'y' : 'n';
+      write(fds[1], &result, 1);
+      _exit(0);
+    } else {
+      close(fds[1]);
+      struct pollfd p = {.fd = fds[0], .events = POLLIN};
+      char result = 0;
+      if (poll(&p, 1, 5000) != 1 || read(fds[0], &result, 1) != 1) {
+        printf("client: recv still waiting after 5 s\n");
+        kill(child, SIGKILL);
+      }
+      waitpid(child, NULL, 0);
+      close(fds[0]);
+      ok = result == 'y';
+      if (result == 'n') printf("client: recv did not end with EAGAIN\n");
+    }
   }
   if (cl >= 0) close(cl);
   if (!ok) printf("a receive time limit: failed\n");
@@ -208,6 +221,43 @@ static int duplicate(int srv) {
   if (cl >= 0) close(cl);
   if (dup_fd >= 0) close(dup_fd);
   if (!ok) printf("an answer through a duplicate: failed\n");
+  return !ok;
+}
+
+// A client duplicates its socket before its first query and reads the answer through the
+// other descriptor.
+static int alias(int srv) {
+  int ok = 0, other = -1;
+  int cl = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in any = loopback(0), from;
+  socklen_t from_len;
+  if (cl >= 0 && bind(cl, (struct sockaddr*)&any, sizeof any) == 0 && (other = dup(cl)) >= 0)
+    ok = send_to(cl, "alias", 53) && take(srv, other, "alias", &from, &from_len) && reply(srv, &from, from_len) &&
+         answer(other, 0, 53);
+  if (cl >= 0) close(cl);
+  if (other >= 0) close(other);
+  if (!ok) printf("an answer through an earlier duplicate: failed\n");
+  return !ok;
+}
+
+// A connected client keeps sending to its port across its server's restart (send, then write).
+static int connected(void) {
+  int ok = 0, srv = server(854);
+  int cl = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in to = loopback(854), from;
+  socklen_t from_len;
+  if (srv >= 0 && cl >= 0 && connect(cl, (struct sockaddr*)&to, sizeof to) == 0 && send(cl, "c1", 2, 0) == 2 &&
+      take(srv, cl, "c1", &from, &from_len) && reply(srv, &from, from_len) && answer(cl, 0, 854)) {
+    close(srv);
+    if ((srv = server(854)) >= 0) {
+      ssize_t n = write(cl, "c2", 2);
+      if (n != 2) printf("client: write after the restart: %zd errno %d\n", n, errno);
+      else ok = take(srv, cl, "c2", &from, &from_len) && reply(srv, &from, from_len) && answer(cl, 1, 854);
+    }
+  }
+  if (srv >= 0) close(srv);
+  if (cl >= 0) close(cl);
+  if (!ok) printf("a connected client across a restart: failed\n");
   return !ok;
 }
 
@@ -250,7 +300,9 @@ int main(void) {
   bad |= bound_client(srv);
   bad |= time_limit(srv);
   bad |= duplicate(srv);
+  bad |= alias(srv);
   close(srv);
+  bad |= connected();
   bad |= early_client();
   bad |= host_port();
   // The port is free again once its server has closed it.

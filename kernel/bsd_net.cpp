@@ -3,6 +3,7 @@
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
@@ -33,6 +34,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+bool net_lo_reconnect(int fd);
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -117,6 +119,13 @@ constexpr char kLoPrefix[] = "/udp";
 constexpr uint32_t kLoPrivileged = 1024;
 constexpr uint32_t kLoopback = 0x7f000001;
 
+// Whether every port's name fits a local address (a long --scratch directory may not leave
+// room): private ports are there for all their sockets or for none, which keep the host's.
+bool lo_available() {
+  static const bool fits = strlen(path::shm_dir()) + sizeof kLoPrefix + 5 <= sizeof(sockaddr_un::sun_path);
+  return fits;
+}
+
 bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len) {
   un->sun_family = AF_UNIX;
   int n = snprintf(un->sun_path, sizeof un->sun_path, "%s%s%u", path::shm_dir(), kLoPrefix, port);
@@ -200,16 +209,37 @@ int lo_convert(int fd, uint32_t port) {
     close(s);
     return d::err(error);
   }
-  int status = fcntl(fd, F_GETFL), flags = fcntl(fd, F_GETFD);
-  if (dup3(s, fd, (flags > 0 && (flags & FD_CLOEXEC)) ? O_CLOEXEC : 0) < 0) {
-    int e = errno;
-    unlink(un.sun_path);
-    close(s);
-    return d::err(e);
+  // The process's other descriptors for the socket (dup before its first datagram) are
+  // the new socket too, as they share one socket under Darwin. (Another process's, after a
+  // fork, keep the old one.)
+  std::vector<int> aliases;
+  struct stat old{};
+  if (fstat(fd, &old) == 0) {
+    if (DIR* dir = opendir("/proc/self/fd")) {
+      while (dirent* e = readdir(dir)) {
+        int other = atoi(e->d_name);
+        struct stat st{};
+        if (e->d_name[0] == '.' || other == fd || other == dirfd(dir) || other == s) continue;
+        if (fstat(other, &st) == 0 && st.st_ino == old.st_ino && st.st_dev == old.st_dev) aliases.push_back(other);
+      }
+      closedir(dir);
+    }
+  }
+  int status = fcntl(fd, F_GETFL);
+  aliases.insert(aliases.begin(), fd);
+  for (size_t i = 0; i < aliases.size(); ++i) {
+    int flags = fcntl(aliases[i], F_GETFD);
+    if (dup3(s, aliases[i], (flags > 0 && (flags & FD_CLOEXEC)) ? O_CLOEXEC : 0) < 0) {
+      if (i) continue;  // an alias closed meanwhile
+      int e = errno;
+      unlink(un.sun_path);
+      close(s);
+      return d::err(e);
+    }
+    kevent::fd_replaced(aliases[i]);
   }
   close(s);
   if (status > 0 && (status & O_NONBLOCK)) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-  kevent::fd_replaced(fd);
   return 0;
 }
 
@@ -336,7 +366,7 @@ int lo_route(int fd, Address& dst, bool binding, bool* done) {
   if (dst.storage.ss_family != AF_INET) return 0;
   const auto& in = reinterpret_cast<const sockaddr_in&>(dst.storage);
   uint32_t port = ntohs(in.sin_port), ip = ntohl(in.sin_addr.s_addr);
-  bool loop = ip == kLoopback;
+  bool loop = ip == kLoopback && lo_available();
   if (!binding && !loop) {
     // Most datagrams: only a socket already made private has anything to refuse.
     int domain = 0;
@@ -381,10 +411,54 @@ Sys lo_sent(const Address& dst, bool dgram, long r, size_t size) {
   return sent(dgram, r);
 }
 
+// The private port each connected private socket is for, by socket (its inode, which its
+// duplicates share): Linux forgets a local datagram socket's peer once that peer closes, where
+// a connected UDP socket keeps its destination and reaches the port's next server.
+// (Per process: a fork's child starts with its parent's.)
+struct LoPeer {
+  ino_t ino;
+  uint32_t port;
+};
+LoPeer g_lo_peers[32];
+unsigned g_lo_next;
+std::atomic_flag g_lo_peers_lock = ATOMIC_FLAG_INIT;
+
+template <typename F>
+void with_lo_peers(F f) {
+  while (g_lo_peers_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  f();
+  g_lo_peers_lock.clear(std::memory_order_release);
+}
+
+ino_t socket_ino(int fd) {
+  struct stat st{};
+  return fstat(fd, &st) == 0 ? st.st_ino : 0;
+}
+
+void lo_remember(int fd, const Address& dst) {
+  ino_t ino = socket_ino(fd);
+  int port = lo_port(reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path,
+                     sizeof(sockaddr_un) - offsetof(sockaddr_un, sun_path));
+  if (!ino || port < 0) return;
+  with_lo_peers([&] {
+    for (auto& p : g_lo_peers) {
+      if (p.ino == ino) {
+        p.port = static_cast<uint32_t>(port);
+        return;
+      }
+    }
+    g_lo_peers[g_lo_next++ % std::size(g_lo_peers)] = {ino, static_cast<uint32_t>(port)};
+  });
+}
+
 // A connect to a private port: a port with no server is refused at once (Darwin's UDP
-// connect succeeds, and the first answer after it is the refusal).
-Sys lo_connected(const Address& dst, Sys r) {
-  if (r.err == d::err(ENOENT) && lo_routed(dst)) return Sys::fail(d::err(ECONNREFUSED));
+// connect succeeds, and the first answer after it is the refusal); the socket keeps the port
+// for its sends all the same (net_lo_reconnect).
+Sys lo_connected(int fd, const Address& dst, Sys r) {
+  if (!lo_routed(dst)) return r;
+  lo_remember(fd, dst);
+  if (r.err == d::err(ENOENT)) return Sys::fail(d::err(ECONNREFUSED));
   return r;
 }
 
@@ -513,7 +587,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
-    return lo_sent(peer, dgram, sendmsg(fd, &msg, sflags), size);
+    long r = sendmsg(fd, &msg, sflags);
+    if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, sflags);
+    return lo_sent(peer, dgram, r, size);
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -987,6 +1063,30 @@ void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 // over by the next socket for the port (lo_convert).
 int net_lo_closing(int fd) { return lo_bound_port(fd); }
 
+// After a failed send without an address (errno as the host left it): a connected private
+// socket whose server went away is connected again to its port's server, if one is there now
+// (true: send again). Otherwise its send is refused, as a connected UDP socket's is.
+bool net_lo_reconnect(int fd) {
+  int error = errno;
+  if (error != ECONNREFUSED && error != ENOTCONN) return false;
+  ino_t ino = socket_ino(fd);
+  int port = -1;
+  with_lo_peers([&] {
+    for (auto& p : g_lo_peers)
+      if (ino && p.ino == ino) port = static_cast<int>(p.port);
+  });
+  if (port < 0 || lo_bound_port(fd) < 0) {
+    errno = error;
+    return false;
+  }
+  sockaddr_un un{};
+  socklen_t len = 0;
+  if (lo_name(static_cast<uint32_t>(port), &un, &len) && connect(fd, reinterpret_cast<sockaddr*>(&un), len) == 0)
+    return true;
+  errno = ECONNREFUSED;
+  return false;
+}
+
 void net_lo_closed(int port) {
   sockaddr_un un{};
   socklen_t len = 0;
@@ -1093,7 +1193,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
-      *out = e ? Sys::fail(e) : lo_connected(dst, connect_socket(fd, dst));
+      *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
       if (!out->err || out->err == d::EINPROGRESS_) {
         if (a[6]) *gp<size_t>(a[6]) = 0;
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
@@ -1110,7 +1210,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(addr, connect_socket(fd, addr));
+        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
       }
       return true;
     }
@@ -1146,8 +1246,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!e && a[4]) e = lo_route(fd, addr, false, &done);
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
-      *out = e ? Sys::fail(e) : lo_sent(addr, dgram, sendto(fd, gp<void>(a[1]), a[2], sflags,
-                                                   a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0), a[2]);
+      auto send = [&] {
+        return sendto(fd, gp<void>(a[1]), a[2], sflags, a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
+      };
+      long r = e ? -1 : send();
+      if (!e && r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
+      *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
