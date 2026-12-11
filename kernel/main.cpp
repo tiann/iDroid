@@ -143,6 +143,9 @@ int main(int argc, char** argv) {
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
   log_init();
+  // The beat the guest draws at: --refresh's, or hostlink's 60 where nothing asked.
+  logf("ikernel: the panel at %d Hz (%s)", hostlink::g_refresh_hz,
+       hostlink::g_refresh_hz == 60 ? "60 unless --refresh asked more" : "asked by --refresh");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   {

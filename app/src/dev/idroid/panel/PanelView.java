@@ -623,8 +623,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
+            // Both hints: some vendors' displays take the mode alone and hold the window at
+            // 60 Hz until the rate is asked for too (HyperOS did on the POCO F4 GT).
+            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == hz) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = hz;
             window.setAttributes(attrs);
         });
     }
