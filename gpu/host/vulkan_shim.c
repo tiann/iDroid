@@ -17,14 +17,24 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 
 #include <adrenotools/driver.h>
+#include "vulkan_features.h"
 
-typedef void (*VoidFunction)(void);
-typedef VoidFunction (*GetInstanceProcAddr)(void* instance, const char* name);
+typedef PFN_vkVoidFunction VoidFunction;
+typedef PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
 
 static GetInstanceProcAddr target;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+static _Atomic(PFN_vkEnumerateDeviceExtensionProperties) enumerate_extensions;
+static _Atomic(PFN_vkGetPhysicalDeviceFeatures2) physical_features;
+
+static VKAPI_ATTR VkResult VKAPI_CALL device_extensions(VkPhysicalDevice device,
+        const char *layer, uint32_t *count, VkExtensionProperties *properties) {
+    return idroid_device_extensions(atomic_load(&enumerate_extensions),
+            atomic_load(&physical_features), device, layer, count, properties);
+}
 
 static void open_loader(void) {
     const char* dir = getenv("IDROID_VULKAN_DRIVER_DIR");
@@ -44,8 +54,16 @@ static void open_loader(void) {
     if (loader) target = (GetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
 }
 
-__attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* instance,
-                                                                          const char* name) {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance,
+                                                             const char* name) {
     pthread_once(&once, open_loader);
-    return target ? target(instance, name) : NULL;
+    if (target && name && !strcmp(name, "vkGetInstanceProcAddr")) return (VoidFunction)vkGetInstanceProcAddr;
+    VoidFunction function = target ? target(instance, name) : NULL;
+    if (function && instance && !strcmp(name, "vkEnumerateDeviceExtensionProperties")) {
+        atomic_store(&enumerate_extensions, (PFN_vkEnumerateDeviceExtensionProperties)function);
+        atomic_store(&physical_features,
+                (PFN_vkGetPhysicalDeviceFeatures2)target(instance, "vkGetPhysicalDeviceFeatures2"));
+        return (VoidFunction)device_extensions;
+    }
+    return function;
 }

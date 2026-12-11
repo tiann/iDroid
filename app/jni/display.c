@@ -187,7 +187,7 @@ static void tell_frame_size(void) {
   JNIEnv* env = NULL;
   if (!g_vm || !g_display_link || !g_on_frame_size) return;
   if ((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-    if ((*g_vm)->AttachCurrentThread(g_vm, (void**)&env, NULL) != JNI_OK) return;
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return;
     (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
     (*g_vm)->DetachCurrentThread(g_vm);
     return;

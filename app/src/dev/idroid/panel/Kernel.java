@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.graphics.Point;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -45,7 +46,7 @@ final class Kernel {
     }
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
-    static synchronized State boot(Context c) {
+    static synchronized State boot(Context c, Point requestedPanel) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         panelPort = savedPort(c);  // of a system an earlier app process booted
@@ -58,18 +59,20 @@ final class Kernel {
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
+        File root = new File(home, "root");
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
         cmd.add("--root");
-        cmd.add(new File(home, "root").getPath());
+        cmd.add(root.getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
+        GuestFiles.install(c, root);  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
         boolean phone = Device.current(c) == Device.PHONE;
-        java.util.List<String> gpu = Gpu.start(c, home);
+        Point panel = phone ? GuestFiles.configurePhonePanel(root, requestedPanel) : requestedPanel;
+        java.util.List<String> gpu = Gpu.start(c, home, panel);
         cmd.addAll(gpu);
         if (phone && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
