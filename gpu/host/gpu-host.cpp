@@ -1512,6 +1512,13 @@ class Host {
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
+          RgfxTextureFromIOSurface texture;
+          memcpy(&texture, struct_in, sizeof texture);
+          constexpr uint32_t kShaderRead = 1;
+          if (texture.desc.usage == kShaderRead)
+            wait_for_surface_writers(c.context, texture.iosurface_id);
+        }
         int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
@@ -2243,6 +2250,27 @@ class Host {
       for (const Queue& q : c->queues)
         if (q.create.obj_id == queue) return q.completed < seqno;
     return false;
+  }
+
+  // A read-only IOSurface view can reach the compositor before another context's
+  // render pass finishes. The two queues do not order the first sample after that write.
+  void wait_for_surface_writers(uint32_t context, uint32_t surface) {
+    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      auto it = surfaces_.find(surface);
+      if (it == surfaces_.end()) return;
+      for (const auto& w : it->second.writes)
+        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
+    }
+    if (writes.empty()) return;
+    std::unique_lock<std::mutex> queues(lock_);
+    const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
+      return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
+        return still_runs(w.first, w.second);
+      });
+    });
+    if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
   }
 
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
