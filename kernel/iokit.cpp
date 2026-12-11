@@ -959,9 +959,21 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
     const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-    if (!w || !h || w > 8192 || h > 8192 || (!rgba16f && lay.bytes_per_element != 4)) {
-      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
-           lay.bytes_per_element);
+    const uint64_t bpp = rgba16f ? 8 : 4;
+    const uint64_t row_bytes = uint64_t{w} * bpp;
+    uint64_t tail_rows = 0;
+    const bool valid_layout =
+        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+        lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.bytes_per_row >= row_bytes &&
+        !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+        tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+    if (!valid_layout) {
+      ILOG(kMissing,
+           "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+           swap_id, surface_id, w, h, lay.bytes_per_element,
+           static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
+           lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
       iosurface::unhold(surface_id);
       return;
     }
