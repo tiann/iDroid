@@ -323,10 +323,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()
-                    && attrs.preferredRefreshRate == best.getRefreshRate()) return;
+            if (attrs.preferredDisplayModeId == best.getModeId()) return;
             attrs.preferredDisplayModeId = best.getModeId();
-            attrs.preferredRefreshRate = best.getRefreshRate();
             window.setAttributes(attrs);
         });
     }
