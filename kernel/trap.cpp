@@ -57,7 +57,9 @@ void dispatch(ucontext_t* uc) {
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
-  if (static_cast<int32_t>(num) == -3 || static_cast<int32_t>(num) == -4) {
+  // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
+  constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
+  if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
     x[0] = commpage::absolute_time();
     return;
   }

@@ -3,6 +3,7 @@
 #include <mach/mach_time.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/event.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 
@@ -33,6 +34,18 @@ int main(void) {
   int64_t elapsed = (int64_t)(ticks / 24), continuous_us = (int64_t)(continuous_ticks / 24);
   if (ticks < hz / 10 || elapsed < earliest - 1000 || elapsed > latest + 1000 ||
       continuous_us < earliest - 1000 || continuous_us > latest + 1000) return 1;
+  int kq = kqueue();
+  if (kq < 0) return 1;
+  uint64_t deadline = mach_continuous_time() + hz / 10;
+  struct kevent64_s timer = {.ident = 1, .filter = EVFILT_TIMER, .flags = EV_ADD | EV_ONESHOT,
+      .fflags = NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_MACH_CONTINUOUS_TIME, .data = (int64_t)deadline};
+  struct kevent64_s fired;
+  struct timespec limit = {.tv_sec = 1};
+  if (kevent64(kq, &timer, 1, &fired, 1, 0, &limit) != 1 || fired.filter != EVFILT_TIMER ||
+      fired.ident != timer.ident || (fired.flags & EV_ERROR) || mach_continuous_time() < deadline) {
+    puts("continuous timer missed its delivery window");
+    return 1;
+  }
   puts("done");
   return 0;
 }
