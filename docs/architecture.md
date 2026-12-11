@@ -118,8 +118,9 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 `scripts/build-apk.sh`):
 
 - **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
-  panel full-screen under Android's hidden system bars and around camera cutouts (sized as
-  large as fits when aspect ratios differ). There are no on-screen hardware buttons:
+  panel under Android's hidden system bars and around camera cutouts. The guest draws a
+  taller frame on taller phone displays, and the app scales the frame proportionally.
+  There are no on-screen hardware buttons:
   Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
   iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward

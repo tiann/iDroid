@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
+CC="${CXX%clang++}clang"
 TARGET="${IDROID_TARGET:-shell}"
 case "$TARGET" in
   shell|app|local) ;;
@@ -27,10 +28,12 @@ if [ -x "$CXX" ]; then
     tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+  "$CC" --target=aarch64-linux-android33 -std=c11 -O2 -static -Wall -Wextra -Werror \
+    tests/host/vulkan_features_test.c -o build/host/vulkan_features_test
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/stattest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/vulkan_features_test ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -46,16 +49,18 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/vulkan_features_test
   build/host/pathtest
   build/host/fdtest
   build/host/stattest
   build/host/xattrtest
+  build/host/vulkan_features_test
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/vulkan_features_test /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/stattest
 adb shell /data/local/tmp/idroid/xattrtest
+adb shell /data/local/tmp/idroid/vulkan_features_test
 adb shell /data/local/tmp/idroid/locktest

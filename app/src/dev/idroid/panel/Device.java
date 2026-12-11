@@ -2,7 +2,11 @@
 
 package dev.idroid.panel;
 
+import android.app.Activity;
 import android.content.Context;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.os.Build;
 
 import java.io.File;
 import java.io.IOException;
@@ -68,6 +72,23 @@ enum Device {
         this.storageNeeded = storageNeeded;
         this.aspect = aspect;
         this.panelWidth = panelWidth;
+    }
+
+    /** Keeps the phone's pixel width and gives it the height of a taller Android display. */
+    Point panelSize(Activity activity) {
+        int defaultHeight = Math.round(panelWidth / aspect);
+        if (this != PHONE) return new Point(panelWidth, defaultHeight);
+
+        Point host = new Point();
+        if (Build.VERSION.SDK_INT >= 30) {
+            Rect bounds = activity.getWindowManager().getMaximumWindowMetrics().getBounds();
+            host.set(bounds.width(), bounds.height());
+        } else {
+            activity.getWindowManager().getDefaultDisplay().getRealSize(host);
+        }
+        if (host.x <= 0 || host.y <= 0) return new Point(panelWidth, defaultHeight);
+        long scaledHeight = Math.round((double) panelWidth * host.y / host.x);
+        return new Point(panelWidth, (int) Math.max(defaultHeight, Math.min(8192, scaledHeight)));
     }
 
     /** What is downloaded, in all. */

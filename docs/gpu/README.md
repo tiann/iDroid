@@ -7,6 +7,9 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Cached IOSurface row alignment](surface-cache-alignment.md) — why some Safari tiles
+  fell back to process-local copies, the host's cache contract, and a cold-restore check.
+
 - [In-place attachment reads (`[[color(n)]]`) on Adreno](in-place-attachment-reads.md) —
   root-cause analysis of the App Library / Today View speckle on Adreno 840 (four stacked
   causes, including the Qualcomm FlexRender single-subpass bug), the four-part fix in

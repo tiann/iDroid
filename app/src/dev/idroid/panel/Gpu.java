@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.graphics.Point;
 import android.hardware.display.DisplayManager;
 import android.util.Log;
 import android.view.Display;
@@ -63,7 +64,7 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home) {
+    static List<String> start(Context c, File home, Point panel) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
@@ -90,14 +91,7 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-                // The pictures are the guest's panel (--mode): the app lays the panel out by
-                // them, and the identity says what the guest was told to draw. A watch's stay the
-                // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
-                if (Device.current(c) != Device.WATCH) {
-                    int[] panel = panel(home);
-                    if (panel != null)
-                        Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
-                }
+                if (!watch) Collections.addAll(cmd, "--mode", panel.x + "x" + panel.y);
                 Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
@@ -174,8 +168,12 @@ final class Gpu {
     private static List<Boolean> drivers(Context c, File home) {
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
         boolean carried = new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
-        boolean last = carried && home != null
-                && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
+        List<String> preference = home == null ? Collections.emptyList()
+                : Kernel.lines(new File(home, "gpu-driver-preference"));
+        boolean preferTurnip = preference.equals(Collections.singletonList("turnip"));
+        boolean preferSystem = preference.equals(Collections.singletonList("system"));
+        boolean last = carried && !preferSystem && (preferTurnip || (home != null
+                && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)))));
         List<Boolean> order = new ArrayList<>();
         order.add(last);
         if (carried) order.add(!last);
@@ -264,23 +262,6 @@ final class Gpu {
             Thread.sleep(100);
         }
         return false;
-    }
-
-    /**
-     * The panel the guest draws, from the identity the firmware's preparation wrote
-     * (kernel/identity.cpp), or null where there is none or it is the default's.
-     */
-    private static int[] panel(File home) {
-        int w = 0, h = 0;
-        for (String line : Kernel.lines(new File(home, "root/System/Library/Caches/idroid/identity"))) {
-            try {
-                if (line.startsWith("panel_width=")) w = Integer.parseInt(line.substring(12).trim());
-                else if (line.startsWith("panel_height=")) h = Integer.parseInt(line.substring(13).trim());
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-        return w > 0 && h > 0 ? new int[]{w, h} : null;
     }
 
     /** The probe's own log, kept short enough to read and paste from the setup screen. */

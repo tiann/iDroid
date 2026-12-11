@@ -19,6 +19,8 @@
 // SHARED_EVENT_NAMES. The display's part in them is here too: a context of this process's own
 // holds each event a swap names, so it learns the values the GPU gives it and sets it once
 // the swap's surface is off the glass (kEventWait, kEventSignal).
+// The bundle also names cross-queue dependencies through SURFACE_ORDER and COMMIT_ORDER.
+// These travel in the command stream, which the graphics device already carries out.
 //
 // With --display the panel's pictures go to the screen as the GPU drew them (display_out.hpp,
 // kernel/display_link.h): the device has a window, an image reader's, and a swap's surface is
@@ -30,12 +32,14 @@
 // its guest's memory map. A surface's block names its pages there, cached: the GPU keeps its
 // own copy of the surface, and the pages and that copy meet only at a CPU lock of the surface
 // (kSurfaceLock) and at the block's release. No frame is copied to or from the pages.
+// The bundle is told SURFACE_CACHE_EVERY for this path: its planes need the cache's copy
+// alignment, not the alignment of a linear Vulkan texture laid directly over their pages.
 //
 // What it does not do yet, and answers kIOReturnUnsupported: pages blocks, the Shared pool and
 // Private blocks, scanouts, batches, deferred and shared pipeline answers,
 // shared textures, surface blocks that are copies (the three-input form), uncached blocks in
 // place, dormant blocks, a surface's seeds. The kext's own feature word says so, and the driver takes no other of the
-// device's features from bit 3.
+// device's features from bit 3 beyond shared events and command ordering.
 //
 // The kext's rules it follows are those of reims-vgpu's guest/kext/src (RgfxAccelerator*.cpp),
 // and it builds that tree's plain headers.
@@ -386,9 +390,14 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
-    // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
+    // Shared events need this host's port bridge. The two ordering features need no extra
+    // kext selectors: the bundle names dependencies in its command stream and the device
+    // waits for them on the GPU (RgfxFeatures.hpp). They cover later writes of existing
+    // textures too; waiting only at TEXTURE_FROM_IOSURFACE cannot order those updates.
+    constexpr uint64_t kCarriedFeatures = RGFX_FEATURE_SHARED_EVENT_NAMES |
+                                         RGFX_FEATURE_SURFACE_ORDER | RGFX_FEATURE_COMMIT_ORDER;
     write_reg(RGFX_REG_DRIVER_FEATURES_LO,
-              static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
+              static_cast<uint32_t>(features_ & kCarriedFeatures));
     write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
@@ -1236,8 +1245,16 @@ class Host {
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
     // The device's feature word as the kext answers it: bits 0 to 2 as the host offers them,
-    // and from bit 3 those the driver took.
-    const uint64_t word = (features_ & 7) | (taken_ & ~uint64_t{7});
+    // and from bit 3 those the driver took. This host additionally implements the
+    // SURFACE_CACHE_EVERY contract itself when its surface RAM is in use: surface_block
+    // accepts only cached blocks, and its surface/holder tables grow dynamically. The
+    // library's generic offer gates that bit on its Shared pool, which this host does not
+    // use. No new device operation or Vulkan capability is required by this bit.
+    // Without it, the bundle rejects otherwise valid 64-byte IOSurface rows against the
+    // device's linear-texture alignment (256 here), falling back to private copy blocks
+    // whose writers this host cannot synchronize across processes.
+    const uint64_t word = (features_ & 7) | (taken_ & ~uint64_t{7}) |
+                          (surfaces_in_place_ ? RGFX_FEATURE_SURFACE_CACHE_EVERY : 0);
     auto gone = [&] {
       if (peer_gone(fd)) return true;
       return c.closed.load();

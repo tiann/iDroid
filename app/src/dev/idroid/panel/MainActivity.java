@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.graphics.Point;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -305,12 +306,13 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        final Point panelSize = Device.current(this).panelSize(this);
         final PanelLink startLink = link;
         final AudioLink startSound = new AudioLink();
         sound = startSound;
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
-            Kernel.State state = Kernel.boot(app);
+            Kernel.State state = Kernel.boot(app, panelSize);
             int port = Kernel.panelPort;
             if (state != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);

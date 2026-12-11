@@ -21,6 +21,18 @@ iOS process                          ikernel                    gpu-host (Androi
   events. It also shows the frames: each swap's surface is drawn into an AHardwareBuffer
   that goes to the app's layer (`kernel/display_link.h`), no copy on the way.
 
+When surface RAM is enabled and the device supports surface pages and their cache, the
+host tells the bundle `SURFACE_CACHE_EVERY`. The host already accepts only cached surface
+blocks and grows their holder tables. This is its own surface-block contract; it does not
+enable the library's Shared pool or add a Vulkan feature. Cached IOSurface rows need only
+the copy alignment, not a direct linear texture's alignment. Applying the latter made
+64-byte-aligned Safari tiles fall back to separate process-local copies, allowing the
+compositor to retain an empty tile after a cold page restore. Keeping those tiles in the
+shared cache also keeps their writers visible to the host's existing synchronization.
+The host also negotiates the offered `SURFACE_ORDER` and `COMMIT_ORDER` features. Their
+command-stream dependencies cover updates of textures already imported, which the
+import-time wait alone cannot order. See [the investigation and regression steps](../docs/gpu/surface-cache-alignment.md).
+
 The app carries all of it and uses it by itself (below); `scripts/boot-gpu.sh` is the
 same thing as adb's shell user, for development.
 
@@ -86,7 +98,20 @@ is started again with `--driver` on the package's library directory, and Turnip 
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
 `files/gpu-driver` keeps which driver the last host took a device with, tried first at
 the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+device's own driver first again). A developer can keep a tested choice across package updates
+with `files/gpu-driver-preference`, containing `turnip` or `system` on one line. It changes
+the order of the attempts; if that driver fails to start, the other is still tried. Removing
+the preference restores automatic selection. No firmware or Android system driver is changed.
+
+The custom-driver loader selects ordered input-attachment rendering when the driver reports
+`VK_EXT_rasterization_order_attachment_access` and its color feature. It withholds the optional
+feedback-loop layout and dependent dynamic-state extensions from the runtime's device list:
+the current translator cannot lower wide-color shader blends on that alternative path.
+This lets WebKit use the RGB10A8_2P_XR10 blend lowering from #152. Devices without the ordering
+feature keep their extension list. `tests/host/vulkan_features_test.c` checks the enumeration
+contract without a driver; `scripts/test-host.sh` builds and runs it, including in CI.
+
+The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).

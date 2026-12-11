@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iDroid render verification</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;background:#fff;color:#20242b;font:16px system-ui}header{background:#16b868;padding:24px 16px;height:145px;color:#fff}h1{font-size:23px;margin:0 0 12px}.shapes{display:flex;gap:20px;padding:24px;background:#fff}.circle{width:80px;height:80px;border-radius:50%;background:#1479f5;box-shadow:0 6px 16px #0002}.square{width:80px;height:80px;background:#ffd20a;transform:rotate(10deg);border-radius:14px}.svg{width:80px;height:80px}.blend{height:90px;background:#f1eafa;display:flex;align-items:center;justify-content:center}.blend span{width:90px;height:55px;border-radius:20px;opacity:.8;background:#e9485b;mix-blend-mode:multiply;margin:-12px}.blend span+span{background:#12b7d7}.row{height:160px;padding:24px;border-bottom:2px solid #fff;background:#ecf4ff}.row:nth-child(even){background:#fff1ca}.mark{float:right;width:48px;height:48px;background:#16b868;border-radius:50%}footer{padding:36px;background:#1877df;color:white}button{font:inherit;padding:12px;border:0;border-radius:10px;background:white;color:#174b79}
+</style>
+<header><h1>iDroid render verification</h1><div>GREEN HEADER · first-paint check</div><div id="status">Loading…</div></header>
+<div class="shapes"><div class="circle"></div><div class="square"></div><svg class="svg" viewBox="0 0 80 80"><path d="M40 4 50 28 76 30 56 48 62 74 40 60 18 74 24 48 4 30 30 28Z" fill="#d43f8d" stroke="#6d2353" stroke-width="3"/></svg></div>
+<div class="blend"><span></span><span></span></div>
+<main id="rows"></main><footer>END OF PAGE<br><button onclick="scrollTo(0,0)">Return to top</button></footer>
+<script>
+for(let i=1;i<=24;i++){let e=document.createElement('section');e.className='row';e.innerHTML='<b>Row '+String(i).padStart(2,'0')+'</b><i class="mark"></i><p>Text, shape and background must stay aligned.</p>';document.querySelector('#rows').append(e)}
+const session=Date.now();function report(kind){fetch('/report',{method:'POST',body:JSON.stringify({session,kind,w:innerWidth,h:innerHeight,y:scrollY,dpr:devicePixelRatio}),keepalive:true}).catch(()=>{})}document.querySelector('#status').textContent='READY · '+innerWidth+' × '+innerHeight;report('ready');addEventListener('pageshow',()=>report('pageshow'));let timer;addEventListener('scroll',()=>{clearTimeout(timer);timer=setTimeout(()=>report('scroll'),250)});
+</script></html>

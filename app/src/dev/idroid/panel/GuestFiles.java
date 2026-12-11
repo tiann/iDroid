@@ -3,6 +3,8 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.graphics.Point;
+import android.util.AtomicFile;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -12,6 +14,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
@@ -28,6 +31,47 @@ final class GuestFiles {
     private static final String TAG = "iDroid";
 
     private GuestFiles() { }
+
+    /** Updates iDroid's generated identity after fwprep installs the phone's registry. */
+    static Point configurePhonePanel(File root, Point requested) {
+        int nativeHeight = Math.round(Device.PHONE.panelWidth / Device.PHONE.aspect);
+        File identity = new File(root, "System/Library/Caches/idroid/identity");
+        if (requested.y == nativeHeight && !identity.exists()) return requested;
+
+        AtomicFile file = new AtomicFile(identity);
+        Point previous = new Point(Device.PHONE.panelWidth, nativeHeight);
+        FileOutputStream out = null;
+        try {
+            StringBuilder mode = new StringBuilder();
+            if (identity.exists()) {
+                try (FileInputStream in = file.openRead()) {
+                    for (String line : new String(readAll(in), StandardCharsets.UTF_8).split("\n")) {
+                        if (line.startsWith("panel_width=") || line.startsWith("panel_height=")) {
+                            try {
+                                int value = Integer.parseInt(line.substring(line.indexOf('=') + 1).trim());
+                                if (line.startsWith("panel_width=")) previous.x = value;
+                                else previous.y = value;
+                            } catch (NumberFormatException ignored) { }
+                        } else if (!line.isEmpty()) {
+                            mode.append(line).append('\n');
+                        }
+                    }
+                }
+            }
+            if (previous.x <= 0 || previous.y <= 0)
+                previous.set(Device.PHONE.panelWidth, nativeHeight);
+            mode.append("panel_width=").append(requested.x).append('\n')
+                    .append("panel_height=").append(requested.y).append('\n');
+            out = file.startWrite();
+            out.write(mode.toString().getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(out);
+            return requested;
+        } catch (IOException e) {
+            if (out != null) file.failWrite(out);
+            Log.w(TAG, "cannot set the phone's panel size", e);
+            return previous;
+        }
+    }
 
     static void install(Context c, File root) {
         if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
