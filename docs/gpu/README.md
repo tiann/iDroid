@@ -16,3 +16,5 @@ drivers). For build instructions, architecture overview, and test commands, see
   Snapdragon 8 Gen 2 is below metal2vulkan's floor, how `gpu-host --driver` loads Turnip through
   libadrenotools, the optional calibrated timestamps, and the `TP_UBWC_FLAG_HINT` mismatch behind
   diamond-shaped black dots.
+- [Mali-G57 through Mesa PanVK](mali-g57-panvk.md) — bundling the Android kbase PanVK HAL through
+  the existing libadrenotools loader and using the small-floor retry on phones.

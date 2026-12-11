@@ -24,9 +24,11 @@
 #           build/gpu/driver, which build-apk.sh packs beside the host. Needs Meson, Python's mako,
 #           packaging and pyyaml, flex, bison, glslangValidator and a compiler for this machine
 #           (Mesa builds tools of its own with it), and CMake. TURNIP=FILE takes a
-#           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices (the
-#           Mesa it was built from, and the copyright notices and terms of what is built into
-#           it), which LICENSES.txt carries in place of those this build collects.
+#           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices.
+#           PANVK=FILE takes an Android mali_kbase PanVK HAL from its AdrenoTools package
+#           (libvulkan_panfrost.so), with PANVK_NOTICES=FILE, its NOTICE.txt. PanVK avoids the
+#           stock Mali driver's missing robustness2/nullDescriptor on supported G57 devices.
+#           LICENSES.txt includes the supplied notices and the licenses for libadrenotools.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
@@ -161,6 +163,8 @@ logged() {
 build_driver() {
     local D=$GPU_OUT/driver A=$GPU_OUT/adrenotools
     mkdir -p "$D"
+    # Do not accidentally package a stale alternate driver from an earlier build.
+    rm -f "$D/libvulkan_freedreno.so" "$D/libvulkan_panfrost.so"
     logged "$A-cmake.log" cmake -S "$GPU_SRC/libadrenotools" -B "$A" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
@@ -179,21 +183,32 @@ build_driver() {
     "$NDK_BIN/llvm-strip" -o "$D/libidroid_vulkan.so" "$A/libidroid_vulkan.so"
     if [ -n "${TURNIP:-}" ]; then
         if [ ! -s "${TURNIP_NOTICES:-}" ]; then
-            echo "TURNIP=$TURNIP needs TURNIP_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
+            echo "TURNIP=$TURNIP needs TURNIP_NOTICES=FILE: its Mesa and third-party notices" >&2
             exit 1
         fi
         cp "$TURNIP" "$D/libvulkan_freedreno.so"
-    else
+    elif [ -z "${PANVK:-}" ]; then
         build_turnip "$D"
+    fi
+    if [ -n "${PANVK:-}" ]; then
+        if [ ! -s "$PANVK" ] || [ ! -s "${PANVK_NOTICES:-}" ]; then
+            echo "PANVK=FILE needs a non-empty libvulkan_panfrost.so and PANVK_NOTICES=FILE (the driver's NOTICE.txt)" >&2
+            exit 1
+        fi
+        cp "$PANVK" "$D/libvulkan_panfrost.so"
     fi
     {
         if [ -n "${TURNIP:-}" ]; then
             echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
             cat "$TURNIP_NOTICES"; echo
-        else
+        elif [ -z "${PANVK:-}" ]; then
             echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
             cat "$GPU_SRC/mesa/docs/license.rst"; echo
             turnip_notices
+        fi
+        if [ -n "${PANVK:-}" ]; then
+            echo "== PanVK (libvulkan_panfrost.so)"
+            cat "$PANVK_NOTICES"; echo
         fi
         echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
         echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
