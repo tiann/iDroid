@@ -9,14 +9,12 @@
 //   and router as the kernel reports them, as IPConfiguration would after DHCP) with this
 //   daemon's own server at 127.0.0.1:53 as its DNS server.
 #include <CoreFoundation/CoreFoundation.h>
-#include <SystemConfiguration/SystemConfiguration.h>
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
-#include <net/route.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,12 +28,12 @@ extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
 
 static void answer(xpc_connection_t peer, xpc_object_t request);
-static void serve_queries(void);
+static int serve_queries(void);
 static void publish_service(void);
 
 int main(void) {
-  serve_queries();
-  publish_service();
+  // en0's service names this daemon's server, so only once the server is there.
+  if (serve_queries()) publish_service();
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -133,7 +131,7 @@ static void reply(struct Query* q) {
   uint8_t out[kDnsMax];
   // The question: one, its name in labels (never compressed in a question).
   int rcode = 0, qend = 0, count = 0;
-  char name[256];
+  char name[256];  // as Android's resolver takes it: absolute, with its last dot
   size_t at = kDnsHeader, name_len = 0;
   if (q->len < kDnsHeader || (p[2] & 0x80)) return;  // not a query
   if ((p[2] & 0x78) || p[4] || p[5] != 1) rcode = (p[2] & 0x78) ? 4 : 1;  // NOTIMP / FORMERR
@@ -146,6 +144,7 @@ static void reply(struct Query* q) {
     at += label;
   }
   if (!rcode && at + 5 > q->len) rcode = 1;
+  if (!rcode && name_len) name[name_len++] = '.';  // the root label: no search domains
   if (!rcode) qend = (int)(at + 5);
   memcpy(out, p, rcode ? kDnsHeader : (size_t)qend);
   out[2] = 0x80 | (p[2] & 0x79);  // a response, the query's opcode and RD
@@ -173,14 +172,15 @@ static void reply(struct Query* q) {
   sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
 }
 
-static void serve_queries(void) {
+// 1 where the server is listening.
+static int serve_queries(void) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_port = htons(53),
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   if (fd < 0 || bind(fd, (struct sockaddr*)&addr, sizeof addr) != 0) {
     fprintf(stderr, "idroid-dns: no server at 127.0.0.1:53: %s\n", strerror(errno));
     if (fd >= 0) close(fd);
-    return;
+    return 0;
   }
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   dispatch_source_t source =
@@ -205,14 +205,41 @@ static void serve_queries(void) {
     }
   });
   dispatch_resume(source);
+  return 1;
 }
 
 // en0's service in configd's store: State:/Network/Service/<id>/IPv4 and DNS. IPMonitor
 // takes a service with an address and a router on an interface that exists as primary, and
 // gives the system resolver its DNS servers. Looked at again every few seconds, as nothing
-// tells this daemon when Android's network changes; published again only when it has.
-#define SERVICE_ID "dev.idroid.en0"
+// tells this daemon when Android's network changes; published again when it has, or when the
+// store has lost it (configd started again).
+//
+// The iOS SDK marks configd's store unavailable (it is the system's own interface there) and
+// has no <net/route.h>, so the store's functions, its key and property names, and the routing
+// messages' layout are declared here: the names as SystemConfiguration exports them and its
+// schema spells them, the layout as Darwin's routing sysctl writes it (struct rt_msghdr in
+// XNU's bsd/net/route.h).
+typedef const struct __SCDynamicStore* SCDynamicStoreRef;
+extern SCDynamicStoreRef store_create(CFAllocatorRef, CFStringRef, void*, void*) __asm__("_SCDynamicStoreCreate");
+extern Boolean store_set(SCDynamicStoreRef, CFDictionaryRef, CFArrayRef, CFArrayRef)
+    __asm__("_SCDynamicStoreSetMultiple");
+extern CFPropertyListRef store_copy(SCDynamicStoreRef, CFStringRef) __asm__("_SCDynamicStoreCopyValue");
+extern int sc_error(void) __asm__("_SCError");
+extern const char* sc_error_string(int) __asm__("_SCErrorString");
+
+#define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
 enum { kRecheckSeconds = 10 };
+
+enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
+struct RouteMessage {
+  uint16_t msglen;
+  uint8_t version, type;
+  uint16_t index;
+  int32_t flags, addrs, pid, seq, error, use;
+  uint32_t inits;
+  uint32_t metrics[14];
+};
+_Static_assert(sizeof(struct RouteMessage) == 92, "struct rt_msghdr");
 
 struct Lease {
   struct in_addr addr, mask, router;
@@ -232,7 +259,7 @@ static int read_lease(struct Lease* lease) {
   freeifaddrs(list);
   if (!lease->addr.s_addr) return 0;
   unsigned index = if_nametoindex("en0");
-  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY};
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtFlags, kRtfGateway};
   size_t size = 0;
   if (!index || sysctl(mib, 6, NULL, &size, NULL, 0) != 0 || !size) return 0;
   char* table = malloc(size);
@@ -240,26 +267,28 @@ static int read_lease(struct Lease* lease) {
     free(table);
     return 0;
   }
-  // Each message: rt_msghdr, then its addresses in RTA_ bit order, each rounded up to 4 bytes.
-  for (char* at = table; at + sizeof(struct rt_msghdr) <= table + size;) {
-    struct rt_msghdr* rtm = (struct rt_msghdr*)at;
-    if (rtm->rtm_msglen < sizeof *rtm || at + rtm->rtm_msglen > table + size) break;
-    struct sockaddr* sa = (struct sockaddr*)(rtm + 1);
-    struct sockaddr* found[RTAX_MAX] = {0};
-    for (int bit = 0; bit < RTAX_MAX && (char*)sa < at + rtm->rtm_msglen; ++bit) {
-      if (!(rtm->rtm_addrs & (1 << bit))) continue;
-      found[bit] = sa;
-      size_t step = sa->sa_len ? ((sa->sa_len + 3) & ~3u) : 4;
-      sa = (struct sockaddr*)((char*)sa + step);
+  // Each message: its header, then its addresses in RTA_ bit order, each rounded up to 4 bytes.
+  for (char* at = table; at + sizeof(struct RouteMessage) <= table + size;) {
+    struct RouteMessage* rtm = (struct RouteMessage*)at;
+    if (rtm->msglen < sizeof *rtm || at + rtm->msglen > table + size) break;
+    char* end = at + rtm->msglen;
+    struct sockaddr* found[kRtaxMax] = {0};
+    char* sa = (char*)(rtm + 1);
+    for (int bit = 0; bit < kRtaxMax && sa + 2 <= end; ++bit) {
+      if (!(rtm->addrs & (1 << bit))) continue;
+      size_t sa_len = (uint8_t)sa[0];
+      if (sa + (sa_len ? sa_len : 4) > end) break;
+      found[bit] = (struct sockaddr*)sa;
+      sa += sa_len ? ((sa_len + 3) & ~(size_t)3) : 4;
     }
-    struct sockaddr* dst = found[RTAX_DST];
-    struct sockaddr* gw = found[RTAX_GATEWAY];
-    if (rtm->rtm_index == index && dst && dst->sa_family == AF_INET && gw && gw->sa_family == AF_INET &&
-        !((struct sockaddr_in*)dst)->sin_addr.s_addr) {
+    struct sockaddr* dst = found[kRtaxDst];
+    struct sockaddr* gw = found[kRtaxGateway];
+    if (rtm->index == index && dst && dst->sa_family == AF_INET && dst->sa_len >= 8 && gw &&
+        gw->sa_family == AF_INET && gw->sa_len >= 8 && !((struct sockaddr_in*)dst)->sin_addr.s_addr) {
       lease->router = ((struct sockaddr_in*)gw)->sin_addr;
       break;
     }
-    at += rtm->rtm_msglen;
+    at = end;
   }
   free(table);
   return lease->router.s_addr != 0;
@@ -274,31 +303,32 @@ static CFArrayRef one_address(struct in_addr addr) {
   return array;
 }
 
-static void publish(SCDynamicStoreRef store, const struct Lease* lease) {
-  CFStringRef id = CFSTR(SERVICE_ID);
-  CFStringRef ipv4_key = SCDynamicStoreKeyCreateNetworkServiceEntity(NULL, kSCDynamicStoreDomainState, id, kSCEntNetIPv4);
-  CFStringRef dns_key = SCDynamicStoreKeyCreateNetworkServiceEntity(NULL, kSCDynamicStoreDomainState, id, kSCEntNetDNS);
+static CFDictionaryRef dictionary(const void** keys, const void** values, CFIndex count) {
+  return CFDictionaryCreate(NULL, keys, values, count, &kCFTypeDictionaryKeyCallBacks,
+                            &kCFTypeDictionaryValueCallBacks);
+}
+
+// Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
+static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
+  CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
+  Boolean done;
   if (!lease) {
-    SCDynamicStoreRemoveValue(store, ipv4_key);
-    SCDynamicStoreRemoveValue(store, dns_key);
+    const void* keys[] = {ipv4_key, dns_key};
+    CFArrayRef gone = CFArrayCreate(NULL, keys, 2, &kCFTypeArrayCallBacks);
+    done = store_set(store, NULL, gone, NULL);
+    CFRelease(gone);
   } else {
     CFArrayRef addresses = one_address(lease->addr), masks = one_address(lease->mask),
                router = one_address(lease->router), servers = one_address((struct in_addr){htonl(INADDR_LOOPBACK)});
-    const void* ipv4_keys[] = {kSCPropNetIPv4Addresses, kSCPropNetIPv4SubnetMasks, kSCPropNetIPv4Router,
-                               kSCPropInterfaceName};
+    const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("Router"), CFSTR("InterfaceName")};
     const void* ipv4_values[] = {addresses, masks, CFArrayGetValueAtIndex(router, 0), CFSTR("en0")};
-    const void* dns_keys[] = {kSCPropNetDNSServerAddresses};
+    const void* dns_keys[] = {CFSTR("ServerAddresses")};
     const void* dns_values[] = {servers};
-    CFDictionaryRef ipv4 = CFDictionaryCreate(NULL, ipv4_keys, ipv4_values, 4, &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks);
-    CFDictionaryRef dns = CFDictionaryCreate(NULL, dns_keys, dns_values, 1, &kCFTypeDictionaryKeyCallBacks,
-                                             &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, 4), dns = dictionary(dns_keys, dns_values, 1);
     const void* keys[] = {ipv4_key, dns_key};
     const void* values[] = {ipv4, dns};
-    CFDictionaryRef both = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks);
-    if (!SCDynamicStoreSetMultiple(store, both, NULL, NULL))
-      fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", SCErrorString(SCError()));
+    CFDictionaryRef both = dictionary(keys, values, 2);
+    done = store_set(store, both, NULL, NULL);
     CFRelease(both);
     CFRelease(dns);
     CFRelease(ipv4);
@@ -307,25 +337,33 @@ static void publish(SCDynamicStoreRef store, const struct Lease* lease) {
     CFRelease(masks);
     CFRelease(addresses);
   }
-  CFRelease(dns_key);
-  CFRelease(ipv4_key);
+  if (!done) fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", sc_error_string(sc_error()));
+  return done;
+}
+
+// Whether the store still has en0's service (it has none after configd starts again).
+static int still_published(SCDynamicStoreRef store) {
+  CFPropertyListRef value = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
+  if (value) CFRelease(value);
+  return value != NULL;
 }
 
 static void publish_service(void) {
-  SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("dev.idroid.dns"), NULL, NULL);
+  SCDynamicStoreRef store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL);
   if (!store) {
-    fprintf(stderr, "idroid-dns: no configd store: %s\n", SCErrorString(SCError()));
+    fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
     return;
   }
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
   __block struct Lease last;
-  __block int have = -1;  // nothing published yet
+  __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
   dispatch_source_set_event_handler(timer, ^{
     struct Lease now;
     int up = read_lease(&now);
-    if (up == have && (!up || !memcmp(&now, &last, sizeof now))) return;
-    publish(store, up ? &now : NULL);
+    if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
+    // Remembered only once the store has it, so a refused change is made again next time.
+    if (!publish(store, up ? &now : NULL)) return;
     last = now;
     have = up;
   });

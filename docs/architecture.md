@@ -181,8 +181,9 @@ the app's network access:
   (IPv4 only): `Network.framework`'s on `com.apple.dnssd.service`, and libc's `getaddrinfo`
   (which `mDNSResponder` answers) as the DNS server at `127.0.0.1:53`. For the latter it
   publishes `en0`'s service in configd's store (address and router as the kernel reports
-  them, DNS server `127.0.0.1`), as IPConfiguration would after DHCP; its entitlement
-  (`guest/dns/idroid-dns.entitlements`) allows the write. `Network.framework` sees a single
+  them, DNS server `127.0.0.1`), as IPConfiguration would after DHCP, once its server is
+  listening; its entitlement (`guest/dns/idroid-dns.entitlements`) allows the write. It starts
+  with the system, so libc's lookups have the server before any `Network.framework` lookup. `Network.framework` sees a single
   interface; network changes are not signalled yet (`idroid-dns` looks at `en0` again every
   10 seconds).
 - Listening sockets accept connections from the device itself only (loopback), so firmware
