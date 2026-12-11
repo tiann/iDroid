@@ -1,0 +1,10 @@
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group android:id="@+id/guest_navigation">
+        <item android:id="@+id/guest_back" android:title="@string/guest_back" />
+        <item android:id="@+id/guest_home" android:title="@string/guest_home" />
+        <item android:id="@+id/guest_switcher" android:title="@string/guest_switcher" />
+    </group>
+    <item android:id="@+id/pick_ipa" android:title="@string/pick_ipa" />
+    <item android:id="@+id/panel_settings" android:title="@string/panel_settings" />
+    <item android:id="@+id/power_off" android:title="@string/power_off" />
+</menu>

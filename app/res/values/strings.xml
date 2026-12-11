@@ -99,7 +99,7 @@
     <string name="firmware_delete">Delete the download</string>
 
     <string name="first_boot_title">The first start</string>
-    <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
+    <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android Back swipes back in iOS. Tap the floating button for the Home Screen or App Switcher. The volume keys are the iPhone\'s.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
@@ -161,4 +161,29 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <!-- Panel controls -->
+    <string name="quick_actions">Quick actions</string>
+    <string name="guest_back">Back in iOS</string>
+    <string name="guest_home">Home Screen</string>
+    <string name="guest_switcher">App Switcher</string>
+    <string name="pick_ipa">Install IPA…</string>
+    <string name="no_picker">No file picker is available.</string>
+    <string name="panel_settings">iDroid settings</string>
+    <string name="power_off">Shut down iOS</string>
+    <string name="guest_off">iOS is powered off</string>
+    <string name="power_on_hint">Tap below to start iOS.</string>
+    <string name="power_on">Power on</string>
+    <string name="retry_shutdown">Retry shutdown</string>
+    <string name="power_off_question">Shut down iOS?</string>
+    <string name="power_off_detail">Running iOS apps will stop. Save any open work first. Your installed apps and saved data stay on this device.</string>
+    <string name="powering_off">Shutting down iOS…</string>
+    <string name="power_off_failed">Could not confirm that iOS stopped. You can retry or force stop iDroid in Android settings.</string>
+    <string name="mode_gpu">Prefer GPU (use CPU if unavailable)</string>
+    <string name="mode_cpu">CPU only</string>
+    <string name="mode_hint">To apply a change, choose Shut down iOS from Quick actions, then tap Power on.</string>
+    <string name="setting_failed">Could not save this setting.</string>
+    <string name="panel_options">Panel controls</string>
+    <string name="panel_sound">Play iOS audio</string>
+    <string name="panel_keep_on">Keep the screen on</string>
+    <string name="panel_back_home">Android Back goes to the iOS Home Screen</string>
 </resources>

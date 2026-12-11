@@ -62,17 +62,25 @@ final class Installer {
     /** Installs the files of an ACTION intent (in its clip), one after the other. */
     static void handle(Context c, Intent intent) {
         if (intent == null || !ACTION.equals(intent.getAction()) || intent.getClipData() == null) return;
-        Context app = c.getApplicationContext();
         ClipData clip = intent.getClipData();
         for (int i = 0; i < clip.getItemCount(); i++) {
             Uri u = clip.getItemAt(i).getUri();
-            if (u != null) worker.execute(() -> install(app, u));
+            if (u != null) enqueue(c, u);
         }
+    }
+
+    static void enqueue(Context c, Uri uri) {
+        Context app = c.getApplicationContext();
+        worker.execute(() -> install(app, uri));
     }
 
     private static void install(Context c, Uri uri) {
         File inbox = new File(Kernel.home(c), "root/private/var/mobile/Media/iDroidInbox");
         String name = displayName(c, uri);
+        if (name != null && !name.toLowerCase(Locale.ROOT).endsWith(".ipa")) {
+            toast(c, c.getString(R.string.ipa_not_ipa, name));
+            return;
+        }
         if (name == null) name = String.valueOf(uri.getLastPathSegment());
         String entry = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(new Date());
         File part = new File(inbox, entry + ".part");

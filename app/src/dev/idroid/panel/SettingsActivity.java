@@ -14,9 +14,11 @@ import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.CompoundButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 
@@ -136,7 +138,25 @@ public final class SettingsActivity extends Activity {
 
     private void main() {
         title.setText(R.string.settings_title);
-        LinearLayout g = group(null);
+        LinearLayout g = group(getString(R.string.panel_options));
+        toggle(g, getString(R.string.panel_sound), PanelSettings.prefs(this).getBoolean(PanelSettings.SOUND, true),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.SOUND, on).apply());
+        toggle(g, getString(R.string.panel_keep_on), PanelSettings.prefs(this).getBoolean(PanelSettings.KEEP_ON, true),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.KEEP_ON, on).apply());
+        toggle(g, getString(R.string.panel_back_home), PanelSettings.prefs(this).getBoolean(PanelSettings.BACK_HOME, false),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.BACK_HOME, on).apply());
+        g = group(null);
+        boolean cpu = PanelSettings.cpuOnly(this);
+        toggle(g, getString(cpu ? R.string.mode_cpu : R.string.mode_gpu), cpu, (b, on) -> {
+            try {
+                PanelSettings.cpuOnly(this, on);
+            } catch (IOException e) {
+                b.setChecked(!on);
+                android.widget.Toast.makeText(this, R.string.setting_failed, android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+        label(g, getString(R.string.mode_hint), 13, GREY).setPadding(dp(16), 0, dp(16), dp(12));
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(null);
@@ -357,6 +377,32 @@ public final class SettingsActivity extends Activity {
         lp.topMargin = dp(heading != null ? 8 : 20);
         body.addView(g, lp);
         return g;
+    }
+
+    /** A row of a card with a switch. The change listener receives the switch, so a failed write
+     * can put it back. */
+    private void toggle(LinearLayout group, String label, boolean on, CompoundButton.OnCheckedChangeListener change) {
+        if (group.getChildCount() > 0) {
+            View line = new View(this);
+            line.setBackgroundColor(LINE);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1);
+            lp.leftMargin = dp(16);
+            group.addView(line, lp);
+        }
+        LinearLayout r = new LinearLayout(this);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(16), dp(12), dp(12), dp(12));
+        r.setMinimumHeight(dp(52));
+        TextView t = label(r, label, 17, WHITE);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Switch s = new Switch(this);
+        s.setChecked(on);
+        s.setOnCheckedChangeListener(change);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(12);
+        r.addView(s, lp);
+        group.addView(r);
     }
 
     /** A row of a card: its label, a line under it if given (returned, to change), and a chevron. */

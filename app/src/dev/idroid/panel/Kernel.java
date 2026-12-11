@@ -20,7 +20,7 @@ import java.net.Socket;
  */
 final class Kernel {
     private static final String TAG = "iDroid";
-    private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile Process process;  // the first ikernel process (launchd), if this app process started it
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
@@ -40,7 +40,7 @@ final class Kernel {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         if (panelAnswers()) return State.RUNNING;
-        killAll();  // what is left of a boot that no longer serves the panel
+        if (!stopGuests(c)) return State.FAILED;  // leftovers of a boot that no longer serves the panel
         File home = home(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
@@ -100,10 +100,12 @@ final class Kernel {
         return args;
     }
 
-    /** Powers the phone off: ends every guest process. */
-    static synchronized void shutdown() {
-        killAll();
+    /** Ends this package's guest and checks that the panel is no longer being served. */
+    static synchronized boolean shutdown(Context c) {
+        if (!stopGuests(c) || panelAnswers()) return false;
         process = null;
+        HomeReady.forget(c);
+        return true;
     }
 
     private static boolean panelAnswers() {
@@ -116,65 +118,81 @@ final class Kernel {
     }
 
     /**
-     * Every guest process is an ikernel process of this app (others are not visible in
-     * /proc); the GPU's host and its helpers go with them.
+     * Ends what a boot left and checks that it is gone. iOS's processes are killed at once (a
+     * process can fork during a scan; only an empty pass confirms they have stopped, and ikernel's
+     * main thread may have exited while other guest threads are alive). The GPU's host gets
+     * SIGTERM, which it takes as a quiesce, writing its pipeline cache, so the next boot does not
+     * compile again what this one did (seconds of stalls on a driver whose creates are slow). A
+     * host that has not ended in HOST_EXIT_MS is killed.
      */
-    /**
-     * Ends what a boot left: iOS's processes at once, then the GPU's host with SIGTERM, which it
-     * takes as a quiesce, writing its pipeline cache, so the next boot does not compile again what
-     * this one did (seconds of stalls on a driver whose creates are slow). A host that has not
-     * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
-     */
-    private static void killAll() {
-        File[] entries = new File("/proc").listFiles();
-        if (entries == null) return;
-        int self = android.os.Process.myPid();
+    private static boolean stopGuests(Context c) {
+        String libs = c.getApplicationInfo().nativeLibraryDir + "/";
+        long deadline = android.os.SystemClock.elapsedRealtime() + 15000;
+        // Stop launchd first; it may otherwise restart services during the scan.
+        if (process != null && process.isAlive()) process.destroyForcibly();
         java.util.List<Integer> hosts = new java.util.ArrayList<>();
-        for (File e : entries) {
-            int pid;
-            try {
-                pid = Integer.parseInt(e.getName());
-            } catch (NumberFormatException x) {
-                continue;
-            }
-            if (pid == self) continue;
-            try {
-                String exe = Os.readlink("/proc/" + pid + "/exe");
-                if (exe.endsWith("/libikernel.so")) {
+        boolean quieted = false;
+        do {
+            String[] entries = new File("/proc").list();
+            if (entries == null) return false;
+            boolean found = false;
+            for (String entry : entries) {
+                int pid;
+                try { pid = Integer.parseInt(entry); } catch (NumberFormatException e) { continue; }
+                if (pid == android.os.Process.myPid()) continue;
+                String dir = "/proc/" + entry;
+                String exe = executable(dir);
+                // ikernel's main thread may have exited while other guest threads are alive.
+                if (exe == null) {
+                    String[] tids = new File(dir, "task").list();
+                    if (tids != null) for (String tid : tids) {
+                        exe = executable(dir + "/task/" + tid);
+                        if (exe != null) break;
+                    }
+                }
+                if (exe == null || !exe.startsWith(libs)) continue;
+                String name = exe.substring(libs.length());
+                if (name.endsWith(" (deleted)")) name = name.substring(0, name.length() - 10);
+                if (name.equals(Gpu.HOST)) {
+                    if (!hosts.contains(pid)) hosts.add(pid);
+                    found = true;
+                    continue;
+                }
+                boolean ours = name.equals("libikernel.so");
+                for (String program : Gpu.PROGRAMS) ours |= name.equals(program);
+                if (ours) {
                     android.os.Process.killProcess(pid);
-                } else if (exe.endsWith("/" + Gpu.HOST)) {
-                    hosts.add(pid);
-                } else {
-                    for (String program : Gpu.PROGRAMS)
-                        if (exe.endsWith("/" + program)) android.os.Process.killProcess(pid);
-                }
-            } catch (ErrnoException x) {
-                // not ours, or gone
-            }
-        }
-        for (int pid : hosts) {
-            try {
-                Os.kill(pid, android.system.OsConstants.SIGTERM);
-            } catch (ErrnoException x) {
-                // gone
-            }
-        }
-        long deadline = android.os.SystemClock.uptimeMillis() + HOST_EXIT_MS;
-        for (int pid : hosts) {
-            while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
-                try {
-                    Thread.sleep(50);
-                } catch (InterruptedException x) {
-                    Thread.currentThread().interrupt();
-                    break;
+                    found = true;
                 }
             }
+            if (!quieted && !hosts.isEmpty()) {
+                for (int pid : hosts) {
+                    try {
+                        Os.kill(pid, android.system.OsConstants.SIGTERM);
+                    } catch (ErrnoException e) {
+                        // gone
+                    }
+                }
+                quieted = true;
+                deadline = Math.max(deadline, android.os.SystemClock.elapsedRealtime() + HOST_EXIT_MS);
+            }
+            if (!found && (process == null || !process.isAlive())) return true;
+            android.os.SystemClock.sleep(75);
+        } while (android.os.SystemClock.elapsedRealtime() < deadline);
+        for (int pid : hosts) {
             if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
         }
+        Log.w(TAG, "guest processes did not finish stopping within 15 seconds");
+        return false;
+    }
+
+    private static String executable(String dir) {
+        try { return Os.readlink(dir + "/exe"); }
+        catch (ErrnoException e) { return null; }
     }
 
     /**
-     * How long the GPU's host may take to write its caches and end (killAll): past its own quiesce
+     * How long the GPU's host may take to write its caches and end (stopGuests): past its own quiesce
      * deadline (2.5 s, gpu-host.cpp's exit_on_sigterm), so that a quiesce that takes its whole
      * time still reaches the last write.
      */

@@ -11,6 +11,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Build;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Choreographer;
@@ -119,7 +120,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void setLink(PanelLink link) {
-        synchronized (lock) { this.link = link; }
+        rememberHeldFingers();
+        clearFingers();
+        synchronized (lock) { this.link = link; connected = false; }
         onConnection(link, false);
     }
 
@@ -392,6 +395,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onConnection(PanelLink source, boolean isConnected) {
+        post(() -> {
+            if (link != source) return;
+            connectionChanged(source, isConnected);
+        });
+    }
+
+    private void connectionChanged(PanelLink source, boolean isConnected) {
         synchronized (lock) {
             if (link != source) return;
             long now = SystemClock.uptimeMillis();
@@ -401,7 +411,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp) downSince = now;
         }
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, READY_AT_LATEST_MS);
-        if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
+        if (isConnected) {
+            // The guest digitizer outlives the Android Activity/socket. Release interrupted
+            // contacts before assigning their slots again (e.g. a switcher hold at onStop).
+            for (int f = 0; f < MAX_FINGERS; f++) if ((interruptedFingers & (1 << f)) != 0)
+                link.touch(0, f, PanelLink.UP, lastX[f], lastY[f]);
+            interruptedFingers = 0;
+        } else {
+            rememberHeldFingers();
+            clearFingers();
+        }
         draw();
         post(this::keepMoving);
         refreshGestureExclusion();
@@ -432,7 +451,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (pointerOfFinger[f] == pointerId) return f;
         if (assign)
             for (int f = 0; f < MAX_FINGERS; ++f)
-                if (pointerOfFinger[f] < 0) {
+                if (pointerOfFinger[f] == -1) {
                     pointerOfFinger[f] = pointerId;
                     return f;
                 }
@@ -475,99 +494,112 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             x = (px - screen.left) / screen.width();
             y = (py - screen.top) / screen.height();
         }
-        link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+        touch(nanos, finger, phase, clamp(x), clamp(y));
     }
 
-    // ---- Android's back ----
-    //
-    // iOS has no back key: its back is the swipe in from the left edge (a navigation stack
-    // pops, Safari goes back a page). Android's back gesture from the left edge becomes that
-    // swipe as it happens (MainActivity passes on the system's progress), so the page follows
-    // the finger. A back with no gesture to follow (the button) does nothing.
-
-    /** A finger slot held by the back swipe, not by a pointer. */
+    // Edge gestures use the same normalized digitizer coordinates as physical contacts.
     private static final int SYNTHETIC = -2;
-    /** Where a committed back's finger leaves the glass, at least: past iOS's halfway. */
-    private static final float BACK_COMMIT_X = 0.6f;
-    private static final int BACK_END_STEPS = 4;
-    private static final long BACK_END_STEP_MS = 12;
-    private int backFinger = -1;       // main thread: the slot of the swipe under way
-    private boolean backEnding;        // main thread: it is moving to its end
-    private float backX, backY;        // where it is on the panel, 0..1
+    private final Handler gestures = new Handler(Looper.getMainLooper());
+    private int gestureFinger = -1;
+    private boolean ending;
+    private float gx, gy;
 
-    /**
-     * A back gesture begins from the left or the right edge, the finger at (touchX, touchY)
-     * on this view. False if there is no iOS on the panel to take it.
-     */
+    private int interruptedFingers;
+    private final float[] lastX = new float[MAX_FINGERS], lastY = new float[MAX_FINGERS];
+
+    private void touch(long nanos, int finger, int phase, float x, float y) {
+        lastX[finger] = x; lastY[finger] = y;
+        link.touch(nanos, finger, phase, x, y);
+    }
+
+    private void rememberHeldFingers() {
+        for (int f = 0; f < MAX_FINGERS; f++) if (pointerOfFinger[f] != -1) interruptedFingers |= 1 << f;
+    }
+
+    private void clearFingers() {
+        gestures.removeCallbacksAndMessages(null);
+        gestureFinger = -1;
+        ending = waking = false;
+        java.util.Arrays.fill(pointerOfFinger, -1);
+    }
+
+    boolean showsIos() {
+        if (link == null || !panelOn || waking) return false;
+        synchronized (lock) {
+            return up(SystemClock.uptimeMillis()) && splashStart == 0 && !screen.isEmpty();
+        }
+    }
+
+    private boolean begin(float x, float y) {
+        if (!showsIos() || gestureFinger != -1) return false;
+        gestureFinger = fingerOf(SYNTHETIC, true);
+        if (gestureFinger < 0) return false;
+        ending = false;
+        gx = x; gy = y;
+        touch(0, gestureFinger, PanelLink.DOWN, gx, gy);
+        return true;
+    }
+
+    private void move(float x, float y) {
+        gx = x; gy = y;
+        touch(0, gestureFinger, PanelLink.MOVE, gx, gy);
+    }
+
+    // Send real-time samples: iOS distinguishes a flick Home from a drag and hold for the switcher.
+    private void finishAt(float x, float y, int steps, int holdMs) {
+        finishAt(x, y, steps, holdMs, false);
+    }
+
+    // decelerate: ease out so the finger arrives at rest, then keep sampling the same point while
+    // holding. Without both, iOS sees a flick still in motion at lift-off and goes Home.
+    private void finishAt(float x, float y, int steps, int holdMs, boolean decelerate) {
+        ending = true;
+        final float fromX = gx, fromY = gy;
+        for (int i = 1; i <= steps; i++) {
+            float lin = (float) i / steps;
+            final float t = decelerate ? 1f - (1f - lin) * (1f - lin) * (1f - lin) : lin;
+            gestures.postDelayed(() -> move(fromX + t * (x - fromX), fromY + t * (y - fromY)), i * 16L);
+        }
+        if (decelerate) {
+            for (long at = steps * 16L + 16; at < steps * 16L + holdMs; at += 16) {
+                gestures.postDelayed(() -> move(x, y), at);
+            }
+        }
+        gestures.postDelayed(() -> {
+            touch(0, gestureFinger, PanelLink.UP, gx, gy);
+            pointerOfFinger[gestureFinger] = -1;
+            gestureFinger = -1;
+        }, steps * 16L + holdMs);
+    }
+
+    void back() {
+        if (begin(0, .5f)) finishAt(.66f, .5f, 12, 0);
+    }
+
+    void home(boolean switcher) {
+        if (!begin(.5f, .995f)) return;
+        if (switcher) finishAt(.5f, .5f, 40, 600, true);
+        else finishAt(.5f, .35f, 12, 0);
+    }
+
+    /** Follow a left-edge predictive back, including a cancellation back to the rim. */
     boolean backStart(float touchX, float touchY) {
-        if (!showsIos()) return false;
-        if (backFinger >= 0) return true;  // the last one is still ending
-        int f = fingerOf(SYNTHETIC, true);
-        if (f < 0) return true;  // every finger down
-        backFinger = f;
-        backEnding = false;
-        backX = 0f;
-        backY = panelY(touchY);
-        link.touch(0, f, PanelLink.DOWN, 0f, backY);  // at the rim: iOS sees a finger come in over the edge
+        float y;
+        synchronized (lock) { y = (touchY - screen.top) / screen.height(); }
+        if (!begin(0, clamp(y))) return false;
         backMove(touchX, touchY);
         return true;
     }
 
-    /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
-    void backMove(float touchX, float touchY) {
-        if (!backHeld() || backEnding) return;
-        float x;
-        synchronized (lock) {
-            x = (touchX - screen.left) / screen.width();
-        }
-        backX = Math.max(0f, Math.min(1f, x));
-        backY = panelY(touchY);
-        link.touch(0, backFinger, PanelLink.MOVE, backX, backY);
+    void backMove(float px, float py) {
+        if (gestureFinger < 0 || ending) return;
+        synchronized (lock) { move(clamp((px - screen.left) / screen.width()), clamp((py - screen.top) / screen.height())); }
     }
 
-    /**
-     * The gesture ends: committed, the finger flicks on past halfway (whatever Android
-     * decided, iOS decides again from where the finger leaves and how fast); cancelled, it
-     * goes back to the edge, and the page with it.
-     */
+    private static float clamp(float f) { return Math.max(0f, Math.min(1f, f)); }
+
     void backEnd(boolean commit) {
-        if (!backHeld() || backEnding) return;
-        backEnding = true;
-        final int f = backFinger;
-        final float from = backX, to = commit ? Math.max(backX, BACK_COMMIT_X) : 0f;
-        for (int s = 1; s <= BACK_END_STEPS; ++s) {
-            final int step = s;
-            postDelayed(() -> {
-                if (backFinger != f || !backHeld()) return;
-                backX = from + (to - from) * step / BACK_END_STEPS;
-                link.touch(0, f, PanelLink.MOVE, backX, backY);
-                if (step == BACK_END_STEPS) {
-                    link.touch(0, f, PanelLink.UP, backX, backY);
-                    pointerOfFinger[f] = -1;
-                    backFinger = -1;
-                }
-            }, s * BACK_END_STEP_MS);
-        }
-    }
-
-    /** iOS is on the panel, to take a back gesture. */
-    boolean showsIos() {
-        if (link == null || !panelOn || waking) return false;
-        synchronized (lock) {
-            return connected && splashStart == 0;
-        }
-    }
-
-    /** The back swipe holds its slot still (a lost link frees every slot). */
-    private boolean backHeld() {
-        if (backFinger >= 0 && pointerOfFinger[backFinger] != SYNTHETIC) backFinger = -1;
-        return backFinger >= 0;
-    }
-
-    private float panelY(float py) {
-        synchronized (lock) {
-            return Math.max(0f, Math.min(1f, (py - screen.top) / screen.height()));
-        }
+        if (gestureFinger >= 0 && !ending) finishAt(commit ? Math.max(gx, .66f) : 0, gy, 4, 0);
     }
 
     @Override

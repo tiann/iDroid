@@ -97,7 +97,7 @@
     <string name="firmware_delete">删除下载</string>
 
     <string name="first_boot_title">首次启动</string>
-    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
+    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• Android 返回键可在 iOS 内侧滑返回。点浮动按钮可回到主屏幕或切换后台应用；音量键就是 iPhone 的音量键。</string>
     <string name="first_boot_start">启动 iOS</string>
     <string name="first_boot_no_firmware">固件还没有安装。</string>
 
@@ -158,4 +158,29 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <!-- Panel controls -->
+    <string name="quick_actions">快捷操作</string>
+    <string name="guest_back">返回上一页</string>
+    <string name="guest_home">回到主屏幕</string>
+    <string name="guest_switcher">切换后台应用</string>
+    <string name="pick_ipa">安装 IPA…</string>
+    <string name="no_picker">找不到系统文件选择器。</string>
+    <string name="panel_settings">iDroid 设置</string>
+    <string name="power_off">关机</string>
+    <string name="guest_off">iOS 已关机</string>
+    <string name="power_on_hint">轻点下方按钮启动 iOS。</string>
+    <string name="power_on">开机</string>
+    <string name="retry_shutdown">重试关机</string>
+    <string name="power_off_question">关闭 iOS？</string>
+    <string name="power_off_detail">这将结束正在运行的 iOS 应用，请先保存手头的内容。已安装的应用和已保存的数据会保留。</string>
+    <string name="powering_off">正在关闭 iOS…</string>
+    <string name="power_off_failed">未能确认 iOS 已停止。请重试，或到 Android 应用设置中强行停止 iDroid。</string>
+    <string name="mode_gpu">GPU 优先（不可用时使用 CPU）</string>
+    <string name="mode_cpu">仅使用 CPU</string>
+    <string name="mode_hint">修改后，从快捷操作中选择「关机」，再点「开机」即可生效。</string>
+    <string name="setting_failed">未能保存此设置。</string>
+    <string name="panel_options">面板选项</string>
+    <string name="panel_sound">播放 iOS 声音</string>
+    <string name="panel_keep_on">保持屏幕常亮</string>
+    <string name="panel_back_home">Android 返回键直接回到 iOS 主屏幕</string>
 </resources>
