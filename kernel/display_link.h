@@ -15,14 +15,14 @@
 //   a buffer:  'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
 //              as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
 //              its first frame.
-//   a frame:   'IDFR', id low, id high, sequence, fence. The buffer `id` holds the panel's
-//              picture; with fence 1 the packet carries one file descriptor, a sync fence that
-//              signals once the GPU has finished drawing it.
+//   a frame:   'IDFR', id low, id high, sequence, flags. Bit 0 says the packet carries an
+//              acquire fence. Bit 1 says this host accepts release fences and retains frames
+//              until they are released even if the app's layer goes away.
 // App to host:
-//   released:  'IDRL', sequence. The frame is off the screen (or was never shown): the host may
-//              draw into its buffer again.
-//   showing:   'IDSH', 1 or 0. Whether the app has a surface to show frames on: sent as the
-//              link begins and at each change. While it has none the host sends no frame.
+//   released:  'IDRL', sequence. The frame is off the screen (or was never shown). Where the
+//              frame's flags allow it, the packet may carry a fence to wait on before reuse.
+//   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
+//              each surface change. The host sends no new frames while the app has no surface.
 //
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
@@ -35,6 +35,11 @@ enum {
   kDisplayFrame = 0x52464449,     // 'IDFR'
   kDisplayReleased = 0x4c524449,  // 'IDRL'
   kDisplayShowing = 0x48534449,   // 'IDSH'
+};
+
+enum {
+  kDisplayAcquireFence = 1u << 0,
+  kDisplayReleaseFences = 1u << 1,
 };
 
 struct DisplayPacket {
