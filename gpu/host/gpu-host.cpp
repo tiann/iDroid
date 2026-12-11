@@ -1376,7 +1376,7 @@ class Host {
         // the display show none (the framebuffer's surfaces go as the panel is turned off).
         bool asked = false;
         post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-          if (!asked) asked = present_none("a block's release waits");
+          if (!asked) asked = present_none("a block's release waits", release.offset);
           return false;
         });
         if (status_of(reply) != RGFX_STATUS_OK) {
@@ -2392,7 +2392,7 @@ class Host {
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
     post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-      if (!asked) asked = present_none("a surface block's release waits");
+      if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
     hold.lock();
@@ -2691,9 +2691,12 @@ class Host {
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
-  bool present_none(const char* why) {
+  bool present_none(const char* why, uint64_t releasing = 0) {
     std::lock_guard<std::mutex> hold(present_lock_);
     if (!shown_surface_) return false;
+    // A release can wait on other GPU work. Clearing an unrelated surface
+    // before its window copy would lose the last frame until the next swap.
+    if (releasing && shown_block_ && releasing != shown_block_) return false;
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
     post_present(0);
     return true;
@@ -2711,11 +2714,13 @@ class Host {
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
+    shown_block_ = 0;
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it != surfaces_.end() && !it->second.making && !it->second.releasing) {
         cached = true;
+        shown_block_ = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
@@ -2850,6 +2855,7 @@ class Host {
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
+  uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
 
   std::mutex size_cache_lock_;
