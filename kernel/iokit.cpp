@@ -5,6 +5,7 @@
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
@@ -577,6 +578,22 @@ void add_smc() {
   g_nodes.push_back(std::move(n));
 }
 
+// The disk's size is the phone's storage, where the files are: statfs answers that storage's
+// free space, and Settings takes the used space as the disk's size less that. The registry
+// is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
+void size_disk() {
+  char hp[path::kMax];
+  path::resolve("/private/var", true, hp);
+  struct statfs hs{};
+  statfs(hp, &hs);
+  const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
+  for (auto& n : g_nodes) {
+    if (n.cls != "IOMedia") continue;
+    for (auto& kv : n.props.dict)
+      if (kv.first == "Size") kv.second.num = size;
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -599,6 +616,7 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
+  size_disk();
   add_accelerator();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);

@@ -351,6 +351,71 @@ func TestReplacedWordsAreKeptBesideTheCache(t *testing.T) {
 	}
 }
 
+// The second file has the replaced words that are not the window server's, for a GPU that
+// draws for the apps alone; a cache without a list of its own, or without the first file,
+// gets none.
+func TestTheAppsRestoreFileLeavesOutTheWindowServer(t *testing.T) {
+	dir := t.TempDir()
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
+		return string(b)
+	}
+	if err := saveAppsRestore(dir); err != nil || read() != "" {
+		t.Fatalf("without the first file: %v, %q", err, read())
+	}
+	const uuid = "uuid 5d2c3c24243038ad87c8de1e45cab89c\n"
+	all := uuid + "183aca964 00000001\n183e08b14 00000002\n183e08b18 00000003\n1c3c03cfc 00000004\n"
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte(all), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), uuid+"1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, restoreFile), []byte("uuid aa\n1000 00000011\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, appsRestoreFile)); err == nil {
+		t.Fatal("a cache without a list of its own got the second file")
+	}
+}
+
+// What a fresh preparation and a run of the patches alone both end with: the words this run
+// replaced go to the first file, and the second is made from it in the same step.
+func TestBothRestoreFilesAreWrittenTogether(t *testing.T) {
+	const uuid = "5d2c3c24243038ad87c8de1e45cab89c"
+	if _, ok := patchesByCache[uuid]; !ok {
+		t.Fatalf("no patches listed for %s", uuid)
+	}
+	replaced.Lock()
+	oldUUID, oldWords := replaced.uuid, replaced.words
+	replaced.uuid, replaced.words = uuid, map[uint64]uint32{0x183aca964: 1, 0x1c3c03cfc: 4}
+	replaced.Unlock()
+	defer func() {
+		replaced.Lock()
+		replaced.uuid, replaced.words = oldUUID, oldWords
+		replaced.Unlock()
+	}()
+	dir := t.TempDir()
+	if err := saveRestoreFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := os.ReadFile(filepath.Join(dir, restoreFile))
+	if got, want := string(first), "uuid "+uuid+"\n183aca964 00000001\n1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("the first file: got %q, want %q", got, want)
+	}
+	second, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
+	if got, want := string(second), "uuid "+uuid+"\n1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("the second file: got %q, want %q", got, want)
+	}
+}
+
 // locationd, back on for the phone's motion sensors, stays off on a watch, which has none.
 func TestLocationdIsThePhonesAlone(t *testing.T) {
 	for _, watch := range []bool{false, true} {
