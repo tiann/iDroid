@@ -118,6 +118,16 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   range and calibration from the tree's own product values. The brightness the guest sets
   goes nowhere: the host's screen has its own.
 
+From the shell, boot an iPad's root with `ikernel` itself, as the app does:
+
+```sh
+adb shell "cd /data/local/tmp/idroid && ./ikernel --root root --guest-env CA_DISABLE_ASYNCHRONOUS=1 /sbin/launchd"
+```
+
+`scripts/boot.sh` is the phone's and is not for an iPad's root: it puts the phone's device
+tree and the registry made from it into the root, which takes the iPad's own (and its
+backlight driver) away.
+
 In the app it is a third `Device` (`files/pad/`), drawn as the phone is, without a case.
 Its panel is larger than a phone's screen shows well, so two fingers on it make the picture
 larger and move it (`PanelView`: the view's rectangle grows, iPadOS's panel keeps its size and

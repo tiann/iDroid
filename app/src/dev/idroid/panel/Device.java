@@ -43,7 +43,7 @@ enum Device {
                     + "iPad_Fall_2021_27.2.1_24B156_Restore.ipsw",
             11076975641L,
             new String[] {"Firmware/all_flash/DeviceTree.j310ap.im4p", "141-09336-234.dmg.aea", "141-10472-224.dmg.aea"},
-            new long[] {40094L, 2415919104L, 8053063680L},
+            new long[] {40079L, 2415919104L, 8053063680L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1488f / 2266f, 1488);
 
