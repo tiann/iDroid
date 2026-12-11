@@ -71,9 +71,8 @@ jobs:
           key: gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
           restore-keys: gpu2-
 
-      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
-      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed.
+      # PanVK (prebuilt Mali HAL) and the libadrenotools shim used to load it are cached here.
+      # The workflow hash invalidates this cache when the pinned binary or notice logic changes.
       - uses: actions/cache@v6
         id: driver
         with:
@@ -131,12 +130,114 @@ jobs:
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
         run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
-      - name: Turnip and libadrenotools (gpu-host --driver)
+      # PanVK for Mali (Android Bionic/arm64), pinned to the upstream release binary.
+      # The driver and every notice are fetched and verified during the CI build.
+      - name: PanVK and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           brew install meson bison flex glslang
           python3 -m pip install --user --break-system-packages mako packaging pyyaml
-          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+
+          PANVK_DIR="$PWD/build/panvk"
+          PANVK_SO="$PANVK_DIR/libvulkan_panfrost.so"
+          PANVK_NOTICES="$PANVK_DIR/PANVK_NOTICES.txt"
+          PANVK_SOURCE_COMMIT=3c82008657f3edd44cc5fbed4c2f80f8a29c90fc
+          MESA_COMMIT=5a07217f034b3e50d8c7c7794f97a2df1742613b
+          mkdir -p "$PANVK_DIR/panvk-licenses" "$PANVK_DIR/mesa-licenses"
+
+          # Android Bionic build for arm64; do not use the glibc/emulator build.
+          curl -fsSL --retry 3 \
+            "https://github.com/zenithblue-oss/panvk-kbase-android/releases/download/panvk-kbase-v26.3.1/libvulkan_panfrost-android-aarch64.so" \
+            -o "$PANVK_SO"
+          echo "62c2b3f98ca987d5ab50b6f01e2d2c1c5b3ee995fe93666aa5da9415f65c3348  $PANVK_SO" | shasum -a 256 -c -
+
+          # The PanVK release's own notice and the license texts for its kbase backend/UAPI.
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/zenithblue-oss/panvk-kbase-android/$PANVK_SOURCE_COMMIT/NOTICE.md" \
+            -o "$PANVK_DIR/NOTICE.md"
+          for license in MIT.txt GPL-2.0.txt Linux-syscall-note.txt; do
+            curl -fsSL --retry 3 \
+              "https://raw.githubusercontent.com/zenithblue-oss/panvk-kbase-android/$PANVK_SOURCE_COMMIT/LICENSES/$license" \
+              -o "$PANVK_DIR/panvk-licenses/$license"
+          done
+
+          # Mesa's LICENSES directory at the exact Mesa commit recorded by this PanVK release.
+          # Fail the build rather than shipping the binary if the upstream notices cannot be read.
+          python3 - "$MESA_COMMIT" "$PANVK_DIR/mesa-licenses" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          commit, destination = sys.argv[1:]
+          destination = pathlib.Path(destination)
+          project = urllib.parse.quote("mesa/mesa", safe="")
+          api = f"https://gitlab.freedesktop.org/api/v4/projects/{project}/repository/tree"
+          files = []
+          page = 1
+          while True:
+              query = urllib.parse.urlencode({
+                  "path": "LICENSES", "ref": commit, "recursive": "true",
+                  "per_page": 100, "page": page,
+              })
+              request = urllib.request.Request(
+                  f"{api}?{query}", headers={"User-Agent": "iDroid-PanVK-build"}
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  entries = json.load(response)
+              files.extend(item["path"] for item in entries if item.get("type") == "blob")
+              if len(entries) < 100:
+                  break
+              page += 1
+              if page > 20:
+                  raise RuntimeError("Mesa LICENSES listing exceeded 20 pages")
+
+          if not files:
+              raise RuntimeError("Mesa LICENSES directory was empty or unavailable")
+
+          for path in sorted(files):
+              relative = pathlib.PurePosixPath(path).relative_to("LICENSES")
+              output = destination.joinpath(*relative.parts)
+              output.parent.mkdir(parents=True, exist_ok=True)
+              url = (
+                  "https://gitlab.freedesktop.org/mesa/mesa/-/raw/"
+                  + commit + "/" + urllib.parse.quote(path, safe="/")
+              )
+              request = urllib.request.Request(
+                  url, headers={"User-Agent": "iDroid-PanVK-build"}
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  output.write_bytes(response.read())
+          print(f"Fetched {len(files)} Mesa license files at {commit}")
+          PY
+
+          {
+            echo "PanVK Android arm64 Vulkan driver; release panvk-kbase-v26.3.1."
+            echo "Binary: libvulkan_panfrost-android-aarch64.so"
+            echo "SHA-256: 62c2b3f98ca987d5ab50b6f01e2d2c1c5b3ee995fe93666aa5da9415f65c3348"
+            echo "PanVK source/notice revision: $PANVK_SOURCE_COMMIT"
+            echo "Mesa source revision: $MESA_COMMIT"
+            echo
+            echo "===== PanVK NOTICE.md ====="
+            cat "$PANVK_DIR/NOTICE.md"
+            for file in "$PANVK_DIR"/panvk-licenses/*.txt; do
+              echo
+              echo "===== PanVK $(basename "$file") ====="
+              cat "$file"
+            done
+            while IFS= read -r file; do
+              echo
+              echo "===== Mesa ${file#"$PANVK_DIR/mesa-licenses/"} ====="
+              cat "$file"
+            done < <(find "$PANVK_DIR/mesa-licenses" -type f | LC_ALL=C sort)
+          } > "$PANVK_NOTICES"
+          test -s "$PANVK_NOTICES"
+
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" \
+            PANVK="$PANVK_SO" PANVK_NOTICES="$PANVK_NOTICES" \
+            scripts/build-gpu.sh driver
 
       - name: Signing key
         env:
