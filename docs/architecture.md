@@ -137,6 +137,12 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
+- **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
+  audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
+  driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to
+  the app's `haptic.sock`. `HapticDetector` finds the taps and the vibrations in the
+  waveform, and `Haptics` plays them on the device's motor. iOS's haptic server starts once
+  `AHSFirmwareReadyNotifier` is in the IOKit registry (`add_haptics` in `kernel/iokit.cpp`).
 - **Battery (`BatteryLink.java`).** Sends Android's battery readings over an app-private Unix
   socket. The kernel checks the peer UID and waits up to two seconds for a valid initial report
   when the app configures the socket. IOKit reads one report per request and notifies clients
@@ -178,7 +184,7 @@ the app's network access:
   touches, button events and sensor samples come in. Serves multiple clients simultaneously
   (both the Android app and `tools/panel.py`).
 - **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
-  (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing one output device named
+  (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
   `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo
   48 kHz PCM to connected clients only while audio is playing. Everything above the driver
@@ -201,7 +207,7 @@ the app's network access:
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
-| `guest/audio/` | speaker driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
+| `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |

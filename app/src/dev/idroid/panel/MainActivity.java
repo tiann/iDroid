@@ -26,6 +26,7 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
+    private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
@@ -289,6 +290,7 @@ public final class MainActivity extends Activity {
         }, "boot").start();
         try { camera = new CameraLink(this); }
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+        haptics = HapticLink.open(this);
         volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
@@ -378,6 +380,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (camera != null) { camera.close(); camera = null; }
+        if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         audio.unregisterAudioDeviceCallback(deviceCallback);
         if (volume != null) volume.stop();

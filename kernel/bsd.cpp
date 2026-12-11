@@ -171,6 +171,38 @@ Sys open_camera(int flags, uint8_t stream) {
   return host(fd);
 }
 
+// The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
+// play it on. The app listens while it is on the screen, and the driver opens this each time
+// iOS starts the actuator: with no app there the haptics go nowhere. Each write is one IO
+// cycle of 16-bit samples, 48000 a second in one channel, taken whole or not at all.
+Sys open_haptic(int flags) {
+  if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (flags & O_ACCMODE) != O_WRONLY)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof address.sun_path, "%s/../haptic.sock", path::root()) >=
+      static_cast<int>(sizeof address.sun_path))
+    return Sys::fail(d::ENAMETOOLONG_);
+  // Never waits, the connection included: the caller holds up the audio server.
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  ucred peer{};
+  socklen_t peer_len = sizeof peer;
+  int err = 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
+    err = errno;
+  else if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid())
+    err = EACCES;
+  if (err) {
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  // The app leaves with the connection open, and a write to it then is EPIPE: the driver has
+  // asked for that (signal(SIGPIPE, SIG_IGN)), but the guest's sigaction records nothing yet.
+  signal(SIGPIPE, SIG_IGN);
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
@@ -194,6 +226,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.

@@ -578,6 +578,35 @@ void add_smc() {
   g_nodes.push_back(std::move(n));
 }
 
+// What the actuator's driver publishes when the actuator's firmware runs. The audio server
+// starts its haptic server (com.apple.audio.hapticd) at the first match of this class and not
+// before, so without the service every haptic ends at a connection nobody accepts. The
+// actuator here is the audio driver's device (guest/audio), which needs no firmware: the
+// service is there from the start, on a device whose device tree has haptics.
+void add_haptics() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AHSFirmwareReadyNotifier") return;
+    if (parent < 0 && g_nodes[i].name == "haptics-support-interface") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  Value cls;
+  cls.t = Value::kString;
+  cls.s = "AHSFirmwareReadyNotifier";
+  Node n;
+  n.name = n.cls = cls.s;
+  n.chain = {cls.s, "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", cls}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 // The disk's size is the phone's storage, where the files are: statfs answers that storage's
 // free space, and Settings takes the used space as the disk's size less that. The registry
 // is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
@@ -622,6 +651,7 @@ void load() {
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
   add_smc();
+  add_haptics();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
