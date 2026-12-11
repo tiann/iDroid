@@ -444,7 +444,24 @@ public final class SetupActivity extends Activity {
                 FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
                 main.postDelayed(this::render, 100);
             });
+            if (started) button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
+    }
+
+    /**
+     * Gives up a paused or failed download: what has come so far is deleted, once the user says
+     * so, and the download starts from nothing next time. Not while it runs: pause it first.
+     */
+    private void cancelDownload() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(getString(R.string.firmware_cancel))
+                .setMessage(getString(R.string.firmware_cancel_detail, Setup.bytes(FirmwareDownload.have(this))))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.firmware_cancel_confirm, (dialog, which) -> {
+                    if (!DownloadService.running()) FirmwareDownload.delete(this);
+                    render();
+                })
+                .show();
     }
 
     @Override
