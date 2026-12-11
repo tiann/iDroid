@@ -59,7 +59,11 @@ Besides the device and build requirements ([README.md](../README.md),
   workgroups of 512), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
   Tested on ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), which a phone's
-  system cannot use (it blends into `R32Float`);
+  system cannot use (it blends into `R32Float`). Samsung's Xclipse (Exynos 2200/2400/2500)
+  opens and is over the floor, but lists no `VK_KHR_maintenance8`, so `cameracaptured`'s
+  computed-offset kernels compile as an offset switch its driver does not finish: on Android
+  a compile helper's time is capped at thirty seconds and such a stage is refused in its
+  place ([docs/gpu/xclipse-exynos.md](../docs/gpu/xclipse-exynos.md));
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.

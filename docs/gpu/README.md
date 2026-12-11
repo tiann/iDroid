@@ -16,3 +16,8 @@ drivers). For build instructions, architecture overview, and test commands, see
   Snapdragon 8 Gen 2 is below metal2vulkan's floor, how `gpu-host --driver` loads Turnip through
   libadrenotools, the optional calibrated timestamps, and the `TP_UBWC_FLAG_HINT` mismatch behind
   diamond-shaped black dots.
+- [Samsung Xclipse on Exynos](xclipse-exynos.md) — why the screen froze seconds after the Home
+  Screen on Exynos 2200/2400/2500 phones (no `VK_KHR_maintenance8`, so `cameracaptured`'s kernels
+  compile as an offset switch Samsung's driver does not finish), the thirty-second Android cap on
+  a compile helper's time (`gpu/patches/reims-vgpu/0014`), and why Turnip is no longer tried
+  where KGSL is not.
