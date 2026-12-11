@@ -93,11 +93,32 @@ Metal bundle linked once more for watchOS (`scripts/build-gpu.sh`, `gpu/bundle/c
 on the CPU elsewhere. It is told it runs on its battery (a watch that charges shows Nightstand
 mode when left alone) unless Settings says it is on its charger.
 
-In the app, `Device` names the two devices; the watch's root, firmware and logs are under
+In the app, `Device` names the devices; the watch's root, firmware and logs are under
 `files/watch/`, the phone's where they always were, and the settings switch between them
 (one runs at a time). The watch's panel is drawn a whole number of times its
 own pixels inside a case (`WatchCase`), whose Digital Crown turns under a finger: the panel
 link's `IDCR` message, which ikernel hands on as a scroll event.
+
+### A third device: iPad (experimental)
+
+`fwprep install -device iPad14,1` makes a root out of iPadOS 27.2.1 (24B156) for an iPad mini
+(6th generation, Wi-Fi). It is the phone's chip and the phone's build, so nearly all of it is
+the phone's path: an OS cryptex, personas, SpringBoard, the phone's daemons and guest files,
+and the phone's code patches (chosen by the cache's UUID; the functions are the same ones).
+`identity::ios()` is what `ikernel` asks where a phone and an iPad agree. What differs:
+
+- **Identity and registry.** The identity file names the iPad and its 1488×2266 panel at
+  326 ppi; `chosen` has the phone's fuse state and `display-scale` 2.
+- **A backlight driver.** The iPad's panel is an LCD. BrightnessControl and CoreBrightness
+  (in `backboardd`) build the display's brightness modules, and with them libEDR's server,
+  only for a service matching `backlight-control`; without it Core Animation waits on that
+  server at every change of the display's state and SpringBoard's backlight watchdog ends
+  SpringBoard every 100 seconds. `fwprep registry` adds an `AppleARMBacklight` under the
+  tree's `backlight` node where the node has an LCD's current table, with the brightness
+  range and calibration from the tree's own product values. The brightness the guest sets
+  goes nowhere: the host's screen has its own.
+
+In the app it is a third `Device` (`files/pad/`), drawn as the phone is, without a case.
 
 ## Hardware rendering
 
