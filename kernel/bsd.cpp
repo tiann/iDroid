@@ -144,14 +144,31 @@ Sys open_camera(int flags, uint8_t stream) {
   address.sun_family = AF_UNIX;
   if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../camera.sock", path::root()) >=
       static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
   if (fd < 0) return host(fd);
-  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
-      send(fd, &stream, sizeof(stream), MSG_NOSIGNAL) == sizeof(stream))
-    return host(fd);
-  const int err = errno;
-  close(fd);
-  return Sys::fail(d::err(err));
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  ucred peer{};
+  socklen_t peer_len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid()) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
+  if (sent != sizeof(stream)) {
+    const int err = sent < 0 ? errno : EIO;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  return host(fd);
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {

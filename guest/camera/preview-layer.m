@@ -51,7 +51,10 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
 - (void)dealloc {
   if (_format) CFRelease(_format);
   if (_pool) CVPixelBufferPoolRelease(_pool);
-  if (_transfer) CFRelease(_transfer);
+  if (_transfer) {
+    VTPixelTransferSessionInvalidate(_transfer);
+    CFRelease(_transfer);
+  }
   [super dealloc];
 }
 @end
@@ -69,7 +72,7 @@ static void renderPreview(id sink, SEL selector, CMSampleBufferRef sample, id in
       IDroidPreviewConverter *converter = objc_getAssociatedObject(sink, &converterKey);
       if (!converter) {
         converter = [[IDroidPreviewConverter alloc] init];
-        objc_setAssociatedObject(sink, &converterKey, converter, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(sink, &converterKey, converter, OBJC_ASSOCIATION_RETAIN);
         [converter release];
       }
       copy = [converter copyPreview:sample image:source];

@@ -9,6 +9,7 @@
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -38,11 +39,18 @@ struct Table {
   const void *methods;
 };
 struct StreamState {
+  pthread_mutex_t lock;
+  pthread_cond_t done;
+  bool lockInit;
   NSMutableDictionary *properties;
   bool hasStillOutput;
   int width, height;
   bool front;
-  int control; /* fd + 1, zero-initialized by Core Media */
+  int control; /* fd + 1 while active, zero-initialized by Core Media */
+  uint64_t session;
+  bool pumping;
+  pthread_t pumpThread;
+  bool hasPumpThread;
 };
 
 static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
@@ -71,9 +79,11 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"PortType" : state->front ? @"PortTypeFront" : @"PortTypeBack",
     @"UniqueID" : state->front ? @"Front Camera" : @"Back Camera"
   };
-  id v = state->properties[(NSString *)k] ?: values[(NSString *)k];
+  pthread_mutex_lock(&state->lock);
+  id v = state->properties[(NSString *)k];
   if (v) {
     *out = CFRetain((CFTypeRef)v);
+    pthread_mutex_unlock(&state->lock);
     return 0;
   }
   if (CFEqual(k, CFSTR("SupportedPropertiesDictionary"))) {
@@ -82,10 +92,19 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       props[name] = [NSDictionary dictionary];
     for (NSString *name in @[@"PixelSize", @"FocalLength", @"LensFNumber"])
       if (state->properties[name]) props[name] = empty;
+    pthread_mutex_unlock(&state->lock);
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
-  } else if (CFEqual(k, CFSTR("SupportedFormatsArray"))) {
+    return 0;
+  }
+  pthread_mutex_unlock(&state->lock);
+  v = values[(NSString *)k];
+  if (v) {
+    *out = CFRetain((CFTypeRef)v);
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("SupportedFormatsArray"))) {
     CMFormatDescriptionRef fmt = NULL;
     CMVideoFormatDescriptionCreate(NULL, 0x34323076, state->width, state->height, NULL, &fmt);
     NSDictionary *output = @{
@@ -113,28 +132,52 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
-    if (!state->control || !state->hasStillOutput) return -12780;
-    const uint8_t shutter = 1;
-    return write(state->control - 1, &shutter, 1) == 1 ? 0 : -12780;
+    int err = -12780;
+    pthread_mutex_lock(&state->lock);
+    if (state->control && state->hasStillOutput) {
+      const uint8_t shutter = 1;
+      ssize_t n;
+      do {
+        n = send(state->control - 1, &shutter, 1, MSG_DONTWAIT);
+      } while (n < 0 && errno == EINTR);
+      if (n == 1) err = 0;
+    }
+    pthread_mutex_unlock(&state->lock);
+    return err;
   }
+  id old = nil;
+  pthread_mutex_lock(&state->lock);
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
+  old = [state->properties[(NSString *)k] retain];
   if (v)
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
+  pthread_mutex_unlock(&state->lock);
+  [old release];
   return 0;
 }
 typedef void (^FrameHandler)(CVPixelBufferRef, CMTime);
 static int stop_stream(CFTypeRef stream) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
-  if (state->control) {
-    int fd = state->control - 1;
-    state->control = 0;
+  if (!state->lockInit) return 0;
+  pthread_mutex_lock(&state->lock);
+  state->session++;
+  int fd = state->control ? state->control - 1 : -1;
+  state->control = 0;
+  state->hasStillOutput = false;
+  pthread_mutex_unlock(&state->lock);
+  if (fd >= 0) {
     shutdown(fd, SHUT_RDWR);
     close(fd);
-
   }
+  pthread_mutex_lock(&state->lock);
+  while (state->pumping &&
+         !(state->hasPumpThread && pthread_equal(pthread_self(), state->pumpThread))) {
+    pthread_cond_wait(&state->done, &state->lock);
+  }
+  pthread_mutex_unlock(&state->lock);
   return 0;
 }
 static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width,
@@ -191,64 +234,106 @@ static bool supported_size(struct FrameSize size) {
          (uint64_t)size.width * size.height <= 4096 * 3072;
 }
 
-static void pump(int fd, NSArray *outputs, bool front) {
-  struct FrameSize sizes[2];
-  if (!read_all(fd, sizes, sizeof(sizes)) || !supported_size(sizes[0]) || !supported_size(sizes[1])) {
-    close(fd);
-    return;
-  }
-  size_t capacity = MAX(sizes[0].width * sizes[0].height, sizes[1].width * sizes[1].height);
-  uint8_t *buf = malloc(8 + capacity * 3 / 2);
+static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, bool front) {
+  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
+  uint8_t *buf = NULL;
   int count = 0;
-  int64_t first = 0;
-  CMTime base = kCMTimeInvalid;
-  while (buf) {
-    uint8_t tag = 0;
-    if (!read_all(fd, &tag, 1) || tag > 1) break;
-    int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
-    if (!read_all(fd, buf, 8 + frameWidth * frameHeight * 3 / 2)) break;
-    @autoreleasepool {
-      for (NSDictionary *output in outputs) {
-        BOOL still = [output[@"StillImage"] boolValue];
-        if (still != (tag == 1))
-          continue;
-        CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
-        FrameHandler emit = output[@"PixelBufferHandler"];
-        CVPixelBufferRef pixel = NULL;
-        if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))
-          break;
-        if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {
+  bool active;
+  pthread_mutex_lock(&state->lock);
+  state->pumpThread = pthread_self();
+  state->hasPumpThread = true;
+  active = (state->session == session && state->control != 0);
+  pthread_mutex_unlock(&state->lock);
+
+  struct FrameSize sizes[2];
+  if (active && read_all(fd, sizes, sizeof(sizes)) &&
+      supported_size(sizes[0]) && supported_size(sizes[1])) {
+    size_t capacity = MAX((size_t)sizes[0].width * sizes[0].height,
+                          (size_t)sizes[1].width * sizes[1].height);
+    buf = malloc(8 + capacity * 3 / 2);
+    int64_t first = 0;
+    CMTime base = kCMTimeInvalid;
+    while (buf) {
+      uint8_t tag = 0;
+      if (!read_all(fd, &tag, 1) || tag > 1) break;
+      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
+      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
+      pthread_mutex_lock(&state->lock);
+      active = (state->session == session && state->control != 0);
+      pthread_mutex_unlock(&state->lock);
+      if (!active) break;
+      @autoreleasepool {
+        for (NSDictionary *output in outputs) {
+          BOOL still = [output[@"StillImage"] boolValue];
+          if (still != (tag == 1))
+            continue;
+          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
+          FrameHandler emit = output[@"PixelBufferHandler"];
+          CVPixelBufferRef pixel = NULL;
+          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))
+            break;
+          if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {
+            CVPixelBufferRelease(pixel);
+            continue;
+          }
+          int64_t ts;
+          memcpy(&ts, buf, sizeof(ts));
+          if (!first) {
+            first = ts;
+            base = CMClockGetTime(CMClockGetHostTimeClock());
+          }
+          CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
+          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
+                                kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                kCVAttachmentMode_ShouldPropagate);
+          CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
+                                (CFTypeRef) @{@"PortType" : front ? @"PortTypeFront" : @"PortTypeBack"},
+                                kCVAttachmentMode_ShouldPropagate);
+          emit(pixel, pts);
+          if (output == outputs.firstObject)
+            count++;
           CVPixelBufferRelease(pixel);
-          continue;
         }
-        int64_t ts;
-        memcpy(&ts, buf, sizeof(ts));
-        if (!first) {
-          first = ts;
-          base = CMClockGetTime(CMClockGetHostTimeClock());
-        }
-        CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
-        CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                              kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-                              kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
-                              (CFTypeRef) @{@"PortType" : front ? @"PortTypeFront" : @"PortTypeBack"},
-                              kCVAttachmentMode_ShouldPropagate);
-        emit(pixel, pts);
-        if (output == outputs.firstObject)
-          count++;
-        CVPixelBufferRelease(pixel);
       }
     }
   }
   free(buf);
   close(fd);
+  int staleControl = -1;
+  pthread_mutex_lock(&state->lock);
+  if (state->session == session) {
+    if (state->control) {
+      staleControl = state->control - 1;
+      state->control = 0;
+    }
+    state->hasStillOutput = false;
+  }
+  state->hasPumpThread = false;
+  state->pumping = false;
+  pthread_cond_broadcast(&state->done);
+  pthread_mutex_unlock(&state->lock);
+  if (staleControl >= 0) close(staleControl);
   fprintf(stderr, "camera-provider stopped after %d frames\n", count);
+  CFRelease(stream);
 }
 static int start_stream(CFTypeRef stream) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
-  if (state->control)
+  pthread_mutex_lock(&state->lock);
+  if (state->control) {
+    pthread_mutex_unlock(&state->lock);
     return 0;
+  }
+  if (state->pumping && state->hasPumpThread &&
+      pthread_equal(pthread_self(), state->pumpThread)) {
+    pthread_mutex_unlock(&state->lock);
+    return -12780;
+  }
+  while (state->pumping)
+    pthread_cond_wait(&state->done, &state->lock);
+  if (state->control) {
+    pthread_mutex_unlock(&state->lock);
+    return 0;
+  }
   NSDictionary *props = state->properties;
   NSMutableArray *outputs = [NSMutableArray array];
   BOOL hasStillOutput = NO;
@@ -257,31 +342,62 @@ static int start_stream(CFTypeRef stream) {
       continue;
     id block = props[@"VideoOutputHandlers"][name][@"PixelBufferHandler"];
     id pool = props[@"VideoOutputConfigurations"][name][@"BufferPool"];
-    if (!block || block == [NSNull null] || !pool)
+    if (!block || block == [NSNull null] || !pool) {
+      pthread_mutex_unlock(&state->lock);
       return -12780;
+    }
     BOOL still = [name isEqualToString:@"StillImage"];
     hasStillOutput |= still;
     [outputs addObject:@{@"BufferPool" : pool, @"PixelBufferHandler" : block,
                          @"StillImage" : @(still)}];
   }
-  if (!outputs.count)
+  if (!outputs.count) {
+    pthread_mutex_unlock(&state->lock);
     return -12780;
-  int fd = open(state->front ? "/dev/idroid-camera-front-stream" : "/dev/idroid-camera-stream", O_RDWR);
+  }
+  bool front = state->front;
+  uint64_t expectedSession = state->session;
+  pthread_mutex_unlock(&state->lock);
+
+  int fd = open(front ? "/dev/idroid-camera-front-stream" : "/dev/idroid-camera-stream",
+                O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     perror("camera-provider open");
     return -12780;
   }
-  int control = dup(fd);
+  int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (control < 0) {
     close(fd);
     return -12780;
   }
+
+  pthread_mutex_lock(&state->lock);
+  if (state->control || state->session != expectedSession) {
+    int alreadyRunning = state->control != 0;
+    pthread_mutex_unlock(&state->lock);
+    close(control);
+    close(fd);
+    return alreadyRunning ? 0 : -12780;
+  }
+  while (state->pumping)
+    pthread_cond_wait(&state->done, &state->lock);
+  if (state->control || state->session != expectedSession) {
+    int alreadyRunning = state->control != 0;
+    pthread_mutex_unlock(&state->lock);
+    close(control);
+    close(fd);
+    return alreadyRunning ? 0 : -12780;
+  }
+  uint64_t session = ++state->session;
   state->hasStillOutput = hasStillOutput;
-  bool front = state->front;
   state->control = control + 1;
+  state->pumping = true;
+  state->hasPumpThread = false;
+  CFRetain(stream);
+  pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
                  ^{
-                   pump(fd, outputs, front);
+                   pump(stream, fd, session, outputs, front);
                  });
   return 0;
 }
@@ -290,6 +406,12 @@ static void stream_dispose(CFTypeRef o) {
   stop_stream(o);
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   [state->properties release];
+  state->properties = nil;
+  if (state->lockInit) {
+    pthread_cond_destroy(&state->done);
+    pthread_mutex_destroy(&state->lock);
+    state->lockInit = false;
+  }
 }
 static int stop(CFTypeRef o) {
   (void)o;
@@ -356,6 +478,9 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);
     if (err) return err;
     struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
+    pthread_mutex_init(&state->lock, NULL);
+    pthread_cond_init(&state->done, NULL);
+    state->lockInit = true;
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
     state->front = front;

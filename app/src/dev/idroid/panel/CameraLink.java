@@ -8,8 +8,10 @@ import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.hardware.display.DisplayManager;
 import android.content.Context;
-import android.view.WindowManager;
+import android.view.Display;
+import android.util.DisplayMetrics;
 import android.util.Size;
 import android.util.SizeF;
 import android.media.Image;
@@ -30,6 +32,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 import org.json.JSONException;
 
@@ -41,16 +45,25 @@ final class CameraLink implements Closeable {
     private final Handler handler;
     private final HandlerThread socketThread = new HandlerThread("camera-socket");
     private final Handler sender;
+    private static final class Client {
+        final LocalSocket socket;
+        final boolean front;
+        Client(LocalSocket socket, boolean front) {
+            this.socket = socket;
+            this.front = front;
+        }
+    }
+
     private final File path;
     private LocalSocket bound;
     private LocalServerSocket listener;
-    private volatile LocalSocket current;
+    private volatile Client current;
     private volatile boolean closed;
+    private Client activeClient;
     private CameraDevice camera;
     private ImageReader reader;
     private ImageReader stillReader;
     private CameraCaptureSession session;
-    private boolean front;
     private Integer cameraRotation;
     private boolean previewShot;
     private int copyRotation;
@@ -71,43 +84,74 @@ final class CameraLink implements Closeable {
 
     private void serve() {
         while (!closed) {
-            try (LocalSocket peer = listener.accept()) {
-                if (peer.getPeerCredentials().getUid() != android.os.Process.myUid()) continue;
-                int mode = peer.getInputStream().read();
-                if (mode != 5 && mode != 7) continue;
-                front = mode == 7;
-                current = peer;
-                activity.runOnUiThread(() -> {
-                    if (closed || current != peer) return;
-                    if (activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
-                        handler.post(() -> open(peer));
-                    else activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
-                });
-                try {
-                    while (peer.getInputStream().read() == 1)
-                        handler.post(() -> captureStill(peer));
-                } finally {
-                    current = null;
-                    handler.post(this::releaseCamera);
+            try {
+                LocalSocket peer = listener.accept();
+                if (closed) {
+                    try { peer.close(); } catch (IOException ignored) {}
+                    break;
                 }
+                new Thread(() -> handleClient(peer), "camera-peer").start();
             } catch (IOException e) {
-                if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
+                if (!closed) Log.w("iDroidCamera", "Capture listener closed", e);
+            }
+        }
+    }
+
+    private void handleClient(LocalSocket peer) {
+        Client client = null;
+        try (LocalSocket socket = peer) {
+            if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
+            socket.setSoTimeout(5000);
+            int mode = socket.getInputStream().read();
+            if (mode != 5 && mode != 7) return;
+            socket.setSoTimeout(0);
+            client = new Client(socket, mode == 7);
+            Client previous;
+            synchronized (this) {
+                if (closed) return;
+                previous = current;
+                current = client;
+            }
+            if (previous != null) disconnect(previous.socket);
+            Client active = client;
+            activity.runOnUiThread(() -> {
+                if (closed || current != active) return;
+                if (activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                    handler.post(() -> open(active));
+                else activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
+            });
+            while (socket.getInputStream().read() == 1)
+                handler.post(() -> captureStill(active));
+        } catch (IOException e) {
+            if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
+        } finally {
+            if (client != null) {
+                Client finishing = client;
+                boolean wasCurrent;
+                synchronized (this) {
+                    wasCurrent = (current == finishing);
+                    if (wasCurrent) current = null;
+                }
+                if (wasCurrent) handler.post(() -> releaseCameraIf(finishing));
             }
         }
     }
 
     void permissionResult(boolean allowed) {
-        LocalSocket peer = current;
-        if (peer == null) return;
-        if (allowed) handler.post(() -> open(peer));
-        else disconnect(peer);
+        Client client = current;
+        if (client == null) return;
+        if (allowed) handler.post(() -> open(client));
+        else disconnect(client.socket);
     }
 
-    private void open(LocalSocket peer) {
-        if (closed || current != peer) return;
+    private void open(Client client) {
+        if (closed || current != client) return;
+        releaseCamera();
+        activeClient = client;
         CameraManager manager = activity.getSystemService(CameraManager.class);
+        if (manager == null) { disconnect(client.socket); return; }
         try {
-            int facing = front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
+            int facing = client.front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
             for (String id : manager.getCameraIdList()) {
                 CameraCharacteristics info = manager.getCameraCharacteristics(id);
                 if (!Integer.valueOf(facing).equals(info.get(CameraCharacteristics.LENS_FACING))) continue;
@@ -120,21 +164,29 @@ final class CameraLink implements Closeable {
                         ? 0 : degrees;
                 manager.openCamera(id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
-                        if (current != peer || closed) { device.close(); return; }
+                        if (current != client || closed) { device.close(); return; }
                         camera = device;
                         cameraRotation = rotation;
                         copyRotation = softwareRotation;
-                        startPreview(peer, sizes, info);
+                        startPreview(client, sizes, info);
                     }
-                    @Override public void onDisconnected(CameraDevice device) { device.close(); disconnect(peer); }
-                    @Override public void onError(CameraDevice device, int error) { device.close(); disconnect(peer); }
+                    @Override public void onDisconnected(CameraDevice device) {
+                        if (camera == device) releaseCamera();
+                        else device.close();
+                        disconnect(client.socket);
+                    }
+                    @Override public void onError(CameraDevice device, int error) {
+                        if (camera == device) releaseCamera();
+                        else device.close();
+                        disconnect(client.socket);
+                    }
                 }, handler);
                 return;
             }
         } catch (CameraAccessException | SecurityException e) {
             Log.w("iDroidCamera", "Cannot open requested camera", e);
         }
-        disconnect(peer);
+        disconnect(client.socket);
     }
 
     private static Size[] yuvSizes(CameraCharacteristics info) {
@@ -143,11 +195,26 @@ final class CameraLink implements Closeable {
     }
 
     private static Size previewSize(Context context, Size[] sizes) {
-        android.graphics.Point screen = new android.graphics.Point();
-        context.getSystemService(WindowManager.class).getDefaultDisplay().getRealSize(screen);
+        int w = 0, h = 0;
+        DisplayManager dm = context.getSystemService(DisplayManager.class);
+        Display display = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+        if (display != null) {
+            Display.Mode mode = display.getMode();
+            w = mode.getPhysicalWidth();
+            h = mode.getPhysicalHeight();
+        }
+        if (w <= 0 || h <= 0) {
+            DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+            w = metrics.widthPixels;
+            h = metrics.heightPixels;
+        }
+        if (w <= 0 || h <= 0) {
+            w = 1920;
+            h = 1080;
+        }
         // Camera2 PREVIEW is bounded by the display and 1080p when paired with maximum YUV.
-        return selectSize(sizes, Math.min(1920, Math.max(screen.x, screen.y)),
-                          Math.min(1080, Math.min(screen.x, screen.y)));
+        return selectSize(sizes, Math.min(1920, Math.max(w, h)),
+                          Math.min(1080, Math.min(w, h)));
     }
 
     private static Size stillSize(Context context, CameraCharacteristics info, Size[] sizes) {
@@ -182,6 +249,7 @@ final class CameraLink implements Closeable {
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
         CameraManager manager = context.getSystemService(CameraManager.class);
         JSONObject lenses = new JSONObject();
+        if (manager == null) return lenses;
         for (String id : manager.getCameraIdList()) {
             CameraCharacteristics info = manager.getCameraCharacteristics(id);
             Integer facing = info.get(CameraCharacteristics.LENS_FACING);
@@ -199,7 +267,7 @@ final class CameraLink implements Closeable {
             float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
             SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
             Size pixels = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
-            if (physical != null && pixels != null)
+            if (physical != null && pixels != null && pixels.getWidth() > 0)
                 lens.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
             if (focal != null && focal.length > 0) lens.put("FocalLength", focal[0]);
             if (apertures != null && apertures.length > 0) lens.put("LensFNumber", apertures[0]);
@@ -228,32 +296,32 @@ final class CameraLink implements Closeable {
         return builder.build();
     }
 
-    private void startPreview(LocalSocket peer, Size[] sizes, CameraCharacteristics info) {
+    private void startPreview(Client client, Size[] sizes, CameraCharacteristics info) {
         try {
-            OutputStream out = peer.getOutputStream();
+            OutputStream out = client.socket.getOutputStream();
             Size still = stillSize(activity, info, sizes);
             Size preview = previewSize(activity, sizes);
             if (preview == null) preview = still;
             previewShot = false;
-            reader = makeReader(peer, out, preview, 0);
+            reader = makeReader(client, out, preview, 0);
             if (!still.equals(preview))
-                stillReader = makeReader(peer, out, still, 1);
-            try { configureSession(peer); }
-            catch (IllegalArgumentException e) { retryPreviewOnly(peer); }
+                stillReader = makeReader(client, out, still, 1);
+            try { configureSession(client); }
+            catch (IllegalArgumentException e) { retryPreviewOnly(client); }
         } catch (IOException | CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Preview configuration failed", e);
-            disconnect(peer);
+            disconnect(client.socket);
         }
     }
 
-    private void configureSession(LocalSocket peer) throws CameraAccessException {
+    private void configureSession(Client client) throws CameraAccessException {
         List<Surface> targets = new ArrayList<>();
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
         CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
         camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
             @Override public void onConfigured(CameraCaptureSession configured) {
-                if (current != peer || closed) { configured.close(); return; }
+                if (current != client || closed) { configured.close(); return; }
                 session = configured;
                 try {
                     ImageReader still = stillReader != null ? stillReader : reader;
@@ -261,28 +329,28 @@ final class CameraLink implements Closeable {
                     ByteBuffer dimensions = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
                     for (ImageReader src : new ImageReader[]{reader, still})
                         dimensions.putInt(swap ? src.getHeight() : src.getWidth()).putInt(swap ? src.getWidth() : src.getHeight());
-                    peer.getOutputStream().write(dimensions.array());
+                    client.socket.getOutputStream().write(dimensions.array());
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation);
                     configured.setRepeatingRequest(preview, null, handler);
-                } catch (IOException | CameraAccessException | IllegalStateException e) { disconnect(peer); }
+                } catch (IOException | CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
             }
             @Override public void onConfigureFailed(CameraCaptureSession failed) {
-                if (current != peer || closed) return;
-                try { retryPreviewOnly(peer); }
-                catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { disconnect(peer); }
+                if (current != client || closed) return;
+                try { retryPreviewOnly(client); }
+                catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { disconnect(client.socket); }
             }
         }, handler);
     }
 
-    private void retryPreviewOnly(LocalSocket peer) throws CameraAccessException {
-        if (stillReader == null) { disconnect(peer); return; }
+    private void retryPreviewOnly(Client client) throws CameraAccessException {
+        if (stillReader == null) { disconnect(client.socket); return; }
         stillReader.close();
         stillReader = null;
-        configureSession(peer);
+        configureSession(client);
     }
 
-    private ImageReader makeReader(LocalSocket peer, OutputStream out, Size size, int tag) {
+    private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
         int payload = 1 + Long.BYTES;
         byte[] frame = new byte[payload + width * height * 3 / 2];
@@ -294,7 +362,7 @@ final class CameraLink implements Closeable {
             private boolean sending;
 
             @Override public void onImageAvailable(ImageReader source) {
-                if (current != peer || (source != reader && source != stillReader)) return;
+                if (current != client || (source != reader && source != stillReader)) return;
                 if (sending && tag == 1) return;
                 try (Image image = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage()) {
                     // Always drain preview buffers, even while the guest is busy consuming the last frame.
@@ -312,7 +380,7 @@ final class CameraLink implements Closeable {
                 sending = true;
                 sender.post(() -> {
                     try { out.write(frame); }
-                    catch (IOException e) { disconnect(peer); }
+                    catch (IOException e) { disconnect(client.socket); }
                     handler.post(() -> {
                         sending = false;
                         if (tag == 1) onImageAvailable(source);
@@ -323,18 +391,18 @@ final class CameraLink implements Closeable {
         return images;
     }
 
-    private void captureStill(LocalSocket peer) {
-        if (current != peer || session == null) return;
+    private void captureStill(Client client) {
+        if (current != client || session == null) return;
         if (stillReader == null) { previewShot = true; return; }
         try {
             CaptureRequest shot = request(CameraDevice.TEMPLATE_STILL_CAPTURE, stillReader.getSurface());
             session.capture(shot, new CameraCaptureSession.CaptureCallback() {
                 @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest req,
                                                       CaptureFailure failure) {
-                    disconnect(peer);
+                    disconnect(client.socket);
                 }
             }, handler);
-        } catch (CameraAccessException | IllegalStateException e) { disconnect(peer); }
+        } catch (CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
     }
 
     private static void copyPlane(Image.Plane plane, byte[] frame, int offset, int width,
@@ -374,7 +442,12 @@ final class CameraLink implements Closeable {
         }
     }
 
+    private void releaseCameraIf(Client owner) {
+        if (activeClient == owner) releaseCamera();
+    }
+
     private void releaseCamera() {
+        activeClient = null;
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
         if (reader != null) { reader.close(); reader = null; }
@@ -387,13 +460,28 @@ final class CameraLink implements Closeable {
     }
 
     @Override public void close() {
-        closed = true;
-        LocalSocket peer = current;
-        if (peer != null) disconnect(peer);
+        Client peer;
+        synchronized (this) {
+            closed = true;
+            peer = current;
+            current = null;
+        }
+        if (peer != null) disconnect(peer.socket);
         try { listener.close(); } catch (IOException ignored) {}
         try { bound.close(); } catch (IOException ignored) {}
         path.delete();
-        handler.post(this::releaseCamera);
+        if (Thread.currentThread() == thread) {
+            releaseCamera();
+        } else {
+            CountDownLatch released = new CountDownLatch(1);
+            if (handler.post(() -> {
+                try { releaseCamera(); }
+                finally { released.countDown(); }
+            })) {
+                try { released.await(1, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+        }
         thread.quitSafely();
         socketThread.quitSafely();
     }
