@@ -222,9 +222,12 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll() {
+        long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
+        int uid = android.os.Process.myUid();
+        int mine = 0;
         java.util.List<Integer> hosts = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
@@ -234,6 +237,17 @@ final class Kernel {
                 continue;
             }
             if (pid == self) continue;
+            // A phone's /proc holds a thousand entries and most are other apps' processes: their
+            // exe cannot be read (EACCES), so a readlink at each is a refused permission check,
+            // and on a phone that is most of what this scan costs (AGENTS.md: seconds). The
+            // owner of the directory is the process's uid: one stat, which never looks at the
+            // exe, tells whose it is, and only this app's - ikernel's, the GPU host's - go on.
+            try {
+                if (Os.stat(e.getPath()).st_uid != uid) continue;
+            } catch (ErrnoException x) {
+                continue;
+            }
+            ++mine;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
                 if (exe.endsWith("/libikernel.so")) {
@@ -248,6 +262,12 @@ final class Kernel {
                 // not ours, or gone
             }
         }
+        // What the scan cost, for a bug report: a phone's /proc is a thousand entries and this
+        // used to readlink at nearly every one (AGENTS.md: seconds), so the number says whether
+        // the uid check is doing what it is there for. Before the wait below, which is the GPU
+        // host's time, not the scan's.
+        Log.i(TAG, "killAll: " + entries.length + " entries, " + mine + " ours, "
+                + (android.os.SystemClock.uptimeMillis() - began) + " ms");
         for (int pid : hosts) {
             try {
                 Os.kill(pid, android.system.OsConstants.SIGTERM);

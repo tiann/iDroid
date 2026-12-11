@@ -111,9 +111,10 @@ func TestDNSJob(t *testing.T) {
 }
 
 // `fwprep job` on a root an older fwprep pruned, stamped or not: chronod and the posters come
-// back, without a firmware install.
+// back, without a firmware install. v7 is the stamp an installed root carries today, the one
+// the eager chronod job has to reach.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -183,8 +184,8 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		t.Fatal(err)
 	}
 	job, ok := doc["LaunchDaemons"].(map[string]any)[chronodKey].(map[string]any)
-	if !ok || job["RunAtLoad"] != nil || job["MachServices"] == nil {
-		t.Errorf("chronod job = %#v, want on demand", job)
+	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
+		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
 	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
 		t.Error("installer job missing")
