@@ -1617,8 +1617,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_gettid: {
       // gettid(uid*, gid*): the real ids of the identity the calling thread assumed (settid).
       // A thread that assumed none has none to give: ESRCH, and neither pointer is written, as
-      // XNU's gettid (bsd/kern/kern_prot.c). Otherwise each id is copied out as suword does: an
-      // address that is not the guest's is EFAULT for the caller, not a fault in ikernel.
+      // XNU's gettid (bsd/kern/kern_prot.c). Otherwise each id is copied out. An address that
+      // is not the guest's is EFAULT here, on purpose: XNU's suword fails with -1, which its
+      // arm64 dispatch takes as ERESTART and runs the call again, so the caller never gets
+      // past it; EFAULT lets it go on.
       if (!proc::assumed_identity()) return Sys::fail(d::ESRCH_);
       const proc::Cred& cr = proc::cred();
       if (!copy_out(a[0], &cr.ruid, sizeof cr.ruid) || !copy_out(a[1], &cr.rgid, sizeof cr.rgid))
