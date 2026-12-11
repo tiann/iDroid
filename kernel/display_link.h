@@ -19,10 +19,12 @@
 //              acquire fence. Bit 1 says this host accepts release fences and retains frames
 //              until they are released even if the app's layer goes away.
 // App to host:
-//   released:  'IDRL', sequence. The frame is off the screen (or was never shown). Where the
-//              frame's flags allow it, the packet may carry a fence to wait on before reuse.
+//   released:  'IDRL', sequence, flags. Bit 0 says exactly one release fence is attached.
+//              With flags 0 the frame is already safe to reuse. A mismatched packet never
+//              releases the frame.
 //   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
-//              each surface change. The host sends no new frames while the app has no surface.
+//              each surface change. The next word is 1 for apps that mark attached release
+//              fences. The host sends no new frames while the app has no surface.
 //
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
@@ -40,6 +42,7 @@ enum {
 enum {
   kDisplayAcquireFence = 1u << 0,
   kDisplayReleaseFences = 1u << 1,
+  kDisplayReleaseFence = 1u << 0,
 };
 
 struct DisplayPacket {

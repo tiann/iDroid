@@ -12,6 +12,7 @@
 #include <android/surface_control.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
@@ -82,8 +83,9 @@ static void set_rate(ASurfaceTransaction* t) {
   g_rate_set = g_rate;
 }
 
-static void send_released(int fd, uint32_t seq, int fence) {
-  struct DisplayPacket p = {kDisplayReleased, seq, 0, 0, 0};
+// Returns an errno value on failure. Sending a fence must not block SurfaceFlinger's callback.
+static int send_released(int fd, uint32_t seq, int fence) {
+  struct DisplayPacket p = {kDisplayReleased, seq, fence >= 0 ? kDisplayReleaseFence : 0, 0, 0};
   struct iovec iov = {&p, sizeof p};
   struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
   _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {0};
@@ -97,9 +99,10 @@ static void send_released(int fd, uint32_t seq, int fence) {
     memcpy(CMSG_DATA(c), &fence, sizeof fence);
   }
   ssize_t sent;
-  do sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
+  do sent = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
-  if (sent != (ssize_t)sizeof p) shutdown(fd, SHUT_RDWR);
+  if (sent < 0) return errno;
+  return sent == (ssize_t)sizeof p ? 0 : EIO;
 }
 
 typedef void (*SetBufferWithRelease)(ASurfaceTransaction*, ASurfaceControl*, AHardwareBuffer*, int,
@@ -117,13 +120,14 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, 0, 0};
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, 1, 0};
   send(g_client, &p, sizeof p, MSG_NOSIGNAL);
 }
 
 struct FrameRelease {
   uint32_t generation, seq;
   int forward_fence;
+  int fence;
 };
 
 static int wait_release(int fence, int timeout) {
@@ -135,17 +139,64 @@ static int wait_release(int fence, int timeout) {
   return ready > 0 && (p.revents & POLLIN);
 }
 
-static void on_buffer_release(void* context, int fence) {
-  struct FrameRelease* frame = context;
-  int ready = frame->forward_fence || wait_release(fence, -1);
+// The generation check also covers a worker completing after the socket has been replaced.
+static int acknowledge(const struct FrameRelease* frame, int fence, int ready, int* retry_fd) {
+  int error = 0;
   pthread_mutex_lock(&g_client_lock);
   if (frame->generation == g_generation && g_client >= 0) {
-    if (ready) send_released(g_client, frame->seq, frame->forward_fence ? fence : -1);
-    else shutdown(g_client, SHUT_RDWR);
+    error = ready ? send_released(g_client, frame->seq, fence) : EIO;
+    if (error == EAGAIN && retry_fd) *retry_fd = fcntl(g_client, F_DUPFD_CLOEXEC, 0);
+    else if (error && !(error == EAGAIN || (fence >= 0 && error == ETOOMANYREFS)))
+      shutdown(g_client, SHUT_RDWR);
   }
   pthread_mutex_unlock(&g_client_lock);
-  if (fence >= 0) close(fence);
+  return error;
+}
+
+static void free_release(struct FrameRelease* frame) {
+  if (frame->fence >= 0) close(frame->fence);
   free(frame);
+}
+
+static void* release_after_fence(void* context) {
+  struct FrameRelease* frame = context;
+  int ready = wait_release(frame->fence, -1);
+  for (;;) {
+    int retry_fd = -1;
+    if (acknowledge(frame, -1, ready, &retry_fd) != EAGAIN) break;
+    if (retry_fd < 0) {
+      acknowledge(frame, -1, 0, NULL);
+      break;
+    }
+    struct pollfd p = {retry_fd, POLLOUT, 0};
+    int writable;
+    do writable = poll(&p, 1, -1);
+    while (writable < 0 && errno == EINTR);
+    close(retry_fd);
+    ready = writable > 0 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLHUP));
+  }
+  free_release(frame);
+  return NULL;
+}
+
+static void on_buffer_release(void* context, int fence) {
+  struct FrameRelease* frame = context;
+  frame->fence = fence;
+  if (fence < 0 || frame->forward_fence) {
+    int error = acknowledge(frame, fence, 1, NULL);
+    if (error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS)) {
+      free_release(frame);
+      return;
+    }
+  }
+  // At most the image reader's in-flight frames can be waiting on this path.
+  pthread_t worker;
+  if (pthread_create(&worker, NULL, release_after_fence, frame) == 0) {
+    pthread_detach(worker);
+    return;
+  }
+  acknowledge(frame, -1, 0, NULL);
+  free_release(frame);
 }
 
 // A transaction's end: the frame it replaced is off the screen once its release fence
@@ -160,13 +211,14 @@ struct Shown {
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
   int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
-  if (fence >= 0) {
-    wait_release(fence, 1000);
-    close(fence);
+  int ready = wait_release(fence, 1000);
+  if (fence >= 0) close(fence);
+  if (shown->replaced) {
+    struct FrameRelease previous = {.generation = shown->generation, .seq = shown->replaced_seq};
+    if (acknowledge(&previous, -1, ready, NULL) == EAGAIN)
+      acknowledge(&previous, -1, 0, NULL);
   }
   pthread_mutex_lock(&g_lock);
-  if (shown->replaced && shown->generation == g_generation && g_client >= 0)
-    send_released(g_client, shown->replaced_seq, -1);
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
   free(shown);
@@ -189,7 +241,8 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
-      *frame = (struct FrameRelease){g_generation, seq, (flags & kDisplayReleaseFences) != 0};
+      *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
+                                     .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
@@ -236,7 +289,7 @@ static void serve(int fd) {
   LOGI("display link: the host is here");
   for (;;) {
     struct DisplayPacket p;
-    char control[CMSG_SPACE(sizeof(int) * 4)];
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
     struct iovec iov = {&p, sizeof p};
     struct msghdr msg = {0};
     msg.msg_iov = &iov;
@@ -245,16 +298,22 @@ static void serve(int fd) {
     msg.msg_controllen = sizeof control;
     ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
     if (n < 0 && errno == EINTR) continue;
-    if (n != (ssize_t)sizeof p) break;
+    if (n <= 0) break;
     int fence = -1;
+    size_t descriptors = 0;
     for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
       if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
       int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+      descriptors += count;
       for (int i = 0; i < count; ++i) {
         int got;
         memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
         if (fence < 0) fence = got; else close(got);
       }
+    }
+    if (n != (ssize_t)sizeof p || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+      if (fence >= 0) close(fence);
+      break;
     }
     uint64_t id = (uint64_t)p.b << 32 | p.a;
     if (p.magic == kDisplayBuffer) {
@@ -272,6 +331,10 @@ static void serve(int fd) {
       g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrame) {
+      if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
+        if (fence >= 0) close(fence);
+        break;
+      }
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
@@ -281,10 +344,10 @@ static void serve(int fd) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         pthread_mutex_unlock(&g_lock);
       } else {
+        const struct FrameRelease frame = {.generation = g_generation, .seq = p.c};
         pthread_mutex_unlock(&g_lock);
-        const int forward = (p.d & kDisplayReleaseFences) != 0;
-        if (forward || wait_release(fence, -1)) send_released(fd, p.c, forward ? fence : -1);
-        else shutdown(fd, SHUT_RDWR);
+        if (acknowledge(&frame, -1, wait_release(fence, -1), NULL) == EAGAIN)
+          acknowledge(&frame, -1, 0, NULL);
         if (fence >= 0) close(fence);
       }
     } else {
@@ -296,7 +359,18 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_client_lock);
   g_client = -1;
   ++g_generation;
+  // Wake workers holding a duplicate of this socket before we close the connection.
+  shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
+  if (g_layer && g_on_screen) {
+    SetBufferWithRelease set = buffer_release_api();
+    if (set) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    }
+  }
   g_on_screen = 0;
   forget_buffers();
   apply(NULL, 0, 0, -1, 0, 0);  // the layer hides: what is under it shows
@@ -339,6 +413,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     SetBufferWithRelease set = buffer_release_api();
     if (set && g_on_screen) set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
     ASurfaceTransaction_reparent(t, g_layer->control, NULL);
+    if (!set && g_on_screen && g_client >= 0) {
+      // Removing the layer is the transaction that releases its last buffer.
+      struct Shown* shown = malloc(sizeof *shown);
+      *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+      ++g_layer->holds;
+      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+    }
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
     layer_drop(g_layer);
@@ -353,8 +434,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_layer->holds = 1;
   }
   g_rate_set = 0;  // a new layer has no rate yet
-  // On older Android the next transaction cannot report the old layer's current buffer.
-  if (!buffer_release_api() && g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq, -1);
   g_on_screen = 0;
   send_showing();
   if (!g_started) {

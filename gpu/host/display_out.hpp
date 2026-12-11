@@ -66,7 +66,7 @@ class DisplayOut {
   // Whether the app shows what is presented now.
   bool showing() {
     std::lock_guard<std::mutex> hold(lock_);
-    return link_ >= 0 && showing_;
+    return link_ >= 0 && showing_ && !retired_;
   }
 
   // A second's count, for the log: frames sent, and since the start.
@@ -90,8 +90,9 @@ class DisplayOut {
     if (held_.size() == kImages) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages; });
+      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_; });
     }
+    if (retired_) return;
     AImage* image = nullptr;
     int fence = -1;
     media_status_t r = AImageReader_acquireNextImageAsync(reader_, &image, &fence);
@@ -156,15 +157,6 @@ class DisplayOut {
     }
   }
 
-  void forget_link() {  // lock_ held
-    for (auto& [seq, image] : held_) AImage_delete(image);
-    held_.clear();
-    image_released_.notify_one();
-    sent_.clear();
-    showing_ = false;
-    release_fences_ = false;
-  }
-
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
     for (;;) {
@@ -205,9 +197,11 @@ class DisplayOut {
         do n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
         while (n < 0 && errno == EINTR);
         int fence = -1;
-        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        size_t descriptors = 0;
+        for (cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr; c; c = CMSG_NXTHDR(&msg, c)) {
           if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
           const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+          descriptors += count;
           for (size_t i = 0; i < count; ++i) {
             int fd;
             memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
@@ -215,8 +209,11 @@ class DisplayOut {
             else close(fd);
           }
         }
-        if (n != static_cast<ssize_t>(sizeof p) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+        const bool received = n == static_cast<ssize_t>(sizeof p) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+        const bool with_fence = received && p.magic == kDisplayReleased && (p.b & kDisplayReleaseFence);
+        if (!received || descriptors != static_cast<size_t>(with_fence)) {
           if (fence >= 0) close(fence);
+          if (n > 0) say_("the display: incomplete release packet");
           break;
         }
         std::lock_guard<std::mutex> hold(lock_);
@@ -232,22 +229,32 @@ class DisplayOut {
         } else if (p.magic == kDisplayShowing) {
           const bool showing = p.a != 0;
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
-          // The modern app still owes releases for frames on its old layer.
-          if (!showing && !p.b) forget_link();
-          release_fences_ = p.b != 0;
+          // Losing the layer does not release submitted images. The app can still acknowledge them.
+          release_fences_ = p.b != 0 && p.c == 1;
           showing_ = showing;
         }
         if (fence >= 0) close(fence);
       }
+      bool retired;
       {
         std::lock_guard<std::mutex> hold(lock_);
         if (showing_) say_("the display: the app is gone");
         link_ = -1;
-        forget_link();
+        showing_ = false;
+        release_fences_ = false;
+        sent_.clear();
+        // The producer is bound to this window. Leave unresolved images acquired for its
+        // lifetime and let the panel link show frames; reconnecting here could reuse them.
+        retired = retired_ = !held_.empty();
+        image_released_.notify_one();
       }
       close(sv[0]);
       int status = 0;
       waitpid(pid, &status, 0);
+      if (retired) {
+        say_("the display: link lost with unreleased images; frames go the panel link's way");
+        return;
+      }
       // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
       // that cannot run, or run-as refusing the package.
       if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
@@ -270,6 +277,7 @@ class DisplayOut {
   int link_ = -1;
   bool showing_ = false;
   bool release_fences_ = false;
+  bool retired_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
