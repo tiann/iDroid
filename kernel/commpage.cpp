@@ -74,6 +74,8 @@ uint64_t capabilities(int ncpu) {
 
 }  // namespace
 
+uint64_t frequency() { return kFrequency; }
+
 uint64_t absolute_time() {
   const uint64_t elapsed = cntvct() - boot_counter;
   if (host_frequency == kFrequency) return kFrequency + elapsed;
