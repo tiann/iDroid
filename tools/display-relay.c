@@ -24,7 +24,7 @@ enum { kMaxFds = 64 };
 
 // A fence the app handed us can hit the relay's own limit on descriptors in flight.
 // The relay has its own thread, so settle that fence before forwarding the release.
-static ssize_t retry_release(int to, char* data, ssize_t size, struct msghdr* msg) {
+static ssize_t retry_release(int from, int to, char* data, ssize_t size, struct msghdr* msg) {
   if (errno != ETOOMANYREFS || size != sizeof(struct DisplayPacket)) return -1;
   struct DisplayPacket packet;
   memcpy(&packet, data, sizeof packet);
@@ -35,11 +35,12 @@ static ssize_t retry_release(int to, char* data, ssize_t size, struct msghdr* ms
     return -1;
   int fence;
   memcpy(&fence, CMSG_DATA(c), sizeof fence);
-  struct pollfd wait[] = {{fence, POLLIN, 0}, {to, 0, 0}};
+  // Closing either connection must wake the relay even if the fence never signals.
+  struct pollfd wait[] = {{fence, POLLIN, 0}, {to, POLLRDHUP, 0}, {from, POLLRDHUP, 0}};
   int ready;
-  do ready = poll(wait, 2, -1);
+  do ready = poll(wait, 3, -1);
   while (ready < 0 && errno == EINTR);
-  if (ready <= 0 || wait[1].revents || !(wait[0].revents & POLLIN)) return -1;
+  if (ready <= 0 || wait[1].revents || wait[2].revents || !(wait[0].revents & POLLIN)) return -1;
   packet.b = 0;
   ssize_t sent;
   do sent = send(to, &packet, sizeof packet, MSG_NOSIGNAL);
@@ -68,7 +69,7 @@ static int carry(int from, int to) {
     msg.msg_flags = 0;
     do sent = sendmsg(to, &msg, MSG_NOSIGNAL);
     while (sent < 0 && errno == EINTR);
-    if (sent < 0) sent = retry_release(to, data, n, &msg);
+    if (sent < 0) sent = retry_release(from, to, data, n, &msg);
   }
   for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;

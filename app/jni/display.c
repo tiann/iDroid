@@ -120,8 +120,11 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, 1, 0};
-  send(g_client, &p, sizeof p, MSG_NOSIGNAL);
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, 0};
+  ssize_t sent;
+  do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && errno == EINTR);
+  if (sent != (ssize_t)sizeof p) shutdown(g_client, SHUT_RDWR);
 }
 
 struct FrameRelease {
@@ -130,27 +133,23 @@ struct FrameRelease {
   int fence;
 };
 
-static int wait_release(int fence, int timeout) {
-  if (fence < 0) return 1;
-  struct pollfd p = {fence, POLLIN, 0};
-  int ready;
-  do ready = poll(&p, 1, timeout);
-  while (ready < 0 && errno == EINTR);
-  return ready > 0 && (p.revents & POLLIN);
-}
-
 // The generation check also covers a worker completing after the socket has been replaced.
-static int acknowledge(const struct FrameRelease* frame, int fence, int ready, int* retry_fd) {
+static int acknowledge(const struct FrameRelease* frame, int fence) {
   int error = 0;
   pthread_mutex_lock(&g_client_lock);
   if (frame->generation == g_generation && g_client >= 0) {
-    error = ready ? send_released(g_client, frame->seq, fence) : EIO;
-    if (error == EAGAIN && retry_fd) *retry_fd = fcntl(g_client, F_DUPFD_CLOEXEC, 0);
-    else if (error && !(error == EAGAIN || (fence >= 0 && error == ETOOMANYREFS)))
+    error = send_released(g_client, frame->seq, fence);
+    if (error && error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS))
       shutdown(g_client, SHUT_RDWR);
   }
   pthread_mutex_unlock(&g_client_lock);
   return error;
+}
+
+static void abort_release(const struct FrameRelease* frame) {
+  pthread_mutex_lock(&g_client_lock);
+  if (frame->generation == g_generation && g_client >= 0) shutdown(g_client, SHUT_RDWR);
+  pthread_mutex_unlock(&g_client_lock);
 }
 
 static void free_release(struct FrameRelease* frame) {
@@ -160,20 +159,32 @@ static void free_release(struct FrameRelease* frame) {
 
 static void* release_after_fence(void* context) {
   struct FrameRelease* frame = context;
-  int ready = wait_release(frame->fence, -1);
-  for (;;) {
-    int retry_fd = -1;
-    if (acknowledge(frame, -1, ready, &retry_fd) != EAGAIN) break;
-    if (retry_fd < 0) {
-      acknowledge(frame, -1, 0, NULL);
-      break;
+  int fd = -1;
+  pthread_mutex_lock(&g_client_lock);
+  if (frame->generation == g_generation && g_client >= 0) {
+    fd = fcntl(g_client, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) shutdown(g_client, SHUT_RDWR);
+  }
+  pthread_mutex_unlock(&g_client_lock);
+  if (fd >= 0) {
+    const short closed = POLLRDHUP | POLLHUP | POLLERR | POLLNVAL;
+    struct pollfd p[] = {{fd, POLLRDHUP, 0}, {frame->fence, POLLIN, 0}};
+    if (frame->fence < 0) p[0].events |= POLLOUT;
+    for (;;) {
+      int ready;
+      do ready = poll(p, 2, -1);
+      while (ready < 0 && errno == EINTR);
+      if (p[0].revents & closed) break;
+      if (ready < 0 || (p[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        abort_release(frame);
+        break;
+      }
+      if (!(p[1].revents & POLLIN) && !(p[0].revents & POLLOUT)) continue;
+      if (acknowledge(frame, -1) != EAGAIN) break;
+      p[1].fd = -1;
+      p[0].events |= POLLOUT;
     }
-    struct pollfd p = {retry_fd, POLLOUT, 0};
-    int writable;
-    do writable = poll(&p, 1, -1);
-    while (writable < 0 && errno == EINTR);
-    close(retry_fd);
-    ready = writable > 0 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLHUP));
+    close(fd);
   }
   free_release(frame);
   return NULL;
@@ -181,9 +192,13 @@ static void* release_after_fence(void* context) {
 
 static void on_buffer_release(void* context, int fence) {
   struct FrameRelease* frame = context;
+  if (!frame) {
+    if (fence >= 0) close(fence);
+    return;
+  }
   frame->fence = fence;
   if (fence < 0 || frame->forward_fence) {
-    int error = acknowledge(frame, fence, 1, NULL);
+    int error = acknowledge(frame, fence);
     if (error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS)) {
       free_release(frame);
       return;
@@ -195,8 +210,21 @@ static void on_buffer_release(void* context, int fence) {
     pthread_detach(worker);
     return;
   }
-  acknowledge(frame, -1, 0, NULL);
+  abort_release(frame);
   free_release(frame);
+}
+
+// Use the same release path for a fence collected from a transaction or a skipped frame.
+static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
+  struct FrameRelease* frame = malloc(sizeof *frame);
+  if (!frame) {
+    const struct FrameRelease failed = {.generation = generation};
+    abort_release(&failed);
+    if (fence >= 0) close(fence);
+    return;
+  }
+  *frame = (struct FrameRelease){.generation = generation, .seq = seq, .forward_fence = forward};
+  on_buffer_release(frame, fence);
 }
 
 // A transaction's end: the frame it replaced is off the screen once its release fence
@@ -210,13 +238,9 @@ struct Shown {
 
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
-  int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
-  int ready = wait_release(fence, 1000);
-  if (fence >= 0) close(fence);
   if (shown->replaced) {
-    struct FrameRelease previous = {.generation = shown->generation, .seq = shown->replaced_seq};
-    if (acknowledge(&previous, -1, ready, NULL) == EAGAIN)
-      acknowledge(&previous, -1, 0, NULL);
+    int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
+    release_frame(shown->generation, shown->replaced_seq, fence, 0);
   }
   pthread_mutex_lock(&g_lock);
   layer_drop(shown->layer);
@@ -344,11 +368,9 @@ static void serve(int fd) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         pthread_mutex_unlock(&g_lock);
       } else {
-        const struct FrameRelease frame = {.generation = g_generation, .seq = p.c};
+        uint32_t generation = g_generation;
         pthread_mutex_unlock(&g_lock);
-        if (acknowledge(&frame, -1, wait_release(fence, -1), NULL) == EAGAIN)
-          acknowledge(&frame, -1, 0, NULL);
-        if (fence >= 0) close(fence);
+        release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
       }
     } else {
       if (fence >= 0) close(fence);

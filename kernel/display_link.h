@@ -23,8 +23,9 @@
 //              With flags 0 the frame is already safe to reuse. A mismatched packet never
 //              releases the frame.
 //   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
-//              each surface change. The next word is 1 for apps that mark attached release
-//              fences. The host sends no new frames while the app has no surface.
+//              each surface change. The next word is the protocol version. Version 1 apps
+//              mark attached release fences and acknowledge only after release. A host that
+//              requires version 1 uses the copied panel link with older apps.
 //
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
@@ -44,6 +45,8 @@ enum {
   kDisplayReleaseFences = 1u << 1,
   kDisplayReleaseFence = 1u << 0,
 };
+
+enum { kDisplayVersion = 1 };
 
 struct DisplayPacket {
   uint32_t magic;
