@@ -141,7 +141,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
   driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to
   the app's `haptic.sock`. `HapticDetector` finds the taps and the vibrations in the
-  waveform, and `Haptics` plays them on the device's motor. iOS's haptic server starts once
+  waveform, and `Haptics` plays them on the device's motor, through OPPO's linear motor
+  effects or RichTap where the maker built those in. iOS's haptic server starts once
   `AHSFirmwareReadyNotifier` is in the IOKit registry (`add_haptics` in `kernel/iokit.cpp`).
 - **Battery (`BatteryLink.java`).** Sends Android's battery readings over an app-private Unix
   socket. The kernel checks the peer UID and waits up to two seconds for a valid initial report
