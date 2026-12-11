@@ -260,8 +260,20 @@ void* serve_client(void* arg) {
   return nullptr;
 }
 
+// The listeners, for fork: a child does not serve the panel or the speaker and must not keep
+// their ports. A copy left in a process after the one that served them ended answers a
+// probe that no panel serves — the black screen an app opened at once after closing it
+// showed, where boot took the copy for a running panel and skipped the boot.
+std::mutex g_listen_fds_lock;
+int g_panel_listener = -1;
+int g_audio_listener = -1;
+
 void* listen_main(void*) {
   int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (ls >= 0) {  // tracked before bind: a fork there must not miss it
+    std::lock_guard<std::mutex> hold(g_listen_fds_lock);
+    g_panel_listener = ls;
+  }
   int one = 1;
   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   sockaddr_in sa{};
@@ -271,7 +283,9 @@ void* listen_main(void*) {
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
     // Another process has the panel (a second framebuffer client), or no network.
     logf("ikernel: panel link: cannot listen on 127.0.0.1:%d: errno %d", g_port, errno);
-    if (ls >= 0) close(ls);
+    std::lock_guard<std::mutex> hold(g_listen_fds_lock);
+    if (g_panel_listener == ls) g_panel_listener = -1;
+    if (ls >= 0) close(ls);  // under the lock: the number cannot be taken by another open first
     return nullptr;
   }
   logf("ikernel: panel link on 127.0.0.1:%d", g_port);
@@ -288,7 +302,11 @@ void* listen_main(void*) {
     }
     pthread_detach(thread);
   }
-  close(ls);
+  {
+    std::lock_guard<std::mutex> hold(g_listen_fds_lock);
+    if (g_panel_listener == ls) g_panel_listener = -1;
+    close(ls);
+  }
   return nullptr;
 }
 
@@ -372,6 +390,10 @@ void* audio_main(void* arg) {
   int ls = -1;
   if (g_port > 0) {
     ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (ls >= 0) {
+      std::lock_guard<std::mutex> hold(g_listen_fds_lock);
+      g_audio_listener = ls;
+    }
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in sa{};
@@ -380,7 +402,11 @@ void* audio_main(void* arg) {
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
       logf("ikernel: audio link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 1, errno);
-      if (ls >= 0) close(ls);
+      {
+        std::lock_guard<std::mutex> hold(g_listen_fds_lock);
+        if (g_audio_listener == ls) g_audio_listener = -1;
+        if (ls >= 0) close(ls);
+      }
       ls = -1;
     } else {
       logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
@@ -460,7 +486,11 @@ void* audio_main(void* arg) {
     }
   }
   drop_client();
-  if (ls >= 0) close(ls);
+  {
+    std::lock_guard<std::mutex> hold(g_listen_fds_lock);
+    if (g_audio_listener == ls) g_audio_listener = -1;
+    if (ls >= 0) close(ls);
+  }
   close(in);
   return nullptr;
 }
@@ -577,6 +607,17 @@ void battery_after_fork(bool child) {
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
+}
+
+void listen_before_fork() { g_listen_fds_lock.lock(); }
+
+void listen_after_fork(bool child) {
+  if (child) {
+    if (g_panel_listener >= 0) close(g_panel_listener);
+    if (g_audio_listener >= 0) close(g_audio_listener);
+    g_panel_listener = g_audio_listener = -1;
+  }
+  g_listen_fds_lock.unlock();
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

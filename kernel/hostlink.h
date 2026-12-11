@@ -71,6 +71,11 @@ bool serve_battery(const char* path);
 void battery_before_fork();
 void battery_after_fork(bool child);
 
+// The panel's and the speaker's listeners: a forked child closes its copies (a process that
+// does not serve them must not keep their ports).
+void listen_before_fork();
+void listen_after_fork(bool child);
+
 // The panel is switched on or off (it starts on).
 void power(bool on);
 
