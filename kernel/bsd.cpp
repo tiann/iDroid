@@ -27,6 +27,7 @@
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
+#include "commpage.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -920,6 +921,34 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   _exit(status);
 }
 
+// The eventlink traps answer as libsystem_kernel unpacks them: the count in the low 56
+// bits, the kern_return_t in the high 8 (and never an errno).
+Sys eventlink_result(uint64_t kr, uint64_t count) {
+  return Sys::ok(kr << 56 | (count & 0x00FFFFFFFFFFFFFFull));
+}
+
+// (port, wait count, [signal count,] deadline, clock id, option): a deadline in mach
+// absolute time, 0 for none; MELSW_OPTION_NO_WAIT (1) does not wait at all.
+Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
+  const uint64_t deadline = a[signal ? 3 : 2], option = a[signal ? 5 : 4];
+  int64_t timeout_ns = -1;
+  if (option & 1) {
+    timeout_ns = 0;
+  } else if (deadline) {
+    const uint64_t now = commpage::absolute_time();
+    if (deadline <= now) {
+      timeout_ns = 0;
+    } else {
+      const unsigned __int128 ns = static_cast<unsigned __int128>(deadline - now) * commpage::kTimebaseNumer /
+                                   commpage::kTimebaseDenom;
+      timeout_ns = ns > INT64_MAX ? -1 : static_cast<int64_t>(ns);
+    }
+  }
+  uint64_t count = a[1];
+  uint64_t kr = ipc::eventlink_wait(static_cast<uint32_t>(a[0]), &count, signal, timeout_ns);
+  return eventlink_result(kr, count);
+}
+
 }  // namespace
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
@@ -1569,6 +1598,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
     case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
     case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
+    case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);
+    case B_mach_eventlink_wait_until: return eventlink_wait_trap(a, false);
+    case B_mach_eventlink_signal_wait_until: return eventlink_wait_trap(a, true);
     case B_kdebug_trace64: case B_kdebug_trace: case B_kdebug_trace_string: return Sys::ok();
     case B_kdebug_typefilter: return Sys::fail(d::EINVAL_);
     case B_terminate_with_payload: case B_abort_with_payload: {

@@ -49,6 +49,18 @@ uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
 
+// Mach eventlinks: a pair of ends, a send right to each in the caller's space.
+void eventlink_create(uint32_t names[2]);
+// Ends the eventlink: both ends stay ports, and their waits and signals return KERN_TERMINATED.
+uint64_t eventlink_destroy(uint32_t name);
+uint64_t eventlink_associate(uint32_t name, bool associate);
+// Counts one on the other end and wakes its waiter.
+uint64_t eventlink_signal(uint32_t name);
+// Waits until this end's count is past *count (after signaling the other end, with
+// `signal`), and sets *count to it. timeout_ns < 0: forever; 0: not at all. Returns a
+// kern_return_t: 0, KERN_OPERATION_TIMED_OUT or KERN_TERMINATED.
+uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t timeout_ns);
+
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
