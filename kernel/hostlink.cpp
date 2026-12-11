@@ -35,6 +35,92 @@ int g_port = kDefaultPort;
 int g_refresh_hz = 60;
 namespace {
 
+char g_panel_socket[sizeof(sockaddr_un::sun_path)] = {};
+char g_audio_socket[sizeof(sockaddr_un::sun_path)] = {};
+
+bool panel_enabled() { return g_panel_socket[0] != '\0' || g_port > 0; }
+
+bool peer_is_self(int fd) {
+  ucred peer{};
+  socklen_t len = sizeof peer;
+  return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid();
+}
+
+int listen_tcp(const char* label, int port, int backlog, bool nonblock) {
+  int flags = SOCK_STREAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+  int ls = socket(AF_INET, flags, 0);
+  int one = 1;
+  if (ls >= 0) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(static_cast<uint16_t>(port));
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, backlog) != 0) {
+    logf("ikernel: %s: cannot listen on 127.0.0.1:%d: errno %d", label, port, errno);
+    if (ls >= 0) close(ls);
+    return -1;
+  }
+  logf("ikernel: %s on 127.0.0.1:%d", label, port);
+  return ls;
+}
+
+int listen_unix(const char* label, const char* path, int backlog, bool nonblock, int stale_tries) {
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof addr.sun_path) {
+    logf("ikernel: %s: socket path is too long", label);
+    return -1;
+  }
+  strcpy(addr.sun_path, path);
+  auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };
+  // A socket left by an ikernel that is gone is in the way; anything else at the path (a
+  // file, a socket that answers) stays.
+  struct stat st;
+  auto stale = [&]() {
+    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+    // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
+    for (int tries = 0; tries < stale_tries; ++tries) {
+      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (probe < 0) return false;
+      const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+      const int err = errno;
+      close(probe);
+      if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
+      if (tries + 1 < stale_tries) usleep(50000);
+    }
+    return false;
+  };
+  // The socket it found stale is the one it removes: same device and inode.
+  auto still_there = [&]() {
+    struct stat now;
+    return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
+  };
+  // Two ikernels starting on the same path take turns from the stale check to listen(), so
+  // neither removes the socket the other has just made. The lock file stays beside it.
+  char lock_path[sizeof addr.sun_path + 8];
+  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+    logf("ikernel: %s: cannot lock %s: errno %d", label, lock_path, errno);
+    if (lock >= 0) close(lock);
+    return -1;
+  }
+  int flags = SOCK_STREAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+  int fd = socket(AF_UNIX, flags, 0);
+  bool ok = fd >= 0 && bound(fd);
+  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
+  ok = ok && listen(fd, backlog) == 0;
+  const int listen_errno = errno;
+  close(lock);  // closing it unlocks
+  if (!ok) {
+    logf("ikernel: %s: cannot listen on %s: errno %d", label, path, listen_errno);
+    if (fd >= 0) close(fd);
+    return -1;
+  }
+  logf("ikernel: %s on %s", label, path);
+  return fd;
+}
+
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
@@ -239,8 +325,6 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
@@ -310,34 +394,44 @@ void* serve_client(void* arg) {
 }
 
 void* listen_main(void*) {
-  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  int one = 1;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_port = htons(static_cast<uint16_t>(g_port));
-  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
-    // Another process has the panel (a second framebuffer client), or no network.
-    logf("ikernel: panel link: cannot listen on 127.0.0.1:%d: errno %d", g_port, errno);
-    if (ls >= 0) close(ls);
-    return nullptr;
-  }
-  logf("ikernel: panel link on 127.0.0.1:%d", g_port);
+  int ls_unix = g_panel_socket[0] ? listen_unix("panel link", g_panel_socket, 4, true, 1) : -1;
+  int ls_tcp = g_port > 0 ? listen_tcp("panel link", g_port, 4, true) : -1;
+  if (ls_unix < 0 && ls_tcp < 0) return nullptr;
+  auto accept_from = [&](int ls, bool is_unix) {
+    while (true) {
+      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (is_unix) {
+        if (!peer_is_self(fd)) {
+          close(fd);
+          continue;
+        }
+      } else {
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      }
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
+        close(fd);
+        continue;
+      }
+      pthread_detach(thread);
+    }
+  };
   while (true) {
-    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) {
+    pollfd fds[2] = {{ls_unix, POLLIN, 0}, {ls_tcp, POLLIN, 0}};
+    if (poll(fds, 2, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    pthread_t thread;
-    if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
-      close(fd);
-      continue;
-    }
-    pthread_detach(thread);
+    if (fds[0].revents & POLLIN) accept_from(ls_unix, true);
+    if (fds[1].revents & POLLIN) accept_from(ls_tcp, false);
   }
-  close(ls);
+  if (ls_unix >= 0) close(ls_unix);
+  if (ls_tcp >= 0) close(ls_tcp);
   return nullptr;
 }
 
@@ -361,7 +455,6 @@ bool valid_battery_report(const battery::Report& r) {
 // The fuel gauge's readings, from one client at a time, for as long as the system runs.
 void* battery_main(void*) {
   const int ls = g_battery_listener;
-  const uid_t uid = getuid();
   while (true) {
     pollfd ready{ls, POLLIN, 0};
     if (poll(&ready, 1, -1) < 0) {
@@ -380,9 +473,7 @@ void* battery_main(void*) {
       }
       g_battery_client = fd;
     }
-    ucred peer{};
-    socklen_t len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+    if (peer_is_self(fd)) {
       uint8_t record[4 + sizeof(battery::Report)];
       size_t have = 0;
       while (true) {
@@ -418,23 +509,8 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: audio link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 1, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
-    }
-  }
+  int ls_unix = g_audio_socket[0] ? listen_unix("audio link", g_audio_socket, 1, true, 1) : -1;
+  int ls_tcp = g_port > 0 ? listen_tcp("audio link", g_port + 1, 1, true) : -1;
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
@@ -445,6 +521,21 @@ void* audio_main(void* arg) {
     if (client >= 0) close(client);
     client = -1;
     out.clear();
+  };
+  auto accept_audio = [&](int ls, bool is_unix) {
+    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+    if (fd < 0) return;
+    if (is_unix && !peer_is_self(fd)) {
+      close(fd);
+      return;
+    }
+    drop_client();
+    if (!is_unix) {
+      int one = 1;
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    }
+    client = fd;
+    client_has_format = false;
   };
   while (true) {
     if (client >= 0 && !client_has_format && format[0]) {
@@ -463,29 +554,22 @@ void* audio_main(void* arg) {
         break;
       }
     }
-    pollfd fds[3] = {{in, POLLIN, 0},
-                     {ls, POLLIN, 0},
+    pollfd fds[4] = {{in, POLLIN, 0},
+                     {ls_unix, POLLIN, 0},
+                     {ls_tcp, POLLIN, 0},
                      {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
-    if (poll(fds, 3, -1) < 0) {
+    if (poll(fds, 4, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (fds[3].revents & (POLLIN | POLLHUP | POLLERR)) {
       // A client sends nothing: this is its end of the connection closing.
       uint8_t byte;
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
-    if (fds[1].revents & POLLIN) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-      if (fd >= 0) {  // the newcomer is the client
-        drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        client = fd;
-        client_has_format = false;
-      }
-    }
+    if (fds[1].revents & POLLIN) accept_audio(ls_unix, true);
+    if (fds[2].revents & POLLIN) accept_audio(ls_tcp, false);
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t r = recv(in, record.data(), record.size(), MSG_DONTWAIT);
       if (r == 0) break;  // closed by the guest
@@ -509,7 +593,8 @@ void* audio_main(void* arg) {
     }
   }
   drop_client();
-  if (ls >= 0) close(ls);
+  if (ls_unix >= 0) close(ls_unix);
+  if (ls_tcp >= 0) close(ls_tcp);
   close(in);
   return nullptr;
 }
@@ -754,8 +839,25 @@ int volume_open(bool cloexec) {
   return pair[1];
 }
 
+bool set_panel_socket(const char* path) {
+  if (!path || strlen(path) >= sizeof g_panel_socket) {
+    logf("ikernel: panel link: socket path is too long");
+    return false;
+  }
+  strcpy(g_panel_socket, path);
+  return true;
+}
+
+bool set_audio_socket(const char* path) {
+  if (!path || strlen(path) >= sizeof g_audio_socket) {
+    logf("ikernel: audio link: socket path is too long");
+    return false;
+  }
+  strcpy(g_audio_socket, path);
+  return true;
+}
 void start() {
-  if (g_port <= 0 || g_started.exchange(true)) return;
+  if (!panel_enabled() || g_started.exchange(true)) return;
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -765,58 +867,10 @@ void start() {
 }
 
 bool serve_battery(const char* path) {
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  if (strlen(path) >= sizeof addr.sun_path) {
-    logf("ikernel: battery link: socket path is too long");
-    return false;
-  }
-  strcpy(addr.sun_path, path);
-  auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };
-  // A socket left by an ikernel that is gone is in the way; anything else at the path (a
-  // file, a socket that answers) stays. The app kills the last system just before it boots
-  // this one, so a socket that answers gets a second to stop.
-  struct stat st;
-  auto stale = [&]() {
-    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
-    // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
-    for (int tries = 0; tries < 20; ++tries) {
-      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-      if (probe < 0) return false;
-      const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
-      const int err = errno;
-      close(probe);
-      if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
-      usleep(50000);
-    }
-    return false;
-  };
-  // The socket it found stale is the one it removes: same device and inode.
-  auto still_there = [&]() {
-    struct stat now;
-    return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
-  };
-  // Two ikernels starting on the same path take turns from the stale check to listen(), so
-  // neither removes the socket the other has just made. The lock file stays beside it.
-  char lock_path[sizeof addr.sun_path + 8];
-  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
-  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
-    logf("ikernel: battery link: cannot lock %s: errno %d", lock_path, errno);
-    if (lock >= 0) close(lock);
-    return false;
-  }
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  bool ok = fd >= 0 && bound(fd);
-  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
-  ok = ok && listen(fd, 1) == 0;
-  const int listen_errno = errno;
-  close(lock);  // closing it unlocks
-  if (!ok) {
-    logf("ikernel: battery link: cannot listen on %s: errno %d", path, listen_errno);
-    if (fd >= 0) close(fd);
-    return false;
-  }
+  // The app kills the last system just before it boots this one, so a socket that answers
+  // gets a second to stop (20 * 50 ms).
+  int fd = listen_unix("battery link", path, 1, true, 20);
+  if (fd < 0) return false;
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -867,7 +921,7 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
 }
 
 void changed(bool shown_by_host) {
-  if (g_port <= 0) return;
+  if (!panel_enabled()) return;
   start();
   pthread_mutex_lock(&g_lock);
   ++g_changes;

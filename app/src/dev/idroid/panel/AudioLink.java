@@ -2,14 +2,16 @@
 
 package dev.idroid.panel;
 
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -19,12 +21,20 @@ import java.nio.ByteOrder;
  * samples only while something plays there. Reconnects for as long as it runs.
  */
 final class AudioLink {
-    static final int PORT = PanelLink.PORT + 1;
     private static final int FORMAT = 0x55414449;  // 'IDAU'
 
+    private final File socketPath;
     private volatile boolean running = true;
-    private volatile Socket socket;
+    private volatile LocalSocket socket;
     private Thread thread;
+
+    AudioLink(Context c) {
+        this.socketPath = socketPath(c);
+    }
+
+    static File socketPath(Context c) {
+        return new File(Kernel.home(c), "audio.sock");
+    }
 
     void start() {
         thread = new Thread(this::run, "audio-link");
@@ -32,9 +42,14 @@ final class AudioLink {
     }
 
     void stop() {
-        running = false;
-        Socket s = socket;
+        LocalSocket s;
+        synchronized (this) {
+            running = false;
+            s = socket;
+        }
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) { }
+            try { s.shutdownOutput(); } catch (IOException ignored) { }
             try { s.close(); } catch (IOException ignored) { }
         }
         thread.interrupt();
@@ -44,10 +59,14 @@ final class AudioLink {
         byte[] header = new byte[16];
         while (running) {
             AudioTrack track = null;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-                s.setTcpNoDelay(true);
-                socket = s;
+            try (LocalSocket s = new LocalSocket()) {
+                s.connect(new LocalSocketAddress(socketPath.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+                if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
+                    throw new IOException("unexpected audio socket peer");
+                synchronized (this) {
+                    if (!running) break;
+                    socket = s;
+                }
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);
                 ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
@@ -108,7 +127,9 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 // Not running yet, gone, or no way to play this: try again.
             } finally {
-                socket = null;
+                synchronized (this) {
+                    socket = null;
+                }
                 if (track != null) track.release();
             }
             try {

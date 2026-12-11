@@ -54,6 +54,14 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    /**
+     * Probes ikernel's private Unix panel socket with bounded connect and read deadlines.
+     * Returns 1 on a valid panel header, 2 on a read timeout from a live ikernel peer, or 0.
+     */
+    static int probePanel(String path, int connectMs, int readMs) {
+        return LOADED ? probePanelNative(path, connectMs, readMs) : 0;
+    }
+
     private static native void setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);
@@ -63,6 +71,8 @@ final class DisplayLink {
     private static native long frameCount();
 
     private static native void setPanel(int left, int top, int width, int height, boolean on);
+
+    private static native int probePanelNative(String path, int connectMs, int readMs);
 
     private DisplayLink() {}
 }

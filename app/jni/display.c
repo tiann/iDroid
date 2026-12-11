@@ -16,10 +16,12 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
@@ -357,4 +359,137 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
   int64_t n = g_frames;
   pthread_mutex_unlock(&g_lock);
   return n;
+}
+
+static int64_t monotonic_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int is_ikernel_pid(pid_t pid) {
+  if (pid <= 0) return 0;
+  char proc_exe[64];
+  char target[512];
+  snprintf(proc_exe, sizeof proc_exe, "/proc/%d/exe", (int)pid);
+  ssize_t n = readlink(proc_exe, target, sizeof target - 1);
+  if (n <= 0) return 0;
+  target[n] = '\0';
+  static const char kSuffix[] = "/libikernel.so";
+  const size_t slen = sizeof(kSuffix) - 1;
+  return (size_t)n >= slen && memcmp(target + n - slen, kSuffix, slen) == 0;
+}
+
+// Probes ikernel's private Unix panel socket with bounded nonblocking connect and header-read
+// deadlines. Returns 1 if a same-UID peer sends an initial 'IDPW'/'IDFB' header, 2 if a
+// same-UID live ikernel peer accepted the connection but did not answer within read_ms, or 0
+// otherwise (missing/stale socket, full backlog past connect_ms, wrong peer, or unexpected
+// protocol).
+JNIEXPORT jint JNICALL Java_dev_idroid_panel_DisplayLink_probePanelNative(JNIEnv* env, jclass cls, jstring jpath,
+                                                                          jint connect_ms, jint read_ms) {
+  (void)cls;
+  if (!jpath) return 0;
+  const char* path = (*env)->GetStringUTFChars(env, jpath, NULL);
+  if (!path) return 0;
+  struct sockaddr_un sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sun_family = AF_UNIX;
+  size_t path_len = strlen(path);
+  if (path_len == 0 || path_len >= sizeof sa.sun_path) {
+    (*env)->ReleaseStringUTFChars(env, jpath, path);
+    return 0;
+  }
+  memcpy(sa.sun_path, path, path_len + 1);
+  (*env)->ReleaseStringUTFChars(env, jpath, path);
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return 0;
+
+  // Bounded nonblocking connect: on AF_UNIX, EAGAIN means the listen backlog is full.
+  const int64_t connect_deadline = monotonic_ms() + (connect_ms > 0 ? connect_ms : 1);
+  int connected = 0;
+  while (1) {
+    if (connect(fd, (struct sockaddr*)&sa, sizeof sa) == 0) {
+      connected = 1;
+      break;
+    }
+    int err = errno;
+    if (err == EINTR) continue;
+    int64_t left = connect_deadline - monotonic_ms();
+    if (left <= 0) break;
+    if (err == EAGAIN) {
+      int64_t wait = left < 20 ? left : 20;
+      struct timespec ts = {wait / 1000, (wait % 1000) * 1000000L};
+      nanosleep(&ts, NULL);
+      continue;
+    }
+    if (err == EINPROGRESS) {
+      struct pollfd pfd = {fd, POLLOUT, 0};
+      int pr = poll(&pfd, 1, (int)left);
+      if (pr > 0) {
+        int so_err = 0;
+        socklen_t slen = sizeof so_err;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+          connected = 1;
+          break;
+        }
+      }
+    }
+    break;
+  }
+  if (!connected) {
+    close(fd);
+    return 0;
+  }
+
+  struct ucred peer;
+  socklen_t peer_len = sizeof peer;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid()) {
+    close(fd);
+    return 0;
+  }
+
+  const int64_t read_deadline = monotonic_ms() + (read_ms > 0 ? read_ms : 1);
+  uint8_t hdr[16];
+  size_t have = 0;
+  int timed_out = 0;
+  while (have < sizeof hdr) {
+    int64_t left = read_deadline - monotonic_ms();
+    if (left <= 0) {
+      timed_out = 1;
+      break;
+    }
+    struct pollfd pfd = {fd, POLLIN, 0};
+    int pr = poll(&pfd, 1, (int)left);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) {
+      timed_out = 1;
+      break;
+    }
+    ssize_t r = recv(fd, hdr + have, sizeof hdr - have, MSG_DONTWAIT);
+    if (r < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      break;
+    }
+    if (r == 0) break;
+    have += (size_t)r;
+    if (have >= 4) {
+      uint32_t magic;
+      memcpy(&magic, hdr, 4);
+      if (magic != 0x57504449u /* 'IDPW' */ && magic != 0x42464449u /* 'IDFB' */) break;
+    }
+  }
+  close(fd);
+
+  if (have == sizeof hdr) {
+    uint32_t magic;
+    memcpy(&magic, hdr, 4);
+    if (magic == 0x57504449u || magic == 0x42464449u) return 1;
+    return 0;
+  }
+  if (timed_out && is_ikernel_pid(peer.pid)) return 2;
+  return 0;
 }

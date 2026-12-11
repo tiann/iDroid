@@ -166,12 +166,14 @@ the app's network access:
 
 ## Host links (panel & audio)
 
-- **Panel link (`kernel/hostlink.h`).** A TCP socket on `127.0.0.1:27042` served by the
-  guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
-  most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
-  touches, button events and sensor samples come in. Serves multiple clients simultaneously
-  (both the Android app and `tools/panel.py`).
-- **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
+- **Panel link (`kernel/hostlink.h`).** A private Unix domain socket (`--panel-socket`,
+  used by the Android app with peer-UID checks) and/or a TCP socket on `127.0.0.1:27042`
+  (`--panel-port`, used by `tools/panel.py`), served by the guest process owning the
+  framebuffer (`backboardd`). Frames (when the picture changes, at most 30 FPS on the CPU
+  path), panel power state and the motion sensors' rates go out; touches, button events and
+  sensor samples come in. Serves multiple clients simultaneously.
+- **Audio link.** A second socket (`--audio-socket` in the Android app, or TCP
+  `127.0.0.1:27043` when `--panel-port` is enabled). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing one output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
   `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo

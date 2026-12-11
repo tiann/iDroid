@@ -2,11 +2,14 @@
 
 package dev.idroid.panel;
 
+import android.content.Context;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -17,9 +20,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    static final int PORT = 27042;
-    private static final int FRAME = 0x42464449;  // 'IDFB'
-    private static final int POWER = 0x57504449;  // 'IDPW'
+    static final int FRAME = 0x42464449;  // 'IDFB'
+    static final int POWER = 0x57504449;  // 'IDPW'
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
@@ -28,6 +30,10 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+
+    static File socketPath(Context c) {
+        return new File(Kernel.home(c), "panel.sock");
+    }
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     /** HID consumer page usages of the phone's buttons. */
@@ -44,16 +50,18 @@ final class PanelLink {
         void onConnection(PanelLink source, boolean connected);
     }
 
+    private final File socketPath;
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
-    private volatile Socket socket;
+    private volatile LocalSocket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
     private Thread reader, writer;
 
-    PanelLink(Listener listener, android.content.Context context) {
+    PanelLink(Listener listener, Context context) {
+        this.socketPath = socketPath(context);
         this.listener = listener;
         this.context = context;
     }
@@ -67,9 +75,14 @@ final class PanelLink {
     }
 
     void stop() {
-        running = false;
-        Socket s = socket;
+        LocalSocket s;
+        synchronized (this) {
+            running = false;
+            s = socket;
+        }
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) { }
+            try { s.shutdownOutput(); } catch (IOException ignored) { }
             try { s.close(); } catch (IOException ignored) { }
         }
         reader.interrupt();
@@ -135,10 +148,13 @@ final class PanelLink {
         ByteBuffer pixels = null;
         byte[] header = new byte[16];
         while (running) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-                s.setTcpNoDelay(true);
+            boolean notified = false;
+            try (LocalSocket s = new LocalSocket()) {
+                s.connect(new LocalSocketAddress(socketPath.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+                if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
+                    throw new IOException("unexpected panel socket peer");
                 synchronized (this) {  // a new server has no time for the touches yet
+                    if (!running) break;
                     outgoing.clear();
                     touchTime = 0;
                     socket = s;
@@ -146,6 +162,7 @@ final class PanelLink {
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 listener.onConnection(this, true);
+                notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
@@ -170,10 +187,10 @@ final class PanelLink {
                 // Not running yet, or gone: try again.
             } finally {
                 sensors.off();
-                if (socket != null) {
+                synchronized (this) {
                     socket = null;
-                    listener.onConnection(this, false);
                 }
+                if (notified) listener.onConnection(this, false);
             }
             try {
                 Thread.sleep(500);
@@ -187,7 +204,7 @@ final class PanelLink {
         while (running) {
             try {
                 byte[] packet = outgoing.take();
-                Socket s = socket;
+                LocalSocket s = socket;
                 if (s == null) continue;
                 OutputStream out = s.getOutputStream();
                 out.write(packet);

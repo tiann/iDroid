@@ -3,14 +3,17 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -43,7 +46,7 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
-        if (panelAnswers()) return State.RUNNING;
+        if (panelAnswers(c)) return State.RUNNING;
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -55,6 +58,12 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        cmd.add("--panel-port");
+        cmd.add("0");
+        cmd.add("--panel-socket");
+        cmd.add(PanelLink.socketPath(c).getPath());
+        cmd.add("--audio-socket");
+        cmd.add(AudioLink.socketPath(c).getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
@@ -191,7 +200,7 @@ final class Kernel {
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+        while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
     }
@@ -202,11 +211,44 @@ final class Kernel {
         process = null;
     }
 
-    private static boolean panelAnswers() {
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", PanelLink.PORT), 300);
-            return true;
+    private static boolean panelAnswers(Context c) {
+        File path = PanelLink.socketPath(c);
+        if (!path.exists()) return false;
+        if (DisplayLink.LOADED) {
+            int r = DisplayLink.probePanel(path.getPath(), 300, 1000);
+            if (r == 2) Log.w(TAG, "panel probe timed out waiting for header, but peer is live ikernel");
+            return r > 0;
+        }
+        try (LocalSocket s = new LocalSocket()) {
+            s.connect(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            android.net.Credentials peer = s.getPeerCredentials();
+            if (peer.getUid() != android.os.Process.myUid()) return false;
+            s.setSoTimeout(1000);
+            byte[] header = new byte[16];
+            try {
+                new DataInputStream(s.getInputStream()).readFully(header);
+            } catch (IOException e) {
+                boolean timeout = e instanceof java.io.InterruptedIOException
+                        || (e.getCause() instanceof ErrnoException
+                            && ((ErrnoException) e.getCause()).errno == android.system.OsConstants.EAGAIN);
+                if (timeout && isIkernelPid(peer.getPid())) {
+                    Log.w(TAG, "panel probe timed out waiting for header, but peer is live ikernel");
+                    return true;
+                }
+                return false;
+            }
+            int magic = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
+            return magic == PanelLink.POWER || magic == PanelLink.FRAME;
         } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean isIkernelPid(int pid) {
+        if (pid <= 0) return false;
+        try {
+            return Os.readlink("/proc/" + pid + "/exe").endsWith("/libikernel.so");
+        } catch (ErrnoException e) {
             return false;
         }
     }

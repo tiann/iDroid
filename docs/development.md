@@ -95,7 +95,8 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
-| `--panel-port N` | TCP port for the panel link (`0` disables it) |
+| `--panel-port N` | TCP port for the panel link (`0` disables it; the Android app disables TCP and uses `--panel-socket`/`--audio-socket`, add `--panel-port 27042` to `files/ikernel.args` to expose it to `tools/panel.py`) |
+| `--panel-socket PATH`, `--audio-socket PATH` | Unix domain sockets for the panel and audio links (peer UID checked; setting these in `files/ikernel.args` overrides only `ikernel`'s listener path while the Android app clients keep their default `files/{panel,audio}.sock` paths) |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): caps Core Animation's display beat and requests that refresh rate from Android |

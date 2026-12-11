@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The host's end of the device's panel. The phone has a display and a touch sensor wired
-// to the SoC; here both end at a TCP socket on the loopback interface, where host programs
-// (the Android app showing the screen, a tool beside it) take the frames the framebuffer
-// presents and send the touches the digitizer reports.
+// to the SoC; here both end at a Unix domain socket (--panel-socket, used by the Android
+// app in its private directory) or a TCP socket on the loopback interface (--panel-port,
+// used by tools/panel.py), where host programs take the frames the framebuffer presents
+// and send the touches the digitizer reports.
 //
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
@@ -42,7 +43,7 @@
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
-// The speaker ends at a second socket, on the port after the panel's. The audio driver in
+// The speaker ends at a second socket (--audio-socket, or the TCP port after the panel's). The audio driver in
 // the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
 // /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,
 // u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
@@ -64,13 +65,16 @@
 namespace idroid::hostlink {
 
 inline constexpr int kDefaultPort = 27042;
-extern int g_port;        // --panel-port; 0: no socket
+extern int g_port;        // --panel-port; 0: no TCP socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
 enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
 inline constexpr int kSensors = 5;
 
+// Optional Unix domain socket paths (--panel-socket, --audio-socket).
+bool set_panel_socket(const char* path);
+bool set_audio_socket(const char* path);
 struct Input {
   enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion } kind;
   int source;  // panel connection that owns the contact until lift or disconnect

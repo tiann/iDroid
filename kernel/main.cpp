@@ -40,7 +40,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+          "[--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--refresh HZ] "
+          "[--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
@@ -82,6 +83,8 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  const char* panel_socket = nullptr;
+  const char* audio_socket = nullptr;
   const char* battery_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
@@ -115,6 +118,8 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) panel_socket = argv[++i];
+    else if (!strcmp(argv[i], "--audio-socket") && i + 1 < argc) audio_socket = argv[++i];
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
@@ -141,6 +146,8 @@ int main(int argc, char** argv) {
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
   log_init();
+  if (panel_socket) hostlink::set_panel_socket(panel_socket);
+  if (audio_socket) hostlink::set_audio_socket(audio_socket);
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   {
