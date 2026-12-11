@@ -51,8 +51,8 @@ Besides the device and build requirements ([README.md](../README.md),
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
   features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
   Android 16), ARM Mali-G715 (Google Pixel 9a / Tensor G4, driver `v1.r54p3`, Vulkan
-  1.4.343), and ARM Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver
-  `v1.r56p0`, Android 17);
+  1.4.343), ARM Mali-G720 MC8 (MediaTek Dimensity, driver `v1.r49p1`, Vulkan 1.3), and ARM
+  Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver `v1.r56p0`, Android 17);
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
@@ -257,12 +257,14 @@ two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single
 passes with ≥ 2 colour attachments to avoid an Adreno 840 FlexRender direct-mode vs. GMEM
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
-For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
-Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
-`metal2vulkan.patch` makes five optional features per-device instead of part of the
-required floor (`robustImageAccess2`, `shaderClipDistance`,
+For ARM Mali drivers (tested on Mali-G715 `v1.r54p3` / Pixel 9a, Mali-G720 MC8 `v1.r49p1` /
+Dimensity, and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
+`metal2vulkan.patch` makes `VK_EXT_robustness2` (`nullDescriptor`, `robustImageAccess2`)
+and four stage/viewport features (`shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
-`vertexPipelineStoresAndAtomics`) and keeps `VK_EXT_external_memory_host` pointer imports
+`vertexPipelineStoresAndAtomics`) optional instead of part of the required floor, binds
+dummy zeroed image/texel views and guards nil texture/sampler accesses in the translator
+when `nullDescriptor` is absent, and keeps `VK_EXT_external_memory_host` pointer imports
 restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
 through `reims-vgpu`'s Vulkan-mapped copy fallback.
 
