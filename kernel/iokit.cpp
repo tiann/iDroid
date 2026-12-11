@@ -86,22 +86,32 @@ struct Value {
     return nullptr;
   }
 
-  // The number as an integer. IOKit's serializer marks a floating-point CFNumber by its size,
-  // 63 bits for a double and 31 for a float, and sends its bits as they are (Flutter gives an
-  // IOSurface's width and height as doubles): such a number is truncated toward zero here, and
-  // one out of range (or NaN) is 0.
-  uint64_t integer() const {
-    double d;
+  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
+  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
+  // height as doubles).
+  bool is_float() const { return bits == 63 || bits == 31; }
+
+  // The number's value as a double.
+  double real() const {
     if (bits == 63) {
+      double d;
       memcpy(&d, &num, 8);
-    } else if (bits == 31) {
+      return d;
+    }
+    if (bits == 31) {
       float f;
       memcpy(&f, &num, 4);
-      d = f;
-    } else {
-      return num;
+      return f;
     }
-    return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : 0;
+    return static_cast<double>(static_cast<int64_t>(num));
+  }
+
+  // The number as an integer: a floating-point one truncated toward zero, and one out of range
+  // (or NaN) the largest, which no size or count is.
+  uint64_t integer() const {
+    if (!is_float()) return num;
+    double d = real();
+    return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : UINT64_MAX;
   }
 };
 
@@ -121,7 +131,7 @@ bool equal(const Value& a, const Value& b) {
     return bytes(a, &x) && bytes(b, &y) && x == y;
   }
   switch (a.t) {
-    case Value::kNumber: return a.integer() == b.integer();
+    case Value::kNumber: return a.is_float() || b.is_float() ? a.real() == b.real() : a.num == b.num;
     case Value::kBool: return a.b == b.b;
     case Value::kString: case Value::kData: return a.s == b.s;
     case Value::kArray: case Value::kSet:
