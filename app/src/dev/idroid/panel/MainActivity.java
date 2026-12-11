@@ -293,7 +293,22 @@ public final class MainActivity extends Activity {
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
+        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(ringerMode, ringer);
+        startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
     }
+
+    /**
+     * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
+     * silent. A phone with no switch would otherwise be taken for one at silent.
+     */
+    private final android.content.BroadcastReceiver ringerMode = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent intent) {
+            link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        }
+    };
 
     /**
      * A boot that ends after it started: ikernel is up, then its first process, launchd, exits
@@ -380,6 +395,7 @@ public final class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         volumeHandler.removeCallbacks(volumePoll);
         audio.unregisterAudioDeviceCallback(deviceCallback);
+        unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
         link.stop();

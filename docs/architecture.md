@@ -25,9 +25,9 @@ app and links are structured, and where everything lives in the repository.
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
-  the phone's accelerometer, gyroscope and magnetometer, and the device motion and device
-  orientation its motion coprocessor would report are HID event services. With GPU
-  acceleration, Metal runs over Vulkan on the phone's GPU
+  the ring/silent switch, the phone's accelerometer, gyroscope and magnetometer, and the
+  device motion and device orientation its motion coprocessor would report are HID event
+  services. With GPU acceleration, Metal runs over Vulkan on the phone's GPU
   ([gpu/README.md](../gpu/README.md)). Speaker output is handled by iDroid's own driver
   inside iOS (`guest/audio`), loaded by iOS's audio server as a third-party plugin.
 - **The Android app is the phone.** The app packages `ikernel` (and `fwprep` / `gpu-host`
@@ -120,10 +120,11 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 - **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
   panel full-screen under Android's hidden system bars and around camera cutouts (sized as
   large as fits when aspect ratios differ). There are no on-screen hardware buttons:
-  Android's volume keys map to iOS's volume keys, and with no lock screen the side button
-  does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward directly
-  to iOS (Home, Control Center); Android briefly overlays system bars when a swipe starts at
-  an edge.
+  Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
+  iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
+  button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
+  directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
+  starts at an edge.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
