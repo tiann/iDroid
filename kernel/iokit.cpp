@@ -1212,6 +1212,7 @@ struct HidService {
   uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
+  uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1249,10 +1250,10 @@ uint64_t now_ns() {
 }
 
 // The mach time of a moment of the host's monotonic clock, for an input event that says
-// when it happened (0, or a time that cannot be one: now). Never before the one given
-// last: an event queue's times do not go back. Lock held.
-uint64_t g_input_time = 0;
-uint64_t mach_time_of(uint64_t host_ns) {
+// when it happened (0, or a time that cannot be one: now). Never before floor, the one
+// given last to the same queue, which it becomes: a queue's times do not go back, while
+// each sensor's are its own. Lock held.
+uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
   uint64_t at = mach_time_now();
   if (host_ns) {
     struct timespec ts;
@@ -1263,8 +1264,8 @@ uint64_t mach_time_of(uint64_t host_ns) {
     // An app that was held up hands on what it has late: a quarter of a second is believed.
     if (host_ns <= now_ns && now_ns - host_ns < 250000000ull) at -= (now_ns - host_ns) * rate / 1000000000ull;
   }
-  if (at < g_input_time) at = g_input_time;
-  g_input_time = at;
+  if (at < floor) at = floor;
+  floor = at;
   return at;
 }
 
@@ -1390,7 +1391,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   Element q[6] = {};
   HidEventHeader head{};
   const uint64_t arrived = mach_time_now();
-  head.timestamp = mach_time_of(time_ns);
+  head.timestamp = mach_time_of(d.input_time, time_ns);
   if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
   head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
@@ -1439,7 +1440,7 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
     HidEventHeader h;
     HidKeyboardEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(0);
+  q.h.timestamp = mach_time_of(d.input_time, 0);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
@@ -1469,7 +1470,7 @@ void wheel_from_host(HidService& d, float turn) {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(0);
+  q.h.timestamp = mach_time_of(d.input_time, 0);
   q.h.sender = g_nodes[d.node].id;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -1494,7 +1495,7 @@ void motion_from_host(HidService& d, uint32_t type, double x, double y, double z
     HidEventHeader h;
     HidMotionEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(time_ns);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -1531,7 +1532,7 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
     uint32_t version, length;
     uint64_t time;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(time_ns);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.event_count = 2;
   q.e.size = sizeof q.e;
@@ -1580,8 +1581,9 @@ struct LatestMotion {
 LatestMotion* g_latest_motion;
 
 void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
+  static uint64_t floor;  // its queue's, and the FastPath clients': one service reports device motion
   HidDeviceMotionEvent e{};
-  e.h = {mach_time_of(time_ns), g_nodes[node].id, 1, 0, 1};
+  e.h = {mach_time_of(floor, time_ns), g_nodes[node].id, 1, 0, 1};
   e.size = sizeof e - sizeof e.h;
   e.type = 1;  // kIOHIDEventTypeVendorDefined
   e.options = 1;
@@ -2255,6 +2257,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
             memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
             __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
+          } else {
+            __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
           }
         }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
