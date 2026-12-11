@@ -169,6 +169,10 @@ func TestPruneLaunchdCache(t *testing.T) {
 				"_executablePath": "photos",
 				"_infoPlist":      map[string]any{"CFBundleIdentifier": "com.apple.PhotosUIPrivate.PhotosPosterProvider"},
 			},
+			"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex": map[string]any{
+				"_executablePath": "clock",
+				"_infoPlist":      map[string]any{"CFBundleIdentifier": "com.apple.ClockPoster.ClockPosterExtension"},
+			},
 		},
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
@@ -231,32 +235,50 @@ func TestPruneLaunchdCache(t *testing.T) {
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; ok {
 		t.Fatalf("PhotosPosterProvider kept in AppExtensions though no poster is chosen")
 	}
-	// Once the Data volume names it the chosen wallpaper, its extension stays.
+	if _, ok := appex["/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex"]; ok {
+		t.Fatalf("ClockPosterExtension kept in AppExtensions though no poster is chosen")
+	}
+	// Once the Data volume names Photos the chosen wallpaper, the next prune run (the
+	// pre-boot fwprep job, stamp intact) refreshes the cache to keep it.
 	prefsDir := filepath.Join(root, "private/var/mobile/Library/Preferences")
 	if err := os.MkdirAll(prefsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePlist(filepath.Join(prefsDir, "com.apple.PosterBoard.plist"), map[string]any{
-		"chosen": map[string]any{"poster": "com.apple.PhotosUIPrivate.PhotosPosterProvider"},
-	}); err != nil {
-		t.Fatal(err)
+	writePosterPrefs := func(chosen string) {
+		if err := writePlist(filepath.Join(prefsDir, "com.apple.PosterBoard.plist"), map[string]any{
+			"chosen": map[string]any{"poster": chosen},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pruneLaunchdCache(root); err != nil {
+			t.Fatalf("pruneLaunchdCache (poster %q): %v", chosen, err)
+		}
+		b, err = os.ReadFile(cachePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal re-pruned: %v", err)
+		}
+		appex = got["AppExtensions"].(map[string]any)
 	}
-	if err := os.Remove(filepath.Join(xpcDir, ".launchd.pruned")); err != nil {
-		t.Fatal(err)
-	}
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatalf("pruneLaunchdCache (chosen poster): %v", err)
-	}
-	b, err = os.ReadFile(cachePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := plist.Unmarshal(b, &got); err != nil {
-		t.Fatalf("unmarshal re-pruned: %v", err)
-	}
-	appex = got["AppExtensions"].(map[string]any)
+	writePosterPrefs("com.apple.PhotosUIPrivate.PhotosPosterProvider")
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; !ok {
 		t.Fatalf("chosen PhotosPosterProvider was removed from AppExtensions: its wallpaper would not draw")
+	}
+	if _, ok := appex["/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex"]; ok {
+		t.Fatalf("ClockPosterExtension kept though Photos is the chosen poster")
+	}
+	// Preferences that name no extension we recognize: fail safe, keep every provider
+	// rather than blank a wallpaper selection we could not resolve.
+	writePosterPrefs("com.apple.UnknownPosterProvider")
+	for _, key := range []string{
+		"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex",
+		"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex",
+	} {
+		if _, ok := appex[key]; !ok {
+			t.Fatalf("unrecognized poster selection pruned %s: fail-safe keeps all providers", key)
+		}
 	}
 	lds := got["LaunchDaemons"].(map[string]any)
 

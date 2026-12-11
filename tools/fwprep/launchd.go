@@ -384,9 +384,9 @@ func pruneLaunchdCache(root string) error {
 		return nil
 	}
 	if _, err := os.Stat(origPath); err == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
-			return nil
-		}
+		// No stamp shortcut here: the poster selection can change after the stamp was
+		// written, and the consistency check below (cache vs. current selection) is what
+		// decides whether the cache stands. See pruneLaunchdCache's body.
 	} else if os.IsNotExist(err) {
 		origBytes, err := os.ReadFile(cachePath)
 		if err != nil {
@@ -414,7 +414,16 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	watch := isWatch(root)
-	pruneLaunchdDocFor(doc, watch, chosenPosterKeeps(root, doc))
+	keep := chosenPosterKeeps(root, doc)
+	// The cache stands only if it is this prune version's and still holds exactly the
+	// poster extensions the current selection keeps: when the user picks a different
+	// wallpaper after the cache was made, the next boot (fwprep job) remakes it from
+	// .orig with the new choice kept, instead of leaving the chosen poster pruned.
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion &&
+		posterCacheConsistent(cachePath, keep) {
+		return nil
+	}
+	pruneLaunchdDocFor(doc, watch, keep)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -487,26 +496,41 @@ func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false, nil) }
 // chosenPosterKeeps says which of the prunable poster extensions the Data volume has chosen
 // as its wallpaper (PosterBoard's preferences name the poster's extension by bundle
 // identifier or executable path, inside whatever structure it keeps them in): those stay in
-// the table, so the chosen wallpaper still draws. A fresh Data volume has no choice yet and
-// keeps the default (MercuryPosterExtension, not prunable).
+// the table, so the chosen wallpaper still draws.
+//
+// Fail-safe: a volume whose PosterBoard preferences exist but name no extension we recognize
+// (unreadable, or a selection recorded in a form the matcher does not know) keeps every
+// prunable provider — an unrecognized choice must not lose its wallpaper to this prune.
+// Only a volume with no PosterBoard preferences at all (fresh: the default
+// MercuryPosterExtension, not prunable, will be chosen) prunes the whole list.
 func chosenPosterKeeps(root string, doc map[string]any) map[string]bool {
+	keepAll := map[string]bool{}
+	for _, key := range launchdDisabledAppExtensions {
+		keepAll[key] = true
+	}
 	appex, ok := doc["AppExtensions"].(map[string]any)
 	if !ok {
-		return nil
+		return keepAll
 	}
 	var prefs []string
+	anyFile, anyParsed := false, false
 	for _, name := range []string{"com.apple.PosterBoard.plist", "com.apple.PosterBoard.unprotectedUserDefaults.plist"} {
 		raw, err := os.ReadFile(filepath.Join(root, "private/var/mobile/Library/Preferences", name))
 		if err != nil {
 			continue
 		}
+		anyFile = true
 		var v any
 		if _, err := plist.Unmarshal(raw, &v); err == nil {
+			anyParsed = true
 			collectStrings(v, &prefs)
 		}
 	}
-	if len(prefs) == 0 {
-		return nil
+	if !anyFile {
+		return nil // fresh Data volume: nothing chosen yet, prune the list
+	}
+	if !anyParsed || len(prefs) == 0 {
+		return keepAll
 	}
 	keep := map[string]bool{}
 	for _, key := range launchdDisabledAppExtensions {
@@ -521,7 +545,34 @@ func chosenPosterKeeps(root string, doc map[string]any) map[string]bool {
 			}
 		}
 	}
+	if len(keep) == 0 {
+		return keepAll // preferences exist, selection unrecognized: keep everything
+	}
 	return keep
+}
+
+// posterCacheConsistent says whether the cache at cachePath still holds exactly the prunable
+// poster extensions keep names (and nothing else of the prune list).
+func posterCacheConsistent(cachePath string, keep map[string]bool) bool {
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return false
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	appex, ok := doc["AppExtensions"].(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, key := range launchdDisabledAppExtensions {
+		_, present := appex[key]
+		if present != keep[key] {
+			return false
+		}
+	}
+	return true
 }
 
 func collectStrings(v any, out *[]string) {
