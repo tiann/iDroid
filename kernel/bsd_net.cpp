@@ -105,18 +105,21 @@ constexpr uint32_t kAddressMax = kDarwinUnixSize;
 // Privileged loopback datagram ports. An iPhone's 127.0.0.1 is reachable from the device
 // alone, and its root may bind any port. Android's loopback is shared by every app on the
 // phone, and an app may not bind a port below 1024 (ip_unprivileged_port_start). So a guest
-// UDP socket bound to a loopback IPv4 address at a port below 1024 is a local datagram socket
-// named <root>/private/var/run/idroid-lo/u<port>, which no other app can reach (the app's
-// data directory is its own); a UDP socket that sends or connects to such a port becomes one
-// too, with a name of its own for the answers. Every address given back to the guest for
-// these reads 127.0.0.1:<port>. (A resolver at 127.0.0.1:53 for mDNSResponder, #210.)
-constexpr char kLoDir[] = "/private/var/run/idroid-lo";
+// UDP socket bound to 127.0.0.1 at a port below 1024 is a local datagram socket named
+// <shm dir>/udp<port>, which no other app can reach (the app's data directory is its own) and
+// which is this boot's alone (path::shm_dir, which a boot empties and --scratch moves). A UDP
+// socket that sends or connects to such a port becomes one too, whether or not the port has
+// a server yet, with a name of its own for the answers; a datagram for a port that has no
+// server is dropped, as UDP's. Every address given back to the guest for these reads
+// 127.0.0.1:<port>. Other loopback addresses and ports stay the host's. (A resolver at
+// 127.0.0.1:53 for mDNSResponder, #210.)
+constexpr char kLoPrefix[] = "/udp";
 constexpr uint32_t kLoPrivileged = 1024;
+constexpr uint32_t kLoopback = 0x7f000001;
 
 bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len) {
   un->sun_family = AF_UNIX;
-  int n = snprintf(un->sun_path, sizeof un->sun_path, "%.*s%s/u%u", int(path::root_len()),
-                   path::root(), kLoDir, port);
+  int n = snprintf(un->sun_path, sizeof un->sun_path, "%s%s%u", path::shm_dir(), kLoPrefix, port);
   if (n < 0 || static_cast<size_t>(n) >= sizeof un->sun_path) return false;
   *len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
   return true;
@@ -125,12 +128,11 @@ bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len) {
 // The port a host local socket name stands for, or -1 where it is not one of these.
 int lo_port(const char* name, size_t room) {
   std::string_view p(name, strnlen(name, room));
-  std::string_view root(path::root(), path::root_len());
-  std::string_view dir(kLoDir);
-  if (!p.starts_with(root)) return -1;
-  p.remove_prefix(root.size());
-  if (!p.starts_with(dir) || p.size() <= dir.size() + 2 || p.substr(dir.size(), 2) != "/u") return -1;
-  p.remove_prefix(dir.size() + 2);
+  std::string_view dir(path::shm_dir()), prefix(kLoPrefix);
+  if (!p.starts_with(dir)) return -1;
+  p.remove_prefix(dir.size());
+  if (!p.starts_with(prefix) || p.size() == prefix.size()) return -1;
+  p.remove_prefix(prefix.size());
   uint32_t port = 0;
   for (char c : p) {
     if (c < '0' || c > '9' || (port = port * 10 + (c - '0')) > 65535) return -1;
@@ -154,14 +156,26 @@ bool inet_udp(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
+// A name left by a socket that is gone: nothing answers a connect to it.
+bool lo_stale(const sockaddr_un& un, socklen_t len) {
+  int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  bool stale = probe >= 0 && connect(probe, reinterpret_cast<const sockaddr*>(&un), len) != 0 &&
+               errno == ECONNREFUSED;
+  if (probe >= 0) close(probe);
+  return stale;
+}
+
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
-// keeping its descriptor flags and status. Returns 0 or a Darwin errno.
+// keeping its descriptor flags and status and its time limits. Returns 0 or a Darwin errno.
 int lo_convert(int fd, uint32_t port) {
-  std::string dir(path::root(), path::root_len());
-  dir += kLoDir;
-  if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return d::err(errno);
+  if (mkdir(path::shm_dir(), 0777) != 0 && errno != EEXIST) return d::err(errno);
   int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (s < 0) return d::err(errno);
+  for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+    timeval limit{};
+    socklen_t n = sizeof limit;
+    if (getsockopt(fd, SOL_SOCKET, opt, &limit, &n) == 0) setsockopt(s, SOL_SOCKET, opt, &limit, n);
+  }
   sockaddr_un un{};
   socklen_t len = 0;
   bool bound = false;
@@ -176,12 +190,7 @@ int lo_convert(int fd, uint32_t port) {
     if (!lo_name(p, &un, &len)) { error = ENAMETOOLONG; break; }
     if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = true; break; }
     if ((error = errno) != EADDRINUSE) break;
-    // A name left by a socket that is gone: nothing answers a connect to it.
-    int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    bool stale = probe >= 0 && connect(probe, reinterpret_cast<sockaddr*>(&un), len) != 0 &&
-                 errno == ECONNREFUSED;
-    if (probe >= 0) close(probe);
-    if (stale && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
+    if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
       bound = true;
       break;
     }
@@ -320,14 +329,14 @@ struct Address {
 };
 
 // A datagram socket's bind, connect or send to `dst` on a private loopback port (lo_convert):
-// makes the socket one where needed and dst its local name. *done: the bind is made.
-// Returns 0 or a Darwin errno.
+// makes the socket one where needed and dst its local name (an AF_UNIX address, lo_routed).
+// *done: the bind is made. Returns 0 or a Darwin errno.
 int lo_route(int fd, Address& dst, bool binding, bool* done) {
   *done = false;
   if (dst.storage.ss_family != AF_INET) return 0;
   const auto& in = reinterpret_cast<const sockaddr_in&>(dst.storage);
   uint32_t port = ntohs(in.sin_port), ip = ntohl(in.sin_addr.s_addr);
-  bool loop = (ip >> 24) == 127;
+  bool loop = ip == kLoopback;
   if (!binding && !loop) {
     // Most datagrams: only a socket already made private has anything to refuse.
     int domain = 0;
@@ -346,18 +355,37 @@ int lo_route(int fd, Address& dst, bool binding, bool* done) {
     return lo_convert(fd, port);
   }
   if (own < 0) {
-    if (!loop || !inet_udp(fd)) return 0;
-    sockaddr_un un{};
-    socklen_t len = 0;
-    struct stat st{};
-    if (!lo_name(port, &un, &len) || stat(un.sun_path, &st) != 0 || !S_ISSOCK(st.st_mode)) return 0;
+    // A private port makes the socket private, before its server is there too (a resolver's
+    // client asks again on the same socket); any other port is the host's.
+    if (!port || port >= kLoPrivileged || !inet_udp(fd)) return 0;
+    // A socket already bound keeps its port where it can, for the answers.
     sockaddr_in self{};
     socklen_t self_len = sizeof self;
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0 && self.sin_port) return 0;
-    if (int e = lo_convert(fd, 0)) return e;
+    uint32_t keep = getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0 &&
+                    self.sin_family == AF_INET ? ntohs(self.sin_port) : 0;
+    int e = lo_convert(fd, keep);
+    if (e && keep) e = lo_convert(fd, 0);
+    if (e) return e;
   }
   auto& un = reinterpret_cast<sockaddr_un&>(dst.storage);
   return lo_name(port, &un, &dst.len) ? 0 : d::ENAMETOOLONG_;
+}
+
+bool lo_routed(const Address& dst) { return dst.storage.ss_family == AF_UNIX && dst.dir < 0 && lo_port(
+    reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path, sizeof(sockaddr_un) - offsetof(sockaddr_un, sun_path)) >= 0; }
+
+// A send to a private port: a port with no server (no name, or a name left behind) drops the
+// datagram, as UDP does on a port nobody has.
+Sys lo_sent(const Address& dst, bool dgram, long r, size_t size) {
+  if (r < 0 && (errno == ENOENT || errno == ECONNREFUSED) && lo_routed(dst)) return Sys::ok(size);
+  return sent(dgram, r);
+}
+
+// A connect to a private port: a port with no server is refused at once (Darwin's UDP
+// connect succeeds, and the first answer after it is the refusal).
+Sys lo_connected(const Address& dst, Sys r) {
+  if (r.err == d::err(ENOENT) && lo_routed(dst)) return Sys::fail(d::err(ECONNREFUSED));
+  return r;
 }
 
 int message_flags(uint32_t flags) {
@@ -483,7 +511,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
     bool dgram = local_dgram(fd);
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
-    return sent(dgram, sendmsg(fd, &msg, sflags));
+    size_t size = 0;
+    for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
+    return lo_sent(peer, dgram, sendmsg(fd, &msg, sflags), size);
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -625,7 +655,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  if (domain != AF_INET && domain != AF_INET6) {
+  // A private loopback socket (lo_convert) has its socket-level options, time limits included.
+  if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
@@ -950,14 +981,16 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 
-// A private loopback socket's own name goes with it (a server's port is taken over when
-// stale, lo_convert).
-void net_lo_closed(int fd) {
-  if (int port = lo_bound_port(fd); port >= int(kLoPrivileged)) {
-    sockaddr_un un{};
-    socklen_t len = 0;
-    if (lo_name(port, &un, &len)) unlink(un.sun_path);
-  }
+// A private loopback socket's name goes when its last descriptor does (in any process: a
+// duplicate keeps it): net_lo_closing gives its port before a close, net_lo_closed takes the
+// name away after it if nothing has it now. A name left by a process that ended is taken
+// over by the next socket for the port (lo_convert).
+int net_lo_closing(int fd) { return lo_bound_port(fd); }
+
+void net_lo_closed(int port) {
+  sockaddr_un un{};
+  socklen_t len = 0;
+  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len) && lo_stale(un, len)) unlink(un.sun_path);
 }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
@@ -1054,9 +1087,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
-        if (!e && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
+        bool done = false;
+        if (!e) e = lo_route(fd, src, true, &done);
+        if (!e && !done && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
       }
-      *out = e ? Sys::fail(e) : connect_socket(fd, dst);
+      bool done;
+      if (!e) e = lo_route(fd, dst, false, &done);
+      *out = e ? Sys::fail(e) : lo_connected(dst, connect_socket(fd, dst));
       if (!out->err || out->err == d::EINPROGRESS_) {
         if (a[6]) *gp<size_t>(a[6]) = 0;
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
@@ -1073,7 +1110,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : connect_socket(fd, addr);
+        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(addr, connect_socket(fd, addr));
       }
       return true;
     }
@@ -1109,8 +1146,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!e && a[4]) e = lo_route(fd, addr, false, &done);
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
-      *out = e ? Sys::fail(e) : sent(dgram, sendto(fd, gp<void>(a[1]), a[2], sflags,
-                                                   a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0));
+      *out = e ? Sys::fail(e) : lo_sent(addr, dgram, sendto(fd, gp<void>(a[1]), a[2], sflags,
+                                                   a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0), a[2]);
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:

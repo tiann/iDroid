@@ -183,11 +183,14 @@ the app's network access:
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
-- A UDP socket bound to a loopback address at a port below 1024 (which Android does not let
-  an app bind) is a local datagram socket in the app's own data directory
-  (`private/var/run/idroid-lo/u<port>` in the root), so other apps on the phone cannot reach
-  it, as nothing outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends to such a
-  port becomes one too; the guest sees `127.0.0.1` addresses on both ends.
+- A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
+  bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
+  the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing
+  outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends or connects to such a
+  port becomes one too, even before the port has a server (a datagram for a port with no
+  server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
+  addresses and ports stay the host's. Such a socket cannot reach the network outside, and
+  only its socket-level options apply.
 - WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.

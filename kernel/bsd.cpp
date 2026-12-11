@@ -51,7 +51,8 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
-void net_lo_closed(int fd);
+int net_lo_closing(int fd);
+void net_lo_closed(int port);
 void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
@@ -1058,9 +1059,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
-        net_lo_closed(fd);
       }
-      return host(close(fd));
+      int lo = fd >= 0 ? net_lo_closing(fd) : -1;
+      Sys r = host(close(fd));
+      net_lo_closed(lo);
+      return r;
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -1092,26 +1095,30 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: return host(dup(static_cast<int>(a[0])));
     case B_dup2: {
-      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
-        net_lo_closed(to);
+        lo = net_lo_closing(to);
       }
-      return host(dup2(from, to));
+      Sys r = host(dup2(from, to));
+      net_lo_closed(lo);
+      return r;
     }
     case B_dup3: {
-      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]);
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
-        net_lo_closed(to);
+        lo = net_lo_closing(to);
       }
-      return host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+      Sys r = host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+      net_lo_closed(lo);
+      return r;
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
