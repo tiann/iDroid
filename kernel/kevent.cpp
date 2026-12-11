@@ -1309,6 +1309,12 @@ void socket_connecting(int fd) {
   }
 }
 
+void fd_replaced(int fd) {
+  if (fd < 0) return;
+  KevHold h;
+  update_epoll(fd);  // the old file's registration went with it: MOD fails, ADD takes the new one
+}
+
 void fd_closed(int fd) {
   if (fd < 0) return;
   KevHold h;

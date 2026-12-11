@@ -51,6 +51,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
+void net_lo_closed(int fd);
 void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
@@ -1057,6 +1058,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
+        net_lo_closed(fd);
       }
       return host(close(fd));
     }
@@ -1095,6 +1097,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        net_lo_closed(to);
       }
       return host(dup2(from, to));
     }
@@ -1106,6 +1109,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        net_lo_closed(to);
       }
       return host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
     }

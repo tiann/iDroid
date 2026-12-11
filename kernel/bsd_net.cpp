@@ -9,6 +9,7 @@
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -101,6 +102,108 @@ constexpr uint32_t kDarwinUnixSize = 2 + kDarwinUnixPath;
 // The largest address a guest buffer receives (sockaddr_un; sockaddr_in6 is 28 bytes).
 constexpr uint32_t kAddressMax = kDarwinUnixSize;
 
+// Privileged loopback datagram ports. An iPhone's 127.0.0.1 is reachable from the device
+// alone, and its root may bind any port. Android's loopback is shared by every app on the
+// phone, and an app may not bind a port below 1024 (ip_unprivileged_port_start). So a guest
+// UDP socket bound to a loopback IPv4 address at a port below 1024 is a local datagram socket
+// named <root>/private/var/run/idroid-lo/u<port>, which no other app can reach (the app's
+// data directory is its own); a UDP socket that sends or connects to such a port becomes one
+// too, with a name of its own for the answers. Every address given back to the guest for
+// these reads 127.0.0.1:<port>. (A resolver at 127.0.0.1:53 for mDNSResponder, #210.)
+constexpr char kLoDir[] = "/private/var/run/idroid-lo";
+constexpr uint32_t kLoPrivileged = 1024;
+
+bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len) {
+  un->sun_family = AF_UNIX;
+  int n = snprintf(un->sun_path, sizeof un->sun_path, "%.*s%s/u%u", int(path::root_len()),
+                   path::root(), kLoDir, port);
+  if (n < 0 || static_cast<size_t>(n) >= sizeof un->sun_path) return false;
+  *len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
+  return true;
+}
+
+// The port a host local socket name stands for, or -1 where it is not one of these.
+int lo_port(const char* name, size_t room) {
+  std::string_view p(name, strnlen(name, room));
+  std::string_view root(path::root(), path::root_len());
+  std::string_view dir(kLoDir);
+  if (!p.starts_with(root)) return -1;
+  p.remove_prefix(root.size());
+  if (!p.starts_with(dir) || p.size() <= dir.size() + 2 || p.substr(dir.size(), 2) != "/u") return -1;
+  p.remove_prefix(dir.size() + 2);
+  uint32_t port = 0;
+  for (char c : p) {
+    if (c < '0' || c > '9' || (port = port * 10 + (c - '0')) > 65535) return -1;
+  }
+  return static_cast<int>(port);
+}
+
+// The port of a socket made into one of these, or -1.
+int lo_bound_port(int fd) {
+  sockaddr_un un{};
+  socklen_t len = sizeof un;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&un), &len) != 0 || un.sun_family != AF_UNIX) return -1;
+  return lo_port(un.sun_path, len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0);
+}
+
+bool inet_udp(int fd) {
+  int v = 0;
+  socklen_t n = sizeof v;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) != 0 || v != AF_INET) return false;
+  n = sizeof v;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
+}
+
+// Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
+// keeping its descriptor flags and status. Returns 0 or a Darwin errno.
+int lo_convert(int fd, uint32_t port) {
+  std::string dir(path::root(), path::root_len());
+  dir += kLoDir;
+  if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return d::err(errno);
+  int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return d::err(errno);
+  sockaddr_un un{};
+  socklen_t len = 0;
+  bool bound = false;
+  int error = EADDRINUSE;
+  for (int attempt = 0; attempt < 64 && !bound; ++attempt) {
+    uint32_t p = port;
+    if (!p) {
+      uint16_t r = 0;
+      if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint16_t>(attempt * 977);
+      p = 49152 + r % 16384;
+    }
+    if (!lo_name(p, &un, &len)) { error = ENAMETOOLONG; break; }
+    if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = true; break; }
+    if ((error = errno) != EADDRINUSE) break;
+    // A name left by a socket that is gone: nothing answers a connect to it.
+    int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    bool stale = probe >= 0 && connect(probe, reinterpret_cast<sockaddr*>(&un), len) != 0 &&
+                 errno == ECONNREFUSED;
+    if (probe >= 0) close(probe);
+    if (stale && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
+      bound = true;
+      break;
+    }
+    if (port) break;
+  }
+  if (!bound) {
+    close(s);
+    return d::err(error);
+  }
+  int status = fcntl(fd, F_GETFL), flags = fcntl(fd, F_GETFD);
+  if (dup3(s, fd, (flags > 0 && (flags & FD_CLOEXEC)) ? O_CLOEXEC : 0) < 0) {
+    int e = errno;
+    unlink(un.sun_path);
+    close(s);
+    return d::err(e);
+  }
+  close(s);
+  if (status > 0 && (status & O_NONBLOCK)) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  kevent::fd_replaced(fd);
+  return 0;
+}
+
 // IPv4 and IPv6 have the same layout after Darwin's length and family bytes. A local
 // (AF_UNIX) address names a guest path, which is the host path under the root.
 struct Address {
@@ -170,7 +273,15 @@ struct Address {
   }
 
   void write(void* dst, uint32_t* size) {
-    if (storage.ss_family == AF_UNIX) return write_local(dst, size);
+    if (storage.ss_family == AF_UNIX) {
+      const auto& un = reinterpret_cast<const sockaddr_un&>(storage);
+      int port = lo_port(un.sun_path, len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0);
+      if (port < 0) return write_local(dst, size);
+      uint8_t in[16] = {16, 2, uint8_t(port >> 8), uint8_t(port), 127, 0, 0, 1};
+      memcpy(dst, in, std::min(*size, 16u));
+      *size = 16;
+      return;
+    }
     if (storage.ss_family != AF_INET && storage.ss_family != AF_INET6) {
       *size = 0;
       return;
@@ -207,6 +318,47 @@ struct Address {
     *size = n;
   }
 };
+
+// A datagram socket's bind, connect or send to `dst` on a private loopback port (lo_convert):
+// makes the socket one where needed and dst its local name. *done: the bind is made.
+// Returns 0 or a Darwin errno.
+int lo_route(int fd, Address& dst, bool binding, bool* done) {
+  *done = false;
+  if (dst.storage.ss_family != AF_INET) return 0;
+  const auto& in = reinterpret_cast<const sockaddr_in&>(dst.storage);
+  uint32_t port = ntohs(in.sin_port), ip = ntohl(in.sin_addr.s_addr);
+  bool loop = (ip >> 24) == 127;
+  if (!binding && !loop) {
+    // Most datagrams: only a socket already made private has anything to refuse.
+    int domain = 0;
+    socklen_t n = sizeof domain;
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &n) == 0 && domain == AF_UNIX && lo_bound_port(fd) >= 0)
+      return d::err(ENETUNREACH);  // nothing but the device itself is reachable from it
+    return 0;
+  }
+  int own = lo_bound_port(fd);
+  if (binding) {
+    if (own >= 0) return d::EINVAL_;
+    // Loopback addresses only: a wildcard bind (configd's DHCP client on 68, timed's NTP on
+    // 123) is for the network outside, which such a socket could not reach.
+    if (!port || port >= kLoPrivileged || !loop || !inet_udp(fd)) return 0;
+    *done = true;
+    return lo_convert(fd, port);
+  }
+  if (own < 0) {
+    if (!loop || !inet_udp(fd)) return 0;
+    sockaddr_un un{};
+    socklen_t len = 0;
+    struct stat st{};
+    if (!lo_name(port, &un, &len) || stat(un.sun_path, &st) != 0 || !S_ISSOCK(st.st_mode)) return 0;
+    sockaddr_in self{};
+    socklen_t self_len = sizeof self;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0 && self.sin_port) return 0;
+    if (int e = lo_convert(fd, 0)) return e;
+  }
+  auto& un = reinterpret_cast<sockaddr_un&>(dst.storage);
+  return lo_name(port, &un, &dst.len) ? 0 : d::ENAMETOOLONG_;
+}
 
 int message_flags(uint32_t flags) {
   return ((flags & 2) ? MSG_PEEK : 0) | ((flags & 0x40) ? MSG_WAITALL : 0) |
@@ -315,6 +467,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
     } else if (int e = peer.read(h.name, h.name_len)) {
       return Sys::fail(e);
+    } else {
+      bool done;
+      if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
     }
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
@@ -795,6 +950,16 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 
+// A private loopback socket's own name goes with it (a server's port is taken over when
+// stale, lo_convert).
+void net_lo_closed(int fd) {
+  if (int port = lo_bound_port(fd); port >= int(kLoPrivileged)) {
+    sockaddr_un un{};
+    socklen_t len = 0;
+    if (lo_name(port, &un, &len)) unlink(un.sun_path);
+  }
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -904,7 +1069,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32)
         *out = Sys::ok();  // PF_SYSTEM control socket
       else if (e) *out = Sys::fail(e);
-      else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : connect_socket(fd, addr);
+      else {
+        bool done = false;
+        if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
+        else if (done) *out = Sys::ok();
+        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : connect_socket(fd, addr);
+      }
       return true;
     }
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -935,6 +1105,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_sendto: case B_sendto_nocancel: {
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
+      bool done;
+      if (!e && a[4]) e = lo_route(fd, addr, false, &done);
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       *out = e ? Sys::fail(e) : sent(dgram, sendto(fd, gp<void>(a[1]), a[2], sflags,
