@@ -224,6 +224,11 @@ public final class SetupActivity extends Activity {
             boolean onlySpace = missing == null && kernel;
             if (onlySpace) button(body, getString(R.string.retry), v -> render());
             else text(body, getString(R.string.device_unsupported), 16, RED);
+            // A download given up on may be what takes the room: it can go from here, as the
+            // firmware's step, which this one keeps the user from, would let it.
+            if (onlySpace && !DownloadService.running() && !Kernel.hasFirmware(this)
+                    && FirmwareDownload.have(this) > 0)
+                button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
         next.setEnabled(ok);
     }
@@ -430,12 +435,14 @@ public final class SetupActivity extends Activity {
 
         if (running) {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
-        } else if (!Setup.storageOk(this)) {
+            return;
+        }
+        boolean started = FirmwareDownload.have(this) > 0;
+        if (!Setup.storageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
                     Setup.bytes(Setup.storageNeeded(this))), 15, RED);
             button(body, getString(R.string.retry), v -> render());
         } else {
-            boolean started = FirmwareDownload.have(this) > 0;
             button(body, getString(started ? R.string.firmware_resume : R.string.firmware_download), v -> {
                 if (Build.VERSION.SDK_INT >= 33
                         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
@@ -444,8 +451,9 @@ public final class SetupActivity extends Activity {
                 FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
                 main.postDelayed(this::render, 100);
             });
-            if (started) button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
+        // Whatever the room: where it is too little, this is what frees it.
+        if (started) button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
     }
 
     /**
