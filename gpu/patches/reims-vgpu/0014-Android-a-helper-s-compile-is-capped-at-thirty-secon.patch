@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Fri, 11 Dec 2026 21:40:05 +0000
+Subject: [PATCH] Android: a helper's compile is capped at thirty seconds
+
+A helper runs under the host's caps (Limits::of_host): three GiB and ten minutes of wall
+time, which are a desktop's bounds. On Android a compile its driver never finishes then
+holds its seat for ten minutes, and every fill behind it with it: the same form froze
+the screen on Turnip before iDroid built it without Mesa's Android extension filter
+(iDroid #396), where the longest compile that ended took 0.45 s and four that never
+ended took every compile thread. Samsung's Xclipse drivers list no
+VK_KHR_maintenance8 at all (none of their reports on vulkan.gpuinfo.org do), so a kernel
+sampling at a computed offset takes the switch form there too, and iOS freezes seconds
+after the Home Screen on Exynos 2200/2400/2500 phones (iDroid #554, #597, #464) with
+the compile threads busy and the GPU idle.
+
+helper_limits gives an Android helper thirty seconds instead: far past a legitimate
+compile on a phone, and it bounds a seat a compile that will not end can hold. Killed
+there, the fill records the time breach, its stage's makes refuse in their place, and
+the next fill asks a helper of another seat; the desktop caps are unchanged.
+
+iDroid: #554
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ .../src/rt_platform/stage.rs                  | 44 ++++++++++++++++++-
+ 1 file changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+index 50ee1e64a812894fdd8c619f484e8c773c6dc34e..2aa24a9a6ecb6d26d171d1b991a030bb76cfe404 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+@@ -71,6 +71,8 @@ use std::io::Write as _;
+ use std::process::{ChildStdin, ChildStdout, ExitCode};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
++#[cfg(target_os = "android")]
++use std::time::Duration;
+ 
+ use ash::vk;
+ use metal2vulkan_runtime as rt;
+@@ -184,6 +186,34 @@ pub(crate) fn fills(device: rt::Device, uuid: [u8; 16]) -> StageFills<StageKey>
+     ))
+ }
+ 
++/// iDroid: the longest an Android helper may run before it is killed at its time cap and its
++/// stage is kept as a time breach. The caps a host runs under ([`Limits::of_host`]) allow ten
++/// minutes, which on a desktop is a patient bound and on a phone is the screen frozen for
++/// minutes: a compile its driver never finishes holds its seat, and every fill behind it,
++/// until the cap. The form that does not finish is known: without `VK_KHR_maintenance8` a
++/// sample at a computed offset compiles as a switch over the offset's values, and some
++/// drivers' compilers do not finish on the kernels that take it inside loops (Samsung's
++/// Xclipse drivers list no `VK_KHR_maintenance8` at all; with it hidden from Turnip the same
++/// kernels took every compile thread and nothing more was drawn, where the longest compile
++/// that ended took 0.45 s). Thirty seconds is far past a legitimate compile on a phone and
++/// bounds the seat a compile that will not end can hold; its stage then refuses as a time
++/// breach does, in its place.
++#[cfg(target_os = "android")]
++const ANDROID_TIME: Duration = Duration::from_secs(30);
++
++/// The caps a helper runs under: the host's ([`Limits::of_host`]), with the time cap Android's
++/// helpers run under in their place ([`ANDROID_TIME`], Android only).
++fn helper_limits() -> Limits {
++    #[cfg(target_os = "android")]
++    {
++        let mut limits = Limits::of_host();
++        limits.time = ANDROID_TIME;
++        limits
++    }
++    #[cfg(not(target_os = "android"))]
++    Limits::of_host()
++}
++
+ /// What runs the helper of a device whose `deviceUUID` is `uuid`: the program [`HELPER`] beside
+ /// the process's executable, given the UUID in hex, at the host's caps, taking one of the host's
+ /// seats, whose guard is [`LOCK`] in the library's cache directory, which it makes where it is
+@@ -208,7 +238,7 @@ fn helper_run(uuid: [u8; 16]) -> Result<HelperRun, String> {
+         program,
+         args: vec![OsString::from(hex(&uuid))],
+         envs: Vec::new(),
+-        limits: Limits::of_host(),
++        limits: helper_limits(),
+         seats: Seats::of_host(dir.join(LOCK)),
+         label: String::new(),
+     })
+@@ -465,6 +495,18 @@ mod tests {
+         assert_eq!(count(UNFILLED_AT_MAKE), 0);
+     }
+ 
++    /// iDroid: a helper's caps are the host's, with Android's time cap in their place: the
++    /// phone's bound ([`ANDROID_TIME`]), never the desktop's ten minutes.
++    #[test]
++    fn a_helper_s_caps_are_the_host_s_with_android_s_time_cap() {
++        let limits = helper_limits();
++        #[cfg(target_os = "android")]
++        assert_eq!(limits.time, Duration::from_secs(30));
++        #[cfg(not(target_os = "android"))]
++        assert_eq!(limits.time, Limits::of_host().time);
++        assert_eq!(limits.memory, Limits::of_host().memory);
++    }
++
+     /// A dispatch whose stage's fill failed or breached is skipped, counted under its end's code;
+     /// one after a fill that filled the store or was cancelled is not, and counts nothing.
+     #[test]
