@@ -406,8 +406,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // task_get_special_port has it.
       if (kind != Kobj::kTaskIdentityToken) break;
       const int t = static_cast<int>(static_cast<uint32_t>(rq.kobj_data));
-      uint32_t name = ipc::pid_of_task(t) == static_cast<int32_t>(rq.kobj_data >> 32) ? ipc::task_port_name(t) : 0,
-               disp = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t name = ipc::task_port_name(t, static_cast<int32_t>(rq.kobj_data >> 32)), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = name ? r.ports(&name, &disp, 1) : r.simple(KERN_INVALID_ARGUMENT);
       return 0;
     }
@@ -417,13 +416,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     case gen::MIG_mach_eventlink_associate:
       // (eventlink) thread, the copyin addresses and masks (unsupported, as above), option:
-      // the thread is not checked against the waiter.
+      // MELA_OPTION_ASSOCIATE_ON_WAIT (1) associates whichever thread waits. Which thread
+      // was named is not kept (a thread's port here can be made again), only that one was.
       if (kind != Kobj::kEventlink) break;
-      n = r.simple(static_cast<int>(ipc::eventlink_associate(rq.remote, true)));
+      n = r.simple(static_cast<int>(ipc::eventlink_associate(
+          rq.remote, rq.size >= 84 && (arg<uint32_t>(rq, 32) & 1) ? ipc::kEventlinkOnWait : ipc::kEventlinkThread)));
       return 0;
     case gen::MIG_mach_eventlink_disassociate:
       if (kind != Kobj::kEventlink) break;
-      n = r.simple(static_cast<int>(ipc::eventlink_associate(rq.remote, false)));
+      n = r.simple(static_cast<int>(ipc::eventlink_associate(rq.remote, ipc::kEventlinkNoThread)));
       return 0;
     case gen::MIG_mach_vm_allocate: {
       // address, size, flags
