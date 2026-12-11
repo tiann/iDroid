@@ -119,6 +119,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   goes nowhere: the host's screen has its own.
 
 In the app it is a third `Device` (`files/pad/`), drawn as the phone is, without a case.
+Its panel is larger than a phone's screen shows well, so two fingers on it make the picture
+larger and move it (`PanelView`: the view's rectangle grows, iPadOS's panel keeps its size and
+a touch lands where the finger is on the picture); the button in the corner gives the two
+fingers back to iPadOS for its own pinches.
 
 ## Hardware rendering
 
