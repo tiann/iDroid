@@ -126,6 +126,18 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
+    <string name="settings_res">Display resolution</string>
+    <string name="settings_res_default">iPhone default — 1170×2532</string>
+    <string name="settings_res_native">Native Android — %1$s (1:1 pixels, restarts iOS)</string>
+    <string name="settings_res_custom">Custom — %1$s (restarts iOS)</string>
+    <string name="res_choice_default">iPhone default (1170×2532)</string>
+    <string name="res_choice_native">Native Android (%1$s, 1:1 pixels)</string>
+    <string name="res_choice_custom">Custom…</string>
+    <string name="res_custom_title">Custom resolution</string>
+    <string name="res_custom_hint">Portrait pixel dimensions (320–8192, rounded to even). Switching resolution restarts iOS.</string>
+    <string name="res_custom_width">Width</string>
+    <string name="res_custom_height">Height</string>
+    <string name="res_custom_invalid">Enter width and height between 320 and 8192.</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
     <string name="settings_feedback">Report a problem</string>

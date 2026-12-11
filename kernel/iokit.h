@@ -19,6 +19,10 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev);
 // iokit_user_client_trap(connect, index, p1..p6): a[0] is the connection's name.
 uint64_t user_client_trap(const uint64_t* a);
 
+// Sets the built-in panel geometry reported by IOMobileFramebuffer and touch edge detection.
+// Defaults to iPhone14,7 (1170x2532 @ 460 ppi). Must be called before the first fork.
+bool set_panel(uint32_t width, uint32_t height, uint32_t ppi);
+
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
 void reset_after_fork();
 

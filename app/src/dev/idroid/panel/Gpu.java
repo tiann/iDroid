@@ -56,7 +56,7 @@ final class Gpu {
      * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
      * last boot's host had is tried first, then the other, where the package carries Turnip.
      */
-    static List<String> start(Context c, File home) {
+    static List<String> start(Context c, File home, PanelConfig panel) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
@@ -76,7 +76,8 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so",
+                        "--mode", panel.modeSpec(), SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log);
                 // It listens once it has its device: a moment where there is one.

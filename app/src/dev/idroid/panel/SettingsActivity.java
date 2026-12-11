@@ -35,15 +35,44 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private static final String UI_PREFS = "ui", KEY_RES_MODE = "res_mode",
+            KEY_RES_W = "res_custom_w", KEY_RES_H = "res_custom_h";
+    static final String RES_DEFAULT = "default", RES_NATIVE = "native", RES_CUSTOM = "custom";
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
+
+    static String resolutionMode(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getString(KEY_RES_MODE, RES_DEFAULT);
+    }
+
+    static void setResolutionMode(android.content.Context c, String mode) {
+        c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putString(KEY_RES_MODE, mode).apply();
+    }
+
+    static int customWidth(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_RES_W, 0);
+    }
+
+    static int customHeight(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_RES_H, 0);
+    }
+
+    static void setCustomResolution(android.content.Context c, int width, int height) {
+        int w = Math.max(PanelConfig.MIN_DIM, Math.min(PanelConfig.MAX_DIM, Math.min(width, height))) & ~1;
+        int h = Math.max(PanelConfig.MIN_DIM, Math.min(PanelConfig.MAX_DIM, Math.max(width, height))) & ~1;
+        c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_RES_MODE, RES_CUSTOM)
+                .putInt(KEY_RES_W, w)
+                .putInt(KEY_RES_H, h)
+                .apply();
+    }
 
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, resDetail;
     private boolean checking, collecting;
 
     @Override
@@ -123,7 +152,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = resDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -137,6 +166,8 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        resDetail = row(g, getString(R.string.settings_res), resDetailText(), v -> chooseResolution());
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(null);
@@ -226,6 +257,101 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- what the rows do ----
+
+    private String resDetailText() {
+        String mode = resolutionMode(this);
+        if (RES_NATIVE.equals(mode)) {
+            PanelConfig nat = PanelConfig.nativePanel(this);
+            return getString(R.string.settings_res_native, nat.width + "×" + nat.height);
+        }
+        if (RES_CUSTOM.equals(mode)) {
+            int cw = customWidth(this), ch = customHeight(this);
+            if (cw >= PanelConfig.MIN_DIM && ch >= PanelConfig.MIN_DIM)
+                return getString(R.string.settings_res_custom, cw + "×" + ch);
+        }
+        return getString(R.string.settings_res_default);
+    }
+
+    private void chooseResolution() {
+        PanelConfig nat = PanelConfig.nativePanel(this);
+        String natStr = nat.width + "×" + nat.height;
+        String mode = resolutionMode(this);
+        int checked = RES_NATIVE.equals(mode) ? 1 : RES_CUSTOM.equals(mode) ? 2 : 0;
+        CharSequence[] choices = {
+                getString(R.string.res_choice_default),
+                getString(R.string.res_choice_native, natStr),
+                getString(R.string.res_choice_custom)
+        };
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(R.string.settings_res)
+                .setSingleChoiceItems(choices, checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which == 0) {
+                        setResolutionMode(this, RES_DEFAULT);
+                        if (resDetail != null) resDetail.setText(resDetailText());
+                    } else if (which == 1) {
+                        setResolutionMode(this, RES_NATIVE);
+                        if (resDetail != null) resDetail.setText(resDetailText());
+                    } else {
+                        promptCustomResolution();
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void promptCustomResolution() {
+        PanelConfig base = PanelConfig.effective(this);
+        int initW = customWidth(this) >= PanelConfig.MIN_DIM ? customWidth(this) : base.width;
+        int initH = customHeight(this) >= PanelConfig.MIN_DIM ? customHeight(this) : base.height;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(24), dp(16), dp(24), dp(8));
+
+        android.widget.EditText ew = new android.widget.EditText(this);
+        ew.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        ew.setText(String.valueOf(initW));
+        ew.setHint(R.string.res_custom_width);
+        ew.setSelectAllOnFocus(true);
+
+        TextView times = new TextView(this);
+        times.setText(" × ");
+        times.setTextSize(18);
+        times.setTextColor(GREY);
+
+        android.widget.EditText eh = new android.widget.EditText(this);
+        eh.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        eh.setText(String.valueOf(initH));
+        eh.setHint(R.string.res_custom_height);
+        eh.setSelectAllOnFocus(true);
+
+        box.addView(ew, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        box.addView(times);
+        box.addView(eh, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(R.string.res_custom_title)
+                .setMessage(R.string.res_custom_hint)
+                .setView(box)
+                .setPositiveButton(android.R.string.ok, (d, which) -> {
+                    try {
+                        int w = Integer.parseInt(ew.getText().toString().trim());
+                        int h = Integer.parseInt(eh.getText().toString().trim());
+                        if (w >= PanelConfig.MIN_DIM && h >= PanelConfig.MIN_DIM
+                                && w <= PanelConfig.MAX_DIM && h <= PanelConfig.MAX_DIM) {
+                            setCustomResolution(this, w, h);
+                            if (resDetail != null) resDetail.setText(resDetailText());
+                            return;
+                        }
+                    } catch (NumberFormatException ignored) { }
+                    android.widget.Toast.makeText(this, R.string.res_custom_invalid,
+                            android.widget.Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
 
     private void checkUpdate() {
         if (checking) return;

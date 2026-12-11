@@ -45,9 +45,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * keeps moving) the Home Screen is there.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
-    /** The panel's shape until the first frame says otherwise (iPhone14,7). */
+    /** The panel's shape until a software frame says otherwise (defaults to iPhone14,7). */
     private volatile int requestedHz;
-    private static final float DEFAULT_ASPECT = 1170f / 2532f;
+    private float defaultAspect = PanelConfig.DEFAULT.aspect();  // guarded by lock
     private static final int MAX_FINGERS = 5;
     /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
     private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
@@ -119,6 +119,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setLink(PanelLink link) {
         synchronized (lock) { this.link = link; }
         onConnection(link, false);
+    }
+
+    /** Sets the aspect ratio of the booted guest panel (used by the boot splash and GPU layer). */
+    void setDefaultAspect(float aspect) {
+        if (aspect <= 0f) return;
+        boolean changed;
+        synchronized (lock) {
+            changed = Math.abs(defaultAspect - aspect) > 1e-4f;
+            defaultAspect = aspect;
+        }
+        if (changed && getWidth() > 0 && getHeight() > 0) {
+            layoutScreen(getWidth(), getHeight());
+            draw();
+        }
     }
 
     // ---- drawing ----
@@ -200,9 +214,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
-        float aspect = DEFAULT_ASPECT;
+        if (width <= 0 || height <= 0) return;
+        float aspect;
         synchronized (lock) {
-            if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
+            aspect = frame != null ? (float) frame.getWidth() / frame.getHeight() : defaultAspect;
         }
         float w = Math.min(width, height * aspect), h = w / aspect;
         float left = (width - w) / 2, top = (height - h) / 2;

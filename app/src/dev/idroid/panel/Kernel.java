@@ -20,6 +20,7 @@ import java.net.Socket;
  */
 final class Kernel {
     private static final String TAG = "iDroid";
+    private static final String BOOT_PANEL_FILE = "boot.panel";
     private static Process process;  // the first ikernel process (launchd), if this app process started it
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
@@ -35,23 +36,28 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
-    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    /** Boots iOS unless it is already running with the same panel resolution. */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
-        if (panelAnswers()) return State.RUNNING;
-        killAll();  // what is left of a boot that no longer serves the panel
         File home = home(c);
+        PanelConfig panel = PanelConfig.effective(c);
+        String desiredPanel = panel.panelSpec();
+        boolean samePanel = readBootPanel(home).equals(desiredPanel);
+        if (samePanel && process != null && process.isAlive()) return State.RUNNING;
+        if (samePanel && panelAnswers()) return State.RUNNING;
+        killAll();  // what is left of a previous boot, or one with a different display resolution
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        cmd.add("--panel");
+        cmd.add(desiredPanel);
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
-        java.util.List<String> gpu = Gpu.start(c, home);  // hardware rendering, where the GPU's host starts
+        java.util.List<String> gpu = Gpu.start(c, home, panel);  // hardware rendering, where the GPU's host starts
         cmd.addAll(gpu);
         if (gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
@@ -74,7 +80,8 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
-            Log.i(TAG, "booted: " + ikernel);
+            writeBootPanel(home, desiredPanel);
+            Log.i(TAG, "booted (" + desiredPanel + "): " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
             Log.e(TAG, "cannot start ikernel", e);
@@ -98,6 +105,25 @@ final class Kernel {
             Log.w(TAG, "cannot read " + f, e);
         }
         return args;
+    }
+
+    private static String readBootPanel(File home) {
+        File f = new File(home, BOOT_PANEL_FILE);
+        if (!f.exists()) return PanelConfig.DEFAULT.panelSpec();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+            String line = r.readLine();
+            return line != null && !line.trim().isEmpty() ? line.trim() : PanelConfig.DEFAULT.panelSpec();
+        } catch (IOException e) {
+            return PanelConfig.DEFAULT.panelSpec();
+        }
+    }
+
+    private static void writeBootPanel(File home, String spec) {
+        try (java.io.FileWriter w = new java.io.FileWriter(new File(home, BOOT_PANEL_FILE))) {
+            w.write(spec + "\n");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot record boot panel", e);
+        }
     }
 
     /** Powers the phone off: ends every guest process. */
