@@ -8,6 +8,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -27,7 +28,7 @@ import java.io.InputStream;
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
  * res/xml/shortcuts.xml). Checking for a new version (UpdateCheck), reporting a problem on
- * GitHub, about the app, and the licenses. A task of its
+ * GitHub with this device's facts filled in, about the app, and the licenses. A task of its
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
@@ -43,7 +44,7 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, homeDetail, logsDetail;
     private boolean checking, collecting;
 
     @Override
@@ -96,6 +97,27 @@ public final class SettingsActivity extends Activity {
         out.putString("text", textAsset);
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The role is given or taken on the system's own page, which may leave this task away.
+        HomeRole.sync(this);
+        if (homeDetail != null) homeDetail.setText(homeState());
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        // The role was asked for and not given: stop offering as a home app.
+        if (request == HomeRole.REQUEST && !HomeRole.isDefault(this)) HomeRole.offer(this, false);
+    }
+
+    /** The home row's second line: who opens on a home press. */
+    private String homeState() {
+        return getString(HomeRole.isDefault(this) ? R.string.home_on : R.string.home_off);
+    }
+
     @android.annotation.TargetApi(33)
     private void takeBack() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::goBack);
@@ -123,7 +145,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = homeDetail = logsDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -139,19 +161,9 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
-        g = group(getString(R.string.settings_device));
-        for (Device d : Device.values()) {
-            boolean now = d == Device.current(this);
-            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
-            row(g, d.name, detail, v -> { if (!now) switchTo(d); });
-        }
-        if (Device.current(this) == Device.WATCH) {
-            // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
-            boolean on = BatteryLink.watchOnCharger(this);
-            row(g, getString(R.string.settings_watch_charger),
-                    getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
-                    v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
-        }
+        g = group(null);
+        homeDetail = row(g, getString(R.string.settings_home), homeState(), v -> HomeRole.ask(this));
+        paragraph(getString(R.string.home_detail));
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
@@ -159,35 +171,6 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
-    }
-
-    /**
-     * Makes the app the other device: the one that runs is powered off, and the app opens
-     * again as the other, at the guide's firmware step if that one has none yet. Not while a
-     * firmware is downloaded or installed: that is the current device's.
-     */
-    private void switchTo(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
-            return;
-        }
-        new android.app.AlertDialog.Builder(this)
-                .setTitle(getString(R.string.settings_device_switch, d.name))
-                .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    final android.content.Context app = getApplicationContext();
-                    new Thread(() -> {
-                        Kernel.switchTo(app, d);
-                        runOnUiThread(() -> {
-                            startActivity(new android.content.Intent(app, MainActivity.class)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                            finish();
-                        });
-                    }, "switch device").start();
-                })
-                .show();
     }
 
     private void about() {
@@ -295,6 +278,7 @@ public final class SettingsActivity extends Activity {
         });
     }
 
+    /** A new issue on GitHub, its text started with this device's facts. */
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */
     private void shareLogs() {
         if (collecting) return;
@@ -326,16 +310,12 @@ public final class SettingsActivity extends Activity {
         }, "logs").start();
     }
 
-    /**
-     * GitHub's chooser of what to open: the bug form (ISSUE_TEMPLATE/bug.yml), or Discussions
-     * for a question or an idea. Not issues/new with a text, which opens a blank issue past the
-     * form. The device's facts reach the report in the logs' device.txt.
-     */
     private void feedback() {
-        UpdateCheck.open(this, SOURCE + "/issues/new/choose");
+        String issue = getString(R.string.feedback_template, version(), device(this));
+        UpdateCheck.open(this, SOURCE + "/issues/new?body=" + Uri.encode(issue));
     }
 
-    /** This device and app, as a Markdown list: the logs' device.txt. */
+    /** This device and app, as a Markdown list: a new issue's text, the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
         s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
