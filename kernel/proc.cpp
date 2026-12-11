@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "proc.h"
 
+#include "battery.h"
 #include "gpu.h"
+#include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -41,6 +46,19 @@ namespace {
 namespace d = idroid::darwin;
 constexpr int kMaxProcs = 512;
 
+pid_t fork_guest() {
+  battery::before_fork();
+  hostlink::battery_before_fork();
+  hostlink::volume_before_fork();
+  pid_t child = ::fork();
+  const int saved_errno = errno;
+  hostlink::volume_after_fork(child == 0);
+  hostlink::battery_after_fork(child == 0);
+  battery::after_fork(child == 0);
+  errno = saved_errno;
+  return child;
+}
+
 struct Proc {
   bool used;
   bool exited;
@@ -54,10 +72,12 @@ struct Proc {
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   char path[256];
+  char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  char container[512];            // sandbox data container path, if containerized
 };
 
 struct Table {
@@ -72,6 +92,13 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// p_comm as XNU sets it at exec: the last component of the full path, before `path` may
+// cut it off.
+void set_comm(Proc& p, const char* full_path) {
+  const char* base = strrchr(full_path, '/');
+  snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
+}
 
 // An exec of a running process (not a spawned child's first image): NOTE_EXEC.
 void note_exec() {
@@ -124,7 +151,16 @@ bool only_matches(const char* gpath) {
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
   if (only_matches(gpath))
-    for (int i = 0; i < g_nguest_env; ++i) out[n++] = g_guest_env[i];
+    for (int i = 0; i < g_nguest_env; ++i) {
+      // A later --guest-env of the same name replaces this one (ikernel.args, which follows
+      // the app's options, overrides them): a guest's getenv finds the first of a name.
+      const char* eq = strchr(g_guest_env[i], '=');
+      size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
+      bool replaced = false;
+      for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
+        replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
+      if (!replaced) out[n++] = g_guest_env[i];
+    }
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }
@@ -229,6 +265,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
+  set_comm(self(), path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -239,7 +276,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
-  loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -363,6 +400,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t persona[4] = {};
   bool have_persona = false;
   bool spawn_sandbox = false;
+  char spawn_container[512] = {};
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
@@ -370,12 +408,38 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pa = desc[5];
     if (desc[6] >= 8 && desc[7]) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
-      // Data for the "Sandbox" policy is the profile the process starts in.
+      // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
+      // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
       const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
       int32_t count;
       memcpy(&count, mx + 4, 4);
-      for (int32_t i = 0; i < count && 8 + (i + 1) * 144ull <= desc[6]; ++i)
-        if (!strncmp(reinterpret_cast<const char*>(mx + 8 + i * 144ull), "Sandbox", 128)) spawn_sandbox = true;
+      for (int32_t i = 0; i < count && 8 + (i + 1) * 144ull <= desc[6]; ++i) {
+        const uint8_t* ent = mx + 8 + i * 144ull;
+        if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
+          spawn_sandbox = true;
+          uint64_t sdata = 0, slen = 0;
+          memcpy(&sdata, ent + 128, 8);
+          memcpy(&slen, ent + 136, 8);
+          if (sdata && slen > 0x50 && vm::range_in_guest(sdata, 0x51)) {
+            uint32_t clen = 0;
+            memcpy(&clen, reinterpret_cast<const void*>(sdata + 0x0c), 4);
+            if (clen > 0 && clen < sizeof(spawn_container) && 0x50ull + clen <= slen &&
+                vm::range_in_guest(sdata + 0x50, clen)) {
+              memcpy(spawn_container, reinterpret_cast<const void*>(sdata + 0x50), clen);
+              spawn_container[clen] = 0;
+            } else {
+              const char* cp = reinterpret_cast<const char*>(sdata + 0x50);
+              if (cp[0] == '/') {
+                uint64_t maxn = slen - 0x50;
+                if (maxn >= sizeof(spawn_container)) maxn = sizeof(spawn_container) - 1;
+                size_t n = strnlen(cp, static_cast<size_t>(maxn));
+                memcpy(spawn_container, cp, n);
+                spawn_container[n] = 0;
+              }
+            }
+          }
+        }
+      }
     }
     if (desc[10] >= 16 && desc[11]) {
       // _posix_spawn_persona_info: id, flags, uid, gid, ...
@@ -395,6 +459,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const char* added[17];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
+  if (!spawn_container[0] && envp) {
+    // Fallback when launchd/runningboardd passes the app's Data container via
+    // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
+    auto is_container_home = [](const char* v) {
+      return strncmp(v, "/private/var/mobile/Containers/Data/", 36) == 0 ||
+             strncmp(v, "/var/mobile/Containers/Data/", 28) == 0 ||
+             strncmp(v, "/private/var/containers/Data/", 29) == 0;
+    };
+    const char* found = nullptr;
+    for (char** s = envp; *s; ++s) {
+      if (strncmp(*s, "CFFIXED_USER_HOME=", 18) == 0 && is_container_home(*s + 18)) {
+        found = *s + 18;
+        break;
+      }
+      if (!found && strncmp(*s, "HOME=", 5) == 0 && is_container_home(*s + 5)) found = *s + 5;
+    }
+    if (found) snprintf(spawn_container, sizeof spawn_container, "%s", found);
+  }
 
   int32_t pid;
   int slot;   // the child's task
@@ -408,6 +490,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
+    if (spawn_container[0]) {
+      shm::Hold h(g->lock);
+      snprintf(self().container, sizeof self().container, "%s", spawn_container);
+    }
   } else {
     shm::Hold h(g->lock);
     pslot = -1;
@@ -425,19 +511,22 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.sandboxed = self().sandboxed || spawn_sandbox;
+    if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
+    else memcpy(p.container, self().container, sizeof p.container);
     if (have_persona) adopt_persona(p, persona);
     self().forks++;
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     snprintf(p.path, sizeof p.path, "%s", gpath);
+    set_comm(p, gpath);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
   if (pa) {
     int count;
     memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
-    for (int i = 0; i < count && i < 64; ++i) {
+    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
       const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
       int type, which;
       uint32_t port;
@@ -451,7 +540,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  pid_t host = setexec ? 0 : ::fork();
+  pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) return trap::Sys::fail(d::err(errno));
   if (host > 0) {
     {
@@ -549,12 +638,14 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.sandboxed = self().sandboxed;
+    memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
+    memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
     shm::wake_all(&g->events);
   }
-  pid_t host = ::fork();
+  pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
     shm::Hold h(g->lock);
@@ -622,16 +713,14 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
-  constexpr uint32_t kNone = 0xffffffffu;
-  if (uid == kNone && gid == kNone) {  // back to the process's (XNU: only when assuming one)
+  if (self().cred.euid != 0) return d::EPERM_;
+  if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
-  if (assumed() || self().cred.euid != 0) return d::EPERM_;  // no nesting; superuser only
-  t_cred = self().cred;
-  if (uid != kNone) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kNone) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  if (assumed()) return d::EPERM_;
+  t_cred = {uid, uid, uid, gid, gid, gid};
   t_assumed_by = self().pid;
   return 0;
 }
@@ -647,10 +736,28 @@ bool sandboxed(int32_t pid) {
   return p && p->sandboxed;
 }
 
+void set_container(int32_t pid, const char* path) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p) return;
+  if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
+  else p->container[0] = 0;
+}
+
+bool container_of_pid(int32_t pid, char* out, size_t cap) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p || !p->container[0]) return false;
+  snprintf(out, cap, "%s", p->container);
+  return true;
+}
+
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->persona : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  return p->persona;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -781,6 +888,17 @@ int32_t ppid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p ? p->ppid : -1;
+}
+
+bool info_of_pid(int32_t pid, Info* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  memcpy(out->comm, p->comm, sizeof out->comm);
+  out->ppid = p->ppid;
+  out->cred = p->cred;
+  out->exited = p->exited;
+  return true;
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Mach traps. P1: one process; port names are handed out but messages are not routed
 // yet (P2 brings the shared port space and real IPC).
 #include <sched.h>
@@ -26,13 +28,9 @@ namespace {
 using namespace idroid::gen;
 
 constexpr uint64_t KERN_SUCCESS = 0;
-constexpr uint64_t KERN_INVALID_ADDRESS = 1;
-constexpr uint64_t KERN_NO_SPACE = 3;
 constexpr uint64_t KERN_INVALID_ARGUMENT = 4;
 constexpr uint64_t KERN_FAILURE = 5;
 constexpr uint64_t KERN_NOT_SUPPORTED = 46;
-constexpr uint64_t MACH_SEND_INVALID_DEST = 0x10000003;
-constexpr uint64_t MACH_RCV_TIMED_OUT = 0x10004003;
 
 }  // namespace
 }  // namespace idroid::trap
@@ -225,34 +223,31 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     }
 
     case M_mach_timebase_info_trap: {
-      uint32_t tb[2] = {static_cast<uint32_t>(commpage::g_timebase_numer),
-                        static_cast<uint32_t>(commpage::g_timebase_denom)};
+      uint32_t tb[2] = {commpage::kTimebaseNumer, commpage::kTimebaseDenom};
       memcpy(reinterpret_cast<void*>(a[0]), tb, 8);
       return KERN_SUCCESS;
     }
     case M_mach_wait_until_trap: {
-      uint64_t now;
-      asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-      now += get<uint64_t>(vm::kCommpage + 0x88);
+      const uint64_t now = commpage::absolute_time();
       if (a[0] > now) {
-        uint64_t ns = (a[0] - now) * commpage::g_timebase_numer / commpage::g_timebase_denom;
+        uint64_t ns = (a[0] - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom;
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
         nanosleep(&ts, nullptr);
       }
       return KERN_SUCCESS;
     }
-    case M_semaphore_signal_trap: return threads::semaphore_signal(static_cast<uint32_t>(a[0]), false);
-    case M_semaphore_signal_all_trap: return threads::semaphore_signal(static_cast<uint32_t>(a[0]), true);
-    case M_semaphore_wait_trap: return threads::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
+    case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
+    case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
+    case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
     case M_semaphore_timedwait_trap:
-      return threads::semaphore_wait(static_cast<uint32_t>(a[0]),
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
                                      static_cast<int64_t>(static_cast<uint32_t>(a[1])) * 1000000000 + static_cast<uint32_t>(a[2]));
     case M_semaphore_wait_signal_trap:
-      threads::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return threads::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
+      ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
     case M_semaphore_timedwait_signal_trap:
-      threads::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return threads::semaphore_wait(static_cast<uint32_t>(a[0]),
+      ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
                                      static_cast<int64_t>(static_cast<uint32_t>(a[2])) * 1000000000 + static_cast<uint32_t>(a[3]));
     case M_swtch_pri: case M_swtch: case M_thread_switch:
       sched_yield();

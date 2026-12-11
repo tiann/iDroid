@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "trap.h"
 
 #include <atomic>
@@ -7,10 +9,12 @@
 #include <cstdio>
 #include <cstring>
 
+#include "commpage.h"
 #include "gen/trap_names.inc"
 #include "log.h"
 #include "signals.h"
 #include "proc.h"
+#include "vm.h"
 
 namespace idroid::trap {
 namespace {
@@ -22,7 +26,7 @@ void log_frames(int tid, const ucontext_t* uc) {
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
                    (unsigned long long)uc->uc_mcontext.regs[30]);
   uint64_t fp = uc->uc_mcontext.regs[29];
-  for (int i = 0; i < 24 && fp && !(fp & 7) && fp >= 0x100000000ull && fp < 0x1000000000ull; ++i) {
+  for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
     memcpy(f, reinterpret_cast<void*>(fp), 16);
     if (f[1] == 0) break;
@@ -52,6 +56,13 @@ void dispatch(ucontext_t* uc) {
   Ctx c{uc, current_thread()};
   uint64_t* x = c.x();
   uint64_t num = x[16];
+  // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
+  // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
+  constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
+  if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    x[0] = commpage::absolute_time();
+    return;
+  }
   if (num == 0x80000000ull) {  // platform call
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18

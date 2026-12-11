@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Kernel memory shared by every guest process: one memfd mapped by the first ikernel
 // process before anything else and inherited by fork at the same address, so pointers
 // into it are valid in every process. Holds the IPC tables, messages and the process
@@ -45,6 +47,7 @@ struct Hold {
 // Shared futex helpers.
 void wake_all(std::atomic<uint32_t>* word);
 // Wakes waiters on *word without modifying *word (for unlock-before-wake after incrementing under lock).
+void futex_wake_one(std::atomic<uint32_t>* word);
 void futex_wake_all(std::atomic<uint32_t>* word);
 // Waits while *word == expect; timeout_ns < 0: forever. Returns false on timeout.
 bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns);

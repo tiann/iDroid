@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "shm.h"
 
 #include <fcntl.h>
@@ -131,6 +133,10 @@ void Lock::lock() {
 void Lock::unlock() {
   uint32_t v = s_.exchange(0, std::memory_order_release);
   if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+
+void futex_wake_one(std::atomic<uint32_t>* w) {
+  syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
 void futex_wake_all(std::atomic<uint32_t>* w) {

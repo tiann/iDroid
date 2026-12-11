@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Plays a tone on the phone and listens to it on the audio link: the whole way from
 # AVAudioEngine through the audio server and the speaker's driver to this machine.
 # tests/guest/tone.m has to talk to the audio server, so it runs as a job of the booted
@@ -12,8 +14,14 @@ IDROID_TARGET=shell
 export IDROID_TARGET
 . scripts/device.sh
 CACHE=$D/root/System/Library/xpc/launchd.plist
-T=$(mktemp -d)
 dkill
+# Refresh the launchd cache to the current prune version before backing it up so scripts/boot.sh
+# does not re-prune launchd.plist from .orig (dropping the tone job) and the exit trap restores a
+# cache matching the current prune stamp.
+adb push -q build/android/ikernel $D/ikernel >/dev/null
+scripts/install-dns.sh
+scripts/prepare-data.sh >/dev/null
+T=$(mktemp -d)
 adb pull -q $CACHE "$T/was.plist" >/dev/null
 python3 - "$T" <<'EOF'
 import plistlib, shutil, sys

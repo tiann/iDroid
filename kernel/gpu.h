@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The GPU: an accelerator service Metal finds (IOAcceleratorES) and the user clients of
 // reims-vgpu's guest Metal bundle on it (/System/Library/Extensions/reims-graphics.bundle,
 // class RgfxMetalDevice), with ikernel in the place of that project's guest kext.
@@ -34,6 +36,8 @@ bool present();
 void keep_from(const char* program);
 // Whether this process's program is one of those.
 bool kept_from_here();
+// Whether the program of that name is one of them.
+bool kept_from(const char* program);
 
 // IOServiceOpen on the accelerator with this connect type. Returns an IOReturn.
 int32_t open(uint32_t type);

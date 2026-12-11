@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // IOSurface, as IOSurface.framework's client sees the kernel (IOSurfaceRootUserClient):
 // surfaces are files beside the guest root that every process maps by id, a table of them
 // sits in the shared arena. Each file starts with one page of state shared by all clients
@@ -35,6 +37,7 @@ void init();
 void reset();
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
+void port_gone(uint32_t id);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.

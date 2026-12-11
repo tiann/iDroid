@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "iosurface.h"
 
 #include <mutex>
@@ -22,6 +24,8 @@
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::iosurface {
 namespace {
@@ -115,6 +119,22 @@ bool local(uint32_t id, Local* out) {
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
+// IOSurface reports dimensions in pixels, even when one element stores a tile.
+bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
+                 uint64_t& stride, uint64_t& size) {
+  const uint64_t columns = width / ew + (width % ew != 0);
+  const uint64_t rows = height / eh + (height % eh != 0);
+  if (!stride) {
+    uint64_t row_bytes;
+    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
+    stride = align(row_bytes, 64);
+  }
+  uint64_t extent;
+  if (__builtin_mul_overflow(rows, stride, &extent)) return false;
+  if (!size) size = extent;
+  return extent <= size;
+}
+
 // Fills in what the creator left out, the way IOSurface derives it.
 bool layout(Props& p) {
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
@@ -136,29 +156,33 @@ bool layout(Props& p) {
       if (!pl.element_width) pl.element_width = 1;
       if (!pl.element_height) pl.element_height = 1;
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (!pl.bytes_per_row) pl.bytes_per_row = align(pl.width * pl.bytes_per_element, 64);
-      if (!pl.size) pl.size = pl.bytes_per_row * pl.height;
+      if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
+                       pl.bytes_per_row, pl.size)) return false;
       if (!pl.offset && i) pl.offset = align(at, 64);
-      if (pl.offset + pl.size > at) at = pl.offset + pl.size;
+      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
+      at = std::max(at, pl.offset + pl.size);
     }
     if (!p.alloc_size) p.alloc_size = at;
+    if (p.alloc_size < at) return false;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
     if (!p.bytes_per_element) {
       switch (p.pixel_format) {
         case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
-        case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L016 2C08
-        case 0x52476841: case 0x52476641: p.bytes_per_element = 8; break;  // RGhA RGfA (half)
+        case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
+        case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
+        case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
         default: p.bytes_per_element = 4;
       }
     }
-    if (!p.bytes_per_row) p.bytes_per_row = align(p.width * p.bytes_per_element, 64);
-    if (!p.alloc_size) p.alloc_size = p.bytes_per_row * p.height;
+    if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
+                     p.bytes_per_row, p.alloc_size)) return false;
   }
   if (!p.alloc_size) p.alloc_size = vm::kPage;
+  if (p.alloc_size > (1ull << 31)) return false;
   p.alloc_size = vm::round_up(p.alloc_size);
-  return p.alloc_size <= (1ull << 31);
+  return true;
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
@@ -312,19 +336,50 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 }  // namespace
 
+void port_gone(uint32_t id) { drop_global(id); }
+
 void init() {
   if (!g) g = shm::make<Table>();
   g->next_id = 1;
 }
 
+// How many refused creates this process has logged: allocation failures, and the compressed
+// formats WebKit is expected to retry as linear, each with a limit of its own. A new process
+// (fork, spawn, exec) starts again at 0.
+static std::atomic<uint32_t> g_fails_logged{0};
+static std::atomic<uint32_t> g_fallbacks_logged{0};
+
 void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
+  g_fails_logged = 0;
+  g_fallbacks_logged = 0;
 }
 
 void reset_after_fork() {
   // Held, perhaps, by a thread of the parent's that is not here.
   new (&g_local_lock) std::mutex();
+  g_fails_logged = 0;
+  g_fallbacks_logged = 0;
+}
+
+// A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
+// folder icon) often starts as one. Said without --log, with the program and what was asked:
+// at most 32 failures and 4 expected fallbacks in a process, so the fallbacks never use up
+// the failures' room.
+void create_failed(const char* why, const Props& p, int32_t ret, bool fallback = false) {
+  const uint32_t limit = fallback ? 4 : 32;
+  uint32_t n = ++(fallback ? g_fallbacks_logged : g_fails_logged);
+  if (n > limit) return;
+  const char* base = strrchr(g_exe_path, '/');
+  char fmt[5] = {static_cast<char>(p.pixel_format >> 24), static_cast<char>(p.pixel_format >> 16),
+                 static_cast<char>(p.pixel_format >> 8), static_cast<char>(p.pixel_format), 0};
+  for (char& c : fmt)
+    if (c && (c < 0x20 || c > 0x7e)) c = '?';
+  logf("ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u size %#llx: %#x%s",
+       base ? base + 1 : g_exe_path, why, (unsigned long long)p.width, (unsigned long long)p.height,
+       p.pixel_format, fmt, p.plane_count, (unsigned long long)p.alloc_size, static_cast<uint32_t>(ret),
+       n == limit ? " (no more of these from this process)" : "");
 }
 
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
@@ -332,8 +387,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
+      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
+      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
+      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
+      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
+      // float RGBA surface that SBRendererService asks for, is the same family.
+      if ((props->pixel_format >> 24) == '&') {
+        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
+        return kIOReturnUnsupported;
+      }
       Props p = *props;
-      if (!layout(p)) return kIOReturnBadArgument;
+      if (!layout(p)) {
+        create_failed("no layout", p, kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+      }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
@@ -350,9 +417,16 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             break;
           }
       }
-      if (!id) return kIOReturnNoMemory;
+      if (!id) {
+        create_failed("surface table full", p, kIOReturnNoMemory);
+        return kIOReturnNoMemory;
+      }
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) { drop_global(id); return kIOReturnNoMemory; }
+      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+        drop_global(id);
+        create_failed("cannot map its memory", p, kIOReturnNoMemory);
+        return kIOReturnNoMemory;
+      }
       uint64_t rid = 0x100001000ull + id;
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
@@ -366,8 +440,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
-    case 13: {  // limits: maximum bytes per row, width, height; version 1 at 0x22
+    case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
+      uint32_t align_masks[2] = {63, 63};  // 64-byte alignment for plane offsets and row strides (matches layout())
+      memcpy(struct_out.data(), align_masks, sizeof align_masks);
       uint64_t v[3] = {16384ull * 16, 16384, 16384};
       memcpy(struct_out.data() + 8, v, sizeof v);
       uint16_t one = 1;
@@ -386,7 +462,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         shm::Hold h(g->lock);
         Surface* s = find(static_cast<uint32_t>(in[0]));
         if (!s) return kIOReturnNotFound;
-        s->refs++;  // the port keeps the surface (never returned: ports are not tracked)
+        s->refs++;  // held until the last send right goes away
       }
       if (out.empty()) out.resize(1);
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Entering guest code and coming back on a signal or fast userspace svc trampoline.
 //
 // A guest thread is a host thread that has jumped into guest code. Rewritten `svc #0x80`
@@ -204,5 +206,36 @@ idroid_signal_entry:
     ldp x29, x30, [sp], #32
     ret
     .size idroid_signal_entry, .-idroid_signal_entry
+
+// int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired)
+// Fault-contained 32-bit sequentially-consistent compare-exchange on guest memory.
+// Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
+// signals.cpp handles vm::write_held and memobj::on_write_fault before redirecting
+// any remaining fault in [fault_lo, fault_hi) to recover.
+    .globl idroid_guest_cas32
+    .type idroid_guest_cas32, %function
+    .globl idroid_guest_cas32_fault_lo
+    .globl idroid_guest_cas32_fault_hi
+    .globl idroid_guest_cas32_recover
+idroid_guest_cas32:
+    ldr w3, [x1]
+idroid_guest_cas32_fault_lo:
+1:  ldaxr w4, [x0]
+    cmp w4, w3
+    b.ne 2f
+    stlxr w5, w2, [x0]
+idroid_guest_cas32_fault_hi:
+    cbnz w5, 1b
+    mov w0, #1
+    ret
+2:  clrex
+    str w4, [x1]
+    mov w0, #0
+    ret
+idroid_guest_cas32_recover:
+    clrex
+    mov w0, #-1
+    ret
+    .size idroid_guest_cas32, .-idroid_guest_cas32
 
     .section .note.GNU-stack,"",%progbits

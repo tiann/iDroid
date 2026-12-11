@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A port in several port sets: CFRunLoop puts its wake-up port into the set of every mode,
 // so a message has to wake a receiver on any of them, and leaving one set must leave the
 // others alone.
@@ -52,7 +54,7 @@ int main(void) {
   pthread_create(&th, NULL, waiter, NULL);
   usleep(200000);
   bad |= mach_port_insert_member(self, port, set_b) != KERN_SUCCESS;
-  bad |= sets_of(port) != 2;
+  bad |= sets_of(port) != 1;  // mps_pset says whether it is in a set, not in how many
   bad |= send_to(port, 100) != KERN_SUCCESS;
   pthread_join(th, NULL);
   printf("receiver on the first set got %d\n", g_got);
@@ -94,7 +96,14 @@ int main(void) {
   bad |= send_to(many[199], 104) != KERN_SUCCESS;
   bad |= receive_on(set_c, 100) != 104;
   // A port that dies leaves its sets.
+  mach_port_urefs_t refs;
+  bad |= mach_port_get_refs(self, set_c, MACH_PORT_RIGHT_PORT_SET, &refs) || refs != 1;
+  bad |= mach_port_get_refs(self, many[0], MACH_PORT_RIGHT_SEND, &refs) || refs != 0;
+  bad |= mach_port_insert_right(self, many[0], many[0], MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS;
+  bad |= mach_port_get_refs(self, many[0], MACH_PORT_RIGHT_SEND, &refs) || refs != 1;
   bad |= mach_port_mod_refs(self, many[0], MACH_PORT_RIGHT_RECEIVE, -1) != KERN_SUCCESS;
+  bad |= mach_port_get_refs(self, many[0], MACH_PORT_RIGHT_SEND, &refs) || refs != 0;
+  bad |= mach_port_get_refs(self, many[0], MACH_PORT_RIGHT_DEAD_NAME, &refs) || refs != 1;
   bad |= send_to(many[1], 105) != KERN_SUCCESS;
   bad |= receive_on(set_c, 100) != 105;
 

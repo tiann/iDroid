@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // kqueue/kevent: knotes for mach ports and port sets, timers, user events and file
 // descriptors (through a host epoll), on plain kqueues and on the process's workqueue
 // kqueue, whose events are delivered to workqueue threads (WQ_FLAG_THREAD_KEVENT).
@@ -9,6 +11,8 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+void socket_connecting(int fd);
+void fd_closed(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
