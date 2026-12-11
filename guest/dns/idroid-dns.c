@@ -349,21 +349,28 @@ static int still_published(SCDynamicStoreRef store) {
 }
 
 static void publish_service(void) {
-  SCDynamicStoreRef store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL);
-  if (!store) {
-    fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
-    return;
-  }
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+  // The session is the timer's: one that failed (configd gone, or back without it) is let go,
+  // and the next look opens another and publishes again.
+  __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
   dispatch_source_set_event_handler(timer, ^{
+    if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
+      fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
+      return;
+    }
     struct Lease now;
     int up = read_lease(&now);
     if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
     // Remembered only once the store has it, so a refused change is made again next time.
-    if (!publish(store, up ? &now : NULL)) return;
+    if (!publish(store, up ? &now : NULL)) {
+      CFRelease(store);
+      store = NULL;
+      have = -1;
+      return;
+    }
     last = now;
     have = up;
   });
