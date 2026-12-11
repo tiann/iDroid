@@ -52,8 +52,9 @@ Besides the device and build requirements ([README.md](../README.md),
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
   features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
   Android 16), ARM Mali-G715 (Google Pixel 9a / Tensor G4, driver `v1.r54p3`, Vulkan
-  1.4.343), and ARM Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver
-  `v1.r56p0`, Android 17). A watch's system draws with less: where no driver's device is
+  1.4.343), ARM Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver
+  `v1.r56p0`, Android 17), and PowerVR C-Series CXTP-48-1536 MC1 (Google Pixel 11 Pro XL /
+  Tensor G6, Vulkan 1.4, Android 17). A watch's system draws with less: where no driver's device is
   over the floor, the app starts its host once more under the small floor
   (`M2V_SMALL_FLOOR`; floor.rs, `small`: `shaderOutputLayer` not required, compute
   workgroups of 512), and the GPU then draws for the apps alone, the window server
