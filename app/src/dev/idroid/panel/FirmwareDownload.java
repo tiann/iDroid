@@ -5,14 +5,12 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.util.Log;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
@@ -118,20 +116,25 @@ final class FirmwareDownload {
             for (int i = 0; i < got.length; i++) got[i] = Math.max(0, Math.min(chunkSize(size, i), have - i * CHUNK));
             return got;
         }
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(list), StandardCharsets.US_ASCII))) {
-            for (String line; (line = r.readLine()) != null; ) {
-                try {
-                    int plus = line.indexOf('+');
-                    int i = Integer.parseInt((plus < 0 ? line : line.substring(0, plus)).trim());
-                    if (i < 0 || i >= got.length) continue;
-                    long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1).trim());
-                    if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
-                } catch (NumberFormatException e) {
-                    // a line cut short when the app was ended: what it was about is fetched again
-                }
-            }
+        String text;
+        try {
+            text = new String(readAll(list), StandardCharsets.US_ASCII);
         } catch (IOException e) {
             Log.w(TAG, "cannot read " + list, e);
+            return got;
+        }
+        // Only lines ended by a newline: one cut short when the app was ended ("1" of "12",
+        // "12+3" of "12+33554432") says more than is there. What it was about is fetched again.
+        for (String line : text.substring(0, text.lastIndexOf('\n') + 1).split("\n")) {
+            try {
+                int plus = line.indexOf('+');
+                int i = Integer.parseInt(plus < 0 ? line : line.substring(0, plus));
+                if (i < 0 || i >= got.length) continue;
+                long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1));
+                if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
+            } catch (NumberFormatException e) {
+                // not a line of this format: ignored
+            }
         }
         return got;
     }
@@ -162,6 +165,7 @@ final class FirmwareDownload {
             file(c, m).delete();
             part(c, m).delete();
             chunks(c, m).delete();
+            new File(chunks(c, m).getPath() + ".new").delete();
         }
         status.phase = Phase.IDLE;
         status.done = 0;
@@ -363,17 +367,24 @@ final class FirmwareDownload {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
             status.phase = Phase.DOWNLOADING;
+            if (!list.exists()) {
+                // A .part an earlier build wrote from its start, or none: the list says what of
+                // it is there before the .part is made whole size (which ends what an earlier
+                // build's .part says by its length). Written aside and renamed, so a list is
+                // there whole or not at all.
+                StringBuilder b = new StringBuilder();
+                for (int i = 0; i < got.length; i++)
+                    if (got[i] == chunkSize(size, i)) b.append(i).append('\n');
+                    else if (got[i] > 0) b.append(i).append('+').append(got[i]).append('\n');
+                File next = new File(list.getPath() + ".new");
+                try (FileOutputStream o = new FileOutputStream(next)) {
+                    o.write(b.toString().getBytes(StandardCharsets.US_ASCII));
+                    o.getFD().sync();
+                }
+                if (!next.renameTo(list)) throw new IOException("cannot rename " + next);
+            }
             try (RandomAccessFile file = new RandomAccessFile(part, "rw");
                  FileOutputStream log = new FileOutputStream(list, true)) {
-                if (list.length() == 0) {
-                    // Written by an earlier build, from its start: its chunks go on the list first.
-                    StringBuilder b = new StringBuilder();
-                    for (int i = 0; i < got.length; i++)
-                        if (got[i] == chunkSize(size, i)) b.append(i).append('\n');
-                        else if (got[i] > 0) b.append(i).append('+').append(got[i]).append('\n');
-                    log.write(b.toString().getBytes(StandardCharsets.US_ASCII));
-                    log.getFD().sync();
-                }
                 if (file.length() != size) file.setLength(size);
                 download(m, file.getChannel(), log, todo, got);
             }
@@ -431,10 +442,16 @@ final class FirmwareDownload {
                             } catch (IOException e) {
                                 if (attempt == 3 || failure.get() != null) throw e;
                                 Log.w(TAG, "firmware chunk " + i + " of " + m.name + ": " + e + "; again");
-                                try {
-                                    Thread.sleep(1000L * attempt);
-                                } catch (InterruptedException x) {
-                                    throw new Stopped();
+                                // The wait ends early when the download stops or another chunk fails.
+                                for (long until = System.nanoTime() + attempt * 1_000_000_000L;
+                                     System.nanoTime() < until; ) {
+                                    if (stopped) throw new Stopped();
+                                    if (failure.get() != null) return;
+                                    try {
+                                        Thread.sleep(50);
+                                    } catch (InterruptedException x) {
+                                        throw new Stopped();
+                                    }
                                 }
                             }
                         }
@@ -478,6 +495,11 @@ final class FirmwareDownload {
                             AtomicReference<IOException> failure) throws IOException {
         long start = got[i];
         long from = i * CHUNK, to = Math.min(m.compressedSize, from + CHUNK), at = from + start;
+        if (at >= to) return;
+        // No request once the download has stopped or another chunk failed.
+        if (stopped) throw new Stopped();
+        if (failure.get() != null) return;
+        Exception ended = null;  // what ended the fetch, if anything did
         try {
             HttpURLConnection c = open(m.data + at, m.data + to - 1);
             try (InputStream in = c.getInputStream()) {
@@ -494,14 +516,25 @@ final class FirmwareDownload {
             }
             if (stopped) throw new Stopped();
             if (failure.get() == null && at < to) throw new IOException("the connection ended early");
+        } catch (IOException | RuntimeException e) {
+            ended = e;
+            throw e;
         } finally {
-            got[i] = at - from;
+            // What got onto the storage, on the list. `got` follows the list only: a chunk whose
+            // line could not be written is fetched again from where the list has it. A failure
+            // here goes with what ended the fetch, if anything did; else it is the failure.
             if (at > from + start) {
-                out.force(false);
-                String line = at == to ? i + "\n" : i + "+" + (at - from) + "\n";
-                synchronized (log) {
-                    log.write(line.getBytes(StandardCharsets.US_ASCII));
-                    log.getFD().sync();
+                try {
+                    out.force(false);
+                    String line = at == to ? i + "\n" : i + "+" + (at - from) + "\n";
+                    synchronized (log) {
+                        log.write(line.getBytes(StandardCharsets.US_ASCII));
+                        log.getFD().sync();
+                    }
+                    got[i] = at - from;
+                } catch (IOException e) {
+                    if (ended == null) throw e;
+                    ended.addSuppressed(e);
                 }
             }
         }
