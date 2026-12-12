@@ -118,6 +118,9 @@ jobs:
         env:
           REVIEW_BOT_LOGINS: ${{ vars.REVIEW_BOT_LOGINS }}
           PR_NUMBER: ${{ matrix.pr_number }}
+          # A sweep may have selected this pull request before another run's review of it
+          # failed; only a run by hand for it goes on after codex-review:error.
+          RETRY_ERROR: ${{ inputs.pr_number && 'true' || 'false' }}
         with:
           script: |
             const { prepareReview } = require('./.github/scripts/pr-review.cjs');
