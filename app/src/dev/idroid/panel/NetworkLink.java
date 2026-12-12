@@ -15,6 +15,13 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.Set;
 
 /** The default network's IPv4 prefixes and next hop, which an app cannot read from Linux's
  * routing tables. Keep one subscription across panel reconnections and activity recreation. */
@@ -63,6 +70,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         try {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+                Set<String> written = new HashSet<>();
                 if (properties != null) {
                     byte[] gateway = new byte[4];
                     boolean hasDefault = false;
@@ -75,11 +83,36 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
+                        if (!written.add(a.getAddress().getHostAddress())) continue;
                         out.write(a.getAddress().getAddress());
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
                         out.write(gateway);
                         out.writeInt(hasDefault ? 1 : 0);
+                    }
+                }
+                // Stacked CLAT IPv4 interfaces (e.g. v4-rmnet* 192.0.0.4/32 on an
+                // IPv6-only cellular default) appear in no LinkProperties this app can
+                // read, so the records above can be empty while the kernel's IPv4
+                // source is a CLAT address it then cannot match to a prefix or next
+                // hop. Enumerate the interfaces directly and append any IPv4 address
+                // not already published: point-to-point links (CLAT) are their own
+                // gateway, and the kernel only matches a record by the address its
+                // sockets actually source from.
+                Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+                if (ifs != null) while (ifs.hasMoreElements()) {
+                    NetworkInterface ni = ifs.nextElement();
+                    if (!ni.isUp()) continue;
+                    for (InetAddress ia : Collections.list(ni.getInetAddresses())) {
+                        if (!(ia instanceof Inet4Address)) continue;
+                        if (!written.add(ia.getHostAddress())) continue;
+                        int prefix = 32;
+                        for (InterfaceAddress ifa : ni.getInterfaceAddresses())
+                            if (ifa.getAddress().equals(ia)) prefix = ifa.getNetworkPrefixLength();
+                        out.write(ia.getAddress());
+                        out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
+                        out.write(ni.isPointToPoint() ? ia.getAddress() : new byte[4]);
+                        out.writeInt(1);
                     }
                 }
             }
