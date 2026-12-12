@@ -87,34 +87,31 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-bool read_all(int fd, void* p, size_t n) {
-  uint8_t* b = static_cast<uint8_t*>(p);
-  while (n) {
-    ssize_t r = recv(fd, b, n, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
-  }
-  return true;
-}
-
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
-  size_t have = 0;
+  uint8_t bytes[1024];
+  size_t head = 0, end = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
   while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
-    uint32_t magic, w[4];
-    memcpy(&magic, pkt, 4);
+    const uint8_t* pkt = bytes + head;
+    uint32_t magic = 0;
+    if (end - head >= 4) memcpy(&magic, pkt, 4);
+    const size_t packet_size = magic == kDeviceMotionMagic ? 48 : 20;
+    if (end - head < packet_size) {
+      end -= head;
+      if (end) memmove(bytes, pkt, end);
+      head = 0;
+      ssize_t n;
+      do n = recv(fd, bytes + end, sizeof bytes - end, 0);
+      while (n < 0 && errno == EINTR);
+      if (n <= 0) break;
+      end += static_cast<size_t>(n);
+      continue;
+    }
+    head += packet_size;
+    uint32_t w[4];
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
@@ -136,11 +133,8 @@ void* touch_main(void* arg) {
       memcpy(&in.z, &w[3], 4);
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
-      uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
       in.kind = Input::kDeviceMotion;
-      memcpy(in.motion, w, 16);
-      memcpy(in.motion + 4, rest, 24);
+      memcpy(in.motion, pkt + 4, 40);
       in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
