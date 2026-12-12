@@ -42,15 +42,21 @@ Cred& cred() {
   static Cred c;
   return c;
 }
+int32_t asid() { return 100000; }
 }  // namespace proc
+namespace trap {
+int32_t audit_auid_of(int32_t) { return -1; }
+}  // namespace trap
 namespace memobj {
 void port_gone(uint64_t) {}
+void task_gone(int) {}
 }  // namespace memobj
 namespace iosurface {
 void port_gone(uint32_t) {}
 }  // namespace iosurface
 namespace commpage {
 uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
+uint64_t absolute_time() { return 0; }
 }  // namespace commpage
 
 }  // namespace idroid
