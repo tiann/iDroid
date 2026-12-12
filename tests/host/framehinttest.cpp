@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of the frame hint's sessions (gpu/host/frame_hint.hpp): the platform's cap on their
-// threads, a session the service refuses shrunk until one is taken, the size that is kept while
-// this process's threads stand, and the session changed where the set grows.
+// Host test of the frame hint's timing, thread selection and fallback on service refusal.
 //   scripts/test-host.sh
 #include <cstdarg>
 #include <cstdio>
@@ -26,18 +24,19 @@ struct Fake {
   std::vector<int32_t> workers;  // the library's threads among them
   int32_t self = 0;
   int64_t now = 0;
-  int cap = 0;                                        // 0: this platform has no such call
+  int cap = 0;                                        // 0: no advertised limit
   size_t refuse_above = static_cast<size_t>(-1);      // sessions over more threads are refused
-  int creates = 0, sets = 0, closes = 0;
+  int creates = 0, sets = 0, closes = 0, scans = 0;
+  std::vector<int64_t> targets, reports;
   std::vector<size_t> asked;                        // each session's threads, as asked for
-  std::vector<std::vector<int32_t>> made;           // each session's threads, as taken
+  std::vector<std::vector<int32_t>> made;           // each create attempt
   std::vector<std::vector<int32_t>> set_to;         // each setThreads'
   std::vector<std::string> log;
 };
 
 Fake* g;
 
-std::vector<int32_t> seam_threads() { return g->threads; }
+std::vector<int32_t> seam_threads() { ++g->scans; return g->threads; }
 int64_t seam_now() { return g->now; }
 int32_t seam_self() { return g->self; }
 bool seam_library_thread(int32_t tid) {
@@ -45,15 +44,14 @@ bool seam_library_thread(int32_t tid) {
     if (worker == tid) return true;
   return false;
 }
-void* seam_get_manager() { return g; }
 void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   ++g->creates;
   g->asked.push_back(size);
   g->made.emplace_back(tids, tids + size);
   return size > g->refuse_above ? nullptr : static_cast<void*>(g);
 }
-int seam_update_target(void*, int64_t) { return 0; }
-int seam_report(void*, int64_t) { return 0; }
+int seam_update_target(void*, int64_t target) { g->targets.push_back(target); return 0; }
+int seam_report(void*, int64_t actual) { g->reports.push_back(actual); return 0; }
 void seam_close(void*) { ++g->closes; }
 int seam_set_threads(void*, const pid_t* tids, size_t size) {
   ++g->sets;
@@ -77,7 +75,6 @@ FrameHint::Seams test_seams() {
   seams.now = seam_now;
   seams.self = seam_self;
   seams.library_thread = seam_library_thread;
-  seams.get_manager = seam_get_manager;
   seams.create = seam_create;
   seams.update_target = seam_update_target;
   seams.report = seam_report;
@@ -100,19 +97,44 @@ void second(FrameHint& hint) {
   hint.report(5000000, 8333333);
 }
 
-void test_cap_is_honoured() {
+void test_frame_policy() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103};
+  fake.cap = 1;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(5000000, 8000000);
+  check(fake.asked == std::vector<size_t>({3}), "ordinary session takes all threads despite a smaller graphics cap");
+  fake.now = 250000000;
+  hint.report(4000000, 8000000);
+  fake.now += 250000001;
+  hint.report(3000000, 8000000);
+  fake.now += 10000000;
+  hint.report(3000000, 16000000);
+  check(fake.targets == std::vector<int64_t>({6000000, 12000000}), "target follows 75% of the frame period");
+  check(fake.reports == std::vector<int64_t>({5000000, 4000000, 12000000, 3000000}),
+        "only the first frame after more than 250 ms idle gets a boost");
+  fake.now = 1999999999;
+  hint.report(5000000, 16000000);
+  check(fake.scans == 1 && logged("longest 5.0") == 1, "scan immediately and log measured frame times");
+  fake.now++;
+  hint.report(5000000, 16000000);
+  check(fake.scans == 2 && fake.sets == 0, "refresh at two seconds with no change to the session");
+}
+
+void test_cap_after_refusal() {
   Fake fake;
   g = &fake;
   fake.self = 130;
   fake.cap = 5;
+  fake.refuse_above = 5;
   for (int32_t tid = 101; tid <= 146; ++tid) fake.threads.push_back(tid);
   FrameHint hint(seam_say, test_seams(), &fake);
   second(hint);
-  check(fake.creates == 1 && fake.asked.size() == 1 && fake.asked[0] == 5,
-        "the session asks for the platform's 5 of this process's 46 threads");
-  check(fake.made.size() == 1 && fake.made[0].size() == 5 && fake.made[0][0] == 130,
+  check(fake.asked == std::vector<size_t>({46, 5}), "try the advertised five after all 46 were refused");
+  check(fake.made.size() == 2 && fake.made[1].size() == 5 && fake.made[1][0] == 130,
         "and takes the thread reporting the frame first");
-  check(logged("refused") == 0, "nothing was refused");
+  check(logged("refused") == 0, "no final refusal");
 }
 
 void test_refused_then_smaller() {
@@ -120,7 +142,9 @@ void test_refused_then_smaller() {
   g = &fake;
   fake.refuse_above = 5;
   for (int32_t tid = 101; tid <= 110; ++tid) fake.threads.push_back(tid);
-  FrameHint hint(seam_say, test_seams(), &fake);
+  auto seams = test_seams();
+  seams.max_threads = nullptr;
+  FrameHint hint(seam_say, seams, &fake);
   second(hint);
   check(fake.asked == std::vector<size_t>({10, 5}), "10 threads were refused and 5 taken");
   check(fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({101, 102, 103, 104, 105}),
@@ -155,6 +179,8 @@ void test_all_refused_is_not_retried() {
   check(logged("was refused") == 1, "one refusal line");
   fake.threads.push_back(111);
   second(hint);
+  check(fake.scans == 11 && fake.creates == 5, "a refusal also respects the two-second scan interval");
+  second(hint);
   check(fake.creates == 10 && fake.asked.size() == 10 && fake.asked[5] == 11,
         "a changed set asks once more, from its size down");
   check(logged("was refused") == 1, "still one refusal line");
@@ -164,27 +190,56 @@ void test_growth_after_a_session() {
   Fake fake;
   g = &fake;
   fake.cap = 5;
+  fake.refuse_above = 5;
   fake.workers = {201, 202, 203, 301};
   fake.threads = {101, 102, 103, 201, 202, 203, 301};
   FrameHint hint(seam_say, test_seams(), &fake);
   second(hint);
-  check(fake.made.size() == 1 && fake.made[0] == std::vector<int32_t>({101, 102, 103, 201, 202}),
+  check(fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({101, 102, 103, 201, 202}),
         "the host's threads come before the library's workers");
   fake.threads = {101, 102, 103, 104, 105, 201, 202, 203, 301};
   second(hint);
-  check(fake.creates == 1 && fake.closes == 0, "the session is changed, not made again");
-  check(fake.sets == 1 && fake.set_to[0] == std::vector<int32_t>({101, 102, 103, 104, 105}),
+  second(hint);
+  check(fake.creates == 2 && fake.closes == 0, "the session is changed in place");
+  check(fake.sets == 2 && fake.set_to[0] == fake.threads &&
+        fake.set_to[1] == std::vector<int32_t>({101, 102, 103, 104, 105}),
         "and takes the new threads ahead of the workers");
+  fake.refuse_above = 10;
+  fake.threads.push_back(302);
+  second(hint);
+  second(hint);
+  check(fake.sets == 3 && fake.set_to.back() == fake.threads, "a changed set can grow past the old fallback");
+}
+
+void test_recreate_without_set_threads() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103, 104, 105, 106};
+  fake.cap = 4;
+  fake.refuse_above = 2;
+  auto seams = test_seams();
+  seams.set_threads = nullptr;
+  FrameHint hint(seam_say, seams, &fake);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({6, 4, 2}), "keep shrinking if the advertised count also fails");
+  fake.threads.push_back(107);
+  fake.refuse_above = 7;
+  second(hint);
+  second(hint);
+  check(fake.closes == 1 && fake.sets == 0 && fake.made.back() == fake.threads,
+        "without setThreads, recreate with the new full set");
 }
 
 }  // namespace
 
 int main() {
-  test_cap_is_honoured();
+  test_frame_policy();
+  test_cap_after_refusal();
   test_refused_then_smaller();
   test_no_retry_while_threads_stand();
   test_all_refused_is_not_retried();
   test_growth_after_a_session();
+  test_recreate_without_set_threads();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

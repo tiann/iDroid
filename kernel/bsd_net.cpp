@@ -929,6 +929,8 @@ Sys necp_action(const uint64_t* a) {
 // Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
 // (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
 void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
+  // A fully qualified name can have a final dot after its 253 characters.
+  if (name_len && name[name_len - 1] == '.') --name_len;
   if (cap < 4 || name_len == 0 || name_len > 253) return;
   char host[256];
   memcpy(host, name, name_len);
@@ -1140,7 +1142,8 @@ Sys resolve4(const uint64_t* a) {
     return Sys::fail(d::EFAULT_);
   const char* name = gp<char>(a[4]);
   for (size_t i = 0; i < a[5]; ++i)
-    if (static_cast<unsigned char>(name[i]) <= ' ') return Sys::fail(d::EINVAL_);
+    if (static_cast<unsigned char>(name[i]) <= ' ' || name[i] == '"' || name[i] == '\\')
+      return Sys::fail(d::EINVAL_);
   auto* len = gp<size_t>(a[3]);
   size_t cap = *len;
   *len = 0;

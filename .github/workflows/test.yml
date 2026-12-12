@@ -79,6 +79,9 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
+          java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -175,6 +178,12 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+      - name: Installer transaction tests (macOS)
+        run: |
+          mkdir -p build/host
+          xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
+            tests/guest/installtxn.m -o build/host/install-transaction
+          build/host/install-transaction
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh

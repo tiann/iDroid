@@ -75,14 +75,28 @@ final class Kernel {
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
-        if (device == Device.MAC) {
+        PhoneDisplay display = null;
+        if (device == Device.PHONE) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            try {
+                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
+                        prefs.getInt(PhoneDisplay.SCALE, 3)).effective(extra);
+            } catch (IllegalArgumentException e) {
+                Log.e(TAG, "Invalid phone display option", e);
+                return State.FAILED;
+            }
+            if (display != null && !extra.contains("--phone-display")) {
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
+            }
+        } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
             cmd.add("--panel");
             cmd.add(geom[0] + "x" + geom[1] + "@" + geom[2]);
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home);
+        java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
         if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
@@ -231,6 +245,13 @@ final class Kernel {
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
+    }
+
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
+        switchTo(c, Device.PHONE);
+        boot(c);
     }
 
     /** Powers the phone off: ends every guest process. */

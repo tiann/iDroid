@@ -220,9 +220,15 @@ the app's network access:
 
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
-- The optional `idroid-dns` daemon answers `Network.framework` address lookups through
-  Android's resolver (IPv4 only). `Network.framework` sees a single interface; network
-  changes are not signalled yet.
+- The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
+  `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
+  `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
+  libc lookup can be the first request.
+- Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
+  in configd's store. Its entitlement allows writes to those two keys. With a gateway,
+  configd can select the primary service. On a direct route, the daemon publishes a
+  supplemental resolver matching the root domain. It checks the link and both keys every
+  10 seconds, including after a configd restart.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
@@ -238,6 +244,14 @@ the app's network access:
 - WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
+
+To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
+`scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
+a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
+`/usr/local/bin/dnslookup example.com. 20`. The last argument delays the test by
+20 seconds for configd. With network access it should print an IPv4 address and
+`done`. It calls libc first, then checks the local DNS server's empty AAAA answer
+and malformed names. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 
@@ -271,7 +285,7 @@ the app's network access:
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
-| `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
