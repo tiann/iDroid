@@ -88,10 +88,20 @@ with zipfile.ZipFile(ipa_path) as zf:
             os.makedirs(dest, exist_ok=True)
             continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        # Preserve symlinks if stored as Unix symlink (0120000 in upper 16 bits)
+        # Keep symlinks only when they resolve inside their .app bundle.
         mode = (info.external_attr >> 16) & 0o170000
         if mode == 0o120000:
             target = zf.read(info).decode("utf-8", errors="surrogateescape")
+            if os.path.isabs(target):
+                continue
+            bundle_root = (
+                os.path.realpath(os.path.join(out_real, "Payload", parts[1]))
+                if len(parts) >= 2 and parts[1].endswith(".app")
+                else out_real
+            )
+            resolved = os.path.realpath(os.path.join(os.path.dirname(dest), target))
+            if resolved != bundle_root and not resolved.startswith(bundle_root + os.sep):
+                continue
             if os.path.lexists(dest):
                 os.unlink(dest)
             os.symlink(target, dest)
@@ -118,16 +128,31 @@ ENTRY="$(date +%Y%m%d-%H%M%S)-$$"
 
 echo "Installing $APP_NAME to $SERIAL (inbox entry $ENTRY)..."
 
-# Stream Payload/ directly into <entry>.part, fix ownership if root,
-# atomically rename, and nudge .wake FIFO if present.
+# Stream Payload/ into the selected guest's inbox under <entry>.part,
+# fix ownership when running as root, rename atomically, and wake idroid-installd.
+run_remote() {
+  local mode="$1" files="$2"
+  local chown_inbox="" chown_part=""
+  if [ "$mode" = su ]; then
+    chown_inbox='OWNER=$(stat -c %u:%g "$FILES"); chown "$OWNER" "$INBOX"; '
+    chown_part='chown -R "$OWNER" "$PART"; '
+  fi
+
+  local script b64
+  script="set -e; FILES=$files; HOME_DIR=\"\$FILES\"; if [ -f \"\$FILES/device\" ] && [ \"\$(tr -d '\\r\\n ' < \"\$FILES/device\")\" = iPad14,1 ]; then HOME_DIR=\"\$FILES/pad\"; fi; [ -d \"\$HOME_DIR/root\" ] || { echo error: iDroid root is not initialized yet >&2; exit 1; }; INBOX=\"\$HOME_DIR/root/private/var/mobile/Media/iDroidInbox\"; mkdir -p \"\$INBOX\"; ${chown_inbox}PART=\"\$INBOX/$ENTRY.part\"; trap 'rm -rf \"\$PART\"' EXIT; mkdir -p \"\$PART\"; tar -C \"\$PART\" -xf -; ${chown_part}mv \"\$PART\" \"\$INBOX/$ENTRY\"; trap - EXIT; if [ -p \"\$INBOX/.wake\" ]; then timeout 1 sh -c 'printf x > \"\$1\"' _ \"\$INBOX/.wake\" 2>/dev/null || true; fi"
+  b64="$(printf '%s' "$script" | base64 | tr -d '\r\n')"
+
+  if [ "$mode" = su ]; then
+    tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $b64 | base64 -d)\\\"\""
+  else
+    tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.idroid.panel sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
+  fi
+}
+
 if adb -s "$SERIAL" shell "su -c true" >/dev/null 2>&1; then
-  REMOTE_SCRIPT="set -e; FILES=/data/data/dev.idroid.panel/files; INBOX=\"\$FILES/root/private/var/mobile/Media/iDroidInbox\"; [ -d \"\$FILES/root\" ] || { echo error: iDroid root is not initialized yet >&2; exit 1; }; OWNER=\$(stat -c %u:%g \"\$FILES\"); mkdir -p \"\$INBOX/$ENTRY.part\"; tar -C \"\$INBOX/$ENTRY.part\" -xf -; chown -R \"\$OWNER\" \"\$INBOX/$ENTRY.part\"; mv \"\$INBOX/$ENTRY.part\" \"\$INBOX/$ENTRY\"; if [ -p \"\$INBOX/.wake\" ]; then timeout 1 sh -c \"printf x > \$INBOX/.wake\" 2>/dev/null || true; fi"
-  REMOTE_B64="$(printf '%s' "$REMOTE_SCRIPT" | base64 -w0)"
-  tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $REMOTE_B64 | base64 -d)\\\"\""
+  run_remote su /data/data/dev.idroid.panel/files
 elif adb -s "$SERIAL" shell "run-as dev.idroid.panel true" >/dev/null 2>&1; then
-  REMOTE_SCRIPT="set -e; FILES=files; INBOX=\"\$FILES/root/private/var/mobile/Media/iDroidInbox\"; [ -d \"\$FILES/root\" ] || { echo error: iDroid root is not initialized yet >&2; exit 1; }; mkdir -p \"\$INBOX/$ENTRY.part\"; tar -C \"\$INBOX/$ENTRY.part\" -xf -; mv \"\$INBOX/$ENTRY.part\" \"\$INBOX/$ENTRY\"; if [ -p \"\$INBOX/.wake\" ]; then timeout 1 sh -c \"printf x > \$INBOX/.wake\" 2>/dev/null || true; fi"
-  REMOTE_B64="$(printf '%s' "$REMOTE_SCRIPT" | base64 -w0)"
-  tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.idroid.panel sh -c 'eval \"\$(echo $REMOTE_B64 | base64 -d)\"'"
+  run_remote run-as files
 else
   echo "error: neither root (su) nor debuggable app (run-as dev.idroid.panel) is available on $SERIAL" >&2
   exit 1
