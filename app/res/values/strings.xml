@@ -201,6 +201,7 @@
     <string name="settings_kernel_log_on">The kernel records every file call it answers, for a problem\'s report</string>
     <string name="settings_kernel_log_off">Off: no record of the kernel\'s calls, and the smaller log</string>
     <string name="settings_kernel_log_next">from the next boot</string>
+    <string name="settings_kernel_log_warn">The record has the paths and sizes of the files the system touched, and the names of the programs that asked. Sharing the logs shares it.</string>
     <string name="diag_title">Boot and display diagnostics</string>
     <string name="diag_none">No local boot recorded in this app session.</string>
     <string name="diag_ended">Ended</string>

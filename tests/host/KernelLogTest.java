@@ -28,19 +28,20 @@ public final class KernelLogTest {
         check(on.length == 2, "on adds two arguments");
         check("--log".equals(on[0]) && "trap".equals(on[1]), "on adds --log trap");
 
-        // A mask chosen by hand in ikernel.args is not overridden by the switch.
+        // The option chosen by hand in ikernel.args is not overridden by the switch.
         check(!KernelLog.givenByHand(none), "nothing given by hand");
         check(KernelLog.givenByHand(Arrays.asList("--log", "path")), "given by hand: --log path");
-        check(!KernelLog.givenByHand(Arrays.asList("--panel-port", "1")), "another option is not the mask");
+        check(KernelLog.givenByHand(Arrays.asList("  --log  ")), "given by hand, padded");
+        check(!KernelLog.givenByHand(Arrays.asList("--panel-port", "1")), "another option is not the log");
         check(KernelLog.forBoot(true, Arrays.asList("--log", "path")).length == 0, "hand-chosen mask wins");
         check(KernelLog.forBoot(true, Arrays.asList("  --log  ")).length == 0, "hand-chosen mask, padded");
 
-        // A boot that only mentions something else is not a mask.
+        // Only the option counts: a guest program started with an argument spelled "trap" - or
+        // any other option's value - says nothing about the kernel's log.
+        check(!KernelLog.givenByHand(Arrays.asList("trap")), "a bare trap is not the option");
+        check(!KernelLog.givenByHand(Arrays.asList("--guest-env", "trap")), "a value is not the option");
+        check(KernelLog.forBoot(true, Arrays.asList("trap")).length == 2, "a bare trap does not turn it off");
         check(KernelLog.forBoot(true, Arrays.asList("--guest-env", "A=1")).length == 2, "other options do not count");
-
-        // The detail under the switch is never empty: a row with no second line reads as broken.
-        check(!KernelLog.detail(true, "next boot").isEmpty(), "detail when on");
-        check("next boot".equals(KernelLog.detail(false, "next boot")), "detail when off");
 
         if (failures != 0) {
             System.err.println("KernelLogTest: " + failures + " failed");

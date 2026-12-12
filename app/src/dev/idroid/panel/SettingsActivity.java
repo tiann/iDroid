@@ -247,8 +247,13 @@ public final class SettingsActivity extends Activity {
                     panel.edit().putBoolean(KernelLog.KEY, checked).apply();
                     button.post(this::render);  // (not inside the switch's own callback)
                 });
-        // A boot already running keeps the command line it was started with.
-        ui.footer(g, hint != null ? hint : getString(R.string.settings_kernel_log_next));
+        // A boot already running keeps the command line it was started with. The switch's own
+        // line, not the hint a choice of the display settings leaves: that one belongs to the
+        // card it was made in.
+        ui.footer(g, getString(R.string.settings_kernel_log_next));
+        // What the record holds is not only the calls: a report that carries it is the user's
+        // to make, and it should say so before they make it.
+        if (logging) ui.footer(g, getString(R.string.settings_kernel_log_warn));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         g = group(null);

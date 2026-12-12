@@ -36,15 +36,14 @@ final class KernelLog {
         return new String[] {OPTION, MASK};
     }
 
-    /** Whether `ikernel.args` already passes the option, in either of its spellings. */
+    /**
+     * Whether `ikernel.args` already passes the option. Only the option counts, not its mask:
+     * a guest program that happens to be started with an argument spelled `trap` says nothing
+     * about the kernel's log, and reading it as a mask would quietly turn the switch off.
+     */
     static boolean givenByHand(List<String> args) {
         if (args == null) return false;
-        for (String a : args) if (a != null && (OPTION.equals(a.trim()) || "trap".equals(a.trim()))) return true;
+        for (String a : args) if (a != null && OPTION.equals(a.trim())) return true;
         return false;
-    }
-
-    /** The line the settings put under the switch: what it does, and when. */
-    static String detail(boolean on, String nextBoot) {
-        return on ? "The kernel's record of every file call, in the log" : nextBoot;
     }
 }
