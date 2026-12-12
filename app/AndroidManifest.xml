@@ -48,11 +48,33 @@
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
+        <!-- The files iOS has, from Android (TransferActivity). Not exported: the picker's
+             provider above is the way other apps reach them. -->
+        <activity
+            android:name=".TransferActivity"
+            android:exported="false"
+            android:label="@string/transfer_title"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:screenOrientation="portrait" />
+        <!-- iOS's files, to Android's own file pickers and managers (IosFilesProvider): a
+             storage volume called iOS that any app can open a file from or save one into. The
+             one provider that is exported: it is a document tree, which is what the system's
+             picker is for, and every write is confined to files/root. -->
+        <provider
+            android:name=".IosFilesProvider"
+            android:authorities="dev.idroid.panel.iosfiles"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

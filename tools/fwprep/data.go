@@ -37,8 +37,34 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 			return err
 		}
 	}
-	if err := os.Chmod(filepath.Join(v, "tmp"), 0o777|os.ModeSticky); err != nil {
-		return err
+	for _, d := range []string{filepath.Join(v, "tmp"), filepath.Join(root, "private/tmp"), filepath.Join(root, "private/var/tmp")} {
+		if err := os.MkdirAll(d, 0o777); err != nil {
+			return err
+		}
+		if err := os.Chmod(d, 0o777|os.ModeSticky); err != nil {
+			return err
+		}
+	}
+	// The firmlinks a device has in its root: /var, /tmp and /etc are symbolic links into
+	// /private. path::resolve expands a link's absolute target inside the root, so these stay
+	// in the guest. Without them /var/root (HOME) and /tmp (TMPDIR) do not exist.
+	for link, target := range map[string]string{"var": "private/var", "tmp": "private/tmp", "etc": "private/etc"} {
+		p := filepath.Join(root, link)
+		if fi, err := os.Lstat(p); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if t, err := os.Readlink(p); err == nil && t == target {
+					continue
+				}
+			}
+			// A real directory the firmware shipped (an empty /var, say) gives way to the
+			// link; one with something in it is left alone, so nothing of it is lost.
+			if err := os.Remove(p); err != nil {
+				continue
+			}
+		}
+		if err := os.Symlink(target, p); err != nil && !os.IsExist(err) {
+			return err
+		}
 	}
 	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
 		return err

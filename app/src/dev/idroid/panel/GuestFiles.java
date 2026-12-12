@@ -30,6 +30,7 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        dataDirs(root);
         if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
@@ -44,6 +45,58 @@ final class GuestFiles {
         timeZone(root);
         registry(c, root);
         camera(c, root);
+    }
+
+    /**
+     * What a Data volume made by an older iDroid lacks and the system needs, at every boot.
+     *
+     * A device's root has /var, /tmp and /etc as links into /private (firmware installs
+     * them; the guest's HOME is /var/root and its TMPDIR /tmp/). ikernel resolves a link's
+     * target inside the root, so these stay the guest's. Without them a guest process's
+     * temporary directory does not exist, and everything that stages a file first - copying
+     * in the Files app, compressing, deleting to the trash, a share sheet, Quick Look -
+     * fails with "no such file or directory" (ENOENT) before it starts.
+     */
+    private static void dataDirs(File root) {
+        File var = new File(root, "private/var");
+        if (!var.isDirectory()) return;  // not a prepared root yet: fwprep makes all of it
+        for (String d : new String[] {"private/tmp", "private/var/tmp"}) {
+            File f = new File(root, d);
+            if (!f.isDirectory()) f.mkdirs();
+        }
+        for (String d : new String[] {"private/tmp", "private/var/tmp"}) {
+            File f = new File(root, d);
+            f.setExecutable(true, false);
+            f.setReadable(true, false);
+            f.setWritable(true, false);
+        }
+        link(root, "var", "private/var");
+        link(root, "tmp", "private/tmp");
+        link(root, "etc", "private/etc");
+    }
+
+    /** Makes root/name a link to target unless it already is one (or a real directory). */
+    private static void link(File root, String name, String target) {
+        File p = new File(root, name);
+        try {
+            if (p.exists() && !isLink(p)) return;
+            if (isLink(p) && target.equals(android.system.Os.readlink(p.getPath()))) return;
+            File fresh = new File(root, name + ".link");
+            fresh.delete();
+            android.system.Os.symlink(target, fresh.getPath());
+            android.system.Os.rename(fresh.getPath(), p.getPath());
+        } catch (android.system.ErrnoException | RuntimeException e) {
+            Log.w(TAG, "cannot link " + name + " to " + target, e);
+        }
+    }
+
+    private static boolean isLink(File f) {
+        try {
+            int mode = android.system.Os.lstat(f.getPath()).st_mode;
+            return (mode & android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFLNK;
+        } catch (android.system.ErrnoException e) {
+            return false;
+        }
     }
 
     private static void camera(Context c, File root) {

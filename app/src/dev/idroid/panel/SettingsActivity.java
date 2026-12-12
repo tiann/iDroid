@@ -154,6 +154,9 @@ public final class SettingsActivity extends Activity {
         }
         if (Device.current(this) == Device.PHONE) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail), v -> InstallActivity.pick(this));
+            // The files between the two systems: the same tree the picker's iOS volume shows.
+            row(g, getString(R.string.transfer_title), getString(R.string.transfer_detail),
+                    v -> startActivity(new android.content.Intent(this, TransferActivity.class)));
         }
         if (Device.current(this) == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);

@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.util.Log;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+/**
+ * Files between Android and iOS.
+ *
+ * There is no protocol here: iOS's root is a directory of this app's (files/root, the firmware
+ * unpacked), so a file "in iOS" and a file "on Android" are two places one program can read and
+ * write. What is left is to put each file where the other side looks:
+ *
+ * - Android to iOS: into the iOS directory the user chose, written as NAME.part and renamed when
+ *   whole, so that no half file is ever seen there.
+ * - iOS to Android: into Android's Downloads/iDroid (a MediaStore download), where every file
+ *   manager and the Files app of Android's own picker see it.
+ *
+ * Owners: a file written here gets no owner attribute (this is Java, and the guest's owner lives
+ * in an xattr only ikernel writes), so iOS reads it as owned by whoever the app's host user maps
+ * to. It is made readable and writable for all (0666, 0777 for a directory) for that reason.
+ */
+final class IosFiles {
+    private static final String TAG = "iDroid";
+
+    private IosFiles() { }
+
+    /** The iOS file system's root: the same tree the guest sees as "/". */
+    static File root(Context c) {
+        return new File(Kernel.home(c), "root");
+    }
+
+    /** The app group the Files app's local storage lives in ("On My iPhone"). */
+    private static final String LOCAL_STORAGE_GROUP = "group.com.apple.FileProvider.LocalStorage";
+
+    /**
+     * The folder iOS's Files app shows as **On My iPhone**: `File Provider Storage` in the
+     * app group `group.com.apple.FileProvider.LocalStorage`, under
+     * `/private/var/mobile/Containers/Shared/AppGroup/<UUID>-<group>/`.
+     *
+     * The UUID is the container manager's, made when the group is first asked for, so it is not
+     * a name that can be written down: it is read back from the metadata plist each container
+     * carries (`.com.apple.mobile_container_manager.metadata.plist`, whose
+     * `MCMMetadataIdentifier` is the group). The directory is not made here - a container
+     * manager that finds one it did not make refuses it - and `null` means this Data volume
+     * has no such container yet, which is what the app shows as "open Files once".
+     */
+    static File filesApp(Context c) {
+        File groups = new File(root(c), "private/var/mobile/Containers/Shared/AppGroup");
+        File[] containers = groups.listFiles();
+        if (containers == null) return null;
+        for (File container : containers) {
+            File plist = new File(container, ".com.apple.mobile_container_manager.metadata.plist");
+            if (isGroup(plist, LOCAL_STORAGE_GROUP)) return new File(container, "File Provider Storage");
+        }
+        return null;
+    }
+
+    /**
+     * Whether a container's metadata plist is the one of a group.
+     *
+     * The file is a few hundred bytes and holds `MCMMetadataIdentifier` and the group's name.
+     * A device's own containers write it as a binary plist and ours as XML, but a plist keeps
+     * its strings as they were written either way, so the group's name is in the bytes of both;
+     * what this looks for is the key and the name together, out of the first 8 KB.
+     */
+    private static boolean isGroup(File plist, String group) {
+        if (!plist.isFile()) return false;
+        byte[] bytes = new byte[(int) Math.min(plist.length(), 8192)];
+        try (java.io.InputStream in = new java.io.FileInputStream(plist)) {
+            int n = 0;
+            while (n < bytes.length) {
+                int r = in.read(bytes, n, bytes.length - n);
+                if (r < 0) break;
+                n += r;
+            }
+            String text = new String(bytes, 0, n, java.nio.charset.StandardCharsets.ISO_8859_1);
+            return text.contains("MCMMetadataIdentifier") && text.contains(group);
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "cannot read " + plist, e);
+            return false;
+        }
+    }
+
+    /**
+     * The host file a guest path names. The path is resolved through the links in the root (the
+     * firmware's /var -> private/var) and refused where it would leave the root.
+     */
+    static File resolve(Context c, String guestPath) {
+        File root = root(c);
+        String path = guestPath == null || guestPath.isEmpty() ? "/" : guestPath;
+        File f = new File(root, path.startsWith("/") ? path.substring(1) : path);
+        try {
+            String base = root.getCanonicalPath();
+            String full = f.getCanonicalPath();
+            if (!full.equals(base) && !full.startsWith(base + File.separator)) return null;
+            return new File(full);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The guest path of a file of the root, or null where it is not one. */
+    static String guestPath(Context c, File f) {
+        try {
+            String base = root(c).getCanonicalPath();
+            String full = f.getCanonicalPath();
+            if (full.equals(base)) return "/";
+            if (!full.startsWith(base + File.separator)) return null;
+            return full.substring(base.length());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The name a content provider gives a file, or null. */
+    static String name(Context c, Uri u) {
+        if ("file".equals(u.getScheme())) return u.getLastPathSegment();
+        try (Cursor cur = c.getContentResolver().query(u, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cur != null && cur.moveToFirst() && !cur.isNull(0)) return cur.getString(0);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "no name for " + u, e);
+        }
+        String last = u.getLastPathSegment();
+        return last == null ? null : new File(last).getName();
+    }
+
+    /**
+     * Copies what a content Uri names into the iOS directory, as NAME, and returns the file.
+     * The bytes go to NAME.part first, which iOS's own listings never take for a file.
+     */
+    static File put(Context c, Uri u, File dir) throws IOException {
+        String name = name(c, u);
+        if (name == null || name.isEmpty() || name.startsWith(".")) name = "file";
+        name = name.replace('/', '_');
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
+        File part = new File(dir, "." + name + ".part");
+        long stamp = System.currentTimeMillis();
+        try (InputStream in = c.getContentResolver().openInputStream(u)) {
+            if (in == null) throw new IOException("no stream for " + u);
+            try (OutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+        }
+        File to = new File(dir, name);
+        // A name taken already: the new file keeps its own, the old one staying where it is.
+        if (to.exists()) {
+            String base = name, ext = "";
+            int dot = name.lastIndexOf('.');
+            if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+            String when = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date(stamp));
+            to = new File(dir, base + "-" + when + ext);
+        }
+        if (!part.renameTo(to)) {
+            part.delete();
+            throw new IOException("cannot rename " + part);
+        }
+        to.setReadable(true, false);
+        to.setWritable(true, false);
+        return to;
+    }
+
+    /**
+     * Copies an iOS file into Android's Downloads/iDroid, returning the Uri it is at: a
+     * MediaStore download, which needs no storage permission. (iDroid needs a 5.13 kernel, so
+     * the versions before Android 10 are not ones it runs on.)
+     */
+    static Uri pull(Context c, File f) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) throw new IOException("Android 10 or later");
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
+        v.put(MediaStore.Downloads.MIME_TYPE, mime(f));
+        v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iDroid");
+        ContentResolver cr = c.getContentResolver();
+        Uri target = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (target == null) throw new IOException("MediaStore refused " + f.getName());
+        try (InputStream in = new BufferedInputStream(new FileInputStream(f));
+             OutputStream out = cr.openOutputStream(target)) {
+            if (out == null) throw new IOException("no stream for " + target);
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        } catch (IOException e) {
+            cr.delete(target, null, null);
+            throw e;
+        }
+        return target;
+    }
+
+    private static String mime(File f) {
+        String name = f.getName();
+        int dot = name.lastIndexOf('.');
+        String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        switch (ext) {
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "heic": return "image/heic";
+            case "gif": return "image/gif";
+            case "mp4": case "m4v": return "video/mp4";
+            case "mov": return "video/quicktime";
+            case "mp3": return "audio/mpeg";
+            case "m4a": return "audio/mp4";
+            case "pdf": return "application/pdf";
+            case "txt": return "text/plain";
+            case "zip": return "application/zip";
+            default: return "application/octet-stream";
+        }
+    }
+
+    /** A name no other file in the directory has, for a new file of that name. */
+    static File free(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) return f;
+        String base = name, ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+        for (int i = 2; i < 1000; ++i) {
+            f = new File(dir, base + " " + i + ext);
+            if (!f.exists()) return f;
+        }
+        return new File(dir, base + " " + System.currentTimeMillis() + ext);
+    }
+}

@@ -53,6 +53,132 @@ Still open in v0.5 and on `main`:
   edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
   (Safari's forward) does not reach it for that.
 
+## iOS's Files app: Recents empty, some apps' share sheet blank, compression failing
+
+The firmware's `fileproviderd` reaches the file system through calls `ikernel` answers. Several
+of them were missing — `copyfile`, `delete`, `exchangedata`, `listxattr` (which always answered
+"no attributes"), the kqueue filter a file's changes arrive on (`EVFILT_VNODE`, registered and
+never firing), and a `getattrlist` that refused a request naming any attribute it did not know —
+and a file provider that gets errors from those has nothing to list: Files' **Recents** and
+**Recently Deleted** come up empty, a share sheet that lists files is blank, and a compression
+is refused. They are implemented now, from reading the code paths: a `listxattr` that reports the
+firmware's own attributes, a `copyfile` that copies bytes and metadata, a `delete`, an
+`exchangedata`, a vnode watch over the host's `inotify`, and a `getattrlist` that answers what it
+knows. **Not yet confirmed on a device**: expect these to fix the three symptoms, and report with
+logs where one still shows.
+
+Two deviations from XNU, both without an equivalent in Linux:
+
+- **`exchangedata(2)`** — where the file system cannot exchange two directory entries
+  (`renameat2`'s `RENAME_EXCHANGE`), the files' contents trade places instead: a process that
+  already has one of them open keeps what it opened, where XNU's would see the other file.
+- **`getattrlist(2)`** — an attribute this kernel does not answer is dropped and the rest of
+  the request is answered, where XNU refuses the whole list. A caller asking only for one of
+  those gets a result without it rather than `EINVAL`.
+
+Still unimplemented: `searchfs(2)` and `getdirentriesattr(2)`, both `ENOSYS` (the first is what
+Spotlight's indexer asks for, the second a bulk directory listing).
+
+### The second round: what the device's log could not say
+
+A log bundle from the phone (`idroid-logs-*.zip`) showed the three symptoms as **errors**, not
+empty lists: Files says the content is unavailable (an unknown error), a delete reports **-43**,
+a compression says **no such file or directory**. It could not say which call failed: ikernel logs
+nothing by default (`--log` was never set), the app's logcat holds only its own process, and the
+firmware's own `os_log` output does not reach it. So this round fixes what the code shows and
+makes the next log name the failure:
+
+- **`/var`, `/tmp`, `/etc` did not exist.** A device's root has them as links into `/private`
+  (firmware installs them); `tools/fwprep` never made them, and `ikernel` sets the guest's
+  `HOME=/var/root` and `TMPDIR=/tmp/`. Every operation that stages a file first (`ditto` for a
+  compression, a delete to `/var/mobile/.Trash`, a share sheet's copy, Quick Look) then fails
+  with `ENOENT` before it starts. `fwprep data` makes them now, and the app makes them at every
+  boot (`GuestFiles.dataDirs`) for a Data volume prepared by an older build.
+- **`-43` is `EPROTONOSUPPORT`, and only `socket(2)`/`socketpair(2)` returned it.** Darwin's socket
+  type carries `SOCK_CLOEXEC`/`SOCK_NONBLOCK` in its high bits and XNU masks them off; ikernel
+  passed the whole word to Linux, whose `socketpair(2)` rejects it, so `open_socket`'s
+  `type != SOCK_STREAM` test failed the call. The Files app's XPC transport is exactly such a
+  pair, so every file operation over it was refused. The type is masked now.
+- **Files' own daemons were pruned.** `fileproviderd`, `filecoordinationd` and `quicklookd` had
+  their eager launch removed (they are asked for by Mach service at the moment a list opens, and
+  a launchd that must start them then answers too late), and `searchd`,
+  `corespotlightservice`, `spotlight.IndexAgent` and `spotlightknowledged` were removed
+  outright - the index Recents reads is theirs. All are back; `launchdPruneVersion` is bumped so
+  an existing root is rewritten.
+- **"On My iPhone" is a container with a name that cannot be written down.** It is
+  `File Provider Storage` in the app group `group.com.apple.FileProvider.LocalStorage`, under
+  `/private/var/mobile/Containers/Shared/AppGroup/<UUID>-group.com.apple.FileProvider.LocalStorage/`.
+  The UUID is the container manager's, made when the group is first asked for, so it differs per
+  Data volume and is not a path to hard-code; nothing of it should be created by hand either,
+  since a container directory the manager did not make is one it refuses. The app reads the
+  identity back from the container's own
+  `.com.apple.mobile_container_manager.metadata.plist` (`MCMMetadataIdentifier`), and the transfer
+  screen's "My iPhone" entry asks for that container each time it is chosen.
+- **`fsgetpath(2)` answered `ENOENT`** for any inode not in a 16-entry table of shared-cache
+  files, though callers ask it about files they have just listed. The inodes getattrlist reports
+  are remembered now, and a miss walks the volume for the id.
+- **Failures are recorded.** Every BSD call that returns an error is written to ikernel's log,
+  at most three times per program, call and errno, whatever `--log` says, and
+  `LogShare`/`SettingsActivity`'s "share the logs" sends `SIGPWR` (30) first, which makes ikernel
+  write a table of them by program and errno. A report of a failure from now on carries its
+  cause.
+
+### The third round: the identity of a file
+
+A second log bundle (with the failure table in it) named the call behind most of the symptoms:
+**`fsgetpath(2)` answered `ENOENT` 1312 times**, 1176 of them in Files. That call is how
+Foundation turns a file object id back into a path - the step before a rename, a copy, a delete,
+a compress, and before a preview. Every miss reaches the user as `-43` ("the file could not be
+found"), which is why a file that is plainly in the list cannot be deleted, and why a compress
+says "no such file or directory" about its own source. Four faults fed it:
+
+- **Only the object that asked for `ATTR_CMN_FULLPATH` was remembered.** A directory listing
+  packs a hundred entries per `getattrlist` call without asking for a full path, so nearly every
+  id it returned was unknown, and each later lookup walked the volume instead (next item).
+  Every object whose attributes are packed is remembered now, `getattrlist` and
+  `getattrlistbulk` alike.
+- **The table was one process's own.** The ids in a list are packed by `fileproviderd` and named
+  by Files, so a per-process table left the second process to walk the volume for every id. The
+  table lives in the shared arena now (`init_inode_table`, made before the first fork) and holds
+  8192 entries.
+- **The walk gave up at 4096 objects**, which Files' own trees exceed, and it refused ids whose
+  fsid was not one of the guest's mounts - but `stat(2)` reported the raw host device number
+  there while `getattrlist` and `fsgetpath` use the guest's fsid, so the two ids of one file did
+  not match. `stat` (`do_stat`, `fstat`, and the disk-node paths) reports the guest device
+  number everywhere now, and an id of an unknown volume searches the whole root.
+- **A miss now logs the id, the volume and the program** (under `--log missing`), so the next
+  bundle names what still goes unresolved instead of only counting it.
+
+Also in this round: Spotlight's indexers (`searchd`, `corespotlightservice`,
+`spotlight.IndexAgent`) are out of the pruned list - the index behind Recents and Files' search
+is theirs, and a provider with no index answers "content unavailable" rather than an empty
+list.
+## Moving files between Android and iOS
+
+iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
+program writes to both. Three ways to do it:
+
+- **Settings → Files between Android and iOS** (`TransferActivity`): a file manager over the
+  iOS tree that opens at **the guest's root**, the whole of iOS at the paths iOS itself uses, so
+  that a path names the same file in both systems. (It used to open inside
+  `/private/var/mobile/Media`, which showed that one folder's files and nothing else, so the two
+  trees unrelated.) Its menu jumps back to the top or to "My iPhone" - the Files app's own
+  local storage, found through the container manager's metadata rather than assumed at a fixed
+  path, and absent until the Files app has run once. It has a back button, the path as
+  breadcrumbs, a per-entry menu
+  (open, copy to Android, delete), hidden files behind an option, and the two directions of a
+  copy at the bottom ("Send here" takes any Android file into the folder shown; "Copy all to
+  Android" takes the folder's files, a folder's own included, into Android's `Download/iDroid`).
+- **The system's file picker**: the app offers iOS as a storage volume (`IosFilesProvider`, a
+  `DocumentsProvider`), so any app's open/save dialog, and Android's own Files app, can read a
+  file from iOS or save one into it.
+- **By hand**: `adb push` into `/data/data/dev.idroid.panel/files/root/private/var/mobile/Media`
+  (`run-as dev.idroid.panel` on a debug build).
+
+A file written from Android has no owner attribute (only `ikernel` writes those, for the
+guest's own calls), so iOS sees it as owned by the host user the app's uid maps to. Files are
+made readable and writable for everyone for that reason (0666, 0777 for a directory).
+
 ## How long it takes
 
 On the test phone (Adreno 840), preparing the firmware takes about two minutes after the download,
