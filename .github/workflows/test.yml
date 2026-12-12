@@ -127,6 +127,7 @@ jobs:
             build/host/pathtest
             build/host/waittest
             build/host/stattest
+            build/host/proctest
             build/host/torchtest
             build/host/iokittest
           if-no-files-found: error
