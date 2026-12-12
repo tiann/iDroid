@@ -40,6 +40,7 @@ add_executable(ikernel
   kernel/gpu.cpp
   kernel/shm.cpp
   kernel/proc.cpp
+  kernel/wait_status.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
