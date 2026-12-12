@@ -184,6 +184,13 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
         }
+        if (current == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.TRAY, false);
+            row(g, getString(R.string.settings_quick_tray),
+                    getString(on ? R.string.settings_quick_tray_on : R.string.settings_quick_tray_off),
+                    v -> { prefs.edit().putBoolean(MainActivity.TRAY, !on).apply(); render(); });
+        }
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);

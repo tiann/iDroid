@@ -44,6 +44,8 @@ public final class MainActivity extends Activity {
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
     private WatchCase watchCase;
+    /** The phone's quick actions at an edge of the panel (QuickTray). */
+    private QuickTray tray;
 
     private android.view.View withWatchCase(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
@@ -58,6 +60,14 @@ public final class MainActivity extends Activity {
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
         all.addView(macControls);
+        return all;
+    }
+
+    /** The phone's quick actions at an edge of the panel (QuickTray). */
+    private android.view.View withQuickTray(PanelView panel) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(panel);
+        all.addView(tray = new QuickTray(this, panel));
         return all;
     }
 
@@ -99,7 +109,7 @@ public final class MainActivity extends Activity {
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
         else {
-            setContentView(panel);
+            setContentView(withQuickTray(panel));
             if (hasPip(this)) panel.onLayout(this::updatePip);
         }
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -318,6 +328,8 @@ public final class MainActivity extends Activity {
     }
 
     static final String PIP = "picture-in-picture";
+    /** Settings' switch for the quick tray ("panel" preferences, off until asked for). */
+    static final String TRAY = "quick-tray";
     private boolean resumed;
 
     static boolean hasPip(android.content.Context c) {
@@ -398,6 +410,7 @@ public final class MainActivity extends Activity {
         resumed = true;
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
+        if (tray != null) tray.refresh();
         WindowBrightness.apply(this);
         applyImmersiveMode();
     }
