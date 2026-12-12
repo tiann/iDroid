@@ -926,10 +926,14 @@ public final class TransferActivity extends Activity {
         return 1;
     }
 
-    /** An entry's kind as the host has it (st_mode's file-type bits); 0 if it cannot be asked. */
+    /**
+     * An entry's kind (st_mode's file-type bits); 0 if it cannot be asked. A link is asked
+     * through: a folder reached through one is a folder to copy, as the list shows it, and a
+     * link to a pipe is still a pipe, which is what the answer is used to leave out.
+     */
     private static int kind(File f) {
         try {
-            return android.system.Os.lstat(f.getPath()).st_mode;
+            return android.system.Os.stat(f.getPath()).st_mode;
         } catch (android.system.ErrnoException e) {
             return 0;
         }

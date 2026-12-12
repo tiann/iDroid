@@ -295,6 +295,11 @@ final class IosFiles {
         v.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
         v.put(MediaStore.Downloads.MIME_TYPE, mime(f));
         v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iDroid");
+        // Pending until the bytes are all there: a copy this app is killed in the middle of
+        // stays a pending item, which nothing lists and MediaStore collects, rather than half
+        // a file with the name the user asked for. It is the same rule that keeps a copy
+        // still arriving out of an export (`.part`), kept where Android can enforce it.
+        v.put(MediaStore.Downloads.IS_PENDING, 1);
         ContentResolver cr = c.getContentResolver();
         Uri target = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
         if (target == null) throw new IOException("MediaStore refused " + f.getName());
@@ -303,7 +308,10 @@ final class IosFiles {
             if (out == null) throw new IOException("no stream for " + target);
             byte[] buf = new byte[1 << 16];
             for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-        } catch (IOException e) {
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            if (cr.update(target, done, null, null) != 1) throw new IOException("cannot publish " + target);
+        } catch (IOException | RuntimeException e) {
             cr.delete(target, null, null);
             throw e;
         }
