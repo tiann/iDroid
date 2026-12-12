@@ -15,6 +15,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 
 /** The default network's IPv4 prefixes and next hop, which an app cannot read from Linux's
  * routing tables. Keep one subscription across panel reconnections and activity recreation. */
@@ -84,10 +86,33 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
             }
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
+            writeDns(properties);
         } catch (IOException e) {
             tmp.delete();
             file.delete();
             Log.w("iDroid", "Cannot update network-v4", e);
+        }
+    }
+
+    // The default network's DNS servers, one per line, for the kernel's UDP resolver
+    // fallback: an app UID cannot connect to Android's dnsproxyd socket and Android
+    // phones have no /etc/resolv.conf, so this file is the only usable server list.
+    private void writeDns(LinkProperties properties) {
+        File dns = new File(file.getParentFile(), "network-dns");
+        File tmp = new File(file.getParentFile(), "network-dns.tmp");
+        try {
+            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+                if (properties != null)
+                    for (InetAddress a : properties.getDnsServers()) {
+                        String host = a.getHostAddress();
+                        if (host != null) out.write((host + "\n").getBytes(StandardCharsets.UTF_8));
+                    }
+            }
+            if (!tmp.renameTo(dns)) throw new IOException("Cannot publish DNS servers");
+        } catch (IOException e) {
+            tmp.delete();
+            dns.delete();
+            Log.w("iDroid", "Cannot update network-dns", e);
         }
     }
 }
