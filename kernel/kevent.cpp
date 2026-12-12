@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -77,6 +78,8 @@ struct Knote {
   bool in_epoll;
   bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
+  int32_t vn_wd;              // EVFILT_VNODE: the inotify watch on the file (-1: none)
+  uint32_t vn_pending;        // EVFILT_VNODE: the NOTE_* bits seen and not yet delivered
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
@@ -293,6 +296,84 @@ void set_sock_connecting(int fd, bool v) {
   else g_sock_connecting[fd >> 6] &= ~bit;
 }
 
+// ---- EVFILT_VNODE: the host's inotify ------------------------------------------------------
+//
+// A vnode knote names a file by an open descriptor. That descriptor's path (/proc/self/fd/N,
+// which is the file it is now) gets an inotify watch, whose events turn into XNU's NOTE_*
+// bits: what changed is collected in the knote until its event is delivered. The watch ends
+// by itself when the file goes (NOTE_DELETE, NOTE_RENAME). Nothing runs for a kqueue that
+// watches no file: the inotify descriptor is one more descriptor in the epoll thread's set,
+// and its events are read only when one arrives.
+constexpr int kInotifyMarker = -2;  // not a descriptor: the epoll's name for the inotify fd
+int g_inotify = -1;
+
+// XNU's NOTE_* from the host's IN_* (sys/event.h, sys/inotify.h).
+uint32_t vnode_bits(uint32_t mask) {
+  uint32_t f = 0;
+  if (mask & IN_ATTRIB) f |= 0x8;  // NOTE_ATTRIB
+  if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+    f |= 0x2;  // NOTE_WRITE (XNU: the file's size or its directory's contents changed)
+  if (mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) f |= 0x1 | 0x20;  // NOTE_DELETE, NOTE_RENAME
+  if (mask & IN_IGNORED) f |= 0x40;                                         // NOTE_REVOKE
+  return f;
+}
+
+constexpr uint32_t kVnodeMask = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE |
+                                IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF;
+
+// Watches the file the descriptor names; the watch's number goes to *wd. 0, or the Darwin
+// errno that stopped it.
+int vnode_watch(int fd, int32_t* wd) {
+  if (g_inotify < 0) return d::ENOTSUP_;
+  char proc[64], path[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, path, sizeof path - 1);
+  if (n <= 0) return d::EBADF_;
+  path[n] = 0;
+  int w = inotify_add_watch(g_inotify, path, kVnodeMask);
+  if (w < 0) return (errno == ENOENT) ? d::ENOENT_ : d::err(errno);
+  *wd = w;
+  return 0;
+}
+
+// Ends a watch, unless another knote watches the same file: the host names a watch after
+// the file, so two knotes on one file share one, and the last of them ends it.
+void vnode_unwatch(int32_t wd, int self) {
+  if (wd < 0) return;
+  for (int i = 0; i < g_knote_end; ++i) {
+    const Knote& o = g_knotes[i];
+    if (i == self || !o.used || o.dying || o.kev.filter != EVFILT_VNODE || o.vn_wd != wd) continue;
+    return;
+  }
+  if (g_inotify >= 0) inotify_rm_watch(g_inotify, wd);
+}
+
+// Reads the inotify events that are ready and marks their knotes (called with g_lock held).
+void vnode_pump() {
+  alignas(struct inotify_event) char buf[4096];
+  for (;;) {
+    ssize_t n = read(g_inotify, buf, sizeof buf);
+    if (n <= 0) return;
+    for (ssize_t off = 0; off < n;) {
+      auto* ev = reinterpret_cast<struct inotify_event*>(buf + off);
+      off += static_cast<ssize_t>(sizeof(struct inotify_event)) + ev->len;
+      uint32_t bits = vnode_bits(ev->mask);
+      if (!bits) continue;
+      for (int i = 0; i < g_knote_end; ++i) {
+        Knote& k = g_knotes[i];
+        if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vn_wd != ev->wd) continue;
+        // The host ends the watch with the file it was on: nothing more comes from it, and the
+        // knote keeps what it has to say about that (NOTE_REVOKE is in bits for IN_IGNORED).
+        if (ev->mask & IN_IGNORED) k.vn_wd = -1;
+        uint32_t want = bits & k.kev.fflags;
+        if (!want) continue;
+        k.vn_pending |= want;
+        activate(i);
+      }
+    }
+  }
+}
+
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
   if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
@@ -339,6 +420,10 @@ void* epoll_main(void*) {
     for (int i = 0; i < n; ++i) {
       int fd = evs[i].data.fd;
       uint32_t events = evs[i].events;
+      if (fd == kInotifyMarker) {  // the file watches' events, not a guest descriptor
+        vnode_pump();
+        continue;
+      }
       for (int j = 0; j < g_knote_end; ++j) {
         auto& k = g_knotes[j];
         if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
@@ -546,6 +631,17 @@ void start_threads() {
   if (g_threads_started) return;
   g_threads_started = true;
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
+  // The file watches (EVFILT_VNODE) are this descriptor's events, read by the same thread.
+  g_inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (g_inotify >= 0) {
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = kInotifyMarker;
+    if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, g_inotify, &ev) != 0) {
+      close(g_inotify);
+      g_inotify = -1;
+    }
+  }
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
@@ -617,6 +713,7 @@ void drop(int i) {
     k.in_epoll = false;
     update_epoll(static_cast<int>(k.kev.ident));
   }
+  if (k.kev.filter == EVFILT_VNODE) vnode_unwatch(k.vn_wd, i);
   detach_knote(i);
 }
 
@@ -714,6 +811,16 @@ int apply(int kq, const Kev& c) {
         }
         break;
       }
+      case EVFILT_VNODE: {
+        // A file's changes, from the host's inotify (above). The descriptor must be open and
+        // name a file of this file system: XNU's ENOTSUP for what a vnode is not.
+        k.vn_wd = -1;
+        if (int we = vnode_watch(static_cast<int>(c.ident), &k.vn_wd)) {
+          detach_knote(i);
+          return we;
+        }
+        break;
+      }
       default:
         ILOG(kMissing, "kevent filter %d ident %llu: registered, never fires", c.filter,
              (unsigned long long)c.ident);
@@ -726,7 +833,7 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
-    if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
+    if (c.filter == EVFILT_SOCK || c.filter == EVFILT_VNODE) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -862,6 +969,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       bool more = ipc::peek(name, &s2);
       g_lock.lock();
       k.active = more || k.activations != seen;
+      break;
+    }
+    case EVFILT_VNODE: {
+      uint32_t notes = k.vn_pending;
+      k.vn_pending = 0;
+      k.active = false;
+      if (!notes) return false;
+      out->fflags = notes;
       break;
     }
     case EVFILT_PROC: {
@@ -1316,6 +1431,11 @@ void fd_closed(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
+    // A file watch goes with the descriptor it was made from: nothing names the file any more.
+    if (k.kev.filter == EVFILT_VNODE) {
+      drop(i);
+      continue;
+    }
     if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
     if (k.busy) {
       k.enabled = false;
@@ -1368,6 +1488,8 @@ void reset_after_fork() {
     g_kq_end = 0;
   }
   g_workq_kq = -1;
+  if (g_inotify >= 0) close(g_inotify);
+  g_inotify = -1;
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = false;

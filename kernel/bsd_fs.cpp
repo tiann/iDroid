@@ -35,6 +35,11 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
+
+// Defined below (fsgetpath's inode table); getattrlist fills it, init_inode_table makes it.
+void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino);
+void init_inode_table();
+
 namespace {
 
 using namespace idroid::gen;
@@ -182,7 +187,8 @@ uint32_t cmn_size(int bit) {
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)
 // owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
 // copied. Returns a Darwin errno.
-int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
+int clone_tree(const char* src, const char* dst, bool own, int depth = 0, bool times = true,
+               bool data = true) {
   struct stat st;
   if (lstat(src, &st) != 0) return d::err(errno);
   struct stat guest = st;
@@ -204,11 +210,26 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
       char s2[path::kMax], d2[path::kMax];
       if (snprintf(s2, sizeof s2, "%s/%s", src, de->d_name) >= static_cast<int>(sizeof s2) ||
           snprintf(d2, sizeof d2, "%s/%s", dst, de->d_name) >= static_cast<int>(sizeof d2)) { e = d::ENAMETOOLONG_; break; }
-      if ((e = clone_tree(s2, d2, own, depth + 1))) break;
+      if ((e = clone_tree(s2, d2, own, depth + 1, times, data))) break;
     }
     closedir(dir);
     if (e) return e;
   } else if (S_ISREG(st.st_mode)) {
+    // copyfile(3) with COPYFILE_METADATA and not COPYFILE_DATA makes the file without its
+    // bytes; clonefile and COPYFILE_ALL copy them.
+    if (!data) {
+      int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
+      if (out < 0) return d::err(errno);
+      close(out);
+      if (!times) return 0;
+      struct timespec ts0[2] = {st.st_atim, st.st_mtim};
+      utimensat(AT_FDCWD, dst, ts0, AT_SYMLINK_NOFOLLOW);
+      d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
+      if (uint32_t fl0 = d::get_guest_flags(src, -1, false)) d::set_guest_flags(dst, -1, fl0, false);
+      if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
+      else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
+      return 0;
+    }
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
@@ -256,10 +277,35 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
     if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
     if (uint32_t fl = d::get_guest_flags(src, -1, false)) d::set_guest_flags(dst, -1, fl, false);
+    // APFS's clonefile, and copyfile(3) with COPYFILE_STAT, give the copy the source's times.
+    if (times) {
+      struct timespec ts[2] = {st.st_atim, st.st_mtim};
+      utimensat(AT_FDCWD, dst, ts, AT_SYMLINK_NOFOLLOW);
+    }
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
   return 0;
+}
+
+// Removes a file, a symbolic link or a whole directory tree: copyfile's COPYFILE_UNLINK and
+// COPYFILE_MOVE, and exchangedata's fallback. Returns a Darwin errno.
+int remove_tree(const char* host) {
+  struct stat st;
+  if (lstat(host, &st) != 0) return d::err(errno);
+  if (!S_ISDIR(st.st_mode)) return unlink(host) == 0 ? 0 : d::err(errno);
+  DIR* dir = opendir(host);
+  if (!dir) return d::err(errno);
+  int e = 0;
+  while (dirent* de = readdir(dir)) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    char p[path::kMax];
+    if (snprintf(p, sizeof p, "%s/%s", host, de->d_name) >= static_cast<int>(sizeof p)) { e = d::ENAMETOOLONG_; break; }
+    if ((e = remove_tree(p))) break;
+  }
+  closedir(dir);
+  if (!e && rmdir(host) != 0) e = d::err(errno);
+  return e;
 }
 
 uint32_t vnode_type(mode_t m) {
@@ -292,9 +338,16 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
                        0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x10000000 | 0x20000000 | 0x40000000;
   if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known))) {
-    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x", guest_path,
+    // XNU refuses a list that names an attribute it does not know. This knows fewer than XNU,
+    // so a caller asking for one of those gets the rest of what it asked for, not nothing:
+    // the unknown bits are dropped, and the log says which. (Wanted, not yet answered:
+    // ATTR_CMN_ADDEDTIME, ATTR_CMN_DOCUMENT_ID, ATTR_DIR_* beyond ENTRYCOUNT.)
+    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x (ignored)", guest_path,
          common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown);
-    return Sys::fail(d::EINVAL_);
+    common &= kCmnKnown;
+    vol &= vol_known;
+    dir &= kDirKnown;
+    file &= kFileKnown;
   }
   bool is_dir = S_ISDIR(st.st_mode);
   uint32_t rc = common & kCmnKnown, rv = vol & vol_known, rd = is_dir ? dir & kDirKnown : 0,
@@ -335,6 +388,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   if (vol_root) st.st_ino = 2;
+  // Every object whose attributes are packed here is one a caller may later name by its id
+  // alone: fsgetpath is how Foundation turns a URL into a file reference before it renames
+  // over a file, copies one, or deletes one. A listing packs hundreds of entries per call,
+  // and remembering only the entry that asked for ATTR_CMN_FULLPATH (below) left every
+  // other id to be found by walking the volume, which gives up after 4096 objects. Past
+  // that point every such operation failed as "file not found" (-43, fnfErr).
+  remember_inode(guest_path[0] ? guest_path : "/", mnt.fsid, st.st_ino);
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
@@ -363,7 +423,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
       case 0x4000000: o.put64(vol_root ? 1 : 2); break;
-      case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
+      case 0x8000000:
+        o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1));
+        break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
       // DATA_PROTECT_FLAGS: class D (no protection), what F_GETPROTECTIONCLASS answers.
@@ -689,6 +751,119 @@ const char* mount_point(int32_t fsid) {
   return nullptr;
 }
 
+// ---- inode to path (fsgetpath) --------------------------------------------------------
+//
+// fsgetpath answers with the path of a file object id, and a caller that has an inode but
+// no path (Foundation, before it replaces a file atomically) asks for one it has just
+// looked up. XNU reads it from the volume's catalog; here the ids seen by getattrlist are
+// remembered, and a miss walks the volume, so that an id from a directory listing made by
+// another process still resolves. Without this the answer was ENOENT, "no such file or
+// directory", from a rename, a copy or a delete that had a valid file handle.
+//
+// The table is in the shared arena, not in the process: the ids a list is built from are
+// packed by the provider's process (fileproviderd) and then named by the app's (Files), and
+// a table of one process's own leaves the other to walk the volume for every id. That walk
+// is what made a delete, a copy or a compress fail as "file not found" while the file was
+// right there in the list.
+namespace {
+struct InodePath {
+  std::atomic<uint64_t> ino;
+  std::atomic<int32_t> fsid;
+  char path[192];
+};
+constexpr int kInodePaths = 8192;
+struct InodeTable {
+  shm::Lock lock;
+  std::atomic<uint32_t> next;
+  InodePath slot[kInodePaths];
+};
+InodeTable* g_inodes;
+}  // namespace
+
+// Called once, before the first fork, so that every process shares the one table.
+void init_inode_table() { g_inodes = shm::make<InodeTable>(); }
+
+void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino) {
+  if (!guest_path || !guest_path[0] || strlen(guest_path) >= sizeof g_inodes->slot[0].path) return;
+  if (!g_inodes) return;
+  shm::Hold h(g_inodes->lock);
+  InodePath& s = g_inodes->slot[g_inodes->next];
+  s.ino = ino;
+  s.fsid = fsid;
+  memcpy(s.path, guest_path, strlen(guest_path) + 1);
+  g_inodes->next = (g_inodes->next + 1) % kInodePaths;
+}
+
+const char* lookup_inode(int32_t fsid, uint64_t ino) {
+  if (!g_inodes) return nullptr;
+  for (const auto& s : g_inodes->slot)
+    if (s.path[0] && s.ino == ino && s.fsid == fsid) return s.path;
+  // A caller that took its ids from a volume's own listing names that volume; one that took
+  // them elsewhere may name another (the device number stat reported before it was made the
+  // mount's, a volume reached through a firmlink). The inode numbers are the host's and
+  // unique across the guest's volumes, so the id alone still names one object.
+  for (const auto& s : g_inodes->slot)
+    if (s.path[0] && s.ino == ino) return s.path;
+  return nullptr;
+}
+
+// Walks the volume for the id: breadth first from its mount point, down to a depth that
+// holds the Files app's own trees. The ids of directories come from the host, so a file
+// the guest made through a path it knew is found the same way a listing would find it.
+bool scan_for_inode(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
+  // An id whose fsid is not one of the guest's (the raw host device number an unfixed stat
+  // reported, a snapshot's, a copied volume's) still names one object: the whole root is
+  // searched, and the inode numbers of the host make the match unambiguous.
+  const char* top = mount_point(fsid);
+  if (!top) top = "/";
+  struct Level {
+    char path[192];
+  };
+  static thread_local Level queue[512];  // a trap on another thread scans its own
+  size_t head = 0, tail = 0;
+  snprintf(queue[tail].path, sizeof queue[tail].path, "%s", *top ? top : "/");
+  ++tail;
+  int visited = 0;
+  // Files' own trees hold more than the old 4096 objects, and a missed walk is an operation
+  // that fails as "file not found": the walk goes deeper into the volume before giving up.
+  while (head < tail && visited < 32768) {
+    char guest[192];
+    memcpy(guest, queue[head].path, sizeof guest);
+    ++head;
+    char host[path::kMax];
+    if (path::resolve(guest, true, host) != 0) continue;
+    struct stat st;
+    if (lstat(host, &st) != 0) continue;
+    ++visited;
+    if (st.st_ino == ino) {
+      snprintf(out, out_size, "%s", guest);
+      return true;
+    }
+    if (!S_ISDIR(st.st_mode) || tail >= sizeof queue / sizeof queue[0]) continue;
+    DIR* dir = opendir(host);
+    if (!dir) continue;
+    while (dirent* de = readdir(dir)) {
+      if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+      if (tail >= sizeof queue / sizeof queue[0]) break;
+      int n = snprintf(queue[tail].path, sizeof queue[tail].path, "%s%s%s", guest,
+                       strcmp(guest, "/") ? "/" : "", de->d_name);
+      if (n > 0 && n < static_cast<int>(sizeof queue[tail].path)) ++tail;
+    }
+    closedir(dir);
+  }
+  return false;
+}
+
+bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
+  if (const char* s = lookup_inode(fsid, ino)) {
+    snprintf(out, out_size, "%s", s);
+    return true;
+  }
+  if (!scan_for_inode(fsid, ino, out, out_size)) return false;
+  remember_inode(out, fsid, ino);
+  return true;
+}
+
 int32_t volume_dev(const char* host_path) {
   size_t rl = strlen(path::root());
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
@@ -761,6 +936,69 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Only root keeps the source's owners; anyone else owns the copy.
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      *out = e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
+    case B_copyfile: {
+      // copyfile(from, to, state, flags). The flags are XNU's (bsd/sys/copyfile.h): ACL 1,
+      // STAT 2, XATTR 4, DATA 8 (COPYFILE_ALL 0xF); EXCL 0x20000, NOFOLLOW_SRC 0x40000,
+      // NOFOLLOW_DST 0x80000, MOVE 0x100000, UNLINK 0x200000, CLONE 0x1000000,
+      // CLONE_FORCE 0x2000000. The data, metadata and attributes come from clone_tree, which
+      // also gives the copy the source's times. A clone cannot be forced where the file system
+      // has none: CLONE_FORCE copies where it cannot share, as CLONE does.
+      uint32_t fl = static_cast<uint32_t>(a[3]);
+      if ((e = at(d::AT_FDCWD_, a[0], !(fl & 0x40000), hp))) { *out = Sys::fail(e); return true; }
+      if ((e = at(d::AT_FDCWD_, a[1], !(fl & 0x80000), hp2))) { *out = Sys::fail(e); return true; }
+      struct stat st;
+      if (lstat(hp2, &st) == 0) {
+        // An existing destination is refused unless the caller said it may go (XNU's rule), and
+        // COPYFILE_UNLINK unlinks a file: a directory is not one to unlink.
+        if (!(fl & 0x200000)) { *out = Sys::fail(d::EEXIST_); return true; }
+        if (S_ISDIR(st.st_mode)) { *out = Sys::fail(d::EISDIR_); return true; }
+        if (unlink(hp2) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      } else if (errno != ENOENT) {
+        *out = Sys::fail(d::err(errno));
+        return true;
+      }
+      e = clone_tree(hp, hp2, proc::cred().euid != 0, 0, (fl & 0x2) != 0, (fl & 0x8) != 0);
+      ILOG(kLoad, "copyfile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      if (!e && (fl & 0x100000)) remove_tree(hp);  // COPYFILE_MOVE
+      *out = e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
+    case B_delete: {
+      // delete(path): a file, or a directory where it is one and empty.
+      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      struct stat st;
+      if (lstat(hp, &st) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      *out = host(S_ISDIR(st.st_mode) ? rmdir(hp) : unlink(hp));
+      return true;
+    }
+    case B_exchangedata: {
+      // exchangedata(path1, path2, options): the two files trade places. renameat2 exchanges
+      // the directory entries, which is what XNU does. Where the file system has no exchange
+      // the contents trade places instead: a reader that already has one of them open keeps
+      // what it opened, where XNU's would see the other file.
+      if ((e = path::resolve(gstr(a[0]), false, hp)) || (e = path::resolve(gstr(a[1]), false, hp2))) {
+        *out = Sys::fail(e);
+        return true;
+      }
+      if (syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, 2 /*RENAME_EXCHANGE*/) == 0) {
+        *out = Sys::ok();
+        return true;
+      }
+      int r = errno;
+      if (r != EINVAL && r != ENOSYS && r != EOPNOTSUPP) { *out = Sys::fail(d::err(r)); return true; }
+      char tmp[path::kMax];
+      if (snprintf(tmp, sizeof tmp, "%s.ikernel-exchange", hp) >= static_cast<int>(sizeof tmp)) {
+        *out = Sys::fail(d::ENAMETOOLONG_);
+        return true;
+      }
+      if ((e = clone_tree(hp, tmp, true))) { *out = Sys::fail(e); return true; }
+      if ((e = remove_tree(hp)) || (e = clone_tree(hp2, hp, true))) { remove_tree(tmp); *out = Sys::fail(e); return true; }
+      remove_tree(hp2);
+      e = clone_tree(tmp, hp2, true);
+      remove_tree(tmp);
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
@@ -1225,7 +1463,40 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(r);
       return true;
     }
-    case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
+    case B_listxattr: case B_flistxattr: {
+      // (path|fd, namebuf, size, options). The names are the guest's: the firmware's own
+      // attributes, with the "user." the host keeps them under taken off, and none of
+      // user.idroid.* (the mode, owner and flags kept here for the guest). XATTR_NOFOLLOW 1.
+      char names[8192];
+      ssize_t got;
+      if (n == B_flistxattr) {
+        got = flistxattr(static_cast<int>(a[0]), names, sizeof names);
+      } else {
+        const char* p = gstr(a[0]);
+        if (!p) { *out = Sys::fail(d::EFAULT_); return true; }
+        if ((e = path::resolve(p, !(a[3] & 1), hp))) { *out = Sys::fail(e); return true; }
+        got = (a[3] & 1) ? llistxattr(hp, names, sizeof names) : listxattr(hp, names, sizeof names);
+      }
+      if (got < 0) {
+        *out = Sys::fail((errno == ENOTSUP || errno == EOPNOTSUPP) ? d::ENOATTR_ : d::err(errno));
+        return true;
+      }
+      char listed[8192];
+      size_t total = 0;
+      for (ssize_t i = 0; i < got; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
+        if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
+        size_t len = strlen(names + i + 5) + 1;
+        if (total + len > sizeof listed) break;
+        memcpy(listed + total, names + i + 5, len);
+        total += len;
+      }
+      if (!a[1] && a[2]) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[2] == 0) { *out = Sys::ok(total); return true; }
+      if (a[2] < total) { *out = Sys::fail(d::ERANGE_); return true; }
+      memcpy(gp<uint8_t>(a[1]), listed, total);
+      *out = Sys::ok(total);
+      return true;
+    }
     case B_setsid:
       setsid();  // best effort on the host; the guest always becomes a session leader
       *out = Sys::ok(static_cast<uint64_t>(proc::self_pid()));

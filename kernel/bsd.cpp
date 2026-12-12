@@ -55,6 +55,7 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
+bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -257,6 +258,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
     gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
     return Sys::ok();
   }
   if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
@@ -1661,14 +1663,42 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
+      char found[192];
+      if (!known && fsgetpath_for(static_cast<int32_t>(fsid[0]), a[3], found, sizeof found)) known = found;
       if (!known) {
-        ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
+        // The id, the volume and the program: without them the log cannot say which
+        // listing's ids went unresolved, and every such miss is an operation the guest
+        // reports as "file not found" (-43, fnfErr).
+        ILOG(kMissing, "fsgetpath %#x/%llu: no path in %s", fsid[0], (unsigned long long)a[3], g_exe_path);
         return Sys::fail(d::ENOENT_);
       }
       size_t len = strlen(known) + 1;
       if (len > a[1]) return Sys::fail(d::ENOSPC_);
       memcpy(gp<char>(a[0]), known, len);
       return Sys::ok(len);
+    }
+    case B_openbyid_np: {
+      // openbyid_np(fsid_t *fsid, fsobj_id_t *objid, int flags): a descriptor for the object
+      // an id names, where the caller has no path for it - the id came out of a directory
+      // listing, or out of a bookmark. It is fsgetpath's lookup followed by an open, and it is
+      // what a provider uses to read a file it has just listed.
+      if (!vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8)) return Sys::fail(d::EFAULT_);
+      uint32_t fsid[2];
+      uint64_t objid;
+      memcpy(fsid, gp<uint8_t>(a[0]), 8);
+      memcpy(&objid, gp<uint8_t>(a[1]), 8);
+      char found[192];
+      // fsobj_id_t is {objid, objtype}: the object is in the low 32 bits, the file system's
+      // kind in the high ones, and XNU names the object alone. An id kept whole is tried
+      // second, for a caller that packs a stat's inode number into the field.
+      if (!fsgetpath_for(static_cast<int32_t>(fsid[0]), objid & 0xffffffffull, found, sizeof found) &&
+          !fsgetpath_for(static_cast<int32_t>(fsid[0]), objid, found, sizeof found))
+        return Sys::fail(d::ENOENT_);
+      char host_path[path::kMax];
+      if (int e = path::resolve(found, true, host_path)) return Sys::fail(e);
+      int fd = open(host_path, d::open_flags_to_linux(static_cast<int>(a[2])) | O_CLOEXEC);
+      ILOG(kPath, "openbyid_np %#x/%llu (%s) -> %d", fsid[0], (unsigned long long)objid, found, fd);
+      return host(fd);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
     case B_fsctl: case B_ffsctl: {

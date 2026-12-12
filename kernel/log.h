@@ -16,6 +16,8 @@ enum class Log : uint32_t {
   kPath = 1u << 4,     // guest path resolution
   kEnter = 1u << 5,    // every trap at entry (to see calls that block)
   kCaller = 1u << 6,   // with trap: the guest return address of each call
+  kFail = 1u << 8,     // every system call that returns an error, at most a few times each:
+                       // the errno a program's own error message does not name
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
 };
@@ -33,6 +35,14 @@ void log_init();
 // True if fd / host path is the kernel log's file (the guest must not truncate it).
 bool is_log_file(int fd, const char* path = nullptr);
 inline bool log_on(Log l) { return (g_log_mask & static_cast<uint32_t>(l)) != 0; }
+
+// System calls that fail, recorded whatever --log says: a program's own message names the
+// operation, not the errno, so "-43" or "no such file or directory" arrives with nothing to
+// match it to. The table is shared by every forked process (made before the first fork), and
+// an entry is printed at most three times per program, so a boot stays readable.
+void log_init_fails();
+void log_fail(int num, int err, const char* name, const char* program);
+void log_fail_summary();
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void vlogf(const char* fmt, va_list ap);

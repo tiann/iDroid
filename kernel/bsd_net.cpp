@@ -364,21 +364,38 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   return Sys::ok(r);
 }
 
+// Darwin's socket(2) type carries open(2)-style flags in its high bits (SOCK_CLOEXEC,
+// SOCK_NONBLOCK); XNU's socreate masks them off with SOCK_TYPE_MASK before it picks a
+// protocol. Linux's socket() has its own flag bits and fails anything else with EINVAL,
+// and a type that is not exactly SOCK_STREAM fails the protocol checks below with
+// EPROTONOSUPPORT: -43, which the Files app reported when deleting a file. Its XPC
+// transport is a socketpair of SOCK_STREAM|SOCK_CLOEXEC, so an unmasked type failed the
+// connection every file operation travels over. The flags themselves are not needed: no
+// guest descriptor survives exec here (every process is forked from one image), and a
+// non-blocking socket gets its O_NONBLOCK from fcntl.
+int socket_type(int type) {
+  int base = type & 0x7;  // SOCK_TYPE_MASK: SOCK_STREAM..SOCK_SEQPACKET
+  return base >= SOCK_STREAM && base <= SOCK_SEQPACKET ? base : -1;
+}
+
 Sys open_socket(int domain, int type, int protocol) {
+  const int kind = socket_type(type);
   if (domain == 2 || domain == 30) {
-    if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
-        (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP))
+    if (kind < 0 || (kind != SOCK_STREAM && kind != SOCK_DGRAM) ||
+        (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)) {
+      ILOG(kMissing, "socket domain %d type %#x protocol %d (%s)", domain, type, protocol, g_exe_path);
       return Sys::fail(d::EPROTONOSUPPORT_);
-    int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
+    }
+    int fd = socket(domain == 2 ? AF_INET : AF_INET6, kind | SOCK_CLOEXEC, protocol);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
   if (domain == 1) {
-    if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET)
+    if (kind < 0 || (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET))
       return Sys::fail(d::err(EPROTOTYPE));
     if (protocol) return Sys::fail(d::EPROTONOSUPPORT_);
-    int fd = socket(AF_UNIX, type, 0);
+    int fd = socket(AF_UNIX, kind | SOCK_CLOEXEC, 0);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
@@ -855,7 +872,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!vm::range_in_guest(a[3], sizeof(int[2]))) { *out = Sys::fail(d::EFAULT_); return true; }
       int pair[2];
       int domain = a[0] == 1 ? AF_UNIX : int(a[0]);
-      *out = host(socketpair(domain, a[1], a[2], pair));
+      const int kind = socket_type(static_cast<int>(a[1]));
+      if (kind < 0) {
+        ILOG(kMissing, "socketpair domain %d type %#x (%s)", domain, static_cast<unsigned>(a[1]), g_exe_path);
+        *out = Sys::fail(d::EINVAL_);
+        return true;
+      }
+      *out = host(socketpair(domain, kind | SOCK_CLOEXEC, a[2], pair));
       if (!out->err) {
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);

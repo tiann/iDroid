@@ -576,6 +576,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
   if (sig == kDumpSignal) {
+    log_fail_summary();  // what the system calls of every program have failed with
     dump_guest_threads(si, uc);
     return;
   }

@@ -54,7 +54,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}};
+      {"frames", Log::kFrames}, {"fail", Log::kFail}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
   log_init();
+  log_init_fails();  // before the first fork: every guest process shares the table
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   {
@@ -170,6 +171,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  trap::init_inode_table();  // shared by every process: an id packed by one is named by another
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();

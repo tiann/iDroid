@@ -58,6 +58,11 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 int32_t volume_dev(const char* host_path);
 int32_t volume_dev(int fd);
 
+// The table fsgetpath answers from (bsd_fs.cpp): the paths of the object ids seen by
+// getattrlist. Built in the shared arena before the first fork, so that the process that
+// lists a directory and the one that later names an entry by its id see the same table.
+void init_inode_table();
+
 const char* bsd_name(int num);
 const char* mach_name(int num);
 

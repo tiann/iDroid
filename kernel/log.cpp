@@ -2,6 +2,7 @@
 
 #include "log.h"
 
+#include <sys/mman.h>
 #include <sys/stat.h>
 
 #include <cstring>
@@ -10,6 +11,10 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
+
+namespace idroid::trap {
+const char* bsd_name(int n);  // gen/trap_names.inc, by syscall number
+}
 
 namespace idroid {
 
@@ -38,6 +43,64 @@ void log_program(const char* base) {
     p += len + (e ? 1 : 0);
   }
   g_log_mask = match ? g_full : (g_full & ~kDetail);
+}
+
+namespace {
+// One entry per (program, call, errno). Shared memory, so a process that forks into a guest
+// sees what the ones before it recorded, and the three-print limit holds for the boot.
+struct FailSlot {
+  uint64_t program;  // hash of the program's path
+  char name[40];     // and its base name, for the summary
+  uint32_t num;
+  uint32_t err;
+  uint32_t count;
+};
+constexpr int kFailSlots = 512;
+FailSlot* g_fails = nullptr;
+
+uint64_t program_hash(const char* p) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (; p && *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
+  return h;
+}
+}  // namespace
+
+void log_init_fails() {
+  void* p = mmap(nullptr, sizeof(FailSlot) * kFailSlots, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p != MAP_FAILED) g_fails = static_cast<FailSlot*>(p);
+}
+
+void log_fail(int num, int err, const char* name, const char* program) {
+  uint64_t prog = program_hash(program);
+  uint32_t shown = 0;
+  if (g_fails) {
+    for (int i = 0; i < kFailSlots; ++i) {
+      FailSlot& s = g_fails[i];
+      if (s.count && s.program == prog && static_cast<int>(s.num) == num && static_cast<int>(s.err) == err) {
+        shown = s.count++;
+        break;
+      }
+      if (!s.count) {
+        s.program = prog;
+        const char* base = program ? strrchr(program, '/') : nullptr;
+        snprintf(s.name, sizeof s.name, "%s", base ? base + 1 : (program ? program : "?"));
+        s.num = static_cast<uint32_t>(num);
+        s.err = static_cast<uint32_t>(err);
+        s.count = 1;
+        break;
+      }
+    }
+  }
+  if (shown < 3) logf("ikernel: fail %s(%d) = errno %d in %s%s", name, num, err, program ? program : "?", shown ? " (again)" : "");
+}
+
+void log_fail_summary() {
+  if (!g_fails) return;
+  logf("ikernel: system calls that returned an error, by program:");
+  for (int i = 0; i < kFailSlots && g_fails[i].count; ++i)
+    logf("  %-28s %-24s errno %-3u %u time(s)", g_fails[i].name, trap::bsd_name(static_cast<int>(g_fails[i].num)),
+         g_fails[i].err, g_fails[i].count);
 }
 
 void log_init() {
