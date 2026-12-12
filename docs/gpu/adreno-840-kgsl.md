@@ -306,6 +306,30 @@ a partial publication while the consumer stalls, and a tracked queue destroy
 between two ordinary records. An invalid trailing record must leave the queue
 and ring untouched. Run the binary with `--bench` for the timing workload.
 
+### Synchronous Mach replies to the compositor
+
+The archived Home log contains 101,142 accelerator methods from backboardd.
+Each GPU method uses the IOKit Mach interface. For a synchronous call on an
+empty private reply port, ikernel can now copy a simple MIG reply directly
+from the service buffer into the caller's buffer. It checks the receive right,
+sequence number and context under the IPC lock. Port sets, competing receivers,
+readiness hooks, complex replies and short receives use the ordinary queue.
+Queued kernel replies also avoid looking up the guest's audit identity.
+
+In a controlled Android arm64 test under QEMU, four calling threads each made
+4,096 synchronous requests through the Mach dispatcher for a 52-byte reply.
+Across nine alternating runs against `e665e4c`, the median per-call latency
+fell from 22.47 to 3.92 µs and P99 from 151.55 to 6.13 µs. With each reply
+port in a set, forcing queued delivery, P99 went from 154.55 to 121.06 µs.
+With four separate processes sharing the arena and a 4 KiB reply on every
+eighth call, P99 went from 152.16 to 6.20 µs. The fixture uses a stand-in
+MIG service and the production IPC, allocator and audit lookup.
+
+`tests/host/msgtest.cpp` compares all eight trailer formats with queued replies
+and checks FIFO order, port sets, descriptor transfer and audit identities.
+The guest benchmark times 20,000 `host_info` calls through the firmware's Mach
+client on the native arm64 CI runner.
+
 ## Touch and IOSurface contention
 
 The Android phone panel previously queried the GPU layer's frame count on every

@@ -101,11 +101,27 @@ namespace iosurface {
 void port_gone(uint32_t) {}
 }
 namespace mig {
-bool parse(Request&) { return false; }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
+// MIG replies for testing the IPC send/receive path without the rest of ikernel.
+constexpr uint32_t kEchoRequest = 0x5a01;
+constexpr uint32_t kPortRequest = 0x5a02;
+bool parse(Request& rq) { return (rq.id == kEchoRequest || rq.id == kPortRequest) && rq.size == 28; }
+uint64_t serve(trap::Ctx&, Kobj, const Request& rq, uint8_t* out, uint32_t cap, uint32_t* out_size,
                uint64_t* reply_notifier) {
-  *out_size = 0;
   *reply_notifier = 0;
+  if (rq.id == kPortRequest) {
+    // One null send right.
+    const uint32_t message[] = {0x80000000u | (18 << 8), 40, 0, rq.local, 0, rq.id + 100, 1, 0, 0, 17 << 16};
+    memcpy(out, message, sizeof message);
+    *out_size = sizeof message;
+    return 0;
+  }
+  uint32_t size;
+  memcpy(&size, rq.body, sizeof size);
+  if (size < 24 || size > cap) std::abort();
+  uint32_t header[] = {18 << 8, size, 0, rq.local, 0, rq.id + 100};
+  memcpy(out, header, sizeof header);
+  for (uint32_t i = sizeof header; i < size; ++i) out[i] = static_cast<uint8_t>(i);
+  *out_size = size;
   return 0;
 }
 }  // namespace mig
@@ -211,6 +227,76 @@ static_assert(sizeof(QosEvent) == 72);
 static void send_header(uint32_t port, uint32_t id) {
   uint32_t header[6] = {20, sizeof header, port, 0, 0, id};
   if (ipc::kernel_send(port, 20, reinterpret_cast<uint8_t*>(header), sizeof header)) std::abort();
+}
+
+static void check_kernel_replies() {
+  trap::Ctx ctx{};
+  uint32_t server = ipc::kobject_port(mig::Kobj::kIoConnect, 1);
+  uint32_t direct = ipc::port_allocate(1), queued = ipc::port_allocate(1);
+  ipc::port_set_context(direct, 0xabcd123400000001ull);
+  ipc::port_set_context(queued, 0xabcd123400000001ull);
+  uint32_t first[1050]{}, second[1050]{};
+  ipc::MsgArgs a{};
+  a.bits = 19 | (21 << 8);  // COPY_SEND, MAKE_SEND_ONCE
+  a.send_size = 28;
+  a.remote = server;
+  a.id = mig::kEchoRequest;
+  auto call = [&](uint32_t* buf, uint32_t port, uint32_t options, uint32_t size, uint32_t cap, uint32_t set = 0) {
+    a.buf = reinterpret_cast<uint64_t>(buf);
+    a.local = port;
+    a.rcv_name = set ? set : port;
+    a.options = options;
+    a.rcv_size = cap;
+    if (options & 1) buf[6] = size;
+    return ipc::mach_msg(ctx, a);
+  };
+  for (unsigned t = 0; t < 8; ++t) {
+    for (uint32_t size : {24u, 52u, 4096u}) {
+      memset(first, 0x5c, sizeof first);
+      memset(second, 0x5c, sizeof second);
+      if (call(first, direct, 3 | (t << 24), size, sizeof first) ||
+          call(second, queued, 1, size, 0) || call(second, queued, 2 | (t << 24), 0, sizeof second))
+        std::abort();
+      if (first[3] != direct || second[3] != queued) std::abort();
+      second[3] = direct;
+      check(!memcmp(first, second, sizeof first), "synchronous and queued MIG reply bytes match");
+    }
+  }
+  send_header(direct, 77);
+  check(!call(first, direct, 3, 52, sizeof first) && first[5] == 77 &&
+        !call(first, direct, 2, 0, sizeof first) && first[5] == a.id + 100, "queued message precedes MIG reply");
+  check(call(first, direct, 3 | 4, 52, 32) == ipc::MACH_RCV_TOO_LARGE &&
+        !call(first, direct, 2, 0, sizeof first) && first[1] == 52, "short LARGE receive keeps MIG reply");
+  uint32_t set = ipc::port_allocate(3);
+  if (ipc::port_insert_member(direct, set)) std::abort();
+  check(!call(first, direct, 3, 52, sizeof first, set) && first[3] == direct &&
+        !ipc::peek(set, nullptr, nullptr), "MIG reply received through a port set");
+  ipc::port_mod_refs(set, 3, -1);
+  a.id = mig::kPortRequest;
+  check(!call(first, direct, 3, 0, sizeof first) && first[0] == (0x80000000u | (18 << 8)) &&
+        first[1] == 40 && first[6] == 1 && first[7] == 0 && first[9] == (17 << 16),
+        "MIG reply carrying a port descriptor goes through copyout");
+  const proc::Cred saved = proc::cred();
+  proc::cred() = {11, 12, 13, 21, 22, 23};
+  a.id = mig::kEchoRequest;
+  const int32_t kernel_token[] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+  check(!call(first, direct, 3 | (3 << 24), 52, sizeof first) &&
+        !memcmp(first + (52 + 20) / 4, kernel_token, sizeof kernel_token), "MIG reply has the kernel audit token");
+  a.buf = reinterpret_cast<uint64_t>(first);
+  a.bits = 20;  // MAKE_SEND
+  a.remote = a.rcv_name = direct;
+  a.local = 0;
+  a.options = 1;
+  a.send_size = 24;
+  if (ipc::mach_msg(ctx, a)) std::abort();
+  proc::cred() = saved;
+  a.options = 2 | (3 << 24);
+  const int32_t guest_token[] = {-1, 12, 22, 11, 21, getpid(), 100000, 1};
+  check(!ipc::mach_msg(ctx, a) && !memcmp(first + (24 + 20) / 4, guest_token, sizeof guest_token),
+        "queued guest message has the audit identity at send time");
+  ipc::port_mod_refs(direct, 1, -1);
+  ipc::port_mod_refs(queued, 1, -1);
+  ipc::port_deallocate(server);
 }
 
 static void check_kevent_area(uint64_t q, bool stack, unsigned trailer, unsigned bytes) {
@@ -441,6 +527,7 @@ int main() {
   check_set_receive();
   check_set_membership_changes();
   check_cross_process_set();
+  check_kernel_replies();
   check_concurrent_receive();
   check_mach_timers();
   if (failures) {

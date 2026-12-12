@@ -1128,13 +1128,6 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   Msg* m = shm::make<Msg>();
   m->bits = bits & 0x80000000u;
   m->id = id;
-  m->sender_pid = g->tasks[g_task].pid;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
-  m->sender_ruid = proc::cred().ruid;
-  m->sender_rgid = proc::cred().rgid;
-  m->sender_asid = proc::asid();
-  m->sender_auid = trap::audit_auid_of(m->sender_asid);
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
     shm::free(m);
@@ -1314,7 +1307,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint32_t size) {
 }
 
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
-// buffer, map/copy OOL buffers, and free arena storage.
+// buffer and map/copy OOL buffers. The caller owns the message storage.
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
@@ -1403,7 +1396,6 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
       (void)key;
     }
   }
-  free_msg_storage(m);
 }
 
 void pop_message(Port& p) {
@@ -1490,6 +1482,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     }
     if (got) {
       finish_copyout_msg(got, meta, buf, options);
+      free_msg_storage(got);
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
@@ -2599,8 +2592,23 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   return true;
 }
 
-uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
-                     uint64_t reply_notifier) {
+static void set_kernel_sender(Msg& m) {
+  m.sender_pid = 0;
+  m.sender_uid = m.sender_gid = 0;
+  m.sender_ruid = m.sender_rgid = 0;
+  m.sender_auid = -1;
+  m.sender_asid = 100000;
+}
+
+// When provided, the waiting caller can take a simple reply directly. A nonzero
+// meta.size means the port's sequence and context have been captured for copyout.
+struct DirectReply {
+  Msg message;
+  CopyoutMeta meta{};
+};
+
+static uint64_t send_kernel_message(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg,
+                                    uint32_t size, uint64_t reply_notifier, DirectReply* direct) {
   IpcHold h;
   const uint32_t notifier = port_for_key(reply_notifier);
   uint32_t dest_id;
@@ -2612,17 +2620,30 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   uint32_t bits, id;
   memcpy(&bits, msg, 4);
   memcpy(&id, msg + 20, 4);
+  if (direct && !(bits & 0x80000000u)) {
+    // MAKE_SEND_ONCE above required a receive right, except on kernel objects.
+    // Leave FIFO, competing receivers and readiness notifications to the queue.
+    Port& p = g->ports[dest_id];
+    if (p.kind != Kind::kKobj && p.alive && !p.head && !p.nsets && p.hook_task < 0 &&
+        !p.waiters.load(std::memory_order_relaxed)) {
+      Msg& m = direct->message;
+      m = {};
+      m.id = id;
+      m.dest_right = right;
+      m.body_len = size - 24;
+      set_kernel_sender(m);
+      wake(dest_id);
+      direct->meta = prepare_copyout_msg(&m, dest_id, size);
+      return MACH_MSG_SUCCESS;
+    }
+  }
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
   if (r) {
     drop_send(notifier);
     return r;
   }
-  m->sender_pid = 0;
-  m->sender_uid = m->sender_gid = 0;
-  m->sender_ruid = m->sender_rgid = 0;
-  m->sender_auid = -1;
-  m->sender_asid = 100000;
+  set_kernel_sender(*m);
   m->dest_right = right;
   if (notifier) {
     m->descs[0].port = notifier;
@@ -2630,6 +2651,11 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   }
   enqueue(dest_id, m);
   return MACH_MSG_SUCCESS;
+}
+
+uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
+                     uint64_t reply_notifier) {
+  return send_kernel_message(dest_name, dest_disposition, msg, size, reply_notifier, nullptr);
 }
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
@@ -2660,6 +2686,14 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           Msg* m;
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
+            const auto& cred = proc::cred();
+            m->sender_pid = g->tasks[g_task].pid;
+            m->sender_uid = cred.euid;
+            m->sender_gid = cred.egid;
+            m->sender_ruid = cred.ruid;
+            m->sender_rgid = cred.rgid;
+            m->sender_asid = proc::asid();
+            m->sender_auid = trap::audit_auid_of(m->sender_asid);
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             enqueue(dest_id, m);
           }
@@ -2679,7 +2713,17 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if ((a.local && rsize) || reply_notifier) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
+        DirectReply direct;
+        const bool waiting = (a.options & 2) && a.local == a.rcv_name && local_disp == 21 &&
+                             !reply_notifier && rsize >= 24 && rsize <= sizeof reply &&
+                             rsize + trailer_size(a.options) <= a.rcv_size && !log_on(Log::kTrap);
+        uint64_t r = send_kernel_message(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier,
+                                         waiting ? &direct : nullptr);
+        if (direct.meta.size) {
+          direct.message.body = reply + 24;
+          finish_copyout_msg(&direct.message, direct.meta, buf, a.options);
+          return MACH_MSG_SUCCESS;
+        }
         if (r && a.local && rsize) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY
