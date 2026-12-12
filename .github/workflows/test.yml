@@ -129,6 +129,7 @@ jobs:
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
+            build/host/iosurfacetest
           if-no-files-found: error
 
   fwprep:
