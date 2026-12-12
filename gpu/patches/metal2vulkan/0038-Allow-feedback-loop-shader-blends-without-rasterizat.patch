@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 22:37:13 +0900
+Subject: [PATCH] Allow feedback-loop shader blends without rasterization order
+
+The ordered shader-blend gate in pipeline linking required
+RasterizationOrderColorAttachmentAccess, refusing shader-emulated
+extended-range blends (including DestinationAlpha-family factors on
+RGB10A8_2P_XR10) on devices that offer the attachment feedback loop
+layout instead. Accept AttachmentFeedbackLoopLayout as an alternative
+gate: the runtime already renders in-place attachment reads through
+the feedback loop form on such devices (with the unordered-fetch
+precision note), so WebKit's Liquid Glass pipelines compile instead
+of refusing TwoPlaneBlend and aborting the GPU process.
+
+Upstream-Status: Pending
+Signed-off-by: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/pipeline/link/graphics.rs | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..c5324ae607218dea4ab582638a9b9634c8ead2b4 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -423,9 +423,11 @@ pub fn graphics_state(
+                                 if !crate::pipeline::extended_blend::shader_blend_supported(
+                                     a.pixel_format,
+                                     &b,
+-                                ) || !p.fields().enabled.features.contains(
++                                ) || !(p.fields().enabled.features.contains(
+                                     &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
+-                                ) {
++                                ) || p.fields().enabled.features.contains(
++                                    &crate::device::requirements::VkFeature::AttachmentFeedbackLoopLayout,
++                                )) {
+                                     return false;
+                                 }
+                                 let has_input = |slot: u32| {
