@@ -115,10 +115,24 @@ func TestDNSJob(t *testing.T) {
 }
 
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
-// v7 predates eager chronod, and v10 still disabled photoanalysisd.
+// v7 predates eager chronod, v10 disabled photoanalysisd, and v11 pruned scheduled alerts.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""} {
 		repruneOldRoot(t, stamp)
+	}
+}
+
+func TestReminderScheduling(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		for _, label := range []string{"com.apple.remindd", "com.apple.mobiletimerd", "org.example.other"} {
+			job := map[string]any{"Label": label, "RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+			jobs := map[string]any{label: job}
+			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+			want := !watch && label != "org.example.other"
+			if jobs[label] == nil || (job["RunAtLoad"] == true) != want || job["KeepAlive"] != nil || job["LaunchEvents"] != nil {
+				t.Errorf("watch=%t: unexpected launch options for %s: %v", watch, label, job)
+			}
+		}
 	}
 }
 
@@ -156,6 +170,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		}
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	const reminderKey = "/System/Library/LaunchDaemons/com.apple.remindd.plist"
 	const photoKey = "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist"
 	photoServices := map[string]any{"com.example.photos": true}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
@@ -165,6 +180,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			chronodKey: map[string]any{
 				"Label": "com.apple.chronod", "RunAtLoad": true,
 				"MachServices": map[string]any{"com.apple.chronoservices": true}},
+			reminderKey: map[string]any{"Label": "com.apple.remindd", "RunAtLoad": true, "KeepAlive": true},
 			photoKey: map[string]any{
 				"Label": "com.apple.photoanalysisd", "MachServices": photoServices,
 				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}},
@@ -199,6 +215,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	job, ok := jobs[chronodKey].(map[string]any)
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
+	}
+	if !reflect.DeepEqual(jobs[reminderKey], map[string]any{"Label": "com.apple.remindd", "RunAtLoad": true}) {
+		t.Errorf("remindd job = %#v, want the original startup request", jobs[reminderKey])
 	}
 	if !reflect.DeepEqual(jobs[photoKey], map[string]any{"Label": "com.apple.photoanalysisd", "MachServices": photoServices}) {
 		t.Errorf("photoanalysisd job = %#v, want its Mach services only on demand", jobs[photoKey])

@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="guest_alerts">iOS 通知联动</string>
+    <string name="guest_alert_service">iOS 通知服务</string>
+    <string name="guest_alert_on">已开启 · 点按停止在安卓显示 iPhone 提醒</string>
+    <string name="guest_alert_off">已关闭 · 点按在安卓显示新的 iPhone 提醒</string>
+    <string name="guest_alert_consent">虚拟 iPhone 运行时，iDroid 会检查已送达的通知，在安卓通知栏显示来源和提醒，隐藏正文。开启期间会保留一条运行提示。如果安卓暂停 iDroid，提醒可能延迟。</string>
+    <string name="guest_alert_denied">请在安卓设置中检查通知权限。</string>
+    <string name="guest_alert_running">正在接收新提醒，点按返回 iOS</string>
+    <string name="guest_alert_clock">时钟</string>
+    <string name="guest_alert_reminders">提醒事项</string>
+    <string name="guest_alert_calendar">日历</string>
+    <string name="guest_alert_open">收到新通知，点按返回 iOS</string>
+    <string name="guest_alert_ringing">时钟正在提醒，点按返回 iOS</string>
+</resources>

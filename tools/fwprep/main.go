@@ -50,6 +50,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "notices":
+		err = noticesCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -70,6 +72,7 @@ func usage() {
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR`)
+       fwprep job -root DIR
+       fwprep notices USER_NOTIFICATIONS_DIR`)
 	os.Exit(2)
 }

@@ -154,6 +154,12 @@ final class Kernel {
         return process != null;
     }
 
+    /** Off the UI thread. A guest started by an earlier process can outlive that process. */
+    static synchronized boolean phoneRunning(Context c) {
+        if (Device.current(c) != Device.PHONE) return false;
+        return process != null ? process.isAlive() : hasFirmware(c) && panelAnswers(savedPort(c));
+    }
+
     /** The boot this is: a watcher reports only while its own is still the latest. */
     static int generation() {
         return generation;
@@ -241,6 +247,7 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        if (GuestAlerts.enabled(c)) GuestAlerts.stop(c);
         if (process == null) panelPort = savedPort(c);
         ExitReport.finish();
         killAll();
@@ -277,7 +284,10 @@ final class Kernel {
      * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
      */
     private static boolean panelAnswers() {
-        int port = panelPort;
+        return panelAnswers(panelPort);
+    }
+
+    private static boolean panelAnswers(int port) {
         if (port <= 0) return false;
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", port), 300);

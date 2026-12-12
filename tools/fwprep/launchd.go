@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11\n"
+const launchdPruneVersion = "p1-2-v12\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -369,8 +369,7 @@ var launchdCoreKeepLabels = map[string]bool{
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
-// on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
-// keeping their MachServices intact so they still launch on demand.
+// on demand), and the remaining daemons keep their MachServices for on-demand launches.
 func pruneLaunchdCache(root string) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -507,7 +506,11 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			delete(job, "RunAtLoad")
+			// After a cold boot, scheduled alerts need their owners before anyone
+			// opens Reminders or Clock. Keep only the firmware's startup request.
+			if watch || (label != "com.apple.remindd" && label != "com.apple.mobiletimerd") {
+				delete(job, "RunAtLoad")
+			}
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 		}

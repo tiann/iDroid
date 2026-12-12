@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="guest_alerts">iOS alerts</string>
+    <string name="guest_alert_service">iOS notification relay</string>
+    <string name="guest_alert_on">On · Tap to stop showing iPhone alerts on Android</string>
+    <string name="guest_alert_off">Off · Tap to show new iPhone alerts on Android</string>
+    <string name="guest_alert_consent">While the iPhone runs, iDroid checks its delivered notifications and shows the app name and a generic alert on Android. Message text stays private. A status notification appears while this is on. Alerts can be delayed if Android suspends iDroid.</string>
+    <string name="guest_alert_denied">Check notification permissions in Android settings.</string>
+    <string name="guest_alert_running">Listening for new alerts · Tap to return to iOS</string>
+    <string name="guest_alert_clock">Clock</string>
+    <string name="guest_alert_reminders">Reminders</string>
+    <string name="guest_alert_calendar">Calendar</string>
+    <string name="guest_alert_open">New notification · Tap to return to iOS</string>
+    <string name="guest_alert_ringing">Clock alert · Tap to return to iOS</string>
+</resources>
