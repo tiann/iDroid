@@ -46,7 +46,7 @@
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="@string/settings_title"
-            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
         <!-- The files iOS has, from Android (TransferActivity), reached from the settings. -->
@@ -59,7 +59,7 @@
         <activity
             android:name=".SetupActivity"
             android:exported="false"
-            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider

@@ -28,11 +28,13 @@ import android.widget.Toast;
 final class GuestQuickActions {
     static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
+    private final Ui ui;
     private Dialog dialog;
     private boolean restarting;
 
     GuestQuickActions(MainActivity activity) {
         this.activity = activity;
+        ui = new Ui(activity);
     }
 
     void close() {
@@ -41,7 +43,7 @@ final class GuestQuickActions {
     }
 
     private int dp(int size) {
-        return Math.round(size * activity.getResources().getDisplayMetrics().density);
+        return ui.dp(size);
     }
 
     private GradientDrawable background(int radius, int top, int bottom) {
@@ -91,7 +93,7 @@ final class GuestQuickActions {
         if (n == null) return activity.getString(R.string.nav_offline);
         String transport = n.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
                 : n.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? activity.getString(R.string.nav_mobile)
-                : n.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? "Ethernet" : activity.getString(R.string.nav_network);
+                : n.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? activity.getString(R.string.nav_ethernet) : activity.getString(R.string.nav_network);
         if (n.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transport += " · VPN";
         return transport + " · " + activity.getString(n.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 ? R.string.nav_online : R.string.nav_limited);
@@ -106,7 +108,7 @@ final class GuestQuickActions {
         box.setPadding(dp(12), dp(12), dp(12), dp(12));
         TextView net = new TextView(activity);
         net.setGravity(Gravity.CENTER);
-        net.setTextColor(0xffffffff);
+        net.setTextColor(ui.textPrimary);
         box.addView(net);
         Runnable refresh = new Runnable() {
             public void run() {
@@ -130,8 +132,8 @@ final class GuestQuickActions {
         bottom.addView(new HoldPower(), cell());
         dialog.setContentView(box);
         Window w = dialog.getWindow();
-        w.setBackgroundDrawable(background(25, 0xcf525967, 0xdd20232b));
-        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(22));
+        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
         w.setLayout(dp(206), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.show();
     }
