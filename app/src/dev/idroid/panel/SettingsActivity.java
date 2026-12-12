@@ -190,6 +190,11 @@ public final class SettingsActivity extends Activity {
         brightness.setMinimumHeight(dp(48));
         g.addView(follow);
         g.addView(brightness);
+        if (Gpu.carriesTurnip(this)) {
+            Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+            row(group(null), getString(R.string.settings_turnip_mode),
+                    getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
+        }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
@@ -198,6 +203,21 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private void chooseTurnipMode(Gpu.TurnipMode current) {
+        Gpu.TurnipMode[] modes = Gpu.TurnipMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.settings_turnip_mode)
+                .setSingleChoiceItems(labels, current.ordinal(), (dialog, which) -> {
+                    modes[which].save(this);
+                    dialog.dismiss();
+                    render();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     /**
