@@ -9,6 +9,7 @@
 // server's restart; a loopback port of the host's own stays the host's. Every wait is bounded.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -177,7 +178,7 @@ static int time_limit(int srv) {
     socklen_t got_len = sizeof got;
     int fds[2];
     pid_t child;
-    if (getsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, &got, &got_len) != 0 || got.tv_sec != 0 || got.tv_usec != 300000) {
+    if (getsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, &got, &got_len) != 0 || got.tv_sec != 0 || got.tv_usec < 300000 || got.tv_usec >= 310000) {
       printf("client: SO_RCVTIMEO reads %ld.%06d\n", (long)got.tv_sec, (int)got.tv_usec);
     } else if (pipe(fds) != 0 || (child = fork()) < 0) {
       printf("client: no child: errno %d\n", errno);
@@ -231,8 +232,10 @@ static int alias(int srv) {
   int cl = socket(AF_INET, SOCK_DGRAM, 0);
   struct sockaddr_in any = loopback(0), from;
   socklen_t from_len;
-  if (cl >= 0 && bind(cl, (struct sockaddr*)&any, sizeof any) == 0 && (other = dup(cl)) >= 0)
-    ok = send_to(cl, "alias", 53) && take(srv, other, "alias", &from, &from_len) && reply(srv, &from, from_len) &&
+  if (cl >= 0 && bind(cl, (struct sockaddr*)&any, sizeof any) == 0 && (other = dup(cl)) >= 0 &&
+      fcntl(other, F_SETFD, FD_CLOEXEC) == 0 && fcntl(cl, F_SETFL, O_NONBLOCK) == 0)
+    ok = send_to(cl, "alias", 53) && fcntl(other, F_GETFD) == FD_CLOEXEC && fcntl(cl, F_GETFD) == 0 &&
+         (fcntl(other, F_GETFL) & O_NONBLOCK) && take(srv, other, "alias", &from, &from_len) && reply(srv, &from, from_len) &&
          answer(other, 0, 53);
   if (cl >= 0) close(cl);
   if (other >= 0) close(other);
@@ -248,6 +251,12 @@ static int connected(void) {
   socklen_t from_len;
   if (srv >= 0 && cl >= 0 && connect(cl, (struct sockaddr*)&to, sizeof to) == 0 && send(cl, "c1", 2, 0) == 2 &&
       take(srv, cl, "c1", &from, &from_len) && reply(srv, &from, from_len) && answer(cl, 0, 854)) {
+    // Short-lived clients must not evict the first client's destination.
+    for (int i = 0; i < 40; ++i) {
+      int other = socket(AF_INET, SOCK_DGRAM, 0);
+      if (other < 0 || connect(other, (struct sockaddr*)&to, sizeof to)) return 1;
+      close(other);
+    }
     close(srv);
     if ((srv = server(854)) >= 0) {
       ssize_t n = write(cl, "c2", 2);

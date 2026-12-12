@@ -120,17 +120,25 @@ constexpr char kLoPrefix[] = "/udp";
 constexpr uint32_t kLoPrivileged = 1024;
 constexpr uint32_t kLoopback = 0x7f000001;
 
-// Whether every port's name fits a local address (a long --scratch directory may not leave
-// room): private ports are there for all their sockets or for none, which keep the host's.
-bool lo_available() {
-  static const bool fits = strlen(path::shm_dir()) + sizeof kLoPrefix + 5 <= sizeof(sockaddr_un::sun_path);
-  return fits;
-}
+// Where the parent would leave too little room even for one of the reply ports, use
+// its directory descriptor (as read_local does). The /./ distinguishes the returned
+// address from a guest Unix socket. No descriptor number needs to agree across processes.
+struct LoDir {
+  int fd = -1;
+  ~LoDir() { if (fd >= 0) close(fd); }
+};
 
-bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len) {
+bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len, LoDir& dir) {
   un->sun_family = AF_UNIX;
-  int n = snprintf(un->sun_path, sizeof un->sun_path, "%s%s%u", path::shm_dir(), kLoPrefix, port);
-  if (n < 0 || static_cast<size_t>(n) >= sizeof un->sun_path) return false;
+  int n;
+  if (strlen(path::shm_dir()) + sizeof kLoPrefix + 5 <= sizeof un->sun_path) {
+    n = snprintf(un->sun_path, sizeof un->sun_path, "%s%s%u", path::shm_dir(), kLoPrefix, port);
+  } else {
+    if (dir.fd < 0) dir.fd = open(path::shm_dir(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dir.fd < 0) return false;
+    n = snprintf(un->sun_path, sizeof un->sun_path, "/proc/self/fd/%d/.%s%u", dir.fd, kLoPrefix, port);
+  }
+  if (n < 0 || static_cast<size_t>(n) >= sizeof un->sun_path) { errno = ENAMETOOLONG; return false; }
   *len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
   return true;
 }
@@ -139,8 +147,16 @@ bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len) {
 int lo_port(const char* name, size_t room) {
   std::string_view p(name, strnlen(name, room));
   std::string_view dir(path::shm_dir()), prefix(kLoPrefix);
-  if (!p.starts_with(dir)) return -1;
-  p.remove_prefix(dir.size());
+  if (p.starts_with(dir)) {
+    p.remove_prefix(dir.size());
+  } else {
+    constexpr std::string_view fds = "/proc/self/fd/";
+    if (!p.starts_with(fds)) return -1;
+    p.remove_prefix(fds.size());
+    size_t digits = p.find_first_not_of("0123456789");
+    if (!digits || digits == p.npos || p.substr(digits, 2) != "/.") return -1;
+    p.remove_prefix(digits + 2);
+  }
   if (!p.starts_with(prefix) || p.size() == prefix.size()) return -1;
   p.remove_prefix(prefix.size());
   uint32_t port = 0;
@@ -175,6 +191,12 @@ bool lo_stale(const sockaddr_un& un, socklen_t len) {
   return stale;
 }
 
+// A private port has one bound socket, even across dup. Linux forgets a connected
+// Unix datagram peer when it closes. Keep the destination by local port for the
+// next send (inherited on fork, with no lock to inherit from another thread).
+std::atomic<uint16_t> g_lo_peers[65536]{};
+std::atomic<bool> g_has_loopback{false};
+
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
 // keeping its descriptor flags and status and its time limits. Returns 0 or a Darwin errno.
 int lo_convert(int fd, uint32_t port) {
@@ -186,9 +208,10 @@ int lo_convert(int fd, uint32_t port) {
     socklen_t n = sizeof limit;
     if (getsockopt(fd, SOL_SOCKET, opt, &limit, &n) == 0) setsockopt(s, SOL_SOCKET, opt, &limit, n);
   }
+  LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  bool bound = false;
+  uint32_t bound = 0;
   int error = EADDRINUSE;
   for (int attempt = 0; attempt < 64 && !bound; ++attempt) {
     uint32_t p = port;
@@ -197,11 +220,11 @@ int lo_convert(int fd, uint32_t port) {
       if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint16_t>(attempt * 977);
       p = 49152 + r % 16384;
     }
-    if (!lo_name(p, &un, &len)) { error = ENAMETOOLONG; break; }
-    if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = true; break; }
+    if (!lo_name(p, &un, &len, dir)) { error = errno; break; }
+    if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = p; break; }
     if ((error = errno) != EADDRINUSE) break;
     if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
-      bound = true;
+      bound = p;
       break;
     }
     if (port) break;
@@ -215,7 +238,13 @@ int lo_convert(int fd, uint32_t port) {
   // fork, keep the old one.)
   std::vector<int> aliases;
   struct stat old{};
-  if (fstat(fd, &old) == 0) {
+  if (fstat(fd, &old) != 0) {
+    int e = errno;
+    unlink(un.sun_path);
+    close(s);
+    return d::err(e);
+  }
+  {
     if (DIR* dir = opendir("/proc/self/fd")) {
       while (dirent* e = readdir(dir)) {
         int other = atoi(e->d_name);
@@ -227,12 +256,24 @@ int lo_convert(int fd, uint32_t port) {
     }
   }
   int status = fcntl(fd, F_GETFL);
+  // Set status before publishing any duplicate. Descriptor flags are per fd.
+  if (status < 0 || ((status & O_NONBLOCK) && fcntl(s, F_SETFL, O_NONBLOCK) < 0)) {
+    int e = errno;
+    unlink(un.sun_path);
+    close(s);
+    return d::err(e);
+  }
+  g_lo_peers[bound] = 0;
+  g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
     int flags = fcntl(aliases[i], F_GETFD);
-    if (dup3(s, aliases[i], (flags > 0 && (flags & FD_CLOEXEC)) ? O_CLOEXEC : 0) < 0) {
+    struct stat current{};
+    bool same = flags >= 0 && !fstat(aliases[i], &current) &&
+                current.st_dev == old.st_dev && current.st_ino == old.st_ino;
+    if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
       if (i) continue;  // an alias closed meanwhile
-      int e = errno;
+      int e = same ? errno : EBADF;
       unlink(un.sun_path);
       close(s);
       return d::err(e);
@@ -240,7 +281,6 @@ int lo_convert(int fd, uint32_t port) {
     kevent::fd_replaced(aliases[i]);
   }
   close(s);
-  if (status > 0 && (status & O_NONBLOCK)) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   return 0;
 }
 
@@ -251,6 +291,7 @@ struct Address {
   socklen_t len = sizeof storage;
   int dir = -1;  // a local address's directory, where its host path is too long (read_local)
 
+  LoDir lo_dir;
   Address() = default;
   Address(const Address&) = delete;
   Address& operator=(const Address&) = delete;
@@ -367,7 +408,7 @@ int lo_route(int fd, Address& dst, bool binding, bool* done) {
   if (dst.storage.ss_family != AF_INET) return 0;
   const auto& in = reinterpret_cast<const sockaddr_in&>(dst.storage);
   uint32_t port = ntohs(in.sin_port), ip = ntohl(in.sin_addr.s_addr);
-  bool loop = ip == kLoopback && lo_available();
+  bool loop = ip == kLoopback;
   if (!binding && !loop) {
     // Most datagrams: only a socket already made private has anything to refuse.
     int domain = 0;
@@ -399,7 +440,7 @@ int lo_route(int fd, Address& dst, bool binding, bool* done) {
     if (e) return e;
   }
   auto& un = reinterpret_cast<sockaddr_un&>(dst.storage);
-  return lo_name(port, &un, &dst.len) ? 0 : d::ENAMETOOLONG_;
+  return lo_name(port, &un, &dst.len, dst.lo_dir) ? 0 : d::err(errno);
 }
 
 bool lo_routed(const Address& dst) { return dst.storage.ss_family == AF_UNIX && dst.dir < 0 && lo_port(
@@ -412,53 +453,14 @@ Sys lo_sent(const Address& dst, bool dgram, long r, size_t size) {
   return sent(dgram, r);
 }
 
-// The private port each connected private socket is for, by socket (its inode, which its
-// duplicates share): Linux forgets a local datagram socket's peer once that peer closes, where
-// a connected UDP socket keeps its destination and reaches the port's next server.
-// (Per process: a fork's child starts with its parent's.)
-struct LoPeer {
-  ino_t ino;
-  uint32_t port;
-};
-LoPeer g_lo_peers[32];
-unsigned g_lo_next;
-std::atomic_flag g_lo_peers_lock = ATOMIC_FLAG_INIT;
-
-template <typename F>
-void with_lo_peers(F f) {
-  while (g_lo_peers_lock.test_and_set(std::memory_order_acquire)) {
-  }
-  f();
-  g_lo_peers_lock.clear(std::memory_order_release);
-}
-
-ino_t socket_ino(int fd) {
-  struct stat st{};
-  return fstat(fd, &st) == 0 ? st.st_ino : 0;
-}
-
-void lo_remember(int fd, const Address& dst) {
-  ino_t ino = socket_ino(fd);
-  int port = lo_port(reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path,
-                     sizeof(sockaddr_un) - offsetof(sockaddr_un, sun_path));
-  if (!ino || port < 0) return;
-  with_lo_peers([&] {
-    for (auto& p : g_lo_peers) {
-      if (p.ino == ino) {
-        p.port = static_cast<uint32_t>(port);
-        return;
-      }
-    }
-    g_lo_peers[g_lo_next++ % std::size(g_lo_peers)] = {ino, static_cast<uint32_t>(port)};
-  });
-}
-
 // A connect to a private port: a port with no server is refused at once (Darwin's UDP
 // connect succeeds, and the first answer after it is the refusal); the socket keeps the port
 // for its sends all the same (net_lo_reconnect).
 Sys lo_connected(int fd, const Address& dst, Sys r) {
   if (!lo_routed(dst)) return r;
-  lo_remember(fd, dst);
+  int own = lo_bound_port(fd);
+  int port = lo_port(reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path, sizeof(sockaddr_un::sun_path));
+  if (own >= 0 && port > 0) g_lo_peers[own] = static_cast<uint16_t>(port);
   if (r.err == d::err(ENOENT)) return Sys::fail(d::err(ECONNREFUSED));
   return r;
 }
@@ -1063,7 +1065,7 @@ void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 // duplicate keeps it): net_lo_closing gives its port before a close, net_lo_closed takes the
 // name away after it if nothing has it now. A name left by a process that ended is taken
 // over by the next socket for the port (lo_convert).
-int net_lo_closing(int fd) { return lo_bound_port(fd); }
+int net_lo_closing(int fd) { return g_has_loopback ? lo_bound_port(fd) : -1; }
 
 // After a failed send without an address (errno as the host left it): a connected private
 // socket whose server went away is connected again to its port's server, if one is there now
@@ -1071,28 +1073,26 @@ int net_lo_closing(int fd) { return lo_bound_port(fd); }
 bool net_lo_reconnect(int fd) {
   int error = errno;
   if (error != ECONNREFUSED && error != ENOTCONN) return false;
-  ino_t ino = socket_ino(fd);
-  int port = -1;
-  with_lo_peers([&] {
-    for (auto& p : g_lo_peers)
-      if (ino && p.ino == ino) port = static_cast<int>(p.port);
-  });
-  if (port < 0 || lo_bound_port(fd) < 0) {
+  int own = g_has_loopback ? lo_bound_port(fd) : -1;
+  int port = own < 0 ? 0 : g_lo_peers[own].load();
+  if (!port) {
     errno = error;
     return false;
   }
+  LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (lo_name(static_cast<uint32_t>(port), &un, &len) && connect(fd, reinterpret_cast<sockaddr*>(&un), len) == 0)
+  if (lo_name(static_cast<uint32_t>(port), &un, &len, dir) && connect(fd, reinterpret_cast<sockaddr*>(&un), len) == 0)
     return true;
   errno = ECONNREFUSED;
   return false;
 }
 
 void net_lo_closed(int port) {
+  LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len) && lo_stale(un, len)) unlink(un.sun_path);
+  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
 }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver

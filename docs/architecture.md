@@ -190,7 +190,8 @@ the app's network access:
   port becomes one too, even before the port has a server (a datagram for a port with no
   server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
   addresses and ports stay the host's. Such a socket cannot reach the network outside, and
-  only its socket-level options apply.
+  only its socket-level options apply. Run `IDROID_TARGET=app scripts/test-guest.sh loopdgram`
+  on Android. Some devices deny the adb shell user filesystem socket binds.
 - WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
