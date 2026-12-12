@@ -22,24 +22,46 @@ variables where the descriptors would be.
 - Linking: the ordered shader-blend gate accepts coherent tile reads
   (attachment feedback loop + shader tile image color read) in place of
   the feature-plus-descriptors requirement, for the color plane and for
-  the alpha plane where the blend reads destination alpha.
+  the alpha plane where the blend reads destination alpha. It also
+  mirrors lowering's branch selection: a blend lowering planned as
+  fixed-function (the two-plane multiply without rasterization order)
+  stays fixed-function at link even where the shader separately fetches
+  the attachment, instead of being silently dropped for a shader blend
+  lowering never planned.
+- SEMANTICS_VERSION 2434: newly accepted shader blends change outputs
+  (refusal to compiled module) under the same keys.
 
 Tests: tile_image_shader_blends_without_rasterization_order compiles and
 links destination-over (reads destination alpha) and screen blends on a
 feedback-loop tile-image profile with no rasterization-order feature,
 asserts no fixed-function blend on the color plane, no input-attachment
 descriptors, coherent ColorAttachmentReadEXT reads of exactly the planes
-the blend uses, SPIR-V validation, and refusal of the same profile
-without tile inputs. Existing ordered/unordered coverage still passes.
+used (tile variables at locations 0 and 3), SPIR-V validation, refusal
+without tile inputs, and the multiply staying fixed-function. Existing
+ordered/unordered coverage passes.
 
 Upstream-Status: Pending
 Signed-off-by: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
 ---
- .../lower/stage_io/extended_unorm_color.rs    |  31 ++--
- .../src/pipeline/link/graphics.rs             |  42 ++++-
- .../tests/engine_extended_range/targets.rs    | 161 ++++++++++++++++--
- 3 files changed, 203 insertions(+), 31 deletions(-)
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  31 ++-
+ .../src/pipeline/link/graphics.rs             |  54 ++++-
+ .../tests/engine_extended_range/targets.rs    | 219 ++++++++++++++++--
+ 4 files changed, 275 insertions(+), 31 deletions(-)
 
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 57b70c4516d7605d60aa31dbd356f8df828a525d..1a23aa574e95a79211f89a3082241d62ff064ae8 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2433;
++pub const SEMANTICS_VERSION: u32 = 2434;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..e03bb33303922ac4a20f8cc1a2b005232a305307 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
@@ -98,10 +120,10 @@ index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..e03bb33303922ac4a20f8cc1a2b00523
      }
      if cx.inputs.arrayed_fetches.contains(&color)
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 5df1940ceb3acff4770e5b7db92f45591c67d905..a6eec76e9681e3edcd811ea184e513b08e960fa1 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..1bc3428bf2c84301ecf8cafc3b15c223361cd9c7 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -420,12 +420,35 @@ pub fn graphics_state(
+@@ -420,11 +420,48 @@ pub fn graphics_state(
                              && color_writes::extended_unorm_blended(a)
                              && fs.is_some_and(|f| {
                                  let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
@@ -133,13 +155,25 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..a6eec76e9681e3edcd811ea184e513b0
 -                                ) || !p.fields().enabled.features.contains(
 +                                ) || !(p.fields().enabled.features.contains(
                                      &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
--                                ) {
 +                                ) || tile_reads)
 +                                {
++                                    return false;
++                                }
++                                // Mirror lowering's branch selection: a blend lowering
++                                // planned as fixed-function (the two-plane multiply
++                                // without rasterization order) stays fixed-function here
++                                // even where the shader separately fetches this
++                                // attachment — the fetch's in-place read must not let
++                                // linking silently drop the blend for a shader blend
++                                // lowering never planned.
++                                if crate::pipeline::extended_blend::fixed_plane_multiply(
++                                    a.pixel_format,
++                                    &b,
++                                    p,
+                                 ) {
                                      return false;
                                  }
-                                 let has_input = |slot: u32| {
-@@ -436,7 +459,9 @@ pub fn graphics_state(
+@@ -436,7 +473,9 @@ pub fn graphics_state(
                                              )
                                      })
                                  };
@@ -150,7 +184,7 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..a6eec76e9681e3edcd811ea184e513b0
                                      return false;
                                  }
                                  if metal::format::second_plane(a.pixel_format).is_some()
-@@ -452,7 +477,7 @@ pub fn graphics_state(
+@@ -452,7 +491,7 @@ pub fn graphics_state(
                                      else {
                                          return false;
                                      };
@@ -159,7 +193,7 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..a6eec76e9681e3edcd811ea184e513b0
                                          return false;
                                      }
                                  }
-@@ -661,9 +686,12 @@ pub fn graphics_state(
+@@ -661,9 +700,12 @@ pub fn graphics_state(
      };
      let textured = textured_fetches(r, fs)?;
      let reads_input = fs.is_some_and(|f| {
@@ -176,7 +210,7 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..a6eec76e9681e3edcd811ea184e513b0
      let rasterization_samples = samples(r.raster_sample_count)?;
      // A fetched attachment or input attachment is read at the invocation's own
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..b811c0c78be94b096913c6813812b724963e80d8 100644
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..d9ce636ff39ee1351640ad4c5e02053e1294e17e 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -948,7 +948,11 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
@@ -220,7 +254,7 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..b811c0c78be94b096913c6813812b724
          let f = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &inputs)
              .unwrap_or_else(|e| panic!("bgr10 ordered {name}: {e}"));
          assert_eq!(f.interface.in_place_colors, [0u32], "bgr10 {name}");
-@@ -1231,6 +1229,141 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1231,6 +1229,199 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
      }
  }
  
@@ -271,17 +305,22 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..b811c0c78be94b096913c6813812b724
 +        "tile profile reads colors through tile images"
 +    );
 +    let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
-+    let count_tile_reads = |words: &[u32]| {
-+        let (mut i, mut reads) = (5usize, 0usize);
++    let count_tile_ops = |words: &[u32]| {
++        let (mut i, mut tile_imgs, mut reads) = (5usize, 0usize, 0usize);
 +        while i < words.len() {
 +            let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
 +            assert!(len > 0 && i + len <= words.len(), "malformed module");
++            if opcode == crate::spv::Op::TypeImage as u32
++                && words.get(i + 3).copied() == Some(crate::spv::Dim::TileImageDataEXT as u32)
++            {
++                tile_imgs += 1;
++            }
 +            if opcode == crate::spv::Op::ColorAttachmentReadEXT as u32 {
 +                reads += 1;
 +            }
 +            i += len;
 +        }
-+        reads
++        (tile_imgs, reads)
 +    };
 +
 +    for (name, src, dst, needs_alpha) in [
@@ -326,8 +365,7 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..b811c0c78be94b096913c6813812b724
 +                .contains(&VkFeature::ShaderTileImageColorReadAccess),
 +            "tile {name}"
 +        );
-+        let l =
-+            link(&[&v, &f], &render(&r), p).unwrap_or_else(|e| panic!("tile {name} link: {e}"));
++        let l = link(&[&v, &f], &render(&r), p).unwrap_or_else(|e| panic!("tile {name} link: {e}"));
 +        let states = &l.graphics.as_ref().expect("graphics").color_attachments;
 +        let s0 = states[0].expect("color 0");
 +        assert!(s0.blend.is_none(), "tile {name}: shader-blended");
@@ -340,14 +378,27 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..b811c0c78be94b096913c6813812b724
 +            check_words_valid(&w, &s.requirements, p)
 +                .unwrap_or_else(|e| panic!("tile {name} L3: {e}"));
 +        }
-+        // The blend's destination reads are coherent tile reads in the words: the
-+        // color plane's, and the alpha plane's where the blend reads destination alpha.
++        // The blend's destination reads are coherent tile reads in the words: one
++        // read per plane the blend uses (color at location 0, and the alpha plane at
++        // location 3 where it reads destination alpha).
 +        let w = relocate(&f, &l.table).expect("relocate");
++        let planes = if needs_alpha { 2 } else { 1 };
 +        assert_eq!(
-+            count_tile_reads(&w),
-+            if needs_alpha { 2 } else { 1 },
++            count_tile_ops(&w).1,
++            planes,
 +            "tile {name}: coherent reads of the planes the blend uses"
 +        );
++        let text = spirv_dis(&w);
++        assert!(
++            text.contains("Location 0"),
++            "tile {name}: color plane tile variable at location 0:\n{text}"
++        );
++        if needs_alpha {
++            assert!(
++                text.contains("Location 3"),
++                "tile {name}: alpha plane tile variable at location 3:\n{text}"
++            );
++        }
 +
 +        // The same profile without tile inputs refuses: feedback-loop layout alone
 +        // gives no ordering, tile or no tile.
@@ -357,12 +408,53 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..b811c0c78be94b096913c6813812b724
 +            .expect_err("tile profile without tile inputs must refuse");
 +        assert!(is_format_refusal(&e), "tile-less {name}: {e:?}");
 +    }
++
++    // The two-plane multiply on the same profile stays fixed-function: lowering
++    // takes the fixed branch without rasterization order, and linking must not
++    // turn it into a shader blend lowering never planned.
++    {
++        use crate::pipeline::artifact::PrecisionNote;
++        let mut r = RenderLinkInputs::new();
++        let mut c0 = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
++        c0.blending_enabled = true;
++        c0.source_rgb_blend_factor = F::DestinationColor;
++        c0.destination_rgb_blend_factor = F::Zero;
++        c0.rgb_blend_operation = O::Add;
++        c0.source_alpha_blend_factor = F::DestinationColor;
++        c0.destination_alpha_blend_factor = F::Zero;
++        c0.alpha_blend_operation = O::Add;
++        r.color_attachments[0] = Some(c0);
++        r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++        let mut inputs = fragment_inputs(&r, p);
++        inputs.input_attachments =
++            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++        inputs.tile_image_attachments = true;
++        let f = compile_with(&bc, "rt6_fill_rgba16float", p, &inputs)
++            .expect("tile multiply compiles fixed-function");
++        assert!(
++            f.interface.in_place_colors.is_empty(),
++            "tile multiply: no shader blend planned"
++        );
++        assert!(
++            f.precision
++                .contains(&PrecisionNote::ExtendedRangeBlendWindow),
++            "tile multiply: fixed-function window note"
++        );
++        let l = link(&[&v, &f], &render(&r), p).expect("tile multiply link");
++        let states = &l.graphics.as_ref().unwrap().color_attachments;
++        assert!(
++            states[0].unwrap().blend.is_some(),
++            "tile multiply: fixed blend preserved at link"
++        );
++        let w = relocate(&f, &l.table).expect("relocate");
++        check_words_valid(&w, &f.requirements, p).expect("tile multiply L3");
++    }
 +}
 +
  #[test]
  fn ordered_r32_add_reads_the_input_only_without_native_blend() {
      use crate::device::{Device, VkExtension, VkFeature};
-@@ -1243,9 +1376,11 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+@@ -1243,9 +1434,11 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
      let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::RED, true);
      for (native, ordered) in [(false, false), (false, true), (true, false), (true, true)] {
          if ordered {
