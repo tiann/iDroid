@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/log.h>
@@ -67,7 +68,8 @@ static UInt32 gIOClients[kDeviceCount];       // guarded by gLock
 static UInt64 gAnchorHostTime[kDeviceCount];  // guarded by gLock: host time of sample 0
 static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps given so far
 static UInt32 gDataSource = 1;                // guarded by gLock: "Bottom"
-static Float32 gInputGain = 0.75f;            // guarded by gLock: scalar [0.0, 1.0]
+static Float32 gInputGain = 1.0f;             // guarded by gLock: scalar [0.0, 1.0] (1.0 = 0 dB)
+static _Atomic float gInputLinearGain = 1.0f;
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
 static int gMic = -1;              // /dev/idroid-mic, opened while IO runs
@@ -259,6 +261,12 @@ static Float32 scalar_to_db(Float32 s) {
 static Float32 db_to_scalar(Float32 db) {
   Float64 clamped = db < kGainMinDb ? kGainMinDb : db > kGainMaxDb ? kGainMaxDb : (Float64)db;
   return (Float32)((clamped - kGainMinDb) / (kGainMaxDb - kGainMinDb));
+}
+
+static float scalar_to_linear(Float32 s) {
+  Float32 c = clamp_scalar(s);
+  if (c <= 0.0f) return 0.0f;
+  return powf(10.0f, scalar_to_db(c) / 20.0f);
 }
 
 // The value of a property, or with out == NULL its size; kAudioHardwareUnknownPropertyError
@@ -569,6 +577,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       pthread_mutex_lock(&gLock);
       gInputGain = scalar;
       pthread_mutex_unlock(&gLock);
+      atomic_store_explicit(&gInputLinearGain, scalar_to_linear(scalar), memory_order_relaxed);
       return kAudioHardwareNoError;
     }
     case kAudioStreamPropertyIsActive:
@@ -737,6 +746,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
                               void* mainBuffer, void* secondaryBuffer) {
   if (operation == kAudioServerPlugInIOOperationReadInput && stream == kObjMic) {
     int16_t* dst = (int16_t*)mainBuffer;
+    const float gain = atomic_load_explicit(&gInputLinearGain, memory_order_relaxed);
     UInt32 got_frames = 0;
     if (gMic >= 0 && frames > 0) {
       int16_t raw[1024];
@@ -746,9 +756,20 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
         ssize_t n = read(gMic, raw, (size_t)want * sizeof(int16_t));
         if (n <= 0) break;
         UInt32 nf = (UInt32)(n / (ssize_t)sizeof(int16_t));
-        for (UInt32 k = 0; k < nf; ++k) {
-          dst[2 * (got_frames + k)] = raw[k];
-          dst[2 * (got_frames + k) + 1] = raw[k];
+        if (gain == 1.0f) {
+          for (UInt32 k = 0; k < nf; ++k) {
+            dst[2 * (got_frames + k)] = raw[k];
+            dst[2 * (got_frames + k) + 1] = raw[k];
+          }
+        } else {
+          for (UInt32 k = 0; k < nf; ++k) {
+            long scaled = lrintf((float)raw[k] * gain);
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            int16_t s = (int16_t)scaled;
+            dst[2 * (got_frames + k)] = s;
+            dst[2 * (got_frames + k) + 1] = s;
+          }
         }
         got_frames += nf;
         left -= nf;

@@ -191,7 +191,12 @@ final class MicLink {
         int channels = Integer.reverseBytes(in.readInt());
         int bits = Integer.reverseBytes(in.readInt());
         if (magic != MAGIC_START || rate <= 0 || channels != 1 || bits != 16) return;
-        if (!ensureRecordPermission()) return;
+        if (!ensureRecordPermission()) {
+            // Keep the session open with silence until the guest closes /dev/idroid-mic
+            // so denying permission does not re-prompt every 100 ms.
+            waitForStop(s.getInputStream());
+            return;
+        }
 
         final boolean[] sessionOpen = {true};
         Thread stopWatcher = new Thread(() -> {
@@ -263,6 +268,22 @@ final class MicLink {
             }
         }
         sessionOpen[0] = false;
+    }
+
+    private void waitForStop(InputStream is) {
+        byte[] b = new byte[4];
+        try {
+            while (running) {
+                int n = is.read(b);
+                if (n < 0) break;
+                if (n == 4) {
+                    int val = (b[0] & 0xff) | ((b[1] & 0xff) << 8)
+                            | ((b[2] & 0xff) << 16) | ((b[3] & 0xff) << 24);
+                    if (val == MAGIC_STOP) break;
+                }
+            }
+        } catch (IOException ignored) {
+        }
     }
 
     private boolean ensureRecordPermission() {

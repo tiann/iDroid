@@ -894,12 +894,6 @@ Sys bind_socket(int fd, Address& addr) {
       setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &zero, sizeof zero);
       setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
       if (bind(fd, addr.ptr(), addr.len) == 0) return Sys::ok();
-      sockaddr_storage fallback = addr.storage;
-      if (fallback.ss_family == AF_INET)
-        reinterpret_cast<sockaddr_in&>(fallback).sin_port = 0;
-      else
-        reinterpret_cast<sockaddr_in6&>(fallback).sin6_port = 0;
-      if (bind(fd, reinterpret_cast<const sockaddr*>(&fallback), addr.len) == 0) return Sys::ok();
     }
   }
   return Sys::fail(d::err(err));
@@ -1569,6 +1563,23 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!vm::range_in_guest(a[1], sizeof(Endpoints))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[5] > 1024) { *out = Sys::fail(d::EINVAL_); return true; }
+      std::vector<iovec> iovs;
+      if (a[5] > 0) {
+        size_t cnt = static_cast<size_t>(a[5]);
+        if (!a[4] || !vm::range_in_guest(a[4], cnt * sizeof(iovec))) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        iovs.resize(cnt);
+        memcpy(iovs.data(), gp<void>(a[4]), cnt * sizeof(iovec));
+        for (const auto& iov : iovs) {
+          if (iov.iov_len && !vm::range_in_guest(reinterpret_cast<uint64_t>(iov.iov_base), iov.iov_len)) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+        }
+      }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
       if (ep.srcif && ep.srcif != kInterfaceIndex) { *out = Sys::fail(d::ENOTSUP_); return true; }
@@ -1593,8 +1604,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
+      size_t sent = 0;
+      if (!out->err && !iovs.empty()) {
+        msghdr msg{};
+        msg.msg_iov = iovs.data();
+        msg.msg_iovlen = iovs.size();
+        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (n >= 0) sent = static_cast<size_t>(n);
+        else if (errno != EAGAIN && errno != EWOULDBLOCK) *out = Sys::fail(d::err(errno));
+      }
       if (!out->err || out->err == d::EINPROGRESS_) {
-        if (a[6]) *gp<size_t>(a[6]) = 0;
+        if (a[6]) *gp<size_t>(a[6]) = sent;
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
       }
       return true;

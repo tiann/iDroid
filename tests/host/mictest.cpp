@@ -84,6 +84,8 @@ int main() {
   char sock_path[108] = {};
   const char* dirs[] = {getenv("TMPDIR"), "/tmp", "/data/local/tmp"};
   int ls = -1;
+  bool saw_eacces = false;
+  int unexpected_err = 0;
   for (const char* d : dirs) {
     if (!d || !d[0]) continue;
     snprintf(sock_path, sizeof sock_path, "%s/idroid-mictest-%d.sock", d, static_cast<int>(getpid()));
@@ -98,9 +100,21 @@ int main() {
         ls = fd;
         break;
       }
+      int err = errno;
+      if (err == EACCES || err == EPERM) saw_eacces = true;
+      else if (!unexpected_err) unexpected_err = err;
     }
     close(fd);
     unlink(sock_path);
+  }
+  if (ls < 0 && saw_eacces && !unexpected_err) {
+    printf("skip bound Unix socket mic transport checks (EACCES)\n");
+    if (failures) {
+      fprintf(stderr, "mictest: %d failed\n", failures);
+      return 1;
+    }
+    printf("mictest: policy checks ok\n");
+    return 0;
   }
   check(ls >= 0, "bind AF_UNIX mic listener");
   if (ls < 0) return 1;

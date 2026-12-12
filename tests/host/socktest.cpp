@@ -11,14 +11,17 @@
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -215,11 +218,67 @@ int main() {
     close(fd);
     return ok;
   };
-  char sys_dev[16] = {}, app_dev[16] = {};
+  char sys_dev[16] = {}, cap_dev[16] = {}, lower_dev[16] = {};
   check("system listener bind/accept", probe_bind_dev("/usr/libexec/lockdownd", sys_dev, sizeof sys_dev));
-  check("app listener loopback isolation matches system",
-        probe_bind_dev("/var/containers/Bundle/Application/TEST/App.app/App", app_dev, sizeof app_dev) &&
-            strcmp(sys_dev, app_dev) == 0);
+  check("app listener (Containers) loopback isolation matches system",
+        probe_bind_dev("/private/var/Containers/Bundle/Application/TEST/App.app/App", cap_dev, sizeof cap_dev) &&
+            strcmp(sys_dev, cap_dev) == 0);
+  check("app listener (lowercase) loopback isolation matches system",
+        probe_bind_dev("/var/containers/Bundle/Application/TEST/App.app/App", lower_dev, sizeof lower_dev) &&
+            strcmp(sys_dev, lower_dev) == 0);
+
+  // connectx sends non-empty iov data and reports the exact byte count.
+  {
+    int udp_srv = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in saddr{};
+    saddr.sin_family = AF_INET;
+    saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t slen = sizeof saddr;
+    bool srv_ok = udp_srv >= 0 && bind(udp_srv, reinterpret_cast<sockaddr*>(&saddr), sizeof saddr) == 0 &&
+                  getsockname(udp_srv, reinterpret_cast<sockaddr*>(&saddr), &slen) == 0;
+    check("udp server for connectx", srv_ok);
+    if (srv_ok) {
+      int ucli = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+      darwin_in(kAddr, saddr.sin_port, htonl(INADDR_LOOPBACK));
+      struct Endpoints {
+        uint32_t srcif;
+        uint64_t src;
+        uint32_t src_len;
+        uint64_t dst;
+        uint32_t dst_len;
+      };
+      *P<Endpoints>(kPeer) = {0, 0, 0, G(kAddr), 16};
+      memcpy(gmem + kData, "hello", 5);
+      *P<iovec>(kData + 64) = {gmem + kData, 5};
+      *P<size_t>(kLen) = 0;
+      trap::Sys cr = call(B_connectx, {static_cast<uint64_t>(ucli), G(kPeer), 0, 0,
+                                       G(kData + 64), 1, G(kLen), 0});
+      char rx[16] = {};
+      ssize_t rn = recv(udp_srv, rx, sizeof rx, 0);
+      check("connectx delivers non-empty iov payload",
+            cr.err == 0 && *P<size_t>(kLen) == 5 && rn == 5 && memcmp(rx, "hello", 5) == 0);
+      if (ucli >= 0) close(ucli);
+    }
+    if (udp_srv >= 0) close(udp_srv);
+  }
+
+  // Conflicting UDP port 5353 bind fails with EADDRINUSE instead of falling back to port 0.
+  {
+    int holder = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in haddr{};
+    haddr.sin_family = AF_INET;
+    haddr.sin_port = htons(5353);
+    haddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    errno = 0;
+    if (holder >= 0 && (bind(holder, reinterpret_cast<sockaddr*>(&haddr), sizeof haddr) == 0 || errno == EADDRINUSE)) {
+      int guest_mdns = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+      darwin_in(kAddr, htons(5353), htonl(INADDR_LOOPBACK));
+      trap::Sys br = call(B_bind, {static_cast<uint64_t>(guest_mdns), G(kAddr), 16});
+      check("conflicting port 5353 bind returns EADDRINUSE", br.err == darwin::EADDRINUSE_);
+      if (guest_mdns >= 0) close(guest_mdns);
+    }
+    if (holder >= 0) close(holder);
+  }
 
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
