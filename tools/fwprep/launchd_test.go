@@ -114,7 +114,7 @@ func TestDNSJob(t *testing.T) {
 // back, without a firmware install. v7 is the stamp an installed root carries today, the one
 // the eager chronod job has to reach.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v8\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
