@@ -66,6 +66,15 @@ var codePatches = []codePatch{
 
 var le = binary.LittleEndian
 
+// cachePrefix is the cache's file name without its suffix: arm64e for the phone's
+// iOS 27 cache (pointer authentication), arm64 for the SE's (A9, none).
+func cachePrefix(dir string) string {
+	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err == nil {
+		return "dyld_shared_cache_arm64e"
+	}
+	return "dyld_shared_cache_arm64"
+}
+
 type mapping struct {
 	addr, size, foff, sfoff, sfsize uint64
 	initp                           uint32
@@ -405,7 +414,7 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	f, err := os.Open(filepath.Join(dir, cachePrefix(dir)))
 	if err != nil {
 		return
 	}
@@ -629,7 +638,7 @@ func hostHWCap(bit uint64) bool {
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	selectCodePatches(dir)
-	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	all, err := filepath.Glob(filepath.Join(dir, cachePrefix(dir)+"*"))
 	if err != nil {
 		return err
 	}
@@ -734,7 +743,7 @@ func mapFile(path string, fn func(b []byte) error) error {
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
 	selectCodePatches(dir)
-	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	all, err := filepath.Glob(filepath.Join(dir, cachePrefix(dir)+"*"))
 	if err != nil {
 		return err
 	}
@@ -787,10 +796,10 @@ func refreshWatchCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64(e)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
-	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
+	all, err := filepath.Glob(filepath.Join(src, cachePrefix(src)+"*"))
 	if err != nil {
 		return err
 	}
