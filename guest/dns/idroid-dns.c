@@ -123,7 +123,7 @@ struct Query {
   struct sockaddr_storage from;
   socklen_t from_len;
   size_t len;
-  uint8_t packet[kDnsMax];
+  uint8_t packet[kDnsMax + 1];  // distinguish an oversized datagram from an exact fit
 };
 
 static void reply(struct Query* q) {
@@ -137,7 +137,13 @@ static void reply(struct Query* q) {
   if ((p[2] & 0x78) || p[4] || p[5] != 1) rcode = (p[2] & 0x78) ? 4 : 1;  // NOTIMP / FORMERR
   while (!rcode && at < q->len && p[at]) {
     size_t label = p[at++];
-    if (label > 63 || at + label > q->len || name_len + label + 1 > 253) { rcode = 1; break; }
+    // A wire label containing a dot or NUL cannot be passed verbatim through
+    // a dotted C string. Do not resolve a different name in its place.
+    if (label > 63 || at + label > q->len || at + label - kDnsHeader > 254 ||
+        memchr(p + at, 0, label) || memchr(p + at, '.', label)) {
+      rcode = 1;
+      break;
+    }
     if (name_len) name[name_len++] = '.';
     memcpy(name + name_len, p + at, label);
     name_len += label;
@@ -182,7 +188,12 @@ static int serve_queries(void) {
     if (fd >= 0) close(fd);
     return 0;
   }
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    fprintf(stderr, "idroid-dns: cannot make UDP socket nonblocking: %s\n", strerror(errno));
+    close(fd);
+    return 0;
+  }
   dispatch_source_t source =
       dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_queue_create("dev.idroid.dns.udp", NULL));
   dispatch_source_set_event_handler(source, ^{
@@ -192,8 +203,10 @@ static int serve_queries(void) {
       q->fd = fd;
       q->from_len = sizeof q->from;
       ssize_t n = recvfrom(fd, q->packet, sizeof q->packet, 0, (struct sockaddr*)&q->from, &q->from_len);
-      if (n <= 0) {
+      if (n <= 0 || n > kDnsMax) {
+        int error = errno;
         free(q);
+        if (n >= 0 || error == EINTR) continue;
         return;
       }
       q->len = (size_t)n;
@@ -209,8 +222,8 @@ static int serve_queries(void) {
 }
 
 // en0's service in configd's store: State:/Network/Service/<id>/IPv4 and DNS. IPMonitor
-// takes a service with an address and a router on an interface that exists as primary, and
-// gives the system resolver its DNS servers. Looked at again every few seconds, as nothing
+// makes a service with an address and router primary. A direct link gets a supplemental
+// resolver instead. Looked at again every few seconds, as nothing
 // tells this daemon when Android's network changes; published again when it has, or when the
 // store has lost it (configd started again).
 //
@@ -245,11 +258,12 @@ struct Lease {
   struct in_addr addr, mask, router;
 };
 
-// en0's IPv4 address and mask, and the router of the default route through it.
+// 1 for a complete lease, 0 for no service. A failed snapshot (-1) must not
+// withdraw the working resolver while a link change is still being observed.
 static int read_lease(struct Lease* lease) {
   memset(lease, 0, sizeof *lease);
   struct ifaddrs* list = NULL;
-  if (getifaddrs(&list) != 0) return 0;
+  if (getifaddrs(&list) != 0) return -1;
   for (struct ifaddrs* i = list; i; i = i->ifa_next) {
     if (strcmp(i->ifa_name, "en0") || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
     lease->addr = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
@@ -261,11 +275,12 @@ static int read_lease(struct Lease* lease) {
   unsigned index = if_nametoindex("en0");
   int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtFlags, kRtfGateway};
   size_t size = 0;
-  if (!index || sysctl(mib, 6, NULL, &size, NULL, 0) != 0 || !size) return 0;
+  if (!index || sysctl(mib, 6, NULL, &size, NULL, 0) != 0) return -1;
+  if (!size) return 1;
   char* table = malloc(size);
   if (!table || sysctl(mib, 6, table, &size, NULL, 0) != 0) {
     free(table);
-    return 0;
+    return -1;
   }
   // Each message: its header, then its addresses in RTA_ bit order, each rounded up to 4 bytes.
   for (char* at = table; at + sizeof(struct RouteMessage) <= table + size;) {
@@ -291,7 +306,7 @@ static int read_lease(struct Lease* lease) {
     at = end;
   }
   free(table);
-  return lease->router.s_addr != 0;
+  return 1;
 }
 
 static CFArrayRef one_address(struct in_addr addr) {
@@ -320,11 +335,17 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
   } else {
     CFArrayRef addresses = one_address(lease->addr), masks = one_address(lease->mask),
                router = one_address(lease->router), servers = one_address((struct in_addr){htonl(INADDR_LOOPBACK)});
-    const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("Router"), CFSTR("InterfaceName")};
-    const void* ipv4_values[] = {addresses, masks, CFArrayGetValueAtIndex(router, 0), CFSTR("en0")};
-    const void* dns_keys[] = {CFSTR("ServerAddresses")};
-    const void* dns_values[] = {servers};
-    CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, 4), dns = dictionary(dns_keys, dns_values, 1);
+    const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"), CFSTR("Router")};
+    const void* ipv4_values[] = {addresses, masks, CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
+    // Direct links have no router for IPMonitor to elect as primary. Ask
+    // configd for a supplemental resolver matching the root domain instead.
+    const void* root = CFSTR("");
+    CFArrayRef domains = CFArrayCreate(NULL, &root, 1, &kCFTypeArrayCallBacks);
+    const void* dns_keys[] = {CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains")};
+    const void* dns_values[] = {servers, domains};
+    CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, lease->router.s_addr ? 4 : 3);
+    CFDictionaryRef dns = dictionary(dns_keys, dns_values, lease->router.s_addr ? 1 : 2);
+    CFRelease(domains);
     const void* keys[] = {ipv4_key, dns_key};
     const void* values[] = {ipv4, dns};
     CFDictionaryRef both = dictionary(keys, values, 2);
@@ -343,9 +364,13 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
 
 // Whether the store still has en0's service (it has none after configd starts again).
 static int still_published(SCDynamicStoreRef store) {
-  CFPropertyListRef value = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
-  if (value) CFRelease(value);
-  return value != NULL;
+  CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
+  if (!dns) return 0;
+  CFRelease(dns);
+  CFPropertyListRef ipv4 = store_copy(store, CFSTR(SERVICE_KEY "IPv4"));
+  if (!ipv4) return 0;
+  CFRelease(ipv4);
+  return 1;
 }
 
 static void publish_service(void) {
@@ -363,6 +388,7 @@ static void publish_service(void) {
     }
     struct Lease now;
     int up = read_lease(&now);
+    if (up < 0) return;
     if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
     // Remembered only once the store has it, so a refused change is made again next time.
     if (!publish(store, up ? &now : NULL)) {
