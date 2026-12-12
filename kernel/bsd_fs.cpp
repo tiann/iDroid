@@ -799,7 +799,58 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      *out = host(link(hp, hp2));
+      int lr = link(hp, hp2);
+      if (lr < 0 && (errno == EACCES || errno == EPERM)) {
+        // Android SELinux denies hard links (avc: denied { link }) in app data dirs,
+        // breaking WebKit.Networking cache commits. Fall back to copy + atomic rename
+        // for regular files while preserving EEXIST semantics.
+        struct stat dst_st{}, src_st{};
+        if (lstat(hp2, &dst_st) == 0) {
+          errno = EEXIST;
+        } else if (stat(hp, &src_st) == 0 && S_ISREG(src_st.st_mode)) {
+          int sfd = open(hp, O_RDONLY | O_CLOEXEC);
+          if (sfd >= 0) {
+            char tmp[path::kMax + 64];
+            snprintf(tmp, sizeof tmp, "%s.idroid-link.%d.%ld", hp2, getpid(), (long)gettid());
+            int dfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, src_st.st_mode & 0777);
+            if (dfd >= 0) {
+              char buf[32768];
+              bool ok = true;
+              while (true) {
+                ssize_t nr = read(sfd, buf, sizeof buf);
+                if (nr == 0) break;
+                if (nr < 0) { if (errno == EINTR) continue; ok = false; break; }
+                ssize_t off = 0;
+                while (off < nr) {
+                  ssize_t nw = write(dfd, buf + off, static_cast<size_t>(nr - off));
+                  if (nw < 0) { if (errno == EINTR) continue; ok = false; break; }
+                  off += nw;
+                }
+                if (!ok) break;
+              }
+              close(dfd);
+              if (ok) {
+                if (lstat(hp2, &dst_st) == 0) {
+                  unlink(tmp);
+                  errno = EEXIST;
+                } else if (rename(tmp, hp2) == 0) {
+                  lr = 0;
+                } else {
+                  int re = errno;
+                  unlink(tmp);
+                  errno = re;
+                }
+              } else {
+                int we = errno;
+                unlink(tmp);
+                errno = we;
+              }
+            }
+            close(sfd);
+          }
+        }
+      }
+      *out = host(lr);
       return true;
     }
     case B_chmod_extended: {
