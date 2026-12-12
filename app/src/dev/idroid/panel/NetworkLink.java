@@ -127,7 +127,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     }
 
     // isPrivateDnsActive is API 29+; Private DNS itself arrived in API 28
-    // (getPrivateDnsServerName), below which there is nothing to respect.
+    // (getPrivateDnsServerName), below which there is nothing to respect. API 28
+    // has no active-vs-configured query, so there a configured server name withholds
+    // the list too — conservative, and only until the next link-properties change
+    // republishes (toggling Private DNS changes them).
     private static boolean privateDnsActive(LinkProperties properties) {
         if (Build.VERSION.SDK_INT >= 29) return properties.isPrivateDnsActive();
         return Build.VERSION.SDK_INT >= 28 && properties.getPrivateDnsServerName() != null;
