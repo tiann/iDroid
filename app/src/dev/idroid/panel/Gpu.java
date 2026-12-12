@@ -366,6 +366,9 @@ final class Gpu {
             Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
+        // Our framebuffer presents a single Metal surface. Keep video in that
+        // surface instead of detaching it to a separate hardware overlay.
+        if (Device.current(c).ios()) Collections.addAll(o, "--guest-env", "CA_DISABLE_DETACHED=1");
         Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");

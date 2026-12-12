@@ -20,6 +20,8 @@ struct Plane {
   uint64_t width, height, offset, bytes_per_row, size;
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
+  bool has_base = false;
+  uint64_t base = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).

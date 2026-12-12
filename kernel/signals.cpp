@@ -564,6 +564,26 @@ int thread_resume_port(uint32_t port) {
   }
 }
 
+void thread_basic_info_port(uint32_t port, int32_t* out) {
+  // Public Mach thread_basic_info ABI: two time_value_t, cpu_usage, policy,
+  // run_state, flags, suspend_count, sleep_time. Scheduling hints do not switch
+  // this kernel's threads to real-time: report POLICY_TIMESHARE consistently.
+  memset(out, 0, 10 * sizeof(int32_t));
+  out[5] = 1;
+  out[6] = 1;  // TH_STATE_RUNNING, including a valid thread whose host is starting
+  if (ThreadHost* th = live_find(port)) {
+    out[8] = load(&th->suspend_count);
+    out[6] = out[8] > 0 ? 2 : th->in_call ? 3 : 1;
+    // Linux's per-thread CPU clock, sampled without changing the target thread.
+    clockid_t clock = static_cast<clockid_t>((~static_cast<uint32_t>(th->host_tid) << 3) | 6);
+    timespec cpu{};
+    if (clock_gettime(clock, &cpu) == 0) {
+      out[0] = static_cast<int32_t>(cpu.tv_sec);
+      out[1] = static_cast<int32_t>(cpu.tv_nsec / 1000);
+    }
+  }
+}
+
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;

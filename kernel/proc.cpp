@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "aio.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -50,6 +51,7 @@ namespace d = idroid::darwin;
 constexpr int kMaxProcs = 512;
 
 pid_t fork_guest() {
+  aio::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
@@ -62,6 +64,7 @@ pid_t fork_guest() {
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
+  aio::after_fork(child == 0);
   errno = saved_errno;
   return child;
 }
@@ -713,6 +716,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int slot;   // the child's task
   int pslot;  // its process table slot
   if (setexec) {
+    aio::before_exec();
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
@@ -969,6 +973,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
+  aio::before_exec();
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();

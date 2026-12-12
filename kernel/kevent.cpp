@@ -33,7 +33,7 @@ namespace {
 namespace d = idroid::darwin;
 
 enum : int16_t {
-  EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4, EVFILT_PROC = -5, EVFILT_SIGNAL = -6,
+  EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_AIO = -3, EVFILT_VNODE = -4, EVFILT_PROC = -5, EVFILT_SIGNAL = -6,
   EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_FS = -9, EVFILT_USER = -10, EVFILT_VM = -12,
   EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_EXCEPT = -15, EVFILT_WORKLOOP = -17,
 };
@@ -72,6 +72,7 @@ struct Knote {
   bool enabled;
   bool active;       // condition holds / fired and not yet delivered
   int64_t fired;     // timers: expirations; user: pending
+  uint64_t aio_request;  // submission identity, independent of fd and aiocb reuse
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
@@ -638,6 +639,8 @@ int apply(int kq, const Kev& c) {
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
+  // Darwin installs EVFILT_AIO from the AIO submission, not a user EV_ADD.
+  if (c.filter == EVFILT_AIO && (c.flags & EV_ADD)) return d::EINVAL_;
   bool udata_specific = c.flags & EV_UDATA_SPECIFIC;
   int i = find(kq, c.ident, c.filter, c.udata, udata_specific);
   record((c.flags & EV_DELETE) ? (i < 0 ? 'd' : 'D') : 'C', kq, c, i < 0 && (c.flags & EV_DELETE) ? 2 : 0);
@@ -781,6 +784,10 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
   out->data = 0;
   switch (k.kev.filter) {
+    case EVFILT_AIO:
+      out->data = k.kev.data;
+      k.active = false;
+      break;
     case EVFILT_TIMER:
       out->data = k.fired;
       k.fired = 0;
@@ -1316,13 +1323,50 @@ void fd_replaced(int fd) {
   update_epoll(fd);  // the old file's registration went with it: MOD fails, ADD takes the new one
 }
 
+// Reserve a distinct one-shot at submission, before the fd can be recycled.
+// An unread completion remains independent of the next use of the same aiocb.
+int aio_register(int fd, uint64_t cb, uint64_t value, uint64_t request, int* slot) {
+  KevHold h;
+  int q = kq_from_fd(fd);
+  if (q < 0) return d::EBADF_;
+  int i = free_knote();
+  if (i < 0) return d::ENOMEM_;
+  auto& k = g_knotes[i];
+  k = {};
+  attach_knote(i, q);
+  k.aio_request = request;
+  k.kev.ident = cb;
+  k.kev.filter = EVFILT_AIO;
+  k.kev.flags = EV_ONESHOT | EV_CLEAR;
+  k.kev.udata = value;
+  k.enabled = true;
+  *slot = i;
+  return 0;
+}
+
+void aio_completed(int slot, uint64_t request, int64_t result, int error) {
+  KevHold h;
+  auto& k = g_knotes[slot];
+  if (!k.used || k.dying || k.kev.filter != EVFILT_AIO || k.aio_request != request) return;
+  k.kev.data = result;
+  k.kev.fflags = error;
+  activate(slot);
+}
+
 void fd_closed(int fd) {
   if (fd < 0) return;
   KevHold h;
   // A later socket may reuse this kqueue's fd. Don't signal the socket or
   // close it in a forked child. -1 is reserved for workloops and workqueues.
   int queue = kq_from_fd(fd);
-  if (queue >= 0) g_kqs[queue].fd = -2;
+  if (queue >= 0) {
+    g_kqs[queue].fd = -2;
+    for (uint16_t cur = g_kqs[queue].knote_head; cur;) {
+      int i = cur - 1;
+      cur = g_knotes[i].kq_next;
+      if (g_knotes[i].kev.filter == EVFILT_AIO) drop(i);
+    }
+  }
   set_sock_connecting(fd, false);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
