@@ -1257,6 +1257,7 @@ class Host {
     {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
+      blocks.swap(c.blocks);
       if (!queues.empty()) queues_changed_.notify_all();
       had = c.has_context;
     }
@@ -1274,18 +1275,20 @@ class Host {
     std::vector<uint8_t> reply;
     post(bytes_of(close), RGFX_EVT_COMPLETE, &reply);
     const uint32_t status = status_of(reply);
+    if (!blocks.empty()) {
+      std::lock_guard<std::mutex> reclaim(blocks_lock_);
+      for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
+    }
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
     std::lock_guard<std::mutex> hold(lock_);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
-    blocks.swap(c.blocks);
-    for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
     rgfxContextSlotsGive(slots_, c.first_unit, c.units);
     c.has_context = false;
     VERBOSE("context %u closed (%zu queues, %zu blocks)", c.context, queues.size(), blocks.size());
   }
 
-  // ---- blocks (lock_ held) -----------------------------------------------------------------
+  // ---- blocks (blocks_lock_ held) ----------------------------------------------------------
 
   bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset) {
     for (auto it = free_.begin(); it != free_.end(); ++it) {
@@ -1301,8 +1304,8 @@ class Host {
     return false;
   }
 
-  // A block free again, reading zero from here: its pages given back to the system, or
-  // cleared where the kernel refuses that.
+  // The device has let go and the block is neither a client's nor free. Keep it that way
+  // until it reads as zero, without holding up other clients' queue completions on lock_.
   void give_block(uint64_t offset, uint64_t bytes) {
     uint8_t* at = const_cast<uint8_t*>(region_) + offset;
     if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
@@ -1321,7 +1324,7 @@ class Host {
     free_[offset] = bytes;
   }
 
-  // Whether [offset, offset + length) lies in one of the client's blocks.
+  // Whether [offset, offset + length) lies in one of the client's blocks (lock_ held).
   static bool in_blocks(const Client& c, uint64_t offset, uint64_t length) {
     auto it = c.blocks.upper_bound(offset);
     if (it == c.blocks.begin()) return false;
@@ -1500,6 +1503,7 @@ class Host {
         const uint64_t bytes = (size + kPage - 1) & ~(kPage - 1);
         uint64_t offset = 0;
         {
+          std::lock_guard<std::mutex> blocks(blocks_lock_);
           std::lock_guard<std::mutex> hold(lock_);
           if (!c.has_context) return kIOReturnBadArgument;
           if (!take_block(bytes, align, &offset)) {
@@ -1531,11 +1535,10 @@ class Host {
           // No longer the client's to name. A queue whose ring lies in it is the client's to
           // destroy first; one left is no longer watched.
           c.blocks.erase(it);
-          auto rm = std::remove_if(c.queues.begin(), c.queues.end(),
-                                   [&](const Queue& q) {
-                                     return q.create.complete_offset >= in[0] &&
-                                            q.create.complete_offset - in[0] < bytes;
-                                   });
+          auto in_block = [&](uint64_t at) { return at >= in[0] && at - in[0] < bytes; };
+          auto rm = std::remove_if(c.queues.begin(), c.queues.end(), [&](const Queue& q) {
+            return in_block(q.create.submit_offset) || in_block(q.create.complete_offset);
+          });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
             queues_changed_.notify_all();
@@ -1561,7 +1564,7 @@ class Host {
               c.context, (unsigned long long)in[0], status_of(reply));
           return kIOReturnSuccess;
         }
-        std::lock_guard<std::mutex> hold(lock_);
+        std::lock_guard<std::mutex> blocks(blocks_lock_);
         give_block(in[0], bytes);
         return kIOReturnSuccess;
       }
@@ -2543,9 +2546,21 @@ class Host {
       return kIOReturnUnsupported;
     const bool with_layout = struct_in_size >= sizeof(RgfxSurfacePagesLayout);
     std::unique_lock<std::mutex> hold(surface_lock_);
+    uint64_t offset = 0;
     for (;;) {
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) break;
+      if (it == surfaces_.end()) {
+        // A present needs surface_lock_ too. If reclamation is busy, let it through and
+        // recheck whether another client made the block while we waited.
+        std::unique_lock<std::mutex> blocks(blocks_lock_, std::try_to_lock);
+        if (!blocks) {
+          hold.unlock();
+          std::lock(hold, blocks);
+          if (surfaces_.count(surface)) continue;
+        }
+        if (!take_block(kSurfaceTaken, kPage, &offset)) return kIOReturnNoResources;
+        break;
+      }
       SurfaceBlock& b = it->second;
       if (b.making || b.releasing) {
         surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
@@ -2566,11 +2581,6 @@ class Host {
       rp.map_offset = b.offset;
       rp.map_size = kSurfaceSpan;
       return kIOReturnSuccess;
-    }
-    uint64_t offset = 0;
-    {
-      std::lock_guard<std::mutex> blocks(lock_);
-      if (!take_block(kSurfaceTaken, kPage, &offset)) return kIOReturnNoResources;
     }
     SurfaceBlock& b = surfaces_[surface];
     b.surface = surface;
@@ -2607,20 +2617,23 @@ class Host {
     std::vector<uint8_t> reply;
     const int32_t r = post(std::move(bytes), RGFX_EVT_COMPLETE, &reply, nullptr, gone);
     const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
-    hold.lock();
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
       if (r == kIOReturnSuccess) {
         // Refused: the device holds nothing of it, and the process copies the surface.
+        std::unique_lock<std::mutex> blocks(blocks_lock_, std::defer_lock);
+        std::lock(hold, blocks);
         if (++surfaces_refused_ <= 8)
           say("surface %u: the device refused its pages (status %u): it is copied", surface, status);
-        std::lock_guard<std::mutex> blocks(lock_);
         give_block(offset, kSurfaceTaken);
+      } else {
+        hold.lock();
       }
       // (One not answered may be the device's yet: its block is not given out again.)
       surfaces_.erase(surface);
       surface_changed_.notify_all();
       return r == kIOReturnSuccess ? kIOReturnUnsupported : r;
     }
+    hold.lock();
     b.making = false;
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
@@ -2677,11 +2690,12 @@ class Host {
       if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
-    hold.lock();
     if (status_of(reply) == RGFX_STATUS_OK) {
-      std::lock_guard<std::mutex> blocks(lock_);
+      std::unique_lock<std::mutex> blocks(blocks_lock_, std::defer_lock);
+      std::lock(hold, blocks);
       give_block(offset, kSurfaceTaken);
     } else {
+      hold.lock();
       say("surface %u: the release of its block at %#llx was answered %u; it stays held", surface,
           (unsigned long long)offset, status_of(reply));
     }
@@ -2829,11 +2843,14 @@ class Host {
     uint64_t offset = 0;
     uint32_t context;
     {
-      std::lock_guard<std::mutex> hold(lock_);
+      std::lock_guard<std::mutex> blocks(blocks_lock_);
       if (!take_block(kDisplayBlock, kPage, &offset)) {
         say("the display: no room for its queue's rings");
         return false;
       }
+    }
+    {
+      std::lock_guard<std::mutex> hold(lock_);
       context = next_context_;
       next_context_ = next_context_ + 1 < kContextNumberLimit ? next_context_ + 1 : 1;
     }
@@ -3109,6 +3126,11 @@ class Host {
   uint64_t produced_ = 0;
   uint64_t seqno_ = 0;
 
+  // Reclaiming pages can take milliseconds. Keep it off the completion thread's lock_.
+  // Take blocks_lock_ before lock_, and never wait for it while holding surface_lock_.
+  std::mutex blocks_lock_;
+  std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
+
   std::mutex lock_;  // all below, and every Client
   std::condition_variable replies_changed_;  // waiters_
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
@@ -3129,7 +3151,6 @@ class Host {
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
   uint32_t next_context_ = 1;
   const void* id_owners_[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
-  std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
   uint64_t event_names_ = 0;              // the last name given
   uint32_t display_context_ = 0;
