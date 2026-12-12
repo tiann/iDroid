@@ -107,6 +107,13 @@
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>
     <string name="firmware_delete">Delete the download</string>
+    <string name="staging_clean">Clear unfinished installation</string>
+    <string name="staging_title">Clear unfinished installation for %1$s?</string>
+    <string name="staging_detail">This deletes only the unpacked temporary files. You can resume the download or use your local IPSW again. Installed systems and their data are kept.</string>
+    <string name="staging_working">Clearing temporary installation files…</string>
+    <string name="staging_cleared">Temporary installation files cleared.</string>
+    <string name="staging_changed">The selected device or its installation changed. Nothing was deleted.</string>
+    <string name="staging_failed">Some temporary files remain. Try clearing them again.</string>
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
