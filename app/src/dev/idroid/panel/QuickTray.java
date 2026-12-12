@@ -6,6 +6,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Rect;
 import android.graphics.Typeface;
@@ -27,14 +28,17 @@ import java.util.Collections;
 
 /**
  * The quick tray: a handle at the left or right edge of the panel (the middle of it at first),
- * a tap opening it into buttons for iOS's Home, Back, app switcher and Control Center. A drag
- * of the handle moves it along the edge or to the other one; where it is left is remembered.
- * The handle's touch is the tray's alone: everywhere else the panel takes the touch as before.
+ * a tap opening it into buttons for the app's Settings and iOS's Home, Back, app switcher and
+ * Control Center. A hold of the handle is Home alone, without the tray coming open. A drag of
+ * it moves it along the edge or to the other one; where it is left is remembered. The handle's
+ * touch is the tray's alone: everywhere else the panel takes the touch as before.
  */
 final class QuickTray extends FrameLayout {
     private static final String PREFS = "quick-tray", EDGE = "edge", POSITION = "position";
     private static final int EDGE_LEFT = 0, EDGE_RIGHT = 1;
     private static final long COLLAPSE_MS = 4000;
+    /** A hold's length: Android's own long press. */
+    private static final long HOLD_MS = ViewConfiguration.getLongPressTimeout();
 
     private final PanelView panel;
     private final LinearLayout dock;
@@ -48,6 +52,7 @@ final class QuickTray extends FrameLayout {
     private float position;    // the dock's centre, of the height: 0 at the top, 1 at the bottom
     private boolean open;
     private boolean dragging;
+    private boolean held;      // the hold under way, and it has done its Home
     private boolean settling;  // the dock is on its way to where the drag released it
     private boolean touching;  // a finger is on the handle
     private ValueAnimator settle;
@@ -56,12 +61,20 @@ final class QuickTray extends FrameLayout {
 
     private final Runnable collapse = () -> setOpen(false);
     private final Runnable update = this::updateVisibility;
+    /** A finger still on the handle where the hold's time is up: Home, not the tray. */
+    private final Runnable hold;
 
     QuickTray(Context context, PanelView panel) {
         super(context);
         this.panel = panel;
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
         density = context.getResources().getDisplayMetrics().density;
+        hold = () -> {
+            if (dragging || held || !touching) return;
+            held = true;
+            haptic();
+            panel.quickHome();
+        };
 
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         edge = prefs.getInt(EDGE, EDGE_RIGHT) == EDGE_LEFT ? EDGE_LEFT : EDGE_RIGHT;
@@ -88,7 +101,8 @@ final class QuickTray extends FrameLayout {
         // and takes no touch.
         actions.setClickable(true);
         actions.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        actions.addView(action(R.drawable.ic_tray_home, R.string.tray_home, panel::quickHome), actionParams(false));
+        actions.addView(action(R.drawable.ic_tray_settings, R.string.tray_settings, this::settings), actionParams(false));
+        actions.addView(action(R.drawable.ic_tray_home, R.string.tray_home, panel::quickHome), actionParams(true));
         actions.addView(action(R.drawable.ic_tray_back, R.string.tray_back, panel::quickBack), actionParams(true));
         actions.addView(action(R.drawable.ic_tray_switcher, R.string.tray_switcher, panel::quickSwitcher), actionParams(true));
         actions.addView(action(R.drawable.ic_tray_control, R.string.tray_control_center, panel::quickControlCenter), actionParams(true));
@@ -224,6 +238,15 @@ final class QuickTray extends FrameLayout {
         setOpen(!open);
     }
 
+    /**
+     * The app's settings, which the tray opens over (MainActivity is behind the panel): the
+     * settings screen has a task of its own, so opening it leaves iOS's task as it is.
+     */
+    private void settings() {
+        getContext().startActivity(new Intent(getContext(), SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    }
+
     private void setOpen(boolean want) {
         if (open == want) return;
         open = want;
@@ -244,14 +267,19 @@ final class QuickTray extends FrameLayout {
                 startX = dock.getTranslationX();
                 startY = dock.getTranslationY();
                 dragging = false;
+                held = false;
                 touching = true;
                 if (settle != null) settle.cancel();
                 main.removeCallbacks(collapse);
+                // A finger resting on the handle is a hold: Home. One that moves past the slop
+                // before the time is up is a drag's instead, and the hold is dropped in MOVE.
+                main.postDelayed(hold, HOLD_MS);
                 v.setPressed(true);
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
                 if (!dragging && Math.hypot(dx, dy) > slop) {
+                    main.removeCallbacks(hold);  // moved before the hold's time: a drag, not a hold
                     dragging = true;
                     v.setPressed(false);
                     if (open) setOpen(false);  // a drag begins from the collapsed handle
@@ -274,12 +302,14 @@ final class QuickTray extends FrameLayout {
             case MotionEvent.ACTION_UP:
                 v.setPressed(false);
                 touching = false;
+                main.removeCallbacks(hold);
                 if (dragging) snap();
-                else v.performClick();
+                else if (!held) v.performClick();  // a tap: the tray opens, or closes
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 v.setPressed(false);
                 touching = false;
+                main.removeCallbacks(hold);
                 if (dragging) snap();
                 return true;
             default:
