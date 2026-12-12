@@ -67,9 +67,12 @@ public final class DownloadService extends Service {
             else stopSelf();
             return START_NOT_STICKY;
         }
-        // The type declared in the manifest must be passed when the service starts:
-        // without it the system throws InvalidForegroundServiceTypeException and the
-        // download never starts (#997, on Android 17). The typed overload is API 29+.
+        // Pass the type declared in the manifest explicitly when the service starts.
+        // The two-argument call passes no type of its own (it relies on the
+        // FOREGROUND_SERVICE_TYPE_MANIFEST sentinel being resolved against the
+        // manifest), and current Android builds reject that with
+        // InvalidForegroundServiceTypeException before the download starts (#997,
+        // Android 17). The typed overload is API 29+.
         if (Build.VERSION.SDK_INT >= 29)
             startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         else
