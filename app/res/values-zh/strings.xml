@@ -152,6 +152,7 @@
     <string name="transfer_nothing_new">没有新的文件可复制</string>
     <string name="transfer_failed">复制失败：%1$s</string>
     <string name="transfer_no_picker">无法打开系统文件选择器</string>
+    <string name="transfer_no_target">开始时所在的文件夹已经不在了，没有复制</string>
     <string name="transfer_root_title">iPhone</string>
     <string name="transfer_root_summary">整个 iOS 文件系统，路径与 iOS 自己用的相同</string>
     <string name="transfer_media">我的 iPhone</string>

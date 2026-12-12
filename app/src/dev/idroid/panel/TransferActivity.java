@@ -594,6 +594,9 @@ public final class TransferActivity extends Activity {
                         }
                     } else if (which == 2) {
                         ask(R.string.transfer_search_hint, text -> {
+                            // A search still walking is dropped with the one it belongs to:
+                            // its answer would otherwise arrive over the folder listing.
+                            ++searchToken;
                             found = text.trim().isEmpty() ? null : text.trim();
                             reload();
                         });
@@ -697,7 +700,7 @@ public final class TransferActivity extends Activity {
         // Nothing to send into: the screen is not at "On My iPhone", whose absence is what
         // the list is saying. Copying into the firmware root instead would be somewhere iOS
         // shows nothing.
-        if (atTop() && missingFiles) {
+        if (!TransferNames.maySendInto(atTop(), missingFiles)) {
             toast(getString(R.string.transfer_no_files_app));
             return;
         }
@@ -715,10 +718,16 @@ public final class TransferActivity extends Activity {
         }
     }
 
-    /** Where a copy that was being picked goes, the folder it was started from. */
+    /**
+     * Where a copy that was being picked goes: the folder it was started from, or null.
+     *
+     * Null, not the folder shown now: the picker can outlive what it was opened from (an app
+     * deleted, a folder renamed, a rotation), and a copy sent to wherever the screen happens
+     * to be instead is a copy in a place the user did not choose.
+     */
     private File target() {
         File f = target == null ? null : IosFiles.resolve(this, target);
-        return f != null && f.isDirectory() ? f : dir;
+        return f != null && f.isDirectory() ? f : null;
     }
 
     @Override
@@ -726,7 +735,9 @@ public final class TransferActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null) return;
         if (request == PICK_FOLDER) {
-            if (data.getData() != null) copyTree(data.getData(), target());
+            final File into = target();
+            if (into == null) toast(getString(R.string.transfer_no_target));
+            else if (data.getData() != null) copyTree(data.getData(), into);
             return;
         }
         if (request != PICK) return;
@@ -737,6 +748,10 @@ public final class TransferActivity extends Activity {
             uris.add(data.getData());
         }
         final File into = target();
+        if (into == null) {
+            toast(getString(R.string.transfer_no_target));
+            return;
+        }
         new Thread(() -> {
             int done = 0;
             String failed = null;
@@ -778,9 +793,19 @@ public final class TransferActivity extends Activity {
         }).start();
     }
 
-    /** Copies one directory of a picked tree into `into`, returning how many files. */
+    /**
+     * Copies one directory of a picked tree into `into`, returning how many files.
+     *
+     * The tree the picker returns is named differently from the folders below it: its own id
+     * is content://authority/tree/ID, while a folder inside it is
+     * content://authority/tree/ID/document/ID2. DocumentsContract.getDocumentId answers only
+     * for the second and throws for the first, which is why a folder import failed before it
+     * copied anything.
+     */
     private int copyChildren(Uri parent, File into) throws IOException {
-        String id = DocumentsContract.getDocumentId(parent);
+        String id = TransferNames.treeRoot(parent.getPathSegments())
+                ? DocumentsContract.getTreeDocumentId(parent)
+                : DocumentsContract.getDocumentId(parent);
         Uri kids = DocumentsContract.buildChildDocumentsUriUsingTree(parent, id);
         String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
@@ -794,8 +819,7 @@ public final class TransferActivity extends Activity {
                 if (docId == null) continue;
                 Uri doc = DocumentsContract.buildDocumentUriUsingTree(parent, docId);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    String folder = name == null || name.isEmpty() ? "folder" : name.replace('/', '_');
-                    File sub = new File(into, folder);
+                    File sub = new File(into, TransferNames.safe(name, "folder"));
                     if (!sub.isDirectory() && !sub.mkdirs()) throw new IOException("cannot make " + sub);
                     n += copyChildren(doc, sub);
                 } else {
@@ -828,6 +852,12 @@ public final class TransferActivity extends Activity {
 
     /** Every file of the folder shown, a folder's own files included. */
     private void receiveAll() {
+        // The same refusal as Send here: at a top with no "On My iPhone" the folder shown is
+        // the firmware root, and copying all of that is not what the screen offers.
+        if (!TransferNames.maySendInto(atTop(), missingFiles)) {
+            toast(getString(R.string.transfer_no_files_app));
+            return;
+        }
         final File from = dir;
         // At "On My iPhone" that is the whole of what the list shows: the shared storage
         // and each app's own folder, which is not below it.
@@ -853,14 +883,20 @@ public final class TransferActivity extends Activity {
         }).start();
     }
 
-    /** Copies a file or a folder into Android's Downloads/iDroid, returning how many. */
+    /**
+     * Copies a file or a folder into Android's Downloads/iDroid, returning how many.
+     *
+     * A folder is walked by the rule the list keeps: hidden entries are left out unless they
+     * are being shown, and a copy still arriving is left out always.
+     */
     private int pull(File f) throws IOException {
         if (f.isDirectory()) {
             int n = 0;
             File[] files = f.listFiles();
             if (files == null) return 0;
             for (File c : files) {
-                if (c.getName().startsWith(".")) continue;
+                if (c.getName().endsWith(".part")) continue;  // a copy still arriving
+                if (!hidden && c.getName().startsWith(".")) continue;
                 n += pull(c);
             }
             return n;

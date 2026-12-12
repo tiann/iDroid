@@ -154,6 +154,7 @@
     <string name="transfer_nothing_new">Nothing new to copy</string>
     <string name="transfer_failed">Could not copy: %1$s</string>
     <string name="transfer_no_picker">No file picker available.</string>
+    <string name="transfer_no_target">The folder it was started in is gone; nothing was copied</string>
     <string name="transfer_root_title">iPhone</string>
     <string name="transfer_root_summary">The whole of iOS, at the paths iOS itself uses</string>
     <string name="transfer_media">My iPhone</string>

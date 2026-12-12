@@ -256,27 +256,25 @@ final class IosFiles {
 
     /** As above, under the name the caller knows it by (a picked folder's own listing). */
     static File put(Context c, Uri u, File dir, String name) throws IOException {
-        if (name == null || name.isEmpty() || name.startsWith(".")) name = "file";
-        name = name.trim();
-        if (name.isEmpty()) name = "file";
-        name = name.replace('/', '_');
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
         // The name the file will have, decided before the bytes arrive: a name taken already
-        // gets a free one, so an earlier transfer is never overwritten. The copy is written
-        // as that free name with a dot in front and .part after, which iOS's own listings
-        // never take for a file.
-        File to = free(dir, name);
-        File part = new File(dir, "." + to.getName() + ".part");
-        try (InputStream in = c.getContentResolver().openInputStream(u)) {
-            if (in == null) throw new IOException("no stream for " + u);
-            try (OutputStream out = new FileOutputStream(part)) {
-                byte[] buf = new byte[1 << 16];
-                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        // gets a free one, so an earlier transfer is never overwritten. The bytes arrive in a
+        // file of their own (TransferNames.part): Android makes its name, so two copies of one
+        // name at once never share it, and its dot keeps it out of what the list shows.
+        File to = TransferNames.free(dir, TransferNames.safe(name));
+        File part = TransferNames.part(dir);
+        try {
+            try (InputStream in = c.getContentResolver().openInputStream(u)) {
+                if (in == null) throw new IOException("no stream for " + u);
+                try (OutputStream out = new FileOutputStream(part)) {
+                    byte[] buf = new byte[1 << 16];
+                    for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                }
             }
-        }
-        if (!part.renameTo(to)) {
-            part.delete();
-            throw new IOException("cannot rename " + part);
+            if (!part.renameTo(to)) throw new IOException("cannot rename " + part);
+        } catch (IOException | RuntimeException e) {
+            part.delete();  // no half file, and no temporary one left behind
+            throw e;
         }
         to.setReadable(true, false);
         to.setWritable(true, false);
@@ -327,19 +325,5 @@ final class IosFiles {
             case "zip": return "application/zip";
             default: return "application/octet-stream";
         }
-    }
-
-    /** A name no other file in the directory has, for a new file of that name. */
-    static File free(File dir, String name) {
-        File f = new File(dir, name);
-        if (!f.exists()) return f;
-        String base = name, ext = "";
-        int dot = name.lastIndexOf('.');
-        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
-        for (int i = 2; i < 1000; ++i) {
-            f = new File(dir, base + " " + i + ext);
-            if (!f.exists()) return f;
-        }
-        return new File(dir, base + " " + System.currentTimeMillis() + ext);
     }
 }
