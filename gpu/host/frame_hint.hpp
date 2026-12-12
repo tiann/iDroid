@@ -52,7 +52,7 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (!load()) return;
     const int64_t now = now_ns();
-    if (!session_ || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
+    if (threads_at_ == 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
     if (effective_target != target_ns_ && update_target_(session_, effective_target) == 0)
