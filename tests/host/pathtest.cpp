@@ -3,15 +3,21 @@
 // Host test of path::resolve (built for Android, run on the device): "." and ".." are
 // looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
 // ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
+// A guest path keeps what the file system call decides on too: a path that ends in a
+// slash names a directory, and the host lookup only knows that if the slash is still
+// there when it sees it.
 //   scripts/test-host.sh
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -38,18 +44,46 @@ using namespace idroid;
 
 static int failures;
 
+// What a check that passes a resolved host path around carries.
+static char g_host[path::kMax];
+
+static void check(bool ok, const char* what, const char* detail = "") {
+  if (ok) {
+    printf("ok %s\n", what);
+  } else {
+    fprintf(stderr, "FAIL %s%s%s\n", what, detail[0] ? " -> " : "", detail);
+    ++failures;
+  }
+}
+
+static bool ends_with(const char* s, const char* end) {
+  size_t n = strlen(s), m = strlen(end);
+  return n >= m && strcmp(s + n - m, end) == 0;
+}
+
+// Resolves p, then opens the host path; the errno (0 when it opened) is the result.
+static int resolve_open(const char* p, bool follow, char* host, int flags = O_RDONLY) {
+  int e = path::resolve(p, follow, host);
+  if (e) return e;
+  int fd = open(host, flags);
+  int result = fd < 0 ? errno : 0;
+  if (fd >= 0) close(fd);
+  return result;
+}
+
 // Resolves path; it has to fail with want (0: succeed), into host_want when given.
-static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true) {
+static void expect(const char* path_want, int want, const char* host_want = nullptr,
+                   bool follow = true) {
   char host[path::kMax];
-  int e = path::resolve(path, follow, host);
+  int e = path::resolve(path_want, follow, host);
   if (e != want) {
-    fprintf(stderr, "FAIL %s: errno %d, want %d\n", path, e, want);
+    fprintf(stderr, "FAIL %s: errno %d, want %d\n", path_want, e, want);
     ++failures;
   } else if (want == 0 && host_want && strcmp(host, host_want) != 0) {
-    fprintf(stderr, "FAIL %s: host %s, want %s\n", path, host, host_want);
+    fprintf(stderr, "FAIL %s: host %s, want %s\n", path_want, host, host_want);
     ++failures;
   } else {
-    printf("ok %s\n", path);
+    printf("ok %s\n", path_want);
   }
 }
 
@@ -139,11 +173,62 @@ int main() {
     expect("..", 0, want);
   }
 
+  // A file with a trailing slash is not a directory, and the lookup says so.
+  path::chdir("/");
+  char* host = g_host;
+  check(resolve_open("dir/file/", true, host) == ENOTDIR, "open dir/file/ is ENOTDIR", host);
+  check(ends_with(host, "/dir/file/"), "dir/file/ keeps its slash", host);
+  // So is a link to one: the slash makes the link the directory it names.
+  at("/linkfile", p); symlink("dir/file", p);
+  check(resolve_open("linkfile/", true, host) == ENOTDIR, "open linkfile/ is ENOTDIR", host);
+  check(ends_with(host, "/dir/file/"), "linkfile/ resolves through the link", host);
+  // A directory with a slash is one.
+  check(resolve_open("dir/", true, host, O_RDONLY | O_DIRECTORY) == 0, "open dir/ works", host);
+  // Without a slash nothing changes.
+  check(resolve_open("dir/file", true, host) == 0, "open dir/file works", host);
+  check(ends_with(host, "/dir/file"), "dir/file has no slash added", host);
+  // Many slashes are one.
+  check(resolve_open("dir//", true, host, O_RDONLY | O_DIRECTORY) == 0, "open dir// works", host);
+  check(ends_with(host, "/dir/") && !ends_with(host, "//"), "dir// has one slash", host);
+  // The operations that do not follow a last link still see the slash: unlink(2) of
+  // "linkfile/" fails ENOTDIR, and the link stays.
+  {
+    int e = path::resolve("linkfile/", false, host);
+    if (e) check(false, "resolve linkfile/ without following", strerror(e));
+    else {
+      int r = unlink(host);
+      bool notdir = r != 0 && errno == ENOTDIR;
+      check(notdir, "unlink linkfile/ is ENOTDIR",
+            notdir ? "" : (r == 0 ? "unlinked" : strerror(errno)));
+      struct stat st;
+      at("/linkfile", p);
+      check(lstat(p, &st) == 0, "the link is still there");
+    }
+  }
+  // A new name with a slash can still be made: mkdir(2) makes the directory.
+  {
+    int e = path::resolve("new/", false, host);
+    if (e) check(false, "resolve new/", strerror(e));
+    else {
+      check(ends_with(host, "/new/"), "new/ keeps its slash", host);
+      int r = mkdir(host, 0755);
+      check(r == 0, "mkdir new/ works", r == 0 ? "" : strerror(errno));
+    }
+  }
+  // The root itself is already a slash.
+  {
+    int e = path::resolve("/", true, host);
+    check(e == 0 && ends_with(host, "/") && !ends_with(host, "//"), "the root has one slash",
+          e ? strerror(e) : host);
+  }
+
   // Clean up.
   at("/dir/file", p); unlink(p);
+  at("/linkfile", p); unlink(p);
+  at("/link", p); unlink(p);
+  at("/new", p); rmdir(p);
   at("/dir/sub", p); rmdir(p);
   at("/dir", p); rmdir(p);
-  at("/link", p); unlink(p);
   at("/other", p); rmdir(p);
   rmdir(root);
 

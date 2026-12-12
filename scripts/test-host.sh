@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds and runs the host-side tests (tests/host) on the device, or on this machine with
-# IDROID_TARGET=local (scripts/device.sh). Only there may a build/host/ binary brought from
-# another machine's build be run, where there is no NDK (it has none for arm64 Linux).
+# IDROID_TARGET=local (scripts/device.sh). Only there may a build/host/ test binary brought
+# from another machine's build be run, where there is no NDK (it has none for arm64 Linux).
 #   scripts/test-host.sh [build]    build: only builds (for another machine to run)
 set -e
 cd "$(dirname "$0")/.."
@@ -104,6 +104,7 @@ if [ "$TARGET" = local ]; then
   chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest
   build/host/machotest
   build/host/pathtest
+  build/host/machotest
   build/host/fdtest
   build/host/waittest
   build/host/socktest
@@ -121,6 +122,7 @@ fi
 adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
+adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/waittest
 adb shell /data/local/tmp/idroid/socktest
