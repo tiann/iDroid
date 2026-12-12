@@ -24,6 +24,7 @@
 
 #include "../../kernel/battery.h"
 #include "../../kernel/hostlink.h"
+#include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/torch.h"
@@ -50,6 +51,9 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(voi
 namespace battery {
 void report(const Report&) {}
 }  // namespace battery
+namespace sensors {
+void report_location(const Report&) {}
+}  // namespace sensors
 }  // namespace idroid
 
 using namespace idroid;
