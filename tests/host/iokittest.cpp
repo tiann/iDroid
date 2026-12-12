@@ -41,6 +41,7 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
 namespace identity {
+bool mac() { return false; }
 unsigned display_scale() { return 2; }
 const Identity& get() {
   static Identity i;

@@ -128,6 +128,22 @@ int main() {
   at("/dir/file", want);
   expect("/link/../dir/file", 0, want);
 
+  // The macOS setup lookup is rooted and rejects symbolic links and hard-linked files.
+  expect("/.resolve/33/dir/file", 0, want);
+  expect("/.resolve/33/link/file", darwin::ELOOP_);
+  expect("/.resolve/33/link", darwin::ELOOP_);
+  at("/link", p);
+  expect("/.resolve/33/link", 0, p, false);
+  at("/dir/hardlink", p);
+  if (link(want, p) == 0) {
+    expect("/.resolve/33/dir/file", darwin::ENOTCAPABLE_);
+    unlink(p);
+  } else if (errno != EACCES && errno != EPERM && errno != EOPNOTSUPP) {
+    // Android can deny hard links on the device itself.
+    perror("pathtest: create hard link");
+    ++failures;
+  }
+
   // Relative paths start from the working directory, which is a directory too.
   if (path::chdir("/dir")) {
     fprintf(stderr, "FAIL chdir /dir\n");

@@ -195,7 +195,7 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
-    if (p.rgba16f) {
+    if (p.format == Picture::Format::Rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
         __fp16 ch[4];
         memcpy(ch, s, sizeof ch);
@@ -206,6 +206,23 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
         d[3] = 0xff;
         uint32_t px;
         memcpy(&px, d, 4);
+        h0 = (h0 ^ px) * kPrime;
+      }
+      continue;
+    }
+    if (p.format == Picture::Format::Bgr10Xr) {
+      for (uint32_t x = 0; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t word;
+        memcpy(&word, s, sizeof word);
+        for (int c = 0; c < 3; ++c) {
+          // The little-endian word stores blue, green, and red from low to high.
+          // XR stores (code - 384) / 510; scanout uses the SDR range and is opaque.
+          const int code = static_cast<int>((word >> (20 - c * 10)) & 1023);
+          d[c] = code <= 384 ? 0 : code >= 894 ? 255 : (code - 383) / 2;
+        }
+        d[3] = 0xff;
+        uint32_t px;
+        memcpy(&px, d, sizeof px);
         h0 = (h0 ^ px) * kPrime;
       }
       continue;

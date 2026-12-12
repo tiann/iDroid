@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -176,6 +177,23 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  const bool macos = darwin::g_macos_ssv;
+  if (int error = vm::reserve_all(macos)) {
+    // On a 39-bit Android host, an ASLR-selected host mapping can occupy part of macOS's
+    // wider range. Re-exec before starting services or touching the guest's shared state.
+    constexpr char kRetry[] = "IDROID_MAC_VA_RETRY";
+    const char* retry = getenv(kRetry);
+    const int attempts = retry ? atoi(retry) : 0;
+    if (macos && error == EEXIST && attempts >= 0 && attempts < 8) {
+      char next[2] = {static_cast<char>('1' + attempts), '\0'};
+      logf("ikernel: macOS guest range overlaps a host mapping; retry %s", next);
+      if (setenv(kRetry, next, 1) == 0) execv("/proc/self/exe", argv);
+      fatal("cannot retry macOS guest range reservation: %s", strerror(errno));
+    }
+    fatal("cannot reserve the guest range %#llx..%#llx: %s",
+          (unsigned long long)vm::kGuestLo,
+          (unsigned long long)(macos ? vm::kMacGuestHi : vm::kGuestHi), strerror(error));
+  }
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -215,7 +233,6 @@ int main(int argc, char** argv) {
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
-  vm::reserve_all();
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

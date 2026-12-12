@@ -1243,16 +1243,33 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-    const uint64_t bpp = rgba16f ? 8 : 4;
-    const uint64_t row_bytes = uint64_t{w} * bpp;
+    using Format = hostlink::Picture::Format;
+    Format format = Format::Bgra8;
+    uint64_t pixel_offset = 0;
+    uint64_t stride = lay.bytes_per_row;
+    uint64_t pixel_size = lay.alloc_size;
+    bool packed = lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+                  lay.bytes_per_element == 4;
+    if (lay.pixel_format == 0x52476841 && lay.plane_count == 0 && lay.bytes_per_element == 8) {
+      format = Format::Rgba16f;  // RGhA
+      packed = lay.element_width == 1 && lay.element_height == 1;
+    } else if (lay.pixel_format == 0x62336138 && lay.plane_count == 2) {
+      // b3a8: the first plane is BGR10_XR and the second is alpha. The display is opaque.
+      const auto& color = lay.planes[0];
+      packed = color.width == w && color.height == h && color.bytes_per_element == 4 &&
+               color.element_width == 1 && color.element_height == 1;
+      format = Format::Bgr10Xr;
+      pixel_offset = color.offset;
+      stride = color.bytes_per_row;
+      pixel_size = color.size;
+    }
+    const uint64_t row_bytes = uint64_t{w} * (format == Format::Rgba16f ? 8 : 4);
     uint64_t tail_rows = 0;
     const bool valid_layout =
-        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-        lay.bytes_per_row >= row_bytes &&
-        !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-        tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+        packed && lay.width == w && lay.height == h && w && h && w <= 8192 && h <= 8192 &&
+        pixel_offset <= lay.alloc_size && pixel_size <= lay.alloc_size - pixel_offset &&
+        stride >= row_bytes && !__builtin_mul_overflow(uint64_t{h - 1}, stride, &tail_rows) &&
+        tail_rows <= pixel_size && row_bytes <= pixel_size - tail_rows;
     if (!valid_layout) {
       ILOG(kMissing,
            "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
@@ -1267,14 +1284,18 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+      g_front.picture = {static_cast<const uint8_t*>(base) + pixel_offset, w, h, stride, format};
     }
     if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  const bool xr10 = g_front.picture.format == hostlink::Picture::Format::Bgr10Xr;
+  bool drawn = false;
+  const bool on_host = (by_host || xr10) &&
+      gpu::present_surface(surface_id, &drawn, since_ns, period_ns) && (!xr10 || drawn);
+  if (copied) *copied = drawn;
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1298,6 +1319,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
+  bool replaceable = false;  // macOS swap with no event obligations
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -1414,12 +1436,17 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
+  const bool has_events = !swap.waits.empty() || !swap.signals.empty();
+  // macOS's compositor does not attach events to every GPU swap. It still must be
+  // able to start the next frame while the display thread waits for Android.
+  swap.replaceable = identity::mac() && gpu::present() && swap.surface && !has_events;
+  swap.queued_ns = frames_now_ns();
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    if (swap.waits.empty() && swap.signals.empty()) {
+    if (!has_events && !swap.replaceable) {
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (swap.surface) present(swap.id, swap.surface, false, nullptr, swap.queued_ns);
       return;
     }
     g_swaps.clear();
@@ -1427,14 +1454,18 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (swap.surface) present(swap.id, swap.surface, false, nullptr, swap.queued_ns);
       return;
     }
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  swap.queued_ns = frames_now_ns();
-  g_swaps.push_back(std::move(swap));
+  // Keep the newest eventless frame. Never skip a swap that carries an event
+  // or replace a panel power transition.
+  if (swap.replaceable && !g_swaps.empty() && g_swaps.back().replaceable)
+    g_swaps.back() = std::move(swap);
+  else
+    g_swaps.push_back(std::move(swap));
   g_swaps_changed.notify_all();
 }
 

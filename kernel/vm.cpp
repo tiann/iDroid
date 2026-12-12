@@ -21,8 +21,8 @@
 namespace idroid::vm {
 namespace {
 
-constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
+constexpr uint64_t kMaxPages = (kMacGuestHi - kGuestLo) / kPage;
+uint64_t g_bits[kMaxPages / 64];  // 1 = used
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
@@ -142,22 +142,30 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 }  // namespace
 
-void reserve_all() {
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+int reserve_all(bool macos) {
+  const uint64_t hi = macos ? kMacGuestHi : kGuestHi;
+  const uint64_t size = hi - kGuestLo;
+  void* const start = reinterpret_cast<void*>(kGuestLo);
+  void* r = mmap(start, size, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r != reinterpret_cast<void*>(kGuestLo))
-    fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
-          (unsigned long long)kGuestHi, strerror(errno));
+  if (r == MAP_FAILED) return errno;
+  if (r != start) {
+    // Older kernels may treat the address as a hint.
+    munmap(r, size);
+    return ENOTSUP;
+  }
+  g_guest_hi = hi;
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  return 0;
 }
 
 void reset() {
   memobj::reset_local();
-  mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+  mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
-  clear_outside_nesting(kGuestLo, kGuestHi);
+  clear_outside_nesting(kGuestLo, g_guest_hi);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -177,12 +185,12 @@ void reset_keeping(const Range* kept, int nkept) {
     }
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < kGuestHi) {
-    if (any_used(cur, kGuestHi)) {
-      mmap(reinterpret_cast<void*>(cur), kGuestHi - cur, PROT_NONE,
+  if (cur < g_guest_hi) {
+    if (any_used(cur, g_guest_hi)) {
+      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
-    clear_outside_nesting(cur, kGuestHi);
+    clear_outside_nesting(cur, g_guest_hi);
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -257,7 +265,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
     return UINT64_MAX;
   };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
-  uint64_t top = kPages;
+  uint64_t top = (g_guest_hi - kGuestLo) / kPage;
   uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
   // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
@@ -322,7 +330,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   } else if (addr < kGuestLo || (addr & (kPage - 1))) {
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!range_in_guest(addr, len)) {
-    return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
+    return 3;  // KERN_NO_SPACE
   } else if (!(flags & 0x4000) && !is_free(addr, len)) {
     return 3;
   }

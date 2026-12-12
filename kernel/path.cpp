@@ -87,6 +87,14 @@ int chdir(const char* guest) {
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
             const char* base) {
+  // XNU's /.resolve/<flags>/ namespace is a lookup prefix, not a directory.
+  // The macOS setup marker uses 33: RESOLVE_NOFOLLOW_ANY | RESOLVE_UNIQUE.
+  // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_lookup.c
+  constexpr char kUniqueNoFollow[] = "/.resolve/33/";
+  const char* original = guest;
+  const bool unique_no_follow = strncmp(guest, kUniqueNoFollow, sizeof kUniqueNoFollow - 1) == 0;
+  if (unique_no_follow) guest += sizeof kUniqueNoFollow - 2;
+
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
@@ -126,11 +134,14 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     size_t saved = olen;
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
-    if (last && !follow_last) break;
+    if (last && !follow_last && !unique_no_follow) break;
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-    if (++links > 32) return darwin::ELOOP_;
+    if (lstat(tmp, &st) != 0) continue;
+    if (unique_no_follow && last && !S_ISDIR(st.st_mode) && st.st_nlink > 1)
+      return darwin::ENOTCAPABLE_;
+    if (!S_ISLNK(st.st_mode) || (last && !follow_last)) continue;
+    if (unique_no_follow || ++links > 32) return darwin::ELOOP_;
     ssize_t ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
@@ -150,7 +161,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     return 0;
   }
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
-  ILOG(kPath, "path %s -> %s", guest, host_out);
+  ILOG(kPath, "path %s -> %s", original, host_out);
   return 0;
 }
 

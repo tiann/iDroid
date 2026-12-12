@@ -13,6 +13,8 @@ inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZ
 // WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
 inline constexpr uint64_t kGuestHi = 0x1800000000ull;   // 96 GiB
+inline constexpr uint64_t kMacGuestHi = 0x7800000000ull;  // 480 GiB, above macOS's libmalloc reservation
+inline uint64_t g_guest_hi = kGuestHi;
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
@@ -29,13 +31,13 @@ bool is_heap_tag(uint32_t tag);
 
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
-inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < kGuestHi; }
+inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < g_guest_hi; }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
-  return a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a;
+  return a >= kGuestLo && a <= g_guest_hi && len <= g_guest_hi - a;
 }
 
-// Reserves the whole range PROT_NONE. Called once, before anything else maps.
-void reserve_all();
+// Reserves the guest range PROT_NONE without replacing any host mapping. Returns errno on failure.
+int reserve_all(bool macos);
 
 // Drops every guest mapping and starts over (exec).
 void reset();

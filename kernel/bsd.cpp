@@ -1811,6 +1811,35 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
+        if (d::g_macos_ssv && call == 181) {
+          // responsibility_set_pid_responsible_for_pid: target PID and responsible PID.
+          // The sealed launchd proxy sets its own attribution before exec'ing the service.
+          int64_t args[2];
+          if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          memcpy(args, gp<void>(a[2]), sizeof args);
+          if (strcmp(g_exe_path, "/usr/libexec/xpcproxy") ||
+              (args[0] && args[0] != proc::self_pid())) return Sys::fail(d::EPERM_);
+          if (args[1] < 0 || args[1] > INT32_MAX) return Sys::fail(d::EINVAL_);
+          int e = proc::set_self_responsible_pid(static_cast<int32_t>(args[1]));
+          ILOG(kLoad, "xpcproxy responsibility: pid %d responsible %lld status %d",
+               proc::self_pid(), (long long)args[1], e);
+          return e ? Sys::fail(e) : Sys::ok();
+        }
+        if (d::g_macos_ssv && call == 180) {
+          // responsibility_get_responsible_for_pid: PID, output PID and unique ID pointers.
+          uint64_t args[5];
+          if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          memcpy(args, gp<void>(a[2]), sizeof args);
+          if (args[0] > INT32_MAX || args[3] || args[4]) return Sys::fail(d::EINVAL_);
+          if (!vm::range_in_guest(args[1], 8) || !vm::range_in_guest(args[2], 8))
+            return Sys::fail(d::EFAULT_);
+          int32_t pid = proc::responsible_pid_of(static_cast<int32_t>(args[0]));
+          if (pid < 0) return Sys::fail(d::ESRCH_);
+          uint64_t value = static_cast<uint64_t>(pid);
+          memcpy(gp<void>(args[1]), &value, sizeof value);
+          memcpy(gp<void>(args[2]), &value, sizeof value);  // guest PIDs are never reused
+          return Sys::ok();
+        }
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
         return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
       }

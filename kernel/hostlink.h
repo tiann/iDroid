@@ -142,10 +142,11 @@ void sensor_interval(Sensor sensor, uint32_t us);
 // picture changed and has a client to send it to: at most kMaxFps times a second, and
 // not at all if what it reads is what it sent last.
 struct Picture {
+  enum class Format { Bgra8, Rgba16f, Bgr10Xr };
   const uint8_t* pixels;
   uint32_t width, height;
   uint64_t bytes_per_row;
-  bool rgba16f;
+  Format format;
 };
 inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());

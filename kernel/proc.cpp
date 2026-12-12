@@ -86,6 +86,7 @@ struct Proc {
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   int32_t asid;                   // audit session id (default 100000, inherited)
+  int32_t responsible_pid;        // process attributed with this process's work
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
@@ -271,6 +272,7 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   p.asid = 100000;
+  p.responsible_pid = pid;
   g_self = 0;
 }
 
@@ -746,6 +748,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = self().responsible_pid;
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -913,6 +916,7 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = self().responsible_pid;
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -1053,6 +1057,23 @@ int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+int32_t responsible_pid_of(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  return p && !p->exited ? p->responsible_pid : -1;
+}
+
+int set_self_responsible_pid(int32_t pid) {
+  shm::Hold h(g->lock);
+  // launchd's proxy receives the attribution for its new service.
+  if (self().ppid != 1) return d::EPERM_;
+  if (!pid) pid = self().pid;
+  Proc* responsible = by_pid(pid);
+  if (!responsible || responsible->exited) return d::ESRCH_;
+  self().responsible_pid = pid;
+  return 0;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {

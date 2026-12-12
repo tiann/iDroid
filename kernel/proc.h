@@ -98,6 +98,9 @@ uint32_t persona_of_pid(int32_t pid);
 int32_t asid();
 void set_asid(int32_t id);
 int32_t asid_of_pid(int32_t pid);
+// Guest process attribution used when launchd's proxy starts an XPC service.
+int32_t responsible_pid_of(int32_t pid);
+int set_self_responsible_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
