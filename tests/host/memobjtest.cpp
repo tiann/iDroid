@@ -404,6 +404,28 @@ int main() {
     check(all_ok, "32x concurrent 4-thread SIGSEGV first access on distinct remote mappings");
   }
 
+  // Simulate a write fault delivered after a peer has already unprotected the snapshot.
+  {
+    constexpr uint64_t len = 4 * vm::kPage;
+    constexpr uint64_t src = 0x400000000ull;
+    constexpr uint64_t dst = 0x400100000ull;
+    for (uint64_t addr : {src, dst}) {
+      if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        fatal("map copy-on-write test range failed");
+    }
+    if (memobj::vm_copy(src, len, dst) != 0) fatal("copy-on-write setup failed");
+    check(memobj::on_write_fault(dst), "first writer restores snapshot writability");
+    check(memobj::on_write_fault(dst), "late snapshot writer can retry once");
+    check(!memobj::on_write_fault(dst), "a repeated snapshot fault is returned to the guest");
+    memobj::on_protect(dst, len, PROT_READ);
+    if (mprotect(reinterpret_cast<void*>(dst), len, PROT_READ) != 0)
+      fatal("protect copy-on-write test range failed");
+    check(!memobj::on_write_fault(dst + vm::kPage), "read-only protection invalidates snapshot retries");
+    vm::release(src, len);
+    vm::release(dst, len);
+  }
+
   cleanup_dir(path::g_shm_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
