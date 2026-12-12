@@ -305,6 +305,18 @@ int main() {
   }
   gpu::g_rows = 64;
 
+  {
+    iosurface::Props p{};
+    p.plane_count = 2;
+    p.alloc_size = 0x107f00;
+    p.planes[0] = {852, 480, 0x14200, 1152, 0xaf880, 1, 1, 1, true, 0x200};
+    p.planes[1] = {426, 240, 0xb9a00, 1152, 0x57c80, 2, 1, 1, true, 0xafc00};
+    check(iosurface::layout(p) && p.planes[1].offset == 0xb9a00, "padded HEVC planes fit at base");
+    p.planes[1].size = 1152 * 240;
+    check(!iosurface::layout(p), "visible rows must fit after the prefix");
+    p.planes[1].base = p.planes[1].offset + 1;
+    check(!iosurface::layout(p), "pixel offset before base");
+  }
   if (failures) {
     fprintf(stderr, "iosurfacetest: %d failed\n", failures);
     return 1;

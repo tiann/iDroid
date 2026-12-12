@@ -128,7 +128,7 @@ constexpr uint64_t kRowAlign = 64;
 // size the creator gave may stop short of.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
                  uint64_t row_align, bool bytes_known, uint64_t& stride, uint64_t& size,
-                 uint64_t& extent) {
+                 uint64_t& extent, uint64_t prefix = 0) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
   uint64_t row_bytes;
@@ -144,13 +144,13 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   }
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
   if (!size) {
-    size = extent;
+    if (__builtin_add_overflow(extent, prefix, &size)) return false;
     return true;
   }
   // A caller may size the buffer to the last row's elements without trailing stride padding
   // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
   const uint64_t min_extent = rows ? (rows - 1) * stride + row_bytes : 0;
-  return min_extent <= size;
+  return prefix <= size && min_extent <= size - prefix;
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
@@ -271,6 +271,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
     const Plane& pl = p.planes[i];
     u64(o + 0x00, pl.width);
     u64(o + 0x08, pl.height);
+    u64(o + 0x10, pl.base);
     u64(o + 0x18, pl.offset);
     u64(o + 0x20, pl.bytes_per_row);
     u64(o + 0x28, pl.size);
@@ -331,13 +332,17 @@ bool layout_at(Props& p, uint64_t row_align) {
       if (!pl.element_height) pl.element_height = 1;
       const bool bytes_known = pl.bytes_per_element != 0;
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      // PlaneSize includes decoder padding before the first visible pixel.
+      // PlaneBase starts the allocation, PlaneOffset starts the visible rows.
+      if (!pl.offset) pl.offset = pl.has_base ? pl.base : align(at, row_align);
+      if (!pl.has_base) pl.base = pl.offset;
+      if (pl.offset < pl.base) return false;
       uint64_t extent;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
-      if (!pl.offset && i) pl.offset = align(at, row_align);
-      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
+                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent, pl.offset - pl.base)) return false;
+      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
       if (extent > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.offset + pl.size);
+      at = std::max(at, pl.base + pl.size);
       backed = std::max(backed, pl.offset + extent);
     }
     if (!p.alloc_size) p.alloc_size = at;
@@ -374,7 +379,7 @@ bool planes_overlap(const Props& p) {
     for (uint32_t j = i + 1; j < p.plane_count; ++j) {
       const Plane& a = p.planes[i];
       const Plane& b = p.planes[j];
-      if (a.size && b.size && a.offset < b.offset + b.size && b.offset < a.offset + a.size) return true;
+      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
     }
   return false;
 }

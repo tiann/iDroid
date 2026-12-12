@@ -44,6 +44,31 @@ int main(void) {
       CFRelease(surface);
       if (!correct) { printf("unexpected pixel layout %08x\n", format.unsignedIntValue); return 1; }
     }
+    // A decoder's plane allocation includes the rows before the visible image.
+    // The second plane fits at its base, but not if its size is added to the pixel offset.
+    NSDictionary *padded = @{
+      (id)kIOSurfaceWidth: @852, (id)kIOSurfaceHeight: @480,
+      (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+      (id)kIOSurfaceAllocSize: @0x107f00,
+      (id)kIOSurfacePlaneInfo: @[
+        @{@"IOSurfacePlaneBase": @0x200, @"IOSurfacePlaneOffset": @0x14200,
+          @"IOSurfacePlaneSize": @0xaf880, @"IOSurfacePlaneBytesPerRow": @1152,
+          @"IOSurfacePlaneWidth": @852, @"IOSurfacePlaneHeight": @480,
+          @"IOSurfacePlaneBytesPerElement": @1},
+        @{@"IOSurfacePlaneBase": @0xafc00, @"IOSurfacePlaneOffset": @0xb9a00,
+          @"IOSurfacePlaneSize": @0x57c80, @"IOSurfacePlaneBytesPerRow": @1152,
+          @"IOSurfacePlaneWidth": @426, @"IOSurfacePlaneHeight": @240,
+          @"IOSurfacePlaneBytesPerElement": @2}
+      ]
+    };
+    surface = IOSurfaceCreate((__bridge CFDictionaryRef)padded);
+    if (!surface) { puts("padded surface refused"); return 1; }
+    char *base = IOSurfaceGetBaseAddress(surface);
+    valid = IOSurfaceGetPlaneCount(surface) == 2 &&
+            IOSurfaceGetBaseAddressOfPlane(surface, 0) == base + 0x14200 &&
+            IOSurfaceGetBaseAddressOfPlane(surface, 1) == base + 0xb9a00;
+    CFRelease(surface);
+    if (!valid) { puts("unexpected padded plane offsets"); return 1; }
     puts("done");
     return 0;
   }
