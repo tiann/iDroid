@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+/** Host test of LogOptions: how much of a log an archive keeps, and which lines. */
+public final class LogOptionsTest {
+    static void check(boolean ok) { if (!ok) throw new AssertionError(); }
+
+    public static void main(String[] args) {
+        // A size is one the settings offer, or the default: a stored value from another
+        // version cannot make an archive of 4 GB.
+        check(LogOptions.tailMb(null) == 16);
+        check(LogOptions.tailMb("") == 16);
+        check(LogOptions.tailMb("64") == 64);
+        check(LogOptions.tailMb(" 256 ") == 256);
+        check(LogOptions.tailMb("0") == 0);            // the whole log
+        check(LogOptions.tailMb("7") == 16);           // not offered: the default
+        check(LogOptions.tailMb("999999") == 16);
+        check(LogOptions.tailMb("many") == 16);
+        check(LogOptions.tailMb("-1") == 16);
+        check(LogOptions.tailBytes(16) == 16L << 20);
+        check(LogOptions.tailBytes(0) == Long.MAX_VALUE);
+
+        // Words are separated by commas or spaces, and compared in lower case: a user typing
+        // "Open" means the same as "open".
+        check(LogOptions.words(null).length == 0);
+        check(LogOptions.words("   ").length == 0);
+        String[] w = LogOptions.words(" open, unlink  ,ERRNO ");
+        check(w.length == 3);
+        check("open".equals(w[0]) && "unlink".equals(w[1]) && "errno".equals(w[2]));
+
+        // No rule keeps everything; a rule keeps what it matches.
+        String[] none = new String[0];
+        check(LogOptions.keep("[42] gettimeofday(0, 0, 0, 0) = 0", none, false));
+        check(!LogOptions.keep("[42] gettimeofday(0, 0, 0, 0) = 0", none, true));
+        check(LogOptions.keep("[42] open(0x1, 0x2, 0, 0) = errno 0xd", none, true));
+        check(LogOptions.keep("ikernel: the log was cut short", none, true));
+        check(LogOptions.keep("[42] OPEN(0x1, 0x2, 0, 0) = 0", LogOptions.words("open"), false));
+        check(!LogOptions.keep("[42] stat64(0x1, 0x2, 0, 0) = 0", LogOptions.words("open"), false));
+
+        // The two rules narrow together: a line that either keeps is kept.
+        String[] words = LogOptions.words("unlink");
+        check(LogOptions.keep("[42] unlink(0x1, 0x2, 0, 0) = 0", words, true));
+        check(LogOptions.keep("[42] open(0x1, 0x2, 0, 0) = errno 0x2", words, true));
+        check(!LogOptions.keep("[42] gettimeofday(0, 0, 0, 0) = 0", words, true));
+
+        // What the settings say the archive keeps.
+        check("16 MB".equals(LogOptions.describe(16, none, false)));
+        check("the whole log".equals(LogOptions.describe(0, none, false)));
+        check("64 MB, errors only".equals(LogOptions.describe(64, none, true)));
+        check("64 MB, lines with open".equals(LogOptions.describe(64, LogOptions.words("open"), false)));
+        check("64 MB, errors only and lines with open"
+                .equals(LogOptions.describe(64, LogOptions.words("open"), true)));
+
+        System.out.println("LogOptionsTest: all ok");
+    }
+}

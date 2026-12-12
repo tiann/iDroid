@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
@@ -26,7 +27,7 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT }
+    private enum Page { MAIN, LOGS, ABOUT, LICENSES, TEXT }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -137,6 +138,7 @@ public final class SettingsActivity extends Activity {
         switch (page) {
             case MAIN: finish(); return;
             case TEXT: go(Page.LICENSES); return;
+            case LOGS: go(Page.MAIN); return;
             default: go(Page.MAIN);
         }
     }
@@ -153,6 +155,7 @@ public final class SettingsActivity extends Activity {
         updateDetail = logsDetail = null;
         switch (page) {
             case MAIN: main(); break;
+            case LOGS: logs(); break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -249,6 +252,7 @@ public final class SettingsActivity extends Activity {
                 v -> chooseLanguage(panel, language));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
+        row(g, getString(R.string.settings_logs_advanced), logsSummary(), v -> go(Page.LOGS));
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         boolean logging = panel.getBoolean(KernelLog.KEY, false);
         ui.switchRow(g, getString(R.string.settings_kernel_log),
@@ -348,6 +352,88 @@ public final class SettingsActivity extends Activity {
             hint = getString(R.string.phone_next_boot);
             render();
         });
+    }
+
+    /**
+     * What an archive of the logs keeps: how much of each log, and which of its lines.
+     *
+     * The defaults were wrong for a fault that has to be reproduced on a phone: with the trap
+     * log on, ikernel writes megabytes a second while iOS starts, so the last 16 MB of it is
+     * seconds of a boot, and three quarters of those lines are `kevent`/`workq` events that
+     * say nothing about a file call. Here the size is chosen outright and a line can be
+     * required to hold a word, or to carry an error.
+     */
+    private void logs() {
+        title.setText(R.string.settings_logs_advanced);
+        final android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        int mb = LogOptions.tailMb(panel.getString(LogOptions.KEY_TAIL, null));
+        String[] words = LogOptions.words(panel.getString(LogOptions.KEY_FILTER, null));
+        boolean errors = panel.getBoolean(LogOptions.KEY_ERRORS, false);
+
+        LinearLayout g = group(null);
+        row(g, getString(R.string.logs_size), mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB",
+                v -> chooseLogSize(panel, mb));
+        ui.footer(g, getString(R.string.logs_size_detail));
+
+        g = group(null);
+        String filter = panel.getString(LogOptions.KEY_FILTER, null);
+        row(g, getString(R.string.logs_filter),
+                filter == null || filter.trim().isEmpty() ? getString(R.string.logs_filter_none) : filter,
+                v -> askLogFilter(panel));
+        row(g, getString(R.string.logs_errors), getString(errors ? R.string.logs_errors_on : R.string.logs_errors_off),
+                v -> {
+                    panel.edit().putBoolean(LogOptions.KEY_ERRORS, !errors).apply();
+                    render();  // (not inside the row's own callback)
+                    body.post(this::render);
+                });
+        ui.footer(g, getString(R.string.logs_filter_detail));
+
+        g = group(null);
+        row(g, getString(R.string.logs_what), LogOptions.describe(mb, words, errors), null);
+    }
+
+    /** The size of each log an archive keeps. */
+    private void chooseLogSize(android.content.SharedPreferences prefs, int current) {
+        String[] labels = new String[LogOptions.TAILS.length];
+        int checked = 0;
+        for (int i = 0; i < LogOptions.TAILS.length; ++i) {
+            int mb = LogOptions.TAILS[i];
+            labels[i] = mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB";
+            if (mb == current) checked = i;
+        }
+        ui.choose(null, labels, checked, which -> {
+            prefs.edit().putString(LogOptions.KEY_TAIL, String.valueOf(LogOptions.TAILS[which])).apply();
+            render();
+        });
+    }
+
+    /** The words a line has to hold: typed, or cleared. */
+    private void askLogFilter(android.content.SharedPreferences prefs) {
+        final android.widget.EditText box = new android.widget.EditText(this);
+        box.setSingleLine();
+        box.setHint(R.string.logs_filter_hint);
+        box.setTextColor(WHITE);
+        box.setHintTextColor(GREY);
+        box.setText(prefs.getString(LogOptions.KEY_FILTER, ""));
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(R.string.logs_filter)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    prefs.edit().putString(LogOptions.KEY_FILTER, box.getText().toString().trim()).apply();
+                    body.post(this::render);
+                })
+                .show();
+    }
+
+    /** What the archive keeps now, said in one line under the entry. */
+    private String logsSummary() {
+        android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        return LogOptions.describe(LogOptions.tailMb(panel.getString(LogOptions.KEY_TAIL, null)),
+                LogOptions.words(panel.getString(LogOptions.KEY_FILTER, null)),
+                panel.getBoolean(LogOptions.KEY_ERRORS, false));
     }
 
     private void about() {

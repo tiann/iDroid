@@ -47,11 +47,21 @@ final class LogShare {
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
         File home = Kernel.home(c);
+        // How much of each log, and what of it: the settings' advanced page (LogOptions).
+        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        int mb = LogOptions.tailMb(prefs.getString(LogOptions.KEY_TAIL, null));
+        String[] words = LogOptions.words(prefs.getString(LogOptions.KEY_FILTER, null));
+        boolean errors = prefs.getBoolean(LogOptions.KEY_ERRORS, false);
+        long max = LogOptions.tailBytes(mb);
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
-            text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
-            for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
-            for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
-            logcat(out);
+            text(out, "device.txt", "Collected " + new Date() + "\n\n"
+                    + "This archive keeps: " + LogOptions.describe(mb, words, errors) + "\n\n"
+                    + SettingsActivity.device(c) + "\n" + listing(home));
+            for (String name : LOGS) tail(out, name, new File(home, name), max, words, errors);
+            // The settings files are a handful of lines each and are what says how the boot
+            // was made: they are kept whole, not filtered - "errors only" would keep none.
+            for (String name : SETTINGS) tail(out, name, new File(home, name), max);
+            logcat(out, words, errors);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         }
         return zip;
@@ -102,9 +112,23 @@ final class LogShare {
         out.closeEntry();
     }
 
-    /** A file's last bytes, with a line that says what was left out. */
+    /** A file's last bytes, whole: what an archive of a settings file wants. */
     private static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
+        tail(out, name, f, max, new String[0], false);
+    }
+
+    /**
+     * A file's last bytes, with a line that says what was left out - and, when the settings
+     * name a rule, only the lines it keeps, with a line that says how many of how many.
+     *
+     * A log that fills a gigabyte is read a line at a time and filtered as it is written, so
+     * the archive is the lines about the fault rather than the noise around them, and the
+     * whole of a log can be asked for without holding it in memory.
+     */
+    private static void tail(ZipOutputStream out, String name, File f, long max, String[] words,
+                             boolean errorsOnly) throws IOException {
         if (!f.isFile()) return;
+        boolean filtering = words.length > 0 || errorsOnly;
         try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
             long len = r.length(), from = Math.max(0, len - max);
             out.putNextEntry(new ZipEntry(name));
@@ -112,7 +136,34 @@ final class LogShare {
             r.seek(from);
             if (from > 0) while (r.getFilePointer() < len && r.read() != '\n') { }  // from a line's start
             byte[] buf = new byte[64 << 10];
-            for (int n; (n = r.read(buf)) > 0; ) out.write(buf, 0, n);
+            if (!filtering) {
+                for (int n; (n = r.read(buf)) > 0; ) out.write(buf, 0, n);
+            } else {
+                long kept = 0, seen = 0;
+                StringBuilder line = new StringBuilder();
+                for (int n; (n = r.read(buf)) > 0; ) {
+                    for (int i = 0; i < n; ++i) {
+                        char ch = (char) (buf[i] & 0xff);  // the logs are ASCII
+                        if (ch != '\n') { line.append(ch); continue; }
+                        ++seen;
+                        if (LogOptions.keep(line.toString(), words, errorsOnly)) {
+                            line.append('\n');
+                            out.write(line.toString().getBytes("UTF-8"));
+                            ++kept;
+                        }
+                        line.setLength(0);
+                    }
+                }
+                if (line.length() > 0) {  // (a last line with no newline of its own)
+                    ++seen;
+                    if (LogOptions.keep(line.toString(), words, errorsOnly)) {
+                        out.write(line.toString().getBytes("UTF-8"));
+                        ++kept;
+                    }
+                }
+                out.write(("[kept " + kept + " of " + seen + " lines: " + LogOptions.rule(words, errorsOnly)
+                        + "]\n").getBytes("UTF-8"));
+            }
             out.closeEntry();
         } catch (IOException e) {
             out.closeEntry();  // (one unreadable file does not spoil the rest)
@@ -120,7 +171,7 @@ final class LogShare {
     }
 
     /** This app's own log lines (an app reads no one else's), the last LOGCAT_TAIL bytes of them. */
-    private static void logcat(ZipOutputStream out) throws IOException {
+    private static void logcat(ZipOutputStream out, String[] words, boolean errorsOnly) throws IOException {
         Process p;
         try {
             p = new ProcessBuilder("logcat", "-d", "-v", "threadtime").redirectErrorStream(true).start();
@@ -142,12 +193,35 @@ final class LogShare {
         } finally {
             p.destroy();
         }
-        out.putNextEntry(new ZipEntry("logcat.txt"));
-        if (total <= ring.length) out.write(ring, 0, (int) total);
-        else {
+        // The ring is the last LOGCAT_TAIL bytes, read back in order; the settings' rule is
+        // applied to it line by line, as it is to a kernel log.
+        byte[] all;
+        if (total <= ring.length) {
+            all = java.util.Arrays.copyOf(ring, (int) total);
+        } else {
             int at = (int) (total % ring.length);
-            out.write(ring, at, ring.length - at);
-            out.write(ring, 0, at);
+            all = new byte[ring.length];
+            System.arraycopy(ring, at, all, 0, ring.length - at);
+            System.arraycopy(ring, 0, all, ring.length - at, at);
+        }
+        out.putNextEntry(new ZipEntry("logcat.txt"));
+        if (words.length == 0 && !errorsOnly) {
+            out.write(all);
+        } else {
+            long kept = 0, seen = 0;
+            StringBuilder line = new StringBuilder();
+            for (byte b : all) {
+                if (b != '\n') { line.append((char) (b & 0xff)); continue; }
+                ++seen;
+                if (LogOptions.keep(line.toString(), words, errorsOnly)) {
+                    line.append('\n');
+                    out.write(line.toString().getBytes("UTF-8"));
+                    ++kept;
+                }
+                line.setLength(0);
+            }
+            out.write(("[kept " + kept + " of " + seen + " lines: " + LogOptions.rule(words, errorsOnly) + "]\n")
+                    .getBytes("UTF-8"));
         }
         out.closeEntry();
     }
