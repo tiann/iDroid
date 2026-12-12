@@ -181,7 +181,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
-	"com.apple.gamepolicyd",
 	"com.apple.passd",
 	"com.apple.financed",
 	"com.apple.seserviced",
@@ -283,6 +282,8 @@ var launchdDisabledLabels = []string{
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 var launchdReenabledLabels = []string{
+	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
+	"com.apple.gamepolicyd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
