@@ -97,9 +97,12 @@ void path_arg(uint64_t addr, char* out, size_t cap) {
   size_t got = 0;
   if (addr) {
     while (got < sizeof raw) {
-      // Up to the next page: the pages after it may not be the guest's, and a read that
-      // crosses into one of those fails as a whole.
-      size_t to_page = vm::kPage - static_cast<size_t>((addr + got) & (vm::kPage - 1));
+      // Up to the next host page: the pages after it may not be the guest's, and a read that
+      // crosses into one of those fails as a whole. What bounds a mapping is the host's page,
+      // not the guest's: vm::kPage is 16 KiB while the mapping is made in 4 KiB pages, so a
+      // name ending near the end of one mapped page was cut off by the unmapped page after it.
+      constexpr size_t kHostPage = 0x1000;
+      size_t to_page = kHostPage - static_cast<size_t>((addr + got) & (kHostPage - 1));
       size_t want = sizeof raw - got < to_page ? sizeof raw - got : to_page;
       if (!copy_in(raw + got, addr + got, want)) break;
       bool ended = memchr(raw + got, 0, want) != nullptr;

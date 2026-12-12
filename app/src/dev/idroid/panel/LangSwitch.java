@@ -25,11 +25,10 @@ final class LangSwitch {
             // process's own context was wrapped at startup with whatever was chosen then, and
             // a screen's context is made from it, so choosing "follow the phone" after having
             // chosen a language would otherwise keep that language until the process restarts.
-            // The configuration to go back to is the one the process started with, which the
-            // application keeps (PanelApplication.plain).
-            Context root = PanelApplication.plain();
-            if (root == null || root == base) return base;
-            return base.createConfigurationContext(new Configuration(root.getResources().getConfiguration()));
+            // Only the locale is put back, not the whole configuration of the process: the rest
+            // of it is the screen's own, and a screen in split screen or on a tablet has a width,
+            // a height and an orientation the application's configuration does not have.
+            locale = java.util.Locale.getDefault();
         }
         Configuration config = new Configuration(base.getResources().getConfiguration());
         config.setLocale(locale);

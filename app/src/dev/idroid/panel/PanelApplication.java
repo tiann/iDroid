@@ -17,17 +17,8 @@ import android.app.Application;
  * the choice at the moment it is made asks for LangSwitch.app() instead.
  */
 public final class PanelApplication extends Application {
-    /** The context the process was made with, before any language was chosen for it. */
-    private static android.content.Context sPlain;
-
-    /** That context: what going back to the phone's language is measured from. */
-    static android.content.Context plain() {
-        return sPlain;
-    }
-
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        sPlain = base;
         super.attachBaseContext(LangSwitch.wrap(base));
     }
 }

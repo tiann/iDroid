@@ -74,18 +74,31 @@ final class LogOptions {
         if (line == null) return false;
         if (words.length == 0 && !errorsOnly) return true;
         String lower = line.toLowerCase(java.util.Locale.ROOT);
-        if (errorsOnly && !isError(lower)) return false;
+        if (errorsOnly && !isError(line)) return false;
         if (words.length == 0) return true;
         for (String w : words) if (lower.contains(w)) return true;
         return false;
     }
 
-    /** Whether a line of a log, in lower case, says that something went wrong. */
-    static boolean isError(String lower) {
-        if (lower.startsWith("ikernel:")) return true;  // the kernel's notes: a cut log, a refusal
-        if (lower.contains("errno ")) return true;      // the answer of a call that failed
-        for (String bad : ERROR_WORDS) if (lower.contains(bad)) return true;
+    /**
+     * Whether a line of a log says that something went wrong. What the call was given is not
+     * read: a file called error.log, and a write whose first bytes spell "failed", are the
+     * guest's own text and say nothing about the call. Only its name and its answer are.
+     */
+    static boolean isError(String line) {
+        String said = withoutArgs(line.toLowerCase(java.util.Locale.ROOT));
+        if (said.startsWith("ikernel:")) return true;   // the kernel's notes: a cut log, a refusal
+        if (said.contains("errno ")) return true;       // the answer of a call that failed
+        for (String bad : ERROR_WORDS) if (said.contains(bad)) return true;
         return false;
+    }
+
+    /** A line with what the call was given cut out: "name(args) = answer" -> "name = answer". */
+    private static String withoutArgs(String lower) {
+        int open = lower.indexOf('(');
+        int close = lower.lastIndexOf(')');
+        if (open < 0 || close < open) return lower;
+        return lower.substring(0, open) + lower.substring(close + 1);
     }
 
     /** How the tools that write these logs, and Android's own, say a thing did not happen. */

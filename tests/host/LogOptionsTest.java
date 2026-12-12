@@ -52,6 +52,11 @@ public final class LogOptionsTest {
         check(LogOptions.keep("fwprep: failed to unpack the image", none, true));
         check(LogOptions.keep("AndroidRuntime: FATAL EXCEPTION: main", none, true));
         check(!LogOptions.keep("fwprep: unpacked the image", none, true));
+        // What the call was given is the guest's own text: a file named error.log, or a write
+        // whose first bytes spell "failed", says nothing about the call.
+        check(!LogOptions.keep("[42] open(\"/Documents/error.log\", 0x0, 0, 0) = 0", none, true));
+        check(!LogOptions.keep("[42] write(0x3, \"failed to start\", 0xf) = 0xf", none, true));
+        check(LogOptions.keep("[42] open(\"/Documents/error.log\", 0x0, 0, 0) = errno 0x2", none, true));
 
         // What the settings say the archive keeps.
         check("16 MB".equals(LogOptions.describe(16, none, false)));
