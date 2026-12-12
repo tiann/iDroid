@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:25:39 +0000
+Subject: [PATCH] Image format queries are cached
+
+Core::image_format_properties asks vkGetPhysicalDeviceImageFormatProperties2 at every texture
+and view the runtime makes. The answer depends on the physical device alone, so it is kept per
+query (format, type, tiling, usage, flags, and the view formats of a chained
+VkImageFormatListCreateInfo); a query that chains any other structure is asked every time, as
+before. Only definitive answers are kept: the properties, or
+VK_ERROR_FORMAT_NOT_SUPPORTED; any other error (out of host or device memory) is an answer for
+that call alone, and the next asks again.
+
+Not measured on its own: it rode in a fork's builds on a Galaxy S24 Ultra (Adreno 750) across
+about ten device tests with no rendering difference seen, beside other changes.
+
+Upstream-Status: Pending
+Signed-off-by: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs | 78 +++++++++++++++++++++--
+ 1 file changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..e97f9f549e70cddc8d4f115225e609b15b3f03f3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -38,7 +38,7 @@ use std::collections::HashMap;
+ use std::ffi::{c_char, CString};
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
++use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+ 
+@@ -244,6 +244,49 @@ fn role(core: &Arc<Core>) -> Role {
+     }
+ }
+ 
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct ImageFormatKey {
++    format: vk::Format,
++    ty: vk::ImageType,
++    tiling: vk::ImageTiling,
++    usage: vk::ImageUsageFlags,
++    flags: vk::ImageCreateFlags,
++    view_formats: Vec<vk::Format>,
++}
++
++/// Extracts an immutable cache key for `info` when its `p_next` chain contains at most
++/// `VkImageFormatListCreateInfo`. Returns `None` if any other extension struct is chained.
++fn image_format_cache_key(info: &vk::PhysicalDeviceImageFormatInfo2<'_>) -> Option<ImageFormatKey> {
++    let mut view_formats = Vec::new();
++    let mut next = info.p_next as *const vk::BaseInStructure<'_>;
++    while !next.is_null() {
++        // SAFETY: `info.p_next` points to a valid chain of Vulkan input structures for the call.
++        let header = unsafe { &*next };
++        match header.s_type {
++            vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO => {
++                // SAFETY: `s_type` identifies `VkImageFormatListCreateInfo`.
++                let list = unsafe { &*(next.cast::<vk::ImageFormatListCreateInfo<'_>>()) };
++                if list.view_format_count > 0 && !list.p_view_formats.is_null() {
++                    for i in 0..list.view_format_count as usize {
++                        // SAFETY: `p_view_formats` holds `view_format_count` formats.
++                        view_formats.push(unsafe { *list.p_view_formats.add(i) });
++                    }
++                }
++            }
++            _ => return None,
++        }
++        next = header.p_next;
++    }
++    Some(ImageFormatKey {
++        format: info.format,
++        ty: info.ty,
++        tiling: info.tiling,
++        usage: info.usage,
++        flags: info.flags,
++        view_formats,
++    })
++}
++
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
+@@ -450,6 +493,9 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    /// [`Core::image_format_properties`]'s immutable-device answers (`VkPhysicalDeviceImageFormatInfo2`
++    /// with at most `VkImageFormatListCreateInfo` in `p_next`).
++    image_format_cache: RwLock<HashMap<ImageFormatKey, Option<vk::ImageFormatProperties>>>,
+     /// What a texture buffer's offset and width take
+     /// ([`Device::minimum_texture_buffer_alignment`]).
+     pub(crate) texels: crate::texture::TexelLimits,
+@@ -1095,6 +1141,7 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            image_format_cache: RwLock::new(HashMap::new()),
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+@@ -2032,15 +2079,38 @@ impl Core {
+         {
+             return None;
+         }
++        let key = image_format_cache_key(info);
++        if let Some(key) = &key {
++            let cache = self
++                .image_format_cache
++                .read()
++                .unwrap_or_else(PoisonError::into_inner);
++            if let Some(&cached) = cache.get(key) {
++                return cached;
++            }
++        }
+         let mut properties = vk::ImageFormatProperties2::default();
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
++        let result = unsafe {
+             self.instance
+                 .vk()
+                 .get_physical_device_image_format_properties2(self.physical, info, &mut properties)
++        };
++        let queried = match result {
++            Ok(()) => Some(properties.image_format_properties),
++            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
++            // Out of host or device memory, or any other error: an answer for now only, not
++            // kept, so the next call asks again.
++            Err(_) => return None,
++        };
++        if let Some(key) = key {
++            let mut cache = self
++                .image_format_cache
++                .write()
++                .unwrap_or_else(PoisonError::into_inner);
++            cache.insert(key, queried);
+         }
+-        .ok()
+-        .map(|()| properties.image_format_properties)
++        queried
+     }
+ 
+     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
