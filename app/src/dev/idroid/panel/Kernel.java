@@ -64,6 +64,10 @@ final class Kernel {
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        Device device = Device.current(c);
+        java.util.List<String> program = lines(new File(home, "ikernel.run"));
+        if (device == Device.PHONE && program.isEmpty() && port > 0)
+            boot.watchPhone(Setup.firstBoot(c));
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
@@ -75,7 +79,6 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        Device device = Device.current(c);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -116,7 +119,6 @@ final class Kernel {
         }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
-        java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         try {
             process = new ProcessBuilder(cmd)
@@ -259,6 +261,18 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
+    static synchronized boolean restartWaitingPhone(Context c, BootStats expected) {
+        if (expected == null || expected != stats || process == null || process != expected.child
+                || Device.current(c) != Device.PHONE || !hasFirmware(c)) return false;
+        String report = BootDiagnostics.summary(c, expected);
+        if (expected.waiting(android.os.SystemClock.elapsedRealtime()) == null || HomeReady.isSince(c, 0))
+            return false;
+        BootDiagnostics.keepPrevious(c, report);
+        restartPhone(c);
+        return true;
     }
 
     /** Powers the phone off: ends every guest process. */
