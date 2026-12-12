@@ -230,8 +230,11 @@ void dispatch(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
-  const FsCall* named = fs_call(n);
-  if (named != nullptr && log_on(Log::kFs)) {
+  // The mask first: fs_call is a scan of the table, and it is asked for every BSD call of the
+  // system, most of which are not file calls at all. With the mask off - which is every boot
+  // that did not ask for it - the table is not looked at.
+  const FsCall* named = __builtin_expect(log_on(Log::kFs), 0) ? fs_call(n) : nullptr;
+  if (named != nullptr) {
     // --log fs: the file calls, each with the names it was given and its result. The two
     // masks are separate: with both on, a line of this kind and a line of the other are both
     // written, which is what a mask means everywhere else in ikernel.

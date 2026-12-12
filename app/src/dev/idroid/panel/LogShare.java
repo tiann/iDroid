@@ -56,7 +56,8 @@ final class LogShare {
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n"
                     + "This archive keeps: " + LogOptions.describe(mb, words, errors)
-                    + " of ikernel.log (the other logs and the settings are kept whole)\n\n"
+                    + " of ikernel.log; every other log and the settings are kept from their end"
+                    + " up to that many bytes, and the rule is applied to ikernel.log only\n\n"
                     + SettingsActivity.device(c) + "\n" + listing(home));
             // The word rule is for ikernel's log, the one that grows without bound. The others
             // are small enough to keep whole, and its words cut them to nonsense: with the rule
