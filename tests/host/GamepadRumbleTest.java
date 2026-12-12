@@ -50,6 +50,21 @@ public final class GamepadRumbleTest implements GamepadRumble.Sink {
         expect(stopped + 3, 0, 0);
     }
 
+    private void capture() {
+        int[] ids = {3, 7};
+        output.offer(0x5100, 0x132);
+        long due = output.flush(this, 10);
+        for (int i = 0; i < 2; i++) { // capture and release
+            if (!GamepadRumble.sameMotors(2, ids, 2, new int[] {3, 7})) output.reset();
+            check(output.flush(this, due - 1) == due && calls == 1, "capture interrupted vibration");
+        }
+        output.flush(this, due);
+        check(calls == 2 && levels == 0x5100 && pulses == 0, "capture lost sustain or replayed pulse");
+        check(GamepadRumble.sameMotors(1, null, 1, null), "legacy vibrator replaced");
+        check(!GamepadRumble.sameMotors(2, ids, 2, new int[] {7, 3}), "motor remapping ignored");
+        check(!GamepadRumble.sameMotors(1, null, 0, null), "motor removal ignored");
+    }
+
     private void sustained() {
         output.offer(0x5100, 0x132);
         long due = output.flush(this, 10);
@@ -85,6 +100,7 @@ public final class GamepadRumbleTest implements GamepadRumble.Sink {
 
     public static void main(String[] args) {
         new GamepadRumbleTest().focus();
+        new GamepadRumbleTest().capture();
         new GamepadRumbleTest().identify();
         new GamepadRumbleTest().sustained();
         GamepadRumbleTest a = new GamepadRumbleTest(), b = new GamepadRumbleTest();

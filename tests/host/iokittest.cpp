@@ -70,7 +70,7 @@ namespace hostlink {
 int g_refresh_hz = 60;
 DeviceInfo boot_keyboards[kKeyboards], boot_mice[kMice], boot_gamepads[kGamepads];
 void keyboard_leds(unsigned, int, uint32_t) {}
-void gamepad_owner(unsigned, int) {}
+void gamepad_owner(unsigned, int, uint32_t) {}
 void gamepad_color(unsigned, uint32_t) {}
 void gamepad_motion(unsigned, bool) {}
 void gamepad_motor(unsigned, uint32_t) {}
@@ -100,6 +100,7 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 namespace ipc {
 uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
 uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
+bool io_interest_alive(uint64_t) { abort(); }
 bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x4000) {

@@ -16,6 +16,12 @@ final class GamepadRumble {
     private int levels, playing, peaks, pulses;
     private boolean pending;
 
+    // Pointer capture can recreate Android wrappers on the same controller.
+    // Keep the active handles and renewal deadline if the channel mapping survived.
+    static boolean sameMotors(int channels, int[] ids, int next, int[] available) {
+        return channels == next && java.util.Arrays.equals(ids, available);
+    }
+
     // IDGV: four sustained amplitudes, plus an optional pulse on one motor.
     void offer(int motors, int pulse) {
         levels = motors;

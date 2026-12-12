@@ -528,7 +528,7 @@ final class Gamepad {
                 int count = available == null ? 0 : available.length;
                 Vibrator single = count >= 2 ? null : count == 1 ? manager.getVibrator(available[0]) : device.getVibrator();
                 int next = count >= 4 ? 4 : count >= 2 ? 2 : single.hasVibrator() ? 1 : 0;
-                if (channels == next && (next >= 2 ? rumble == manager : motor == single)) return;
+                if (GamepadRumble.sameMotors(channels, ids, next, available)) return;
                 cancelRumble();
                 output.reset();
                 channels = next;
