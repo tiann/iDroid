@@ -41,7 +41,6 @@ void logf(const char* fmt, ...) {
 
 // The kernel pieces proc.cpp calls that a host test does not bring.
 struct ThreadHost;
-ThreadHost* current_thread() { return nullptr; }
 
 namespace darwin {
 int err(int linux_errno) { return linux_errno; }
@@ -50,20 +49,13 @@ int err(int linux_errno) { return linux_errno; }
 namespace ipc {
 int task_create_for_spawn(int32_t, int) { return 0; }
 void become_task(int) {}
-void task_destroy(int) {}
+void task_destroy(int, int32_t) {}
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 }
 
 namespace battery {
 void before_fork() {}
 void after_fork(bool) {}
-}
-
-namespace hostlink {
-void battery_before_fork() {}
-void battery_after_fork(bool) {}
-void volume_before_fork() {}
-void volume_after_fork(bool) {}
 }
 
 namespace threads {
