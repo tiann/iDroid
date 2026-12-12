@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
 import android.hardware.camera2.*;
@@ -217,12 +218,27 @@ final class CameraLink implements Closeable {
                           Math.min(1080, Math.min(w, h)));
     }
 
+    private static boolean constrainedMemory(Context context) {
+        ActivityManager am = context.getSystemService(ActivityManager.class);
+        if (am == null) return false;
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(info);
+        // 8 GB phones expose ~7.3–7.8 GiB totalMem; 12 GB+ phones expose >10.5 GiB.
+        return info.totalMem > 0 && info.totalMem <= 9L * 1024 * 1024 * 1024;
+    }
+
     private static Size stillSize(Context context, CameraCharacteristics info, Size[] sizes) {
-        int[] caps = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
-        if (caps != null) {
-            for (int cap : caps)
-                if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)
-                    return selectSize(sizes, 4096, 3072);
+        // On 8 GB devices, pairing a 12 MP YUV_420_888 burst stream with preview causes
+        // Android's camera HAL (DMA-BUF/ISP rings), ImageReader, and guest pixel-buffer
+        // pools to spike hundreds of megabytes and trigger Android LMK seconds after
+        // opening Camera. Reuse the preview stream for stills on 8 GB phones.
+        if (!constrainedMemory(context)) {
+            int[] caps = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+            if (caps != null) {
+                for (int cap : caps)
+                    if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)
+                        return selectSize(sizes, 4096, 3072);
+            }
         }
         return previewSize(context, sizes);
     }
@@ -357,7 +373,10 @@ final class CameraLink implements Closeable {
         byte[] row = new byte[width];
         frame[0] = (byte) tag;
         ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
-        ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3);
+        // Still capture serializes one frame in flight (sending && tag == 1 returns), so
+        // 2 buffers suffice for the still reader while preview keeps 3 for smooth draining.
+        int maxImages = tag == 1 ? 2 : 3;
+        ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
             private boolean sending;
 
