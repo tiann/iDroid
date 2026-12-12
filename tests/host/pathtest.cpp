@@ -162,6 +162,26 @@ int main() {
   at("/dir/file", want);
   expect("/.nofollow/dir/../dir/file", 0, want);
   expect("/.nofollow/missing", 0, nullptr);  // resolve does not look: the host call reports it
+  // A lookup that may not pass through a link anywhere stops at one in the middle, as XNU
+  // answers FSOPT_NOFOLLOW_ANY: the flag is what makes the difference, not the path.
+  {
+    char through[path::kMax];
+    at("/dir/file", want);
+    if (path::resolve("/link/file", true, through) != 0 || strcmp(through, want) != 0) {
+      fprintf(stderr, "FAIL /link/file: a link on the way is followed by default\n");
+      ++failures;
+    }
+    if (path::resolve("/link/file", true, through, nullptr, nullptr, nullptr, true) != darwin::ELOOP_) {
+      fprintf(stderr, "FAIL /link/file: no link anywhere\n");
+      ++failures;
+    }
+    at("/dir/file", want);
+    if (path::resolve("/dir/sub/../file", true, through, nullptr, nullptr, nullptr, true) != 0 ||
+        strcmp(through, want) != 0) {
+      fprintf(stderr, "FAIL /dir/sub/../file: no link anywhere, and none\n");
+      ++failures;
+    }
+  }
   // The name alone is not the prefix: it is an ordinary component, which is not there.
   snprintf(want, sizeof want, "%s/.nofollow", root);
   expect("/.nofollow", 0, want, true, 0);

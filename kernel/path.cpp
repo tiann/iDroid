@@ -86,7 +86,7 @@ int chdir(const char* guest) {
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base, bool* nofollow) {
+            const char* base, bool* nofollow, bool no_link_anywhere) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   if (nofollow) *nofollow = false;
@@ -148,6 +148,9 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
     if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+    // A lookup that may not pass through a link at all stops at the first one it meets in
+    // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY.
+    if (no_link_anywhere) return darwin::ELOOP_;
     if (++links > 32) return darwin::ELOOP_;
     ssize_t ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;

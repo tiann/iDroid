@@ -144,19 +144,19 @@ int fd_guest_path(int fd, char* out) {
 // and the host call made on the result has to take the link itself too - a chmod, a chown,
 // a truncate or an xattr write would otherwise follow it and change what it points at.
 int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
-            bool* nofollow = nullptr) {
+            bool* nofollow = nullptr, bool no_link_anywhere = false) {
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out, nullptr, nofollow);
+    return path::resolve(g, follow, host_out, guest_out, nullptr, nofollow, no_link_anywhere);
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base, nofollow);
+  return path::resolve(g, follow, host_out, guest_out, base, nofollow, no_link_anywhere);
 }
 
 int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
-       bool* nofollow = nullptr) {
+       bool* nofollow = nullptr, bool no_link_anywhere = false) {
   const char* g = gstr(p);
   if (!g) return d::EFAULT_;
-  return at_path(dirfd, g, follow, host_out, guest_out, nofollow);
+  return at_path(dirfd, g, follow, host_out, guest_out, nofollow, no_link_anywhere);
 }
 
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
@@ -580,8 +580,8 @@ constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x
 constexpr uint64_t kAttrMaxBuffer = 8192;
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
-// Not following the last link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done
-// below. The other restriction a lookup can carry - nothing outside the starting directory,
+// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
+// The other restriction a lookup can carry - nothing outside the starting directory,
 // FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
 // here (path::resolve) and the host then looks that up again for each operation, so what
 // was checked is not held until the file is changed. A call that asks for it is refused
@@ -1214,7 +1214,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (!S_ISDIR(ds.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
       }
       bool nofollow = false;
-      if ((e = at_path(dirfd, name, follow, hp, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
+      // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
+      // component: the resolver answers ELOOP for one in the middle.
+      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
+      if ((e = at_path(dirfd, name, follow, hp, nullptr, &nofollow, no_links))) { *out = Sys::fail(e); return true; }
       if (nofollow) follow = false;  // the guest's own prefix asks for the link itself
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).

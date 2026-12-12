@@ -31,8 +31,10 @@ int chdir(const char* guest);
 // last component is never followed: the guest's libraries write it to say so. nofollow,
 // when given, says whether that happened, so that the host call is made not to follow it
 // either - open(2) with O_NOFOLLOW, stat(2)'s lstat - rather than resolving the link.
+// no_link_anywhere, when true, is a lookup that may not pass through a symbolic link at
+// all (FSOPT_NOFOLLOW_ANY): one in the middle of the path is ELOOP, as XNU's namei answers.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
-            const char* base_guest = nullptr, bool* nofollow = nullptr);
+            const char* base_guest = nullptr, bool* nofollow = nullptr, bool no_link_anywhere = false);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared NetworkCache body. unlink_file follows unlink(2)'s return convention.

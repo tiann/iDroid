@@ -281,6 +281,23 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   return host(fd);
 }
 
+// Whether the caller may reach a file as it is, by the guest's owner and mode of it. The
+// symlink-oriented calls use it where the host call cannot be told not to follow the link,
+// as Android's faccessat cannot. Returns 0 or a Darwin errno.
+int access_guest(const char* host_path, int mode) {
+  struct stat st;
+  if (lstat(host_path, &st) != 0) return d::err(errno);
+  d::apply_guest_mode(st, host_path, -1, false);
+  const proc::Cred& cr = proc::cred();
+  if (cr.euid == 0) return 0;
+  const int shift = st.st_uid == cr.euid ? 6 : st.st_gid == cr.egid ? 3 : 0;
+  const uint32_t bits = (static_cast<uint32_t>(st.st_mode) >> shift) & 7;
+  if ((mode & R_OK) && !(bits & 4)) return d::EACCES_;
+  if ((mode & W_OK) && !(bits & 2)) return d::EACCES_;
+  if ((mode & X_OK) && !(bits & 1)) return d::EACCES_;
+  return 0;
+}
+
 Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   struct stat st;
   int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
@@ -1358,7 +1375,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
       // "/.nofollow/" asks about the link itself: access(2) would answer for its target.
-      return host(nofollow ? faccessat(AT_FDCWD, hp, amode, AT_SYMLINK_NOFOLLOW) : access(hp, amode));
+      // faccessat with AT_SYMLINK_NOFOLLOW is not the way there: Android's C library refuses
+      // that combination with EINVAL, which would fail every such call. The link's own owner
+      // and mode are read instead, and the question answered from them.
+      if (nofollow) return Sys::fail(access_guest(hp, amode));
+      return host(access(hp, amode));
     }
     case B_access_extended: {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -1385,7 +1406,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
           if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
-          else if (nofollow) res = faccessat(AT_FDCWD, hp, mode, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : d::err(errno);
+          else if (nofollow) res = access_guest(hp, mode);
           else res = access(hp, mode) == 0 ? 0 : d::err(errno);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
