@@ -171,6 +171,10 @@
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_logs_advanced">Advanced log settings</string>
+    <string name="logs_scope">What is recorded</string>
+    <string name="logs_scope_all">Every call</string>
+    <string name="logs_scope_files">File calls, with their names</string>
+    <string name="logs_scope_detail">Every call is six to eight megabytes a second while iOS starts - two seconds of a boot in 16 MB. File calls are a hundredth of that, so a whole session fits: worth choosing when the fault takes a while to reproduce.</string>
     <string name="logs_size">Log size</string>
     <string name="logs_size_all">The whole log</string>
     <string name="logs_size_detail">How much of the end of each log an archive keeps. With the kernel debug log on, iOS writes megabytes a second while it starts: 16 MB is about two seconds of a boot, 256 MB is minutes.</string>

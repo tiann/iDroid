@@ -371,6 +371,12 @@ public final class SettingsActivity extends Activity {
         boolean errors = panel.getBoolean(LogOptions.KEY_ERRORS, false);
 
         LinearLayout g = group(null);
+        String scope = KernelLog.scope(panel.getString(KernelLog.KEY_SCOPE, null));
+        row(g, getString(R.string.logs_scope),
+                getString(KernelLog.SCOPE_FILES.equals(scope) ? R.string.logs_scope_files : R.string.logs_scope_all),
+                v -> chooseLogScope(panel, scope));
+        ui.footer(g, getString(R.string.logs_scope_detail));
+
         row(g, getString(R.string.logs_size), mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB",
                 v -> chooseLogSize(panel, mb));
         ui.footer(g, getString(R.string.logs_size_detail));
@@ -390,6 +396,17 @@ public final class SettingsActivity extends Activity {
 
         g = group(null);
         row(g, getString(R.string.logs_what), LogOptions.describe(mb, words, errors), null);
+    }
+
+    /** What ikernel records: every call, or the calls that name a file. */
+    private void chooseLogScope(android.content.SharedPreferences prefs, String current) {
+        String[] labels = {getString(R.string.logs_scope_all), getString(R.string.logs_scope_files)};
+        String[] scopes = {KernelLog.SCOPE_ALL, KernelLog.SCOPE_FILES};
+        int checked = KernelLog.SCOPE_FILES.equals(current) ? 1 : 0;
+        ui.choose(null, labels, checked, which -> {
+            prefs.edit().putString(KernelLog.KEY_SCOPE, scopes[which]).apply();
+            render();
+        });
     }
 
     /** The size of each log an archive keeps. */

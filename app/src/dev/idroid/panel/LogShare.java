@@ -57,7 +57,13 @@ final class LogShare {
             text(out, "device.txt", "Collected " + new Date() + "\n\n"
                     + "This archive keeps: " + LogOptions.describe(mb, words, errors) + "\n\n"
                     + SettingsActivity.device(c) + "\n" + listing(home));
-            for (String name : LOGS) tail(out, name, new File(home, name), max, words, errors);
+            // The word rule is for ikernel's log, the one that grows without bound. The others
+            // are small enough to keep whole, and its words cut them to nonsense: with the rule
+            // on, gpu-host.log kept 7 lines of 311 - the ones that said "client 1 opened".
+            for (String name : LOGS) {
+                boolean ruled = name.equals("ikernel.log");
+                tail(out, name, new File(home, name), max, ruled ? words : new String[0], ruled && errors);
+            }
             // The settings files are a handful of lines each and are what says how the boot
             // was made: they are kept whole, not filtered - "errors only" would keep none.
             for (String name : SETTINGS) tail(out, name, new File(home, name), max);

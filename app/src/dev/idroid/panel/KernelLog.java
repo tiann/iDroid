@@ -24,16 +24,33 @@ final class KernelLog {
     /** The option the switch adds, and what it turns on. */
     private static final String OPTION = "--log";
 
-    private static final String MASK = "trap";
+    /**
+     * The scopes the settings offer. "trap" is every call, and as much detail as ikernel has;
+     * "fs" is the calls that name a file or a directory, with the names in them and their
+     * result. A boot of iOS writes the first at six to eight megabytes a second and the second
+     * at about a hundredth of that, which is the difference between two seconds of a boot and
+     * a whole session: a fault the user has to reproduce is only in the log if the log is
+     * still being written when they do.
+     */
+    static final String KEY_SCOPE = "kernel_log_scope";
+
+    static final String SCOPE_ALL = "trap";
+
+    static final String SCOPE_FILES = "fs";
+
+    /** A stored scope, or the detailed one: a value from another version cannot break a boot. */
+    static String scope(String stored) {
+        return SCOPE_FILES.equals(stored) ? SCOPE_FILES : SCOPE_ALL;
+    }
 
     /**
      * What to add to a boot's command line: the option and its mask when the switch is on and
      * `ikernel.args` does not already choose a mask, and nothing otherwise. A mask there was
      * asked for by hand, which is the user being more specific than a switch can be.
      */
-    static String[] forBoot(boolean on, List<String> args) {
+    static String[] forBoot(boolean on, List<String> args, String scope) {
         if (!on || givenByHand(args)) return new String[0];
-        return new String[] {OPTION, MASK};
+        return new String[] {OPTION, scope(scope)};
     }
 
     /**

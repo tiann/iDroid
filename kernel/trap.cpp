@@ -38,6 +38,65 @@ void log_frames(int tid, const ucontext_t* uc) {
   logf("%s", buf);
 }
 
+// The calls that name a file or a directory, and which of their arguments are the names:
+// {call, first, second}, -1 for none. A call whose path is not here (an openat's dirfd, a
+// getdirentries' descriptor) is still printed, with the number it was given.
+struct FsCall {
+  int call;
+  int first;
+  int second;
+};
+
+constexpr FsCall kFsCalls[] = {
+    {gen::B_open, 0, -1},          {gen::B_open_nocancel, 0, -1},
+    {gen::B_openat, 1, -1},        {gen::B_openat_nocancel, 1, -1},
+    {gen::B_open_dprotected_np, 0, -1}, {gen::B_openat_dprotected_np, 1, -1},
+    {gen::B_guarded_open_np, 0, -1},    {gen::B_stat64, 0, -1},
+    {gen::B_lstat64, 0, -1},       {gen::B_fstatat64, 1, -1},
+    {gen::B_access, 0, -1},        {gen::B_faccessat, 1, -1},
+    {gen::B_chdir, 0, -1},         {gen::B_chmod, 0, -1},
+    {gen::B_chown, 0, -1},         {gen::B_mkdir, 0, -1},
+    {gen::B_mkdirat, 1, -1},       {gen::B_rmdir, 0, -1},
+    {gen::B_unlink, 0, -1},        {gen::B_unlinkat, 1, -1},
+    {gen::B_rename, 0, 1},         {gen::B_renameat, 1, 3},
+    {gen::B_renameatx_np, 1, 3},   {gen::B_link, 0, 1},
+    {gen::B_symlink, 0, 1},        {gen::B_readlink, 0, -1},
+    {gen::B_getxattr, 0, -1},      {gen::B_setxattr, 0, -1},
+    {gen::B_removexattr, 0, -1},   {gen::B_getattrlist, 0, -1},
+    {gen::B_setattrlist, 0, -1},   {gen::B_getattrlistbulk, -1, -1},
+    {gen::B_getdirentries64, -1, -1}, {gen::B_statfs64, 0, -1},
+    {gen::B_utimes, 0, -1},        {gen::B_truncate, 0, -1},
+    {gen::B_exchangedata, 0, 1},   {gen::B_clonefileat, 1, 3},
+    {gen::B_copyfile, 0, 1},       {gen::B_searchfs, 0, -1},
+};
+
+const FsCall* fs_call(int n) {
+  for (const FsCall& c : kFsCalls)
+    if (c.call == n) return &c;
+  return nullptr;
+}
+
+// A name the guest passed, for a line of the log only: readable characters, cut at 250 bytes,
+// and "-" where the guest's memory cannot be read. Never a decision: the call itself takes the
+// pointer as it always did.
+void path_arg(uint64_t addr, char* out, size_t cap) {
+  size_t n = 0;
+  if (addr && cap > 1) {
+    const char* s = reinterpret_cast<const char*>(addr);
+    for (; n + 1 < cap && n < 250; ++n) {
+      if (!vm::range_in_guest(addr + n, 1)) break;
+      char ch = s[n];
+      if (!ch) break;
+      out[n] = (ch >= 0x20 && ch < 0x7f) ? ch : '?';
+    }
+  }
+  if (n == 0) {
+    snprintf(out, cap, "%s", "-");
+    return;
+  }
+  out[n] = 0;
+}
+
 }  // namespace
 
 const char* bsd_name(int n) {
@@ -129,6 +188,27 @@ void dispatch(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  const FsCall* named = fs_call(n);
+  if (named != nullptr && log_on(Log::kFs)) {
+    // --log fs: the file calls, each with the names it was given and its result. The two
+    // masks are separate: with both on, a line of this kind and a line of the other are both
+    // written, which is what a mask means everywhere else in ikernel.
+    char first[256], second[256];
+    if (named->first >= 0) {
+      path_arg(a[named->first], first, sizeof first);
+    } else {
+      snprintf(first, sizeof first, "#%d", static_cast<int>(a[0]));  // a descriptor, not a name
+    }
+    if (named->second >= 0) path_arg(a[named->second], second, sizeof second);
+    if (named->second >= 0) {
+      ILOG(kFs, "[%d] %s(\"%s\" -> \"%s\") = %s%#llx", c.th ? c.th->host_tid : 0, bsd_name(n), first,
+           second, r.err ? "errno " : "",
+           (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+    } else {
+      ILOG(kFs, "[%d] %s(\"%s\") = %s%#llx", c.th ? c.th->host_tid : 0, bsd_name(n), first,
+           r.err ? "errno " : "", (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+    }
+  }
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
