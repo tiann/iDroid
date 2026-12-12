@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "cred.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -1370,35 +1371,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getpgrp: *out = proc::getpgid(0); return true;
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
-      // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
-      // only switch between their real and saved ids.
+      // XNU's rules (cred.h): the superuser sets any id (setuid/setgid set all three);
+      // another process only moves between the ids it has, and setreuid/setregid make the
+      // saved id the new effective one when neither id asked for is it.
       proc::Cred& cr = proc::cred();
       bool gid = n == B_setgid || n == B_setegid || n == B_setregid;
-      uint32_t& r = gid ? cr.rgid : cr.ruid;
-      uint32_t& e = gid ? cr.egid : cr.euid;
-      uint32_t& sv = gid ? cr.svgid : cr.svuid;
-      bool root = cr.euid == 0;
-      auto allowed = [&](uint32_t v) { return root || v == r || v == sv; };
-      uint32_t v = static_cast<uint32_t>(a[0]);
-      if (n == B_setreuid || n == B_setregid) {
-        uint32_t nr = static_cast<uint32_t>(a[0]), ne = static_cast<uint32_t>(a[1]);
-        if ((nr != 0xffffffffu && !allowed(nr)) || (ne != 0xffffffffu && !allowed(ne))) {
-          *out = Sys::fail(d::EPERM_);
-          return true;
-        }
-        if (nr != 0xffffffffu) r = nr;
-        if (ne != 0xffffffffu) e = ne;
-        if (nr != 0xffffffffu || (ne != 0xffffffffu && ne != r)) sv = e;
-      } else if (!allowed(v)) {
+      cred::Ids ids{gid ? cr.rgid : cr.ruid, gid ? cr.egid : cr.euid,
+                    gid ? cr.svgid : cr.svuid};
+      cred::Which which = cred::kSet;
+      if (n == B_seteuid || n == B_setegid) which = cred::kSetEffective;
+      else if (n == B_setreuid || n == B_setregid) which = cred::kSetBoth;
+      if (!cred::set_ids(ids, which, static_cast<uint32_t>(a[0]),
+                         static_cast<uint32_t>(a[1]), cr.euid == 0)) {
         *out = Sys::fail(d::EPERM_);
         return true;
-      } else if (n == B_seteuid || n == B_setegid) {
-        e = v;
-      } else if (root) {
-        r = e = sv = v;
-      } else {
-        e = v;
       }
+      (gid ? cr.rgid : cr.ruid) = ids.real;
+      (gid ? cr.egid : cr.euid) = ids.eff;
+      (gid ? cr.svgid : cr.svuid) = ids.saved;
       ILOG(kTrap, "  cred uid %u/%u/%u gid %u/%u/%u", cr.ruid, cr.euid, cr.svuid, cr.rgid, cr.egid, cr.svgid);
       *out = Sys::ok();
       return true;
