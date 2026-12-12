@@ -54,6 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -275,6 +276,7 @@ struct GpuPerf {
   bool has_p_cores = false;
   int p_cpus = 0;
   cpu_set_t p_mask{};
+  std::atomic<int64_t> last_apply_ns{0};
   std::mutex lock;  // one look at /proc at a time
 
   void init() {
@@ -347,10 +349,9 @@ struct GpuPerf {
     if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
   }
 
-  // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions. Never "reims-vgpu.grap": Linux truncates a thread's comm to 15 bytes, so
-  // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
-  // and is no part of a frame.
+  // Each thread of this process whose work is a frame's: window draw, Vulkan submissions and
+  // completions, command queue / ring0 decoders, control/refresh, display handoff, and IPC serve
+  // threads. Shader compile workers (`reims-vgpu.cmp-`) stay at nice 0 across all cores.
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
     if (DIR* d = opendir("/proc/self/task")) {
@@ -364,12 +365,29 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0)
+        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
+            strncmp(comm, "m2v-submit", 10) == 0 ||
+            strncmp(comm, "m2v-complete", 12) == 0 ||
+            strncmp(comm, "reims-vgpu.q-", 13) == 0 ||
+            strncmp(comm, "reims-vgpu.rng", 14) == 0 ||
+            strncmp(comm, "reims-vgpu.ctrl", 15) == 0 ||
+            strncmp(comm, "reims-vgpu.rfsh", 15) == 0 ||
+            strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+            strncmp(comm, "gpuh-", 5) == 0 ||
+            strncmp(comm, "ImageReader-", 12) == 0 ||
+            strncmp(comm, "VsyncReceiver", 13) == 0)
           boost_tid(tid, -8, true);
       }
       closedir(d);
     }
+  }
+
+  void maybe_apply_placement(uint64_t now_ns) {
+    int64_t last = last_apply_ns.load(std::memory_order_relaxed);
+    const int64_t now = static_cast<int64_t>(now_ns);
+    if (now - last < 2000000000LL) return;
+    if (last_apply_ns.compare_exchange_strong(last, now, std::memory_order_relaxed))
+      apply_placement();
   }
 };
 
@@ -544,6 +562,8 @@ class Host {
 
   // One connection, to its end.
   void serve(int fd) {
+    prctl(PR_SET_NAME, "gpuh-ipc", 0, 0, 0);
+    perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
@@ -897,6 +917,7 @@ class Host {
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
     {
+      prctl(PR_SET_NAME, "gpuh-svc", 0, 0, 0);
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
       perf_.apply_placement();
@@ -2980,6 +3001,7 @@ class Host {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      perf_.maybe_apply_placement(now);
       if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
     }
     return kIOReturnSuccess;

@@ -74,7 +74,7 @@ class FrameHint {
   };
 
   // `say` writes a line of the host's log.
-  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
+  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say), production_(true) { defaults(); }
 
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
@@ -93,12 +93,16 @@ class FrameHint {
     const int64_t now = seams_.now();
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
-    const int64_t effective_target = (period_ns * 3) / 4;
+    // In production, `actual_ns` measures the full guest-swap-to-Vulkan-copy roundtrip:
+    // use 80% of `period_ns` (~6.67 ms at 120 Hz) rather than 75% (6.25 ms), and clamp
+    // transient shader-compile outliers before feeding ADPF so PowerHAL does not oscillate.
+    const int64_t effective_target = production_ ? (period_ns * 4) / 5 : (period_ns * 3) / 4;
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
     if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs)
       reported_ns = std::max(actual_ns, effective_target * 2);
+    if (production_) reported_ns = std::min(reported_ns, period_ns * 3);
     last_report_at_ = now;
     seams_.report(session_, reported_ns);
     note(now, actual_ns);
@@ -126,17 +130,56 @@ class FrameHint {
 
   static int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
-  // Whether `tid` is one of the library's threads, which wait on the host's calls: its compile
-  // pool's and queues' (`reims-vgpu.*`, cut to the 15 bytes a thread's name keeps).
-  static bool library_thread(int32_t tid) {
+  // Read `/proc/self/task/<tid>/comm` (up to 15 chars on Linux).
+  static bool read_comm(int32_t tid, char (&comm)[16]) {
     char path[48];
     snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
-    char comm[16] = {};
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, comm, sizeof comm - 1);
     close(fd);
-    return n > 0 && strncmp(comm, "reims-vgpu", 10) == 0;
+    if (n <= 0) return false;
+    comm[n] = 0;
+    return true;
+  }
+
+  // Whether `tid` is one of the library's threads (`reims-vgpu.*`).
+  static bool library_thread(int32_t tid) {
+    char comm[16] = {};
+    return read_comm(tid, comm) && strncmp(comm, "reims-vgpu", 10) == 0;
+  }
+
+  // In production ADPF, skip heavy background shader-compile workers (`reims-vgpu.cmp-`) and any
+  // remaining uncategorized `reims-vgpu.grap` maintenance threads.
+  static bool worker_thread(int32_t tid) {
+    char comm[16] = {};
+    if (!read_comm(tid, comm)) return false;
+    return strncmp(comm, "reims-vgpu.cmp-", 15) == 0 ||
+           strncmp(comm, "reims-vgpu.grap", 15) == 0;
+  }
+
+  // Tiered critical-thread priority for platforms with strict ADPF thread caps (HyperOS = 5):
+  //   1: Vulkan submission, fence completion, and window present threads
+  //   2: Guest command queue and ring0 decoders
+  //   3: Secondary presentation / IPC / rt completion helpers
+  // `m2v-blocks` is excluded from critical tiers so it never consumes a scarce ADPF slot.
+  static int critical_tier(int32_t tid) {
+    char comm[16] = {};
+    if (!read_comm(tid, comm)) return 0;
+    if (strncmp(comm, "m2v-submit", 10) == 0 ||
+        strncmp(comm, "m2v-complete", 12) == 0 ||
+        strncmp(comm, "reims-vgpu.wind", 15) == 0)
+      return 1;
+    if (strncmp(comm, "reims-vgpu.q-", 13) == 0 ||
+        strncmp(comm, "reims-vgpu.rng", 14) == 0)
+      return 2;
+    if (strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+        strncmp(comm, "reims-vgpu.ctrl", 15) == 0 ||
+        strncmp(comm, "reims-vgpu.rfsh", 15) == 0 ||
+        strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "gpuh-", 5) == 0)
+      return 3;
+    return 0;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -233,6 +276,49 @@ class FrameHint {
       session_ = nullptr;
     }
 
+    if (production_) {
+      // Prioritize `self` + Tier 1 Vulkan/window threads + Tier 2 queue/ring0 decoders + Tier 3
+      // helpers so HyperOS's 5-thread cap boosts the true critical path without letting `m2v-blocks`
+      // or shader-compile workers (`reims-vgpu.cmp-`) consume scarce ADPF slots.
+      const int32_t self = seams_.self();
+      std::vector<int32_t> tier1, tier2, tier3, other;
+      std::vector<int32_t> focused;
+      for (int32_t tid : preferred()) {
+        if (tid == self) {
+          focused.push_back(tid);
+        } else {
+          const int tier = critical_tier(tid);
+          if (tier == 1) tier1.push_back(tid);
+          else if (tier == 2) tier2.push_back(tid);
+          else if (tier == 3) tier3.push_back(tid);
+          else if (!worker_thread(tid)) other.push_back(tid);
+        }
+      }
+      focused.insert(focused.end(), tier1.begin(), tier1.end());
+      focused.insert(focused.end(), tier2.begin(), tier2.end());
+      focused.insert(focused.end(), tier3.begin(), tier3.end());
+      focused.insert(focused.end(), other.begin(), other.end());
+      if (!focused.empty()) {
+        constexpr size_t kProductionMaxThreads = 12;
+        if (focused.size() > kProductionMaxThreads) focused.resize(kProductionMaxThreads);
+        const size_t cap = platform_limit();
+        if (cap && cap < focused.size()) focused.resize(cap);
+        if (session_ && focused.size() == tids_.size() &&
+            std::is_permutation(focused.begin(), focused.end(), tids_.begin())) {
+          return;
+        }
+        size_t n = focused.size();
+        while (n >= 1) {
+          if (try_threads(focused, n)) return;
+          if (n == 1) break;
+          n = (n + 1) / 2;
+        }
+        if (!session_) tids_.clear();
+        refused(focused.size());
+        return;
+      }
+    }
+
     size_t n = all_.size();
     if (try_threads(all_, n)) return;
     if (n > 1) {
@@ -270,6 +356,7 @@ class FrameHint {
   }
 
   void (*say_)(const char* fmt, ...);
+  bool production_ = false;
   std::mutex lock_;  // all below
   Seams seams_;
   bool loaded_ = false, refused_ = false;
