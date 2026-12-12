@@ -133,7 +133,9 @@ def capture(args):
         return subprocess.check_output([*adb, "shell", command], text=True, timeout=12)
 
     def check_focus():
-        windows = shell("dumpsys window windows")
+        windows = shell("dumpsys window displays")
+        if "mCurrentFocus=" not in windows:
+            windows = shell("dumpsys window")
         if not any("mCurrentFocus=" in line and args.package + "/" in line for line in windows.splitlines()):
             raise ValueError(f"{args.package} lost foreground focus")
 
@@ -142,8 +144,8 @@ def capture(args):
         return int(match[1]) / 10 if match else None
 
     check_focus()
-    layers = [line for line in shell("dumpsys SurfaceFlinger --list").splitlines()
-              if re.fullmatch(r"iDroid panel#\d+", line)]
+    layers = re.findall(r"^(?:RequestedLayerState\{)?(iDroid panel#\d+)(?: [^}\n]*\})?\s*$",
+                        shell("dumpsys SurfaceFlinger --list"), re.MULTILINE)
     if len(layers) != 1:
         raise ValueError(f"expected one iDroid panel, found {layers}")
     layer = layers[0]

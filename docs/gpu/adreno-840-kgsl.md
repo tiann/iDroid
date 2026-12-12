@@ -386,6 +386,44 @@ includes the caller and the worker.
 | 256 | 2.14 µs | 0.78 µs | 4.17 µs | 0.78 µs |
 | 4,096 | 10.87 µs | 0.81 µs | 12.05 µs | 0.81 µs |
 
+## SpringBoard stalls on the packaged driver
+
+Two-minute continuous drags used the panel's actual present timestamps. The
+first Home Screen contained Weather and Calendar widgets. Both builds used
+the same phone and guest resolution. Battery temperatures differed between runs.
+
+| Package and scene | FPS | P99 interval | Battery temperature (C) |
+| --- | ---: | ---: | ---: |
+| Previously installed package, first Home Screen | 90.52 | 66.58 ms | 36-37 |
+| Live VM region lookup and bounded timeline waits, first Home Screen | 94.88 | 74.85 ms | 38.8-39.5 |
+| Same candidate, Settings | 110.14 | 16.64 ms | 38.6-39.3 |
+
+The candidate's Home Screen had 86 intervals longer than 100 ms. Its slowest
+full second contained 76 presents. In a separate diagnostic run, all 1,917
+MOVE events reached the guest HID queue, with a mean age of 1.56 ms and a
+maximum of 5.88 ms. Of a 125 ms present gap, 108 ms elapsed before the guest
+submitted the next picture.
+
+A second capture sampled SpringBoard CPU cycles and aligned main-thread stacks
+with displayed intervals. ImageIO appeared in 752 of 1,431 main-thread samples
+inside the selected stalls and 153 of 5,953 outside them. The stacks include
+icon and widget visibility changes, QuartzCore layer copying and synchronous
+PNG inflation. A diagnostic run allowing compressed CG images still produced
+84 gaps longer than 100 ms. The candidate retains the normal compression setting.
+
+The profile also exposed VM region queries parsing earlier mappings. The guest
+kernel now shares one live mapping reader between Mach region queries and
+memory objects. On this phone the app UID receives EACCES for PROCMAP_QUERY,
+so it uses the text fallback. In a controlled workload with 6,144 mapped pages,
+the median lookup time fell from 2.70 to 1.36 ms. All 1,980 result comparisons
+and all 26 on-device memobj checks passed. This workload measures lookup cost
+separately from frame pacing.
+
+The emulated timeline waiter stops examining points once it can answer the
+requested value. In a controlled blocking-ready case this reduced underlying
+queries from five to two. The on-device Vulkan timeline regression passed ten
+consecutive runs with the packaged Turnip driver.
+
 ## Repeating the display measurement
 
 Build the input fixture with a JDK and Android SDK, then install it on the test phone.
@@ -421,4 +459,4 @@ P95/P99/P99.9, the longest interval and the temperatures at both ends.
 The first present after DOWN can contain a picture already in flight. Measuring
 touch-to-visible-motion requires identifying the first frame showing the response.
 Compare at similar temperatures and repeat the gesture for ten minutes after warm-up
-to expose sustained clock limits. The offline candidate's on-device results are pending.
+to expose sustained clock limits.
