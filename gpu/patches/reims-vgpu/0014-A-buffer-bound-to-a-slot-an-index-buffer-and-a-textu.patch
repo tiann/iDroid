@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: declan-wright <177784234+declan-wright@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:56:20 -0500
+Subject: [PATCH] A buffer bound to a slot, an index buffer and a texture over
+ a buffer sync their own bytes
+
+A command buffer's uses of a copy of guest pages decide which bytes of the copy a commit syncs
+(copied.rs). A blit named its ranges, but a buffer bound to a shader's slot, an index, indirect or
+tessellation factor buffer, a visibility result buffer, a synchronize of a buffer and a texture
+over a buffer reached every byte, so a commit that used any of them compared the whole copy, a
+4 KiB chunk at a time, and Core Animation's frames use them all.
+
+Each of them now reaches the buffer's own bytes of the copy, as Metal's bounds have it: a
+shader's access past a bound buffer's length is undefined, and the GPU reads an argument within
+its buffer. A texture over a buffer in the copy that an encoder binds or blits reaches the bytes
+of the buffer under it. They join the blits' ranges, and up to 64 ranges a copy stay apart (16
+before), as a frame of Core Animation's binds more buffers of one copy than 16. A buffer or heap
+declared with useResource: or useHeap:, whose shader may reach any byte through an address, a
+texture over a heap's memory or the copy's own, and an attachment still sync the whole copy.
+
+On a Pixel 11 Pro (PowerVR C-Series) dragging its Home Screen, a commit's scan of its copies went
+from about 4 ms to 1.4 ms.
+
+iDroid: #745
+Upstream-Status: Pending
+Signed-off-by: declan-wright <177784234+declan-wright@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/rt_platform/command.rs                |  2 +-
+ .../src/rt_platform/copied.rs                 | 63 ++++++++++++++-----
+ 2 files changed, 48 insertions(+), 17 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 33a13c76e609e8b00622a204a2193d41c695bb74..4186b6c2803bd38122604b20c352ae514e6ea949 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1039,7 +1039,7 @@ impl Kept {
+             Use::Blitted => false,
+             Use::Rendered | Use::BlittedInto => true,
+         };
+-        self.4.add(texture.copied(), writes);
++        self.4.texture(texture, writes);
+     }
+ 
+     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba5de46b09 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -30,17 +30,24 @@
+ //!   the byte ranges of the copy they read or write, of any buffer over it (the copy's own, a
+ //!   heap's in it, one pinned in it), joined where they touch, at most [`MAX_RANGES`] apart a
+ //!   copy and command buffer; a sync goes through each range's 4 KiB chunks alone ("Compared a
+-//!   chunk at a time"). Every other use reaches every byte, and syncs the whole of the copy: a
+-//!   buffer bound to a shader's slot or declared with `useResource:`, whose shader may reach any
+-//!   byte through its address; an index, indirect or tessellation factor buffer, whose bytes the
+-//!   GPU reads where the arguments say as the work runs; a texture or a heap over the copy, an
+-//!   attachment, a visibility result buffer, whose bytes no range names; a synchronize of a
+-//!   buffer, which writes all of it; a copy between a buffer and a texture of a combined depth
+-//!   and stencil format with no option, which names neither aspect's bytes; a range apart from
+-//!   [`MAX_RANGES`] others; and an escaped copy (below). A copy of pages whose GPU writes are
+-//!   dropped is written whole, whatever its uses reach, at a commit whose uses can write it, at
+-//!   each sync while such a command buffer is in flight and at the first after ("Writes
+-//!   dropped"), and one of unchanging pages whole again at each completion ("Unchanging pages").
++//!   chunk at a time").
++//! - **By the bytes an object reaches** ([`Used::buffer`], [`Used::buffer_read`],
++//!   [`Used::texture`]): a buffer bound to a shader's slot, an index, indirect or tessellation
++//!   factor buffer, a visibility result buffer and a synchronize of a buffer reach the buffer's
++//!   own bytes of the copy, as Metal's bounds have it (a shader's access past a bound buffer's
++//!   length is undefined, and the GPU reads an argument within its buffer); a texture over a
++//!   buffer in the copy that an encoder binds to a shader's slot or blits (`Kept::used`), the
++//!   bytes of the buffer under it (`RtTexture::over`). They join the blits' ranges, under the same
++//!   [`MAX_RANGES`]. Every other use reaches every byte, and syncs the whole of the copy: a buffer
++//!   or a heap declared with `useResource:` or `useHeap:`, whose shader may reach any byte through
++//!   an address; a texture over a heap's memory or the copy's own, an attachment, whose bytes no
++//!   range names; a copy between a buffer and a texture of a combined depth and stencil format
++//!   with no option, which names neither aspect's bytes; a range apart from [`MAX_RANGES`]
++//!   others; and an escaped copy (below). A
++//!   copy of pages whose GPU writes are dropped is written whole, whatever its uses reach, at a
++//!   commit whose uses can write it, at each sync while such a command buffer is in flight and at
++//!   the first after ("Writes dropped"), and one of unchanging pages whole again at each
++//!   completion ("Unchanging pages").
+ //! - **Named to a device copy** ([`modified`]): a Managed buffer over a copy, on a GPU with memory
+ //!   of its own, has a device copy of rt's, which rt fills from the copy with the ranges
+ //!   `didModifyRange:` named, at the next commit of any command buffer, one that uses no object
+@@ -563,7 +570,7 @@ pub(super) struct CopyUse {
+ /// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
+ /// from that many takes every byte of the copy, so a sync goes through at most as many runs of
+ /// chunks, plus one for the other side's.
+-const MAX_RANGES: usize = 16;
++const MAX_RANGES: usize = 64;
+ 
+ /// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -726,15 +733,39 @@ impl Used {
+     }
+ 
+     /// The command buffer uses `buffer` where its work can write it (bound to a shader's slot, a
+-    /// synchronize): its copy, where it lies over one.
++    /// synchronize): its copy, where it lies over one, its bytes alone ("By the bytes an object
++    /// reaches"): a shader reaches a buffer bound to its slot within the buffer, as Metal's bounds
++    /// have it.
+     pub(super) fn buffer(&self, buffer: &RtBuffer) {
+-        self.add(buffer.copied(), true);
++        let length = buffer.rt().length();
++        self.buffer_ranges(buffer, false, [0..length]);
++        self.buffer_ranges(buffer, true, [0..length]);
+     }
+ 
+     /// The command buffer's work reads `buffer` alone (as indices, as an indirect or tessellation
+-    /// factor buffer): its copy, where it lies over one.
++    /// factor buffer): its copy, where it lies over one, its bytes alone ("By the bytes an object
++    /// reaches").
+     pub(super) fn buffer_read(&self, buffer: &RtBuffer) {
+-        self.add(buffer.copied(), false);
++        self.buffer_ranges(buffer, false, [0..buffer.rt().length()]);
++    }
++
++    /// The command buffer uses `texture`, in a use that can write it where `writes`: its copy,
++    /// where it lies over one. A texture over a buffer in the copy reaches its texels' bytes of
++    /// the buffer alone ("By the bytes an object reaches"); one over a heap's memory, every byte.
++    pub(super) fn texture(&self, texture: &super::texture::RtTexture, writes: bool) {
++        let Some(copied) = texture.copied() else {
++            return;
++        };
++        let over = (texture.over()).and_then(|(buffer, bytes)| Some((buffer.upgrade()?, bytes)));
++        match over {
++            Some((buffer, bytes)) if buffer.copied().is_some_and(|c| Arc::ptr_eq(c, copied)) => {
++                self.buffer_ranges(&buffer, false, [bytes.clone()]);
++                if writes {
++                    self.buffer_ranges(&buffer, true, [bytes.clone()]);
++                }
++            }
++            _ => self.add(Some(copied), writes),
++        }
+     }
+ 
+     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
