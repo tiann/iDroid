@@ -58,6 +58,8 @@ public final class SetupActivity extends Activity {
     private ProgressBar progress;
     private TextView progressText, progressDetail;
     private String firmwareShape;
+    /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
+    private boolean switching;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -174,7 +176,10 @@ public final class SetupActivity extends Activity {
         TextView choose = text(body, getString(R.string.welcome_choose), 13, GREY);
         choose.setPadding(0, dp(12), 0, 0);
         Device current = Device.current(this);
-        for (Device d : Device.values()) deviceRow(d, d == current);
+        for (Device d : Device.listed()) deviceRow(d, d == current);
+        // Until the switch is made the app is still the device before: Start waits for it, or
+        // the steps that follow would be that one's.
+        next.setEnabled(!switching);
     }
 
     /** One device of the welcome step's choice: its name, its system, and what it costs to have. */
@@ -210,7 +215,8 @@ public final class SetupActivity extends Activity {
         row.addView(mark);
         row.setContentDescription(d.name + ", " + detail.getText());
         row.setSelected(chosen);
-        if (!chosen) row.setOnClickListener(v -> choose(d));
+        if (!chosen && !switching) row.setOnClickListener(v -> choose(d));
+        if (switching) row.setAlpha(0.5f);
         body.addView(row, wrap(dp(8)));
     }
 
@@ -224,16 +230,20 @@ public final class SetupActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
+        if (switching) return;
+        switching = true;
+        render();  // Start and the rows wait
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
             Kernel.switchTo(app, d);
             runOnUiThread(() -> {
-                if (isFinishing()) return;
+                switching = false;
+                if (isFinishing() || isDestroyed()) return;
                 if (!Setup.needed(app)) {  // set up already: the app opens as it
                     startActivity(new Intent(app, MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
                     finish();
-                } else if (step == Step.WELCOME) {
+                } else {
                     render();
                 }
             });

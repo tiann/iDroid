@@ -159,7 +159,7 @@ public final class SettingsActivity extends Activity {
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
         Device current = Device.current(this);
-        for (Device d : Device.values()) {
+        for (Device d : Device.listed()) {
             boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });

@@ -121,6 +121,14 @@ enum Device {
         return d;
     }
 
+    /**
+     * The devices in the order the guide and Settings list them: the phone, then the others
+     * from the nearest to it to the furthest.
+     */
+    static Device[] listed() {
+        return new Device[] {PHONE, PAD, MAC, WATCH};
+    }
+
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
     boolean installed(Context c) {
         File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
