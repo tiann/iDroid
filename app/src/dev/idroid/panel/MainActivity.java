@@ -68,6 +68,11 @@ public final class MainActivity extends Activity {
     };
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(LangSwitch.wrap(base));  // the language the settings name
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first

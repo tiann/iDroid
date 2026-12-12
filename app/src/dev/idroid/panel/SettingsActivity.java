@@ -60,6 +60,11 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(LangSwitch.wrap(base));  // the language the settings name
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         WindowBrightness.apply(this);
@@ -236,10 +241,15 @@ public final class SettingsActivity extends Activity {
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);
+        // The language of these screens, in itself, so that it is found by someone who cannot
+        // read the screen it is on.
+        android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        String language = panel.getString(Lang.KEY, Lang.SYSTEM);
+        row(g, getString(R.string.settings_language), Lang.label(language, getString(R.string.settings_language_system)),
+                v -> chooseLanguage(panel, language));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
-        android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
         boolean logging = panel.getBoolean(KernelLog.KEY, false);
         ui.switchRow(g, getString(R.string.settings_kernel_log),
                 getString(logging ? R.string.settings_kernel_log_on : R.string.settings_kernel_log_off),
@@ -259,6 +269,29 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    /**
+     * The language of the app's own screens. The choice is a preference, read by every
+     * activity before it is made (LangSwitch), so the screen says it at once.
+     */
+    private void chooseLanguage(android.content.SharedPreferences prefs, String current) {
+        String[] values = new String[Lang.TAGS.length + 1];
+        String[] labels = new String[values.length];
+        values[0] = Lang.SYSTEM;
+        labels[0] = getString(R.string.settings_language_system);
+        int checked = 0;
+        for (int i = 0; i < Lang.TAGS.length; ++i) {
+            values[i + 1] = Lang.TAGS[i];
+            labels[i + 1] = Lang.label(Lang.TAGS[i], labels[0]);
+            if (Lang.TAGS[i].equals(current)) checked = i + 1;
+        }
+        ui.choose(getString(R.string.settings_language), labels, checked, which -> {
+            prefs.edit().putString(Lang.KEY, values[which]).apply();
+            // The screens already made keep the language they were made in; this one is
+            // made again, and the next one each activity opens is the choice's.
+            recreate();
+        });
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {

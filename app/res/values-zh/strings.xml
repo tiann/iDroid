@@ -168,6 +168,8 @@
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
+    <string name="settings_language">语言</string>
+    <string name="settings_language_system">跟随手机语言</string>
     <string name="settings_about">关于</string>
     <string name="settings_licenses">开源许可</string>
     <string name="about_body">iDroid 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
@@ -198,7 +200,7 @@
     <string name="settings_kernel_log_on">内核会记录它处理的每个文件调用，用于问题报告</string>
     <string name="settings_kernel_log_off">关闭：不记录内核调用，日志也更小</string>
     <string name="settings_kernel_log_next">下次启动生效</string>
-    <string name="settings_kernel_log_warn">记录里包含系统访问过的文件路径、大小，以及发起调用的程序名。分享日志时这些内容会一并分享。</string>
+    <string name="settings_kernel_log_warn">记录里包含系统访问过的文件路径、大小，发起调用的程序名，以及它们之间传递的消息内容。分享日志时这些内容会一并分享。</string>
     <string name="diag_title">启动与显示诊断</string>
     <string name="diag_none">本次应用运行期间没有本地启动记录。</string>
     <string name="diag_ended">已结束</string>
