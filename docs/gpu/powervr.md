@@ -83,8 +83,8 @@ texture in place. Like the runtime's other device tests, it is built only under 
 ```sh
 cd work/src/metal2vulkan && . ../../../gpu/env.sh
 RUSTFLAGS="--cfg m2v_gpu" CARGO_TARGET_DIR=target-gpu \
-    cargo test --no-run --target aarch64-linux-android -p metal2vulkan-runtime --lib   # names the binary
-adb push target-gpu/aarch64-linux-android/debug/build/metal2vulkan-runtime/<hash>/out/metal2vulkan_runtime-<hash> \
+    cargo test --no-run --target aarch64-linux-android -p metal2vulkan-runtime --lib   # prints the binary's path
+adb push target-gpu/aarch64-linux-android/debug/deps/metal2vulkan_runtime-<hash> \
     /data/local/tmp/m2vrt
 adb shell 'cd /data/local/tmp && METAL2VULKAN_TEST_UNVALIDATED=1 ./m2vrt --nocapture announced_overs'
 ```

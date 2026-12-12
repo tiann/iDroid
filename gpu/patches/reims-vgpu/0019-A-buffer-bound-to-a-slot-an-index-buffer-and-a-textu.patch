@@ -27,11 +27,12 @@ Signed-off-by: declan-wright <177784234+declan-wright@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../src/rt_platform/command.rs                |  2 +-
- .../src/rt_platform/copied.rs                 | 63 ++++++++++++++-----
- 2 files changed, 48 insertions(+), 17 deletions(-)
+ .../src/rt_platform/copied.rs                 | 78 +++++++++++++++----
+ .../src/rt_platform/texture.rs                | 25 +++++-
+ 3 files changed, 85 insertions(+), 20 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-index 33a13c76e609e8b00622a204a2193d41c695bb74..4186b6c2803bd38122604b20c352ae514e6ea949 100644
+index aff0423c1097954550e2e93f955e4958b7efaf3b..537d32449964302a655e7cc460ffdada07ba80ce 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 @@ -1039,7 +1039,7 @@ impl Kept {
@@ -44,7 +45,7 @@ index 33a13c76e609e8b00622a204a2193d41c695bb74..4186b6c2803bd38122604b20c352ae51
  
      /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba5de46b09 100644
+index bd1d9aed2695af1720b002a06ad4f5879ca13843..7bed33a676d3356ca78d60a5ad8289f1b99be1e1 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -30,17 +30,24 @@
@@ -83,7 +84,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba
  //! - **Named to a device copy** ([`modified`]): a Managed buffer over a copy, on a GPU with memory
  //!   of its own, has a device copy of rt's, which rt fills from the copy with the ranges
  //!   `didModifyRange:` named, at the next commit of any command buffer, one that uses no object
-@@ -563,7 +570,7 @@ pub(super) struct CopyUse {
+@@ -632,7 +639,7 @@ pub(super) struct CopyUse {
  /// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
  /// from that many takes every byte of the copy, so a sync goes through at most as many runs of
  /// chunks, plus one for the other side's.
@@ -92,7 +93,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba
  
  /// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -726,15 +733,39 @@ impl Used {
+@@ -795,15 +802,54 @@ impl Used {
      }
  
      /// The command buffer uses `buffer` where its work can write it (bound to a shader's slot, a
@@ -102,6 +103,11 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba
 +    /// have it.
      pub(super) fn buffer(&self, buffer: &RtBuffer) {
 -        self.add(buffer.copied(), true);
++        // No copy, no use: before rt's buffer (whose length reads may make a deferred one, or
++        // abort where it cannot).
++        if buffer.copied().is_none() {
++            return;
++        }
 +        let length = buffer.rt().length();
 +        self.buffer_ranges(buffer, false, [0..length]);
 +        self.buffer_ranges(buffer, true, [0..length]);
@@ -113,16 +119,26 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba
 +    /// reaches").
      pub(super) fn buffer_read(&self, buffer: &RtBuffer) {
 -        self.add(buffer.copied(), false);
++        if buffer.copied().is_none() {
++            return;
++        }
 +        self.buffer_ranges(buffer, false, [0..buffer.rt().length()]);
 +    }
 +
 +    /// The command buffer uses `texture`, in a use that can write it where `writes`: its copy,
 +    /// where it lies over one. A texture over a buffer in the copy reaches its texels' bytes of
 +    /// the buffer alone ("By the bytes an object reaches"); one over a heap's memory, every byte.
++    /// A texture of a format that reads a plane beside the one it lies over (a two-plane YCbCr or
++    /// XR10 format, `texture.multi_plane`) reaches bytes its `over` range does not name, so it
++    /// syncs the whole copy rather than that range until the texture carries every plane's bytes.
 +    pub(super) fn texture(&self, texture: &super::texture::RtTexture, writes: bool) {
 +        let Some(copied) = texture.copied() else {
 +            return;
 +        };
++        if texture.multi_plane() {
++            self.add(Some(copied), writes);
++            return;
++        }
 +        let over = (texture.over()).and_then(|(buffer, bytes)| Some((buffer.upgrade()?, bytes)));
 +        match over {
 +            Some((buffer, bytes)) if buffer.copied().is_some_and(|c| Arc::ptr_eq(c, copied)) => {
@@ -136,3 +152,76 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..aa00acc6d24c707aaf7333097fe27cba
      }
  
      /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 7a76f39129c93f77022a395ded3728f15f7c3b2c..e08056bed6ab78566a41924a0c8e3884b836ac58 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -295,6 +295,12 @@ pub struct RtTexture {
+     /// `new_ycbcr_texture`): a copy's write tracking reads it as sampled
+     /// ([`Self::shader_writes`]).
+     planes_alone: bool,
++    /// Whether it is of a format that reads beside its plane over a surface: a two-plane YCbCr
++    /// format or a two-plane XR10 one (`crate::gpu::device::plane_facts_taken`). rt's texture of
++    /// such a format over a buffer's plane reaches a second plane's bytes too, which the bytes it
++    /// lies over ([`Self::over`]) do not name, so a copy's write tracking syncs the whole copy for
++    /// it ([`super::copied`]'s `Used::texture`) rather than its own range.
++    multi_plane: bool,
+     /// The descriptor's `protectionOptions`, 0 where none was set.
+     protection_options: u64,
+     /// Its index where it is one of the platform's own ([`OwnIndices`]), which its drop gives
+@@ -460,6 +466,13 @@ impl RtTexture {
+         self.copied.get()
+     }
+ 
++    /// Whether it is of a format that reads a plane beside the one it lies over, which the bytes
++    /// it names ([`Self::over`]) do not: a two-plane YCbCr or XR10 format. A copy's write tracking
++    /// syncs the whole copy for one (`super::copied`'s `Used::texture`).
++    pub(super) fn multi_plane(&self) -> bool {
++        self.multi_plane
++    }
++
+     /// Whether a shader can write it, bound to a slot: of shader-write or shader-atomic usage,
+     /// which `Unknown` answers too (the module's docs, "Answers"). rt makes a texture of no
+     /// such usage with no storage usage, so no shader writes it (`super::copied`'s docs); a
+@@ -630,6 +643,7 @@ impl RtObj<RtTexture> {
+             options: self.options,
+             usage,
+             planes_alone: self.planes_alone,
++            multi_plane: self.multi_plane,
+             protection_options: self.protection_options,
+             own,
+             purgeable: purgeable_state(),
+@@ -973,11 +987,14 @@ fn answered(
+     // its image holds no storage view, so no shader writes it (metal2vulkan's
+     // `new_ycbcr_texture`, tiann/iDroid#193). The usage it answers keeps the descriptor's bits,
+     // as Metal's does; a copy's write tracking reads this instead.
+-    let planes_alone = u32::try_from(desc.pixel_format)
++    let plane_facts = u32::try_from(desc.pixel_format)
+         .ok()
+         .and_then(|pf| metal2vulkan::metal::PixelFormat::try_from(pf).ok())
+-        .and_then(crate::gpu::device::plane_facts_taken)
+-        == Some(crate::gpu::device::PlaneFacts::YCbCr);
++        .and_then(crate::gpu::device::plane_facts_taken);
++    let planes_alone = plane_facts == Some(crate::gpu::device::PlaneFacts::YCbCr);
++    // Both kinds of two-plane format read a plane beside the one this texture lies over, whose
++    // bytes `over` does not name: a copy's write tracking syncs the whole copy for them.
++    let multi_plane = plane_facts.is_some();
+     if let Err(error) = &made {
+         let what = TextureDetail { desc, options };
+         super::unbuilt::refusal_detail(sel, error, Some(&what));
+@@ -991,6 +1008,7 @@ fn answered(
+         options: tracked(options),
+         usage,
+         planes_alone,
++        multi_plane,
+         protection_options: desc.protection_options.unwrap_or(0),
+         own,
+         purgeable: purgeable_state(),
+@@ -1058,6 +1076,7 @@ pub(super) fn drawable(
+         options: tracked(STORAGE_PRIVATE),
+         usage: USAGE_RENDER_TARGET,
+         planes_alone: false,
++        multi_plane: false,
+         protection_options: 0,
+         own,
+         purgeable: purgeable_state(),
