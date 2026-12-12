@@ -9,6 +9,8 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <!-- The panel link is a TCP socket on the loopback interface. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Only after the user chooses to install a verified release of this app. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -54,6 +56,20 @@
             android:exported="false"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
+        <!-- Both the panel and Settings can open the same update. -->
+        <activity
+            android:name=".UpdateActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="dev.idroid.panel.update"
+            android:excludeFromRecents="true"
+            android:configChanges="screenSize|smallestScreenSize|orientation|screenLayout"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <receiver android:name=".UpdateActivity$Replaced" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

@@ -27,8 +27,7 @@ import java.util.Locale;
  * New versions of the app: the project's latest release on GitHub (drafts and pre-releases
  * are not "latest"), compared with this one's version name. At a start (onLaunch) a newer one
  * is offered in a dialog, unless the user put it off (a day) or skipped it; the settings'
- * check (SettingsActivity) offers it always. The download is the release's APK, in the
- * browser: Android installs it over this one (same signing key).
+ * check (SettingsActivity) offers it always. Both use the same in-app updater.
  */
 final class UpdateCheck {
     static final String REPO = "tiann/iDroid";
@@ -43,13 +42,14 @@ final class UpdateCheck {
 
     /** A release: its version ("0.3", no "v"), notes for this language, and where to get it. */
     static final class Release {
-        final String version, name, notes, download, page;
+        final String version, name, notes, page;
+        final UpdateApk apk;
 
-        Release(String version, String name, String notes, String download, String page) {
+        Release(String version, String name, String notes, UpdateApk apk, String page) {
             this.version = version;
             this.name = name;
             this.notes = notes;
-            this.download = download;
+            this.apk = apk;
             this.page = page;
         }
     }
@@ -120,12 +120,13 @@ final class UpdateCheck {
         AlertDialog.Builder b = new AlertDialog.Builder(a, R.style.Idroid_Dialog)
                 .setTitle(a.getString(R.string.update_title, r.version, currentVersion(a)))
                 .setView(scroll);
+        b.setPositiveButton(r.apk == null ? R.string.update_page : R.string.update_download, (d, w) -> {
+            pending = null;
+            if (r.apk == null) open(a, r.page);
+            else UpdateActivity.start(a, r);
+        });
         if (atLaunch) {
             // Answered (a button, or back): not shown again in this process.
-            b.setPositiveButton(R.string.update_download, (d, w) -> {
-                pending = null;
-                open(a, r.download);
-            });
             b.setOnCancelListener(d -> pending = null);
             b.setNegativeButton(R.string.update_later, (d, w) -> {
                 pending = null;
@@ -136,9 +137,8 @@ final class UpdateCheck {
                 prefs(a).edit().putString(SKIPPED, r.version).apply();
             });
         } else {
-            b.setPositiveButton(R.string.update_download, (d, w) -> open(a, r.download));
             b.setNegativeButton(R.string.update_later, null);
-            b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
+            if (r.apk != null) b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
         }
         b.show();
     }
@@ -175,18 +175,17 @@ final class UpdateCheck {
             if (code != 200) throw new java.io.IOException("HTTP " + code);
             JSONObject j = new JSONObject(read(h.getInputStream()));
             String tag = j.getString("tag_name");
-            String page = j.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
-            String download = page;
+            String page = "https://github.com/" + REPO + "/releases/tag/" + Uri.encode(tag);
+            UpdateApk apk = null;
             JSONArray assets = j.optJSONArray("assets");
             for (int i = 0; assets != null && i < assets.length(); i++) {
                 JSONObject asset = assets.getJSONObject(i);
-                if (asset.optString("name").toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                    download = asset.optString("browser_download_url", page);
-                    break;
-                }
+                apk = UpdateApk.asset(REPO, tag, asset.optString("browser_download_url"),
+                        asset.optLong("size"), asset.optString("digest"));
+                if (apk != null) break;
             }
             String version = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
-            return new Release(version, j.optString("name", tag), notes(j.optString("body", ""), chinese), download, page);
+            return new Release(version, j.optString("name", tag), notes(j.optString("body", ""), chinese), apk, page);
         } finally {
             h.disconnect();
         }

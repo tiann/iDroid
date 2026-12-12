@@ -70,6 +70,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        UpdateActivity.opened(this);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
