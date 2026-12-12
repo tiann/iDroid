@@ -2,6 +2,10 @@
 <resources>
     <string name="clip_send">Send text to iOS</string>
     <string name="clip_get">Copy text from iOS</string>
+    <string name="clip_message">Draft SMS from iOS clipboard</string>
+    <string name="clip_message_preview">Review message</string>
+    <string name="clip_message_open">Open SMS app</string>
+    <string name="clip_message_unavailable">No default SMS app available</string>
     <string name="clip_ok">Text copied</string>
     <string name="clip_failed">No text or clipboard unavailable</string>
     <string name="clip_long">Text exceeds 4087 UTF-8 bytes</string>

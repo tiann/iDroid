@@ -2,6 +2,10 @@
 <resources>
     <string name="clip_send">发送文字到 iOS</string>
     <string name="clip_get">从 iOS 复制文字</string>
+    <string name="clip_message">用 iOS 剪贴板文字起草短信</string>
+    <string name="clip_message_preview">检查短信内容</string>
+    <string name="clip_message_open">打开短信应用</string>
+    <string name="clip_message_unavailable">没有可用的默认短信应用</string>
     <string name="clip_ok">文字已复制</string>
     <string name="clip_failed">没有文字或剪贴板不可用</string>
     <string name="clip_long">文字超过 4087 个 UTF-8 字节</string>
