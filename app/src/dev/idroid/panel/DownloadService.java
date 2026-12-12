@@ -9,8 +9,10 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
 import android.net.Uri;
 import android.os.IBinder;
@@ -65,7 +67,16 @@ public final class DownloadService extends Service {
             else stopSelf();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION, notification());
+        // Pass the type declared in the manifest explicitly when the service starts.
+        // The two-argument call passes no type of its own (it relies on the
+        // FOREGROUND_SERVICE_TYPE_MANIFEST sentinel being resolved against the
+        // manifest), and current Android builds reject that with
+        // InvalidForegroundServiceTypeException before the download starts (#997,
+        // Android 17). The typed overload is API 29+.
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        else
+            startForeground(NOTIFICATION, notification());
         if (running != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;
