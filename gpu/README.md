@@ -59,7 +59,10 @@ Besides the device and build requirements ([README.md](../README.md),
   workgroups of 512), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
   Tested on ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), which a phone's
-  system cannot use (it blends into `R32Float`);
+  system cannot use (it blends into `R32Float`). Samsung Xclipse 940 (Exynos 2400 /
+  2400e, RDNA 3 mobile) is experimental: it has an offline `metal2vulkan` capability
+  profile (`samsung-xclipse-940`) with pinned golden shader coverage in CI, while live
+  on-device validation and a hardware `.igdv` capture are pending;
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
@@ -139,10 +142,41 @@ the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
 ```sh
 scripts/build-guest.sh                           # tests/guest: metaldev, metaltri, metalsurf, metalblur, metalfetch
 scripts/test-gpu.sh /usr/local/bin/metaltri      # a triangle and a compute pass, read back
-scripts/test-gpu.sh --record /usr/local/bin/metaldev   # a device object from the record
+scripts/test-gpu.sh --record /usr/local/bin/metaldev   # a device object from the default record (adreno840.igdv)
+scripts/test-gpu.sh --record --record-file gpu/record/xclipse940.igdv /usr/local/bin/metaldev
+GPU_RECORD=gpu/record/adreno840.igdv scripts/test-gpu.sh --record /usr/local/bin/metaldev
 scripts/test-gpu.sh --script gpu/tests/regress.sh      # ikernel's tests with a host beside them
 scripts/test-gpu.sh --script gpu/tests/stress.sh       # several at once, one killed in flight
 scripts/test-gpu.sh --script gpu/tests/kill.sh         # killed at points of its run
+```
+
+`--record-file PATH` (or `GPU_RECORD=PATH`) selects which `.igdv` file `test-gpu.sh`
+passes to `ikernel --gpu-record` (default: `gpu/record/adreno840.igdv`). Without an
+explicit `--record-file`/`GPU_RECORD`, `gpu/tests/regress.sh` (and the `guest` CI job in
+`.github/workflows/test.yml`) runs `metaldev` against every `gpu/record/*.igdv` file.
+
+### Capturing a hardware device record (rootless)
+
+To capture a new `.igdv` record (such as `gpu/record/xclipse940.igdv`) on an unrooted
+Android device over ADB:
+
+```sh
+scripts/gpu-sources.sh
+scripts/build-gpu.sh lib record
+
+adb shell 'mkdir -p /data/local/tmp/idroid-rec/bin /data/local/tmp/idroid-rec/lib'
+adb push build/gpu/host/bin/record-device /data/local/tmp/idroid-rec/bin/
+adb push build/gpu/dist/lib/libreims_vgpu.so /data/local/tmp/idroid-rec/lib/
+adb shell 'chmod 0755 /data/local/tmp/idroid-rec/bin/record-device && \
+  /data/local/tmp/idroid-rec/bin/record-device /data/local/tmp/idroid-rec/xclipse940.igdv'
+adb pull /data/local/tmp/idroid-rec/xclipse940.igdv gpu/record/xclipse940.igdv
+adb shell 'rm -rf /data/local/tmp/idroid-rec'
+```
+
+Verify the captured record offline against `metaldev` before committing it:
+
+```sh
+scripts/test-gpu.sh --record --record-file gpu/record/xclipse940.igdv /usr/local/bin/metaldev
 ```
 
 `test-gpu.sh` runs a program with a host of its own (its own socket and directory), this
@@ -373,10 +407,15 @@ with. What `save` writes does not depend on whose git writes it, so a patch's fi
 where its commit does.
 
 `scripts/test-gpu-patches.sh` checks the series as commits, in working copies of its own
-(`build/gpu-patches`): that they apply and read as a `save` would write them, and that each commit
-compiles by itself (`cargo check` of metal2vulkan's translator and runtime and of reims-vgpu's
-Vulkan and graphics crates, on a Linux host). The `GPU patches` workflow runs it where the
-patches, the pins or these scripts change.
+(`build/gpu-patches`): `series` verifies that patches apply cleanly and read as a `save`
+would write them; `commits` verifies that each commit compiles by itself (`cargo check` of
+metal2vulkan's translator and runtime and of reims-vgpu's Vulkan and graphics crates, on a
+Linux host); `tests` runs the offline host unit test suites (`metal2vulkan` device, golden
+hash, and public fixture tests, `metal2vulkan-validation`'s pinned `opened_chains` check,
+`metal2vulkan-runtime`, `reims-vgpu-graphics`, and `reims-vgpu-vulkan`); and `android`
+cross-compiles `scripts/build-gpu.sh lib host` for `aarch64-linux-android` with the Android
+NDK. The `GPU patches` workflow runs all four modes where the patches, the pins, the host,
+or these scripts change.
 
 ## Licenses
 
