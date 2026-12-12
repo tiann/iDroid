@@ -466,10 +466,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f]);
             pointerOfFinger[f] = -1;
         }
-        if (quickFinger >= 0) {
+        if (quickFinger >= 0 && pointerOfFinger[quickFinger] == QUICK) {
+            // A slot a finger of the user's has taken is the loop's, and was cancelled there.
+            link.touch(now, quickFinger, PanelLink.CANCEL, fingerX[quickFinger], fingerY[quickFinger]);
             pointerOfFinger[quickFinger] = -1;
-            quickFinger = -1;
         }
+        quickFinger = -1;
         if (waking) {
             waking = false;
             refreshControls();
