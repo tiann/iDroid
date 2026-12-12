@@ -200,9 +200,16 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
-`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time;
+Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
+(`the display: N frames to the app`), and `adb shell input swipe` drags
+([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
+
+`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time,
+and each second's frames from the compositor's swap to the window's picture (the frame hint);
 `HOST_FLAGS=--trace` a line per command buffer; `kill -USR1` of the host dumps its rings
-and queues to its log.
+and queues to its log. `--no-frame-hint` runs the host with no performance hint session
+(`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
+long: compare the two on a phone whose governor holds its CPUs slow.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
