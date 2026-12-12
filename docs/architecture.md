@@ -245,6 +245,15 @@ the app's network access:
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
 
+In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
+Android's validation and VPN state. Only **Run check** asks the running guest's
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
+send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+credentials or cache and declines redirects. The site can see the public source IP.
+The guest writes one status byte per stage to a fresh private file beside the
+root through `/dev/idroid-network-report`. The report contains no addresses.
+An absent helper or a missing report leaves the guest status unknown.
+
 To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 `scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
 a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
