@@ -18,5 +18,5 @@ drivers). For build instructions, architecture overview, and test commands, see
   diamond-shaped black dots.
 - [Frame rate on PowerVR C-Series (Pixel 11 Pro, Tensor G6)](powervr.md) — measuring without
   root, `gpu-host`'s performance hint session (83–93 frames a second on a Home Screen drag
-  without it, 100–109 with it), and the fewer bytes synced and copied in per frame (announced
-  host writes).
+  without it, 100–109 with it), the fewer bytes synced and copied in per frame (announced
+  host writes), and the D-Series on the Pixel 10 Pro (101–109 on the same drags).
