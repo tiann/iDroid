@@ -422,8 +422,22 @@ struct Client {
   bool draws_poster = false;
   bool compositor = false;
   int connections = 0;
-  int calls = 0;  // in flight
-  std::atomic<bool> closed{false};  // its close has begun: no call starts
+  // The high bit closes admission in the same atomic operation that observes the
+  // outstanding calls. A connection keeps its Client alive through call and detach.
+  static constexpr uint32_t kClosing = 1u << 31;
+  std::atomic<uint32_t> call_state{0};
+  bool begin_call() {
+    uint32_t state = call_state.load(std::memory_order_relaxed);
+    while (!(state & kClosing)) {
+      if (call_state.compare_exchange_weak(state, state + 1, std::memory_order_acquire,
+                                           std::memory_order_relaxed)) return true;
+    }
+    return false;
+  }
+  bool end_call() { return call_state.fetch_sub(1, std::memory_order_release) == kClosing + 1; }
+  bool begin_close() { return !(call_state.fetch_or(kClosing, std::memory_order_acq_rel) & kClosing); }
+  bool closed() const { return (call_state.load(std::memory_order_acquire) & kClosing) != 0; }
+  uint32_t calls() const { return call_state.load(std::memory_order_acquire) & ~kClosing; }
   bool has_context = false;
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
@@ -779,9 +793,9 @@ class Host {
       say("  control message %llu (type %u) waits for its answer (type %u)", (unsigned long long)seqno,
           w.sent_type, w.type);
     for (auto& [id, c] : clients_) {
-      say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
-          c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls,
-          (unsigned long long)c->wakes, c->closed.load() ? ", closing" : "");
+      say("client %llu (%s): context %llu, %zu queues, %u calls in flight, wakes %llu%s", (unsigned long long)id,
+          c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls(),
+          (unsigned long long)c->wakes, c->closed() ? ", closing" : "");
       for (Queue& q : c->queues) {
         volatile uint8_t* submit = region_ + q.create.submit_offset;
         volatile uint8_t* complete = region_ + q.create.complete_offset;
@@ -1286,7 +1300,7 @@ class Host {
   Client* attach(uint64_t id, uint64_t key) {
     std::lock_guard<std::mutex> hold(lock_);
     auto it = clients_.find(id);
-    if (it == clients_.end() || it->second->key != key || it->second->closed) return nullptr;
+    if (it == clients_.end() || it->second->key != key || it->second->closed()) return nullptr;
     it->second->connections++;
     return it->second.get();
   }
@@ -1297,13 +1311,12 @@ class Host {
     bool closer = false;
     {
       std::unique_lock<std::mutex> hold(lock_);
-      if (!c->closed) {
-        c->closed = true;
+      if (c->begin_close()) {
         closer = true;
         c->wakes_changed.notify_all();
         for (auto& entry : waiters_) entry.second.changed.notify_one();
         // Its calls in flight leave first: each sees the close at its next look.
-        c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
+        c->wakes_changed.wait(hold, [&] { return c->calls() == 0; });
       }
     }
     if (closer) close_context(*c);
@@ -1417,20 +1430,19 @@ class Host {
 
   int32_t call(Client& c, int fd, const gpulink::Request& rq, uint8_t* struct_in,
                gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
-    {
-      std::lock_guard<std::mutex> hold(lock_);
-      if (c.closed) return kIOReturnNotOpen;
-      c.calls++;
-    }
+    if (!c.begin_call()) return kIOReturnNotOpen;
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
             : 0;
-    std::lock_guard<std::mutex> hold(lock_);
-    if (--c.calls == 0 && c.closed) c.wakes_changed.notify_all();
-    if (g_verbose) note_call(c, rq.op, rq.selector, took);
+    const bool drained = c.end_call();
+    if (drained || g_verbose) {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (drained) c.wakes_changed.notify_all();
+      if (g_verbose) note_call(c, rq.op, rq.selector, took);
+    }
     return r;
   }
 
@@ -1483,7 +1495,7 @@ class Host {
     const uint64_t word = (features_ & 7) | (taken_ & ~uint64_t{7});
     auto gone = [&] {
       if (peer_gone(fd)) return true;
-      return c.closed.load();
+      return c.closed();
     };
     if (rq.op != gpulink::kMethod) return event_call(c, rq, rp, gone);
     switch (rq.selector) {
@@ -1709,7 +1721,7 @@ class Host {
         RgfxRegionSpan spans[kRgfxMaxRegionSpans];
         const int span_count = rgfxRegionSpans(type, struct_in, size, spans);
         if (span_count < 0) return kIOReturnBadArgument;
-        {
+        if (span_count) {
           std::lock_guard<std::mutex> hold(lock_);
           for (int i = 0; i < span_count; i++)
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
@@ -1796,12 +1808,7 @@ class Host {
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface))
           prepare_surface_texture(c, struct_in);
         int32_t r = post({reinterpret_cast<const char*>(struct_in), size}, reply_type, &reply, &seqno, gone);
-        bool closed_since;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
-          closed_since = c.closed;
-        }
-        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, closed_since)) {
+        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, c.closed())) {
           // Not answered for an asker that has gone, or made for a context that is closing:
           // destroyed, so the device keeps nothing of it.
           RgfxObjectDestroy destroy = {};
@@ -1898,7 +1905,7 @@ class Host {
           from_at = at;
         }
         // The creates posted for a context that closed since: destroyed behind them.
-        if (c.closed.load()) {
+        if (c.closed()) {
           at = 0;
           for (uint32_t i = 0; i < count; i++) {
             if (rgfxSubmitDestroysBehind(header_at(at).type, true, false, true)) {
@@ -1954,9 +1961,9 @@ class Host {
         std::unique_lock<std::mutex> hold(lock_);
         constexpr auto kPeerCheck = std::chrono::milliseconds(200);
         auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
-        while (c.wakes == in[0] && !c.closed) {
+        while (c.wakes == in[0] && !c.closed()) {
           c.wakes_changed.wait_until(hold, next_check);
-          if (c.wakes != in[0] || c.closed) break;
+          if (c.wakes != in[0] || c.closed()) break;
           if (std::chrono::steady_clock::now() >= next_check) {
             hold.unlock();
             const bool is_gone = peer_gone(fd);
@@ -1966,7 +1973,7 @@ class Host {
           }
         }
         out[0] = c.wakes;
-        if (c.closed) return kIOReturnNotOpen;
+        if (c.closed()) return kIOReturnNotOpen;
         return c.wakes == in[0] ? kIOReturnAborted : kIOReturnSuccess;
       }
       case kRgfxAccelMethodSurfaceBlock:

@@ -53,6 +53,38 @@ struct SurfaceWriteTest {
     request(rq);
   }
 
+  // Two admitted retire calls stall on a surface. The first disconnect must
+  // close admission immediately and keep the client until both callers drain.
+  void disconnect() {
+    Client* c = host.new_client(-1);
+    const auto id = c->id, key = c->key;
+    assert(host.attach(id, key) == c && host.attach(id, key) == c);
+    auto call = [&] {
+      gpulink::Request rq{};
+      rq.op = gpulink::kMethod;
+      rq.selector = kRgfxAccelMethodSurfaceRetire;
+      rq.scalars_in = 2;
+      gpulink::Reply rp{};
+      std::vector<uint8_t> out;
+      return host.call(*c, -1, rq, nullptr, rp, out);
+    };
+    std::unique_lock<std::mutex> stalled(host.surface_lock_);
+    auto a = std::async(std::launch::async, call);
+    auto b = std::async(std::launch::async, call);
+    while (c->calls() != 2) std::this_thread::yield();
+    auto closer = std::async(std::launch::async, [&] { host.detach(c); });
+    while (!c->closed()) std::this_thread::yield();
+    assert(!host.attach(id, key) && call() == kIOReturnNotOpen);
+    assert(closer.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    stalled.unlock();
+    assert(a.get() == kIOReturnSuccess && b.get() == kIOReturnSuccess);
+    closer.get();
+    assert(c->calls() == 0);
+    host.detach(c);
+    host.detach(c);
+    assert(!host.attach(id, key));
+  }
+
   void check() {
     std::set<std::pair<uint64_t, uint32_t>> active;
     for (const auto& [id, b] : host.surfaces_) {
@@ -141,5 +173,6 @@ int main(int argc, char** argv) {
   randomized.random(argc == 2 ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 10)) : 1);
   SurfaceWriteTest concurrent;
   concurrent.download();
+  concurrent.disconnect();
   std::puts("surface-writes: passed");
 }

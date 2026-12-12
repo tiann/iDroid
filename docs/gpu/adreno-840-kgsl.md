@@ -259,6 +259,23 @@ its time per surface went from 16.20 to 15.98 µs. With one queue it went from
 duplicate and out-of-order writes, surface ID reuse, unrelated queues, and writes
 arriving during a CPU download. It builds with the same flags as the import test.
 
+### Contention between host calls and the completion thread
+
+The archived Home Screen diagnostic log counted 38,872 completion waits and
+24,418 batch submissions from backboardd. Every method used to acquire the
+host-wide mutex on entry and return to count calls in flight. The interrupt
+thread also needs that mutex to deliver control replies and inspect queues.
+Admission and the in-flight count now share one atomic word per client.
+Disconnect closes admission and waits for already admitted calls to drain.
+
+An Android arm64 QEMU benchmark compared the host dispatcher against `8f12fd2`.
+With the host mutex free, a write registration followed by retirement took
+15.86 µs before and 5.50 µs after (60,000 pairs per run, medians of eleven
+alternating runs). With a separate thread holding the host mutex for a
+requested 8.33 ms, a pair took 8.45 ms before and 9.85 µs after (41 samples
+per run, medians of the run medians). The injected hold models contention;
+the phone capture did not measure how long this mutex was held.
+
 ## Touch and IOSurface contention
 
 The Android phone panel previously queried the GPU layer's frame count on every
