@@ -29,7 +29,7 @@ Two locations on a device can hold the firmware, selected via `IDROID_TARGET`
 - **`app`:** the Android app's own data directory (`/data/user/0/dev.idroid.panel/files`),
   accessed as the app's user via `run-as dev.idroid.panel`.
 
-- **`local`:** this machine, which must be arm64 Linux (5.13 or later; 5.10 where the
+- **`local`:** this machine, which must be arm64 Linux (5.13 or later; 5.4 where the
   processor has no PAuth), with no device and no `adb`. `ikernel` is a static binary that
   needs only the Linux kernel, so the Android build (`build/android/ikernel`) runs there as
   it is. The firmware lives in `work/local/root` (or `$IDROID_LOCAL_DIR/root`). See

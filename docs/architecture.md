@@ -17,7 +17,7 @@ app and links are structured, and where everything lives in the repository.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off (requires Linux 5.13+ on CPUs with PAuth; Linux
-  5.10 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
+  5.4 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
   processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,

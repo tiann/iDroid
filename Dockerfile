@@ -8,7 +8,8 @@
 #   docker build -t idroid .
 #   # or: docker compose up --build
 #
-# Run (requires arm64 Linux >= 5.13 or Apple Silicon Docker VM, >= 8 GB RAM allocated to Docker, ~40 GB disk):
+# Run (requires arm64 Linux >= 5.13, or >= 5.4 where the processor has no PAuth, or an Apple
+# Run (requires arm64 Linux >=5.13 / >=5.4 where the processor doesn't have PAuth or Apple Silicon Docker VM, >= 8 GB RAM allocated to Docker, ~40 GB disk):
 #   docker run --rm -it --platform linux/arm64 --security-opt seccomp=unconfined \
 #     -p 127.0.0.1:8080:8080 -v idroid-data:/data ghcr.io/tiann/idroid:latest
 # Then open http://127.0.0.1:8080 (set -p 127.0.0.1:27042:27042 for tools/panel.py).
