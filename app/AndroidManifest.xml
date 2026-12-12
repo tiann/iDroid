@@ -18,6 +18,11 @@
     <!-- iOS's haptics (HapticLink). -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- iOS's Clock alarms and timers are kept by Android's alarm clock (Alarms), and set again
+         at its start, so that they ring when iOS is not running. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:label="iDroid"
@@ -54,6 +59,14 @@
             android:exported="false"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
+        <receiver
+            android:name=".Alarms$Ringer"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

@@ -36,6 +36,9 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    /** The host bridges in iOS's userland (guest/hostd); features register their files on it. */
+    private HostBridge host;
+    private boolean askedNotifications;  // asked once: a refusal is not asked again by this activity
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
@@ -95,6 +98,10 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) {  // idroid-hostd is built for iOS (GuestFiles)
+            host = new HostBridge(this);
+            host.on(Brightness.FILE, new Brightness(this));  // iOS's brightness slider is this screen's
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
@@ -434,7 +441,8 @@ public final class MainActivity extends Activity {
         super.onStart();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
-        final AudioLink startSound = new AudioLink();
+        AudioLink kept = host != null ? NowPlaying.takeBack() : null;  // if iOS played on while the app was away
+        final AudioLink startSound = kept != null ? kept : new AudioLink();
         sound = startSound;
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
@@ -469,7 +477,18 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (host != null) {
+            host.start();
+            Notifications.start(this, true);  // iOS's notifications go to the shade while it is not shown
+            NowPlaying.start(this, () -> link);  // what iOS plays, in Android's media controls
+            if (!Notifications.permitted(this) && !askedNotifications) {
+                askedNotifications = true;
+                requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS_REQUEST);
+            }
+        }
     }
+
+    private static final int NOTIFICATIONS_REQUEST = 72;
 
     /**
      * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
@@ -565,6 +584,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (host != null) host.stop();
+        Notifications.shown(false);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
@@ -572,7 +593,8 @@ public final class MainActivity extends Activity {
         audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
-        if (sound != null) sound.stop();
+        NowPlaying.detach();  // the stopped activity is not held by it
+        if (sound != null && !NowPlaying.keep(sound)) sound.stop();  // while iOS plays, its sound goes on
         link.stop();
         if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel, this);

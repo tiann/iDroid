@@ -179,7 +179,9 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
-  `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
+  `AudioTrack` while the app is on screen, and after it leaves the screen while iOS is playing
+  something (the now-playing module of `idroid-hostd` says so): `NowPlaying.java` keeps the
+  speaker's link until the playing stops, and Android's media controls bring it back. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
 - **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
@@ -286,6 +288,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/hostd/` | host bridges daemon (`idroid-hostd`): one module a feature, talking with the app through files in `/private/var/idroid` (`app/.../HostBridge.java`; `scripts/build-hostd.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The notifications module (notifications.m) observes BulletinBoard. The names BBServer
+     checks for observers differ between firmwares and are not verified on this one: both
+     forms seen are asked for; the module's log says whether observing works. -->
+<plist version="1.0">
+<dict>
+  <key>com.apple.bulletinboard.observer</key><true/>
+  <key>com.apple.private.bulletinboard.observer</key><true/>
+</dict>
+</plist>

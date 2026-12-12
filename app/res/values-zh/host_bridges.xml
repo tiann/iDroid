@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ios_notification_channel">iOS 通知</string>
+    <string name="ios_alarm_channel">iOS 闹钟</string>
+    <string name="ios_alarm_title">iOS 闹钟</string>
+    <string name="ios_timer_title">iOS 计时器</string>
+    <string name="ios_alarm_text">轻点以打开 iOS</string>
+    <string name="ios_media_channel">iOS 正在播放</string>
+    <string name="media_previous">上一首</string>
+    <string name="media_play">播放</string>
+    <string name="media_pause">暂停</string>
+    <string name="media_next">下一首</string>
+</resources>
