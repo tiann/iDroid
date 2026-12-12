@@ -224,6 +224,23 @@ def main():
     result = dict(paired_intervals=len(frames), unpaired_calls=unpaired,
                   gesture_ms=round((end - start) / 1e6, 2),
                   paired_interval_total_ms=round(sum(f[1] for f in frames) / 1e6, 2))
+    # SurfaceFlinger can apply several buffers to one layer in the same commit.
+    # Count the outer setBuffer calls once, ignoring their nested buffer-ID slices.
+    commits = query(
+        "WITH batches AS (SELECT s.name AS layer_event, parent.id, COUNT(*) AS buffers "
+        "FROM slice s JOIN slice parent ON parent.id=s.parent_id "
+        "JOIN thread_track tr ON tr.id=s.track_id JOIN thread t ON t.utid=tr.utid "
+        "WHERE t.name='surfaceflinger' AND parent.name GLOB 'commit *' "
+        "AND s.name GLOB 'setBuffer iDroid panel#[0-9]* - hasBuffer=true' "
+        f"AND s.ts BETWEEN {start} AND {end} GROUP BY s.name, parent.id) "
+        "SELECT layer_event, buffers, COUNT(*) AS commits FROM batches "
+        "GROUP BY layer_event, buffers ORDER BY layer_event, buffers")
+    if commits:
+        by_layer = {}
+        for row in commits:
+            layer = row["layer_event"].removeprefix("setBuffer ").removesuffix(" - hasBuffer=true")
+            by_layer.setdefault(layer, {})[row["buffers"]] = int(row["commits"])
+        result["panel_commit_counts_by_buffer_count"] = by_layer
     loss = query("SELECT name, SUM(value) AS n FROM stats WHERE value>0 AND "
                  "(severity='data_loss' OR name GLOB '*skipped*' OR name GLOB '*overwrit*' "
                  "OR name GLOB '*discard*' OR name GLOB '*overrun*' OR name GLOB '*dropped*') GROUP BY name")

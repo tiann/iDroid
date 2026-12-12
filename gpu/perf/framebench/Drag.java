@@ -38,6 +38,25 @@ public final class Drag extends Instrumentation {
         float x = 0, y = 0;
         boolean pressed = false;
         try {
+            if ("tap".equals(args.getString("gesture"))) {
+                // Use the elapsed clock from screenrecord metadata to pair a tap to visible changes.
+                x = Integer.parseInt(args.getString("x"));
+                y = Integer.parseInt(args.getString("y"));
+                down = SystemClock.uptimeMillis();
+                long begin = SystemClock.elapsedRealtimeNanos();
+                inject(ui, down, MotionEvent.ACTION_DOWN, x, y);
+                pressed = true;
+                long downSent = SystemClock.elapsedRealtimeNanos();
+                SystemClock.sleep(45);
+                long up = SystemClock.elapsedRealtimeNanos();
+                inject(ui, down, MotionEvent.ACTION_UP, x, y);
+                pressed = false;
+                result.putString("downElapsedNs", Long.toString(begin));
+                result.putString("sentElapsedNs", Long.toString(downSent));
+                result.putString("upElapsedNs", Long.toString(up));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
             long duration = Integer.parseInt(args.getString("seconds")) * 1_000_000_000L;
             int width = Integer.parseInt(args.getString("width"));
             int height = Integer.parseInt(args.getString("height"));

@@ -451,6 +451,20 @@ unchanged. The slower tail varied between runs.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Enabled | 101.46 | 24.94 ms | 124.71 ms | 2 | 37.0–38.1 |
 | Disabled | 101.29 | 24.95 ms | 199.55 ms | 4 | 38.2–39.0 |
+| Enabled again | 101.72 | 24.95 ms | 133.05 ms | 1 | 38.5–39.3 |
+
+With reuse enabled, the second page of icons averaged 106.13 FPS over two
+minutes (P99 41.58 ms, maximum 66.53 ms). Settings averaged 112.84 FPS over
+two minutes of vertical scrolling (P99 16.64 ms, maximum 33.27 ms). The
+median ready-to-present delay was 13.45 ms on the first page, 13.40 ms on
+the second page and 13.59 ms in Settings.
+
+All 12,207 adjacent pairs on the repeated first-page run had buffer-ready
+timestamps. All 86 displayed intervals over 45 ms also had more than 45 ms
+between their buffers becoming ready. Across the longest displayed interval
+(133.05 ms), the ready timestamps were 133.83 ms apart and the respective
+buffers waited 10.99 and 10.21 ms to appear. The icon page had 63 such
+displayed intervals and all 63 also exceeded 45 ms between ready buffers.
 
 ```sh
 mkdir -p build/guest
@@ -477,6 +491,25 @@ The long intervals recurred at the return to the page boundary. A separate
 SpringBoard main-thread profile during intervals over 45 ms showed page
 appearance transitions, icon-cell visibility changes and Chrono presentation
 updates. The inset run still missed refreshes between page boundaries.
+
+Three 32-second first-page runs in one SpringBoard process tested Android
+surface transaction backpressure. Each run used the same widget cache and
+gesture. Enabling backpressure increased throughput and increased the
+delay after the buffer was ready. The installed build retains the default
+queue behavior.
+
+| Backpressure | Actual FPS | P99 display interval | Median ready to present | P95 ready to present |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 102.87 | 33.27 ms | 13.63 ms | 17.27 ms |
+| Enabled | 107.12 | 24.95 ms | 15.53 ms | 22.40 ms |
+| Default again | 102.06 | 24.95 ms | 13.41 ms | 17.18 ms |
+
+In an earlier 16-second Home Screen trace, SurfaceFlinger applied 1,699
+panel buffer updates during the contact. It applied one update in each of
+1,494 commits, two in each of 101 commits and three in one commit. That
+puts 103 additional updates into commits already updating the same layer.
+The panel's display history recorded 1,594 distinct presents over the contact.
+The commit and present counts use the same time window at different stages.
 
 ## Repeating the display measurement
 
@@ -506,6 +539,8 @@ captures retain their display results. For a simultaneous Perfetto trace with
 Vulkan acquire/present slices and scheduler events, run
 `python3 gpu/perf/window-pipeline.py home.pftrace home.json --trace-processor trace_processor_shell`.
 The trace reader aligns Android monotonic time to the trace clock and reports loss counters.
+On builds that trace SurfaceFlinger's per-layer buffer updates, it also reports
+how many commits applied one, two or more buffers to each iDroid panel.
 
 The sampler records actual present times from the panel layer across the complete
 finger-down interval. It checks the overlapping SurfaceFlinger history for lost
@@ -519,3 +554,18 @@ The first present after DOWN can contain a picture already in flight. Measuring
 touch-to-visible-motion requires identifying the first frame showing the response.
 Compare at similar temperatures and repeat the gesture for ten minutes after warm-up
 to expose sustained clock limits.
+
+To measure a tap on a stationary screen, install PyAV and Pillow, rebuild
+framebench, and run the following command with the control's Android screen
+coordinates. The tool checks the foreground package, injects a tap, and compares
+a small region around it and the body of the page against the pre-tap frame.
+It reports the previous recorded frame and the first of two consecutive
+changed frames. The threshold is 4% of pixels changing by more than 18
+grayscale levels. The clock starts when the fixture begins injecting DOWN.
+The recording is discarded after measurement. This measures the recorded
+screen response, whose sampling interval can vary. Android supplies the frame
+timestamps in [screenrecord's Winscope metadata](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/main/cmds/screenrecord/screenrecord.cpp).
+
+```sh
+python3 gpu/perf/tap.py 749 1857 --package dev.idroid.perf --output tap-settings.json
+```
