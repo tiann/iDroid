@@ -58,10 +58,17 @@ static BOOL eligible(NSData *data, CGImageRef image) {
         pos += 12 + (NSUInteger)size;
     }
     if (data.length - pos < 12) return NO;
-    return !CGImageIsMask(image) && !CGImageGetDecode(image) && CGImageGetBitsPerComponent(image) == 8;
+    return CGImageGetBitsPerComponent(image) == 8 && (CGImageIsMask(image) || !CGImageGetDecode(image));
 }
 
 static BOOL sameFormat(CGImageRef a, CGImageRef b) {
+    if (CGImageIsMask(a) != CGImageIsMask(b)) return NO;
+    if (CGImageIsMask(a)) {
+        // The archive can interpret one grayscale PNG as either polarity of a
+        // stencil. A mask's decode array, when present, contains one pair.
+        const CGFloat *left = CGImageGetDecode(a), *right = CGImageGetDecode(b);
+        if (left != right && (!left || !right || left[0] != right[0] || left[1] != right[1])) return NO;
+    }
     CGColorSpaceRef x = CGImageGetColorSpace(a), y = CGImageGetColorSpace(b);
     return CGImageGetWidth(a) == CGImageGetWidth(b) && CGImageGetHeight(a) == CGImageGetHeight(b) &&
            CGImageGetBitmapInfo(a) == CGImageGetBitmapInfo(b) &&
