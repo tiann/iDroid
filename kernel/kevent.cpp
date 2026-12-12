@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <new>
 #include <climits>
 #include <cstring>
@@ -301,12 +302,25 @@ bool is_sock_connecting(int fd) {
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
 }
 
+bool is_unconnected_stream(int fd) {
+  if (fd < 0 || is_sock_connecting(fd)) return false;
+  int stype = 0;
+  socklen_t slen = sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) return false;
+  int listening = 0;
+  socklen_t llen = sizeof listening;
+  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &llen) == 0 && listening != 0) return false;
+  sockaddr_storage ss{};
+  socklen_t plen = sizeof ss;
+  return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &plen) < 0 && errno == ENOTCONN;
+}
+
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
   if (k.kev.filter == EVFILT_SOCK) {
     if (!k.sock_connected) return EPOLLOUT;
-    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
+    return (k.kev.fflags & 0x1000) ? (EPOLLERR | EPOLLHUP) : 0;
   }
   return 0;
 }
@@ -688,7 +702,7 @@ int apply(int kq, const Kev& c) {
       case EVFILT_READ:
       case EVFILT_WRITE:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
-        epoll_arm(i);
+        if (!is_unconnected_stream(static_cast<int>(c.ident))) epoll_arm(i);
         break;
       case EVFILT_SOCK:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
@@ -748,8 +762,9 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_DISABLE) k.enabled = false;
   if (c.flags & EV_ENABLE) {
     k.enabled = true;
-    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+    int fd = static_cast<int>(k.kev.ident);
+    if (((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && !is_unconnected_stream(fd)) ||
+        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(fd)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
@@ -911,7 +926,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   } else if (k.kev.flags & (EV_DISPATCH | EV_ONESHOT)) {
     // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
     k.enabled = false;
-  } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+  } else if (((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) &&
+              !is_unconnected_stream(static_cast<int>(k.kev.ident))) ||
              (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident)))) {
     epoll_arm(i);
   }
@@ -1298,15 +1314,29 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 }
 
 namespace {
+
+void arm_fd_knotes(int fd, bool include_sock) {
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
+    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+        (include_sock && k.kev.filter == EVFILT_SOCK)) {
+      epoll_arm(i);
+    }
+  }
+}
+
 }  // namespace
 
 void socket_connecting(int fd) {
   KevHold h;
   set_sock_connecting(fd, true);
-  for (int i = 0; i < g_knote_end; ++i) {
-    auto& k = g_knotes[i];
-    if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
-  }
+  arm_fd_knotes(fd, true);
+}
+
+void socket_listening(int fd) {
+  KevHold h;
+  arm_fd_knotes(fd, false);
 }
 
 void fd_closed(int fd) {
