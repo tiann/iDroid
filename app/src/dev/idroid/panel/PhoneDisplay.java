@@ -63,18 +63,25 @@ final class PhoneDisplay {
 
     String spec() { return mode() + "@" + scale; }
 
-    /** The display ikernel.args asks for (its last --phone-display), else this one; null for the standard one. */
+    /**
+     * The display ikernel.args asks for (its last --phone-display), else this one; null for the
+     * standard one, and for one that only follows the screen's shape where ikernel.args gives
+     * its own --panel (which ikernel would otherwise replace with this).
+     */
     PhoneDisplay effective(java.util.List<String> args) {
         int i = args.lastIndexOf("--phone-display");
-        if (i < 0) return standard() ? null : this;
+        if (i < 0) return standard() || (args.contains("--panel") && points == 390 && scale == 3) ? null : this;
         PhoneDisplay asked = i + 1 < args.size() ? parse(args.get(i + 1)) : null;
         if (asked == null) throw new IllegalArgumentException("Invalid --phone-display");
         return asked;
     }
 
-    /** A spec as spec() writes it, WxH@SCALE, if it is one ikernel takes; null otherwise. */
+    /**
+     * A spec exactly as spec() writes it, WxH@SCALE (no signs, spaces or leading zeros), if it
+     * is one ikernel takes; null otherwise. identity.cpp's configure_display takes the same.
+     */
     static PhoneDisplay parse(String spec) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d{1,5})x(\\d{1,5})@([23])").matcher(spec);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("([1-9]\\d{0,4})x([1-9]\\d{0,4})@([23])").matcher(spec);
         if (!m.matches()) return null;
         int w = Integer.parseInt(m.group(1)), h = Integer.parseInt(m.group(2)), s = Integer.parseInt(m.group(3));
         if (w % s != 0 || h % s != 0) return null;

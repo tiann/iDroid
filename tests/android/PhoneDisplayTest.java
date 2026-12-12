@@ -34,6 +34,16 @@ public final class PhoneDisplayTest {
         if (PhoneDisplay.parse("1170x2814@3") != null || PhoneDisplay.parse("1170x2529@3") != null
                 || PhoneDisplay.parse("1170x2613@3") != null || PhoneDisplay.parse(" 1170x2610@3") != null)
             throw new AssertionError();
+        for (String odd : new String[]{"1170x 2610@3", "1170x2610@+3", "01170x2610@3", "1170x02610@3",
+                "+1170x2610@3", "1170x2610@3 ", "1170x-2610@3", "1170X2610@3"})
+            if (PhoneDisplay.parse(odd) != null) throw new AssertionError(odd);
+        // An explicit --panel in ikernel.args keeps its geometry where the display only follows the screen.
+        PhoneDisplay pixel = new PhoneDisplay(390, 3, 1280, 2856);
+        if (pixel.effective(java.util.Arrays.asList("--panel", "1080x2400@420")) != null) throw new AssertionError();
+        if (new PhoneDisplay(346, 3, 1280, 2856).effective(java.util.Arrays.asList("--panel", "1080x2400")) == null)
+            throw new AssertionError();  // a chosen interface size still applies, as before
+        if (!pixel.effective(java.util.Arrays.asList("--panel", "1080x2400", "--phone-display", "1170x2610@3"))
+                .mode().equals("1170x2610")) throw new AssertionError();
         for (int w : PhoneDisplay.WIDTHS) {
             for (int s = 2; s <= 3; s++) {
                 PhoneDisplay tall = new PhoneDisplay(w, s, 1280, 2856);

@@ -73,9 +73,13 @@ bool configure_display(const char* spec) {
   // points at 2x or 3x, and a height in points, even, from the iPhone's own shape (390 x 844)
   // to 12:5, so that the app can follow a taller Android screen's shape edge to edge. No
   // changes to the stored identity.
+  // Only as the app writes it (PhoneDisplay.parse): no signs, spaces or leading zeros, which
+  // sscanf alone would let through.
   unsigned w = 0, h = 0, scale = 0;
-  int end = -1;
-  if (sscanf(spec, "%ux%u@%u%n", &w, &h, &scale, &end) != 3 || end < 0 || spec[end]) return false;
+  if (sscanf(spec, "%5ux%5u@%1u", &w, &h, &scale) != 3) return false;
+  char canonical[32];
+  snprintf(canonical, sizeof canonical, "%ux%u@%u", w, h, scale);
+  if (strcmp(spec, canonical)) return false;
   if ((scale != 2 && scale != 3) || w % scale || h % scale) return false;
   const unsigned points = w / scale, height = h / scale;
   bool offered = false;
