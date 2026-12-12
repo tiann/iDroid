@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <new>
 #include <climits>
 #include <cstring>
@@ -338,21 +339,25 @@ bool persistent_edge(uint16_t flags) {
   return (flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH)) == EV_CLEAR;
 }
 
+constexpr int kEdgeFdMin = 900;
 uint64_t edge_generation;
-int watch_edge(int i) {
+int register_edge(int i, int fd) {
   Knote& k = g_knotes[i];
-  int fd = fcntl(static_cast<int>(k.kev.ident), F_DUPFD_CLOEXEC, 900);
-  if (fd < 0) return d::EMFILE_;
   epoll_event ev{};
   ev.events = epoll_events(k) | EPOLLET;
   ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
-  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) {
-    close(fd);
-    return d::EINVAL_;
-  }
+  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) return d::err(errno);
   k.edge_fd = fd;
   k.edge_token = ev.data.u64;
   return 0;
+}
+
+int watch_edge(int i) {
+  int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
+  if (fd < 0) return d::err(errno);
+  int err = register_edge(i, fd);
+  if (err) close(fd);
+  return err;
 }
 
 void unwatch_edge(Knote& k) {
@@ -1371,11 +1376,32 @@ void fd_replaced(int fd) {
   if (fd < 0) return;
   KevHold h;
   update_epoll(fd);  // the old file's registration went with it: MOD fails, ADD takes the new one
+  // Loopback conversion replaces every alias, including the edge duplicate.
+  // Wait for that duplicate's own dup3 before registering the new socket.
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.edge_fd != fd) continue;
+    k.edge_token = 0;
+    if (int err = register_edge(i, fd))
+      ILOG(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
+    break;
+  }
 }
 
-void fd_closed(int fd) {
-  if (fd < 0) return;
+int fd_closed(int fd) {
+  if (fd < 0) return 0;
   KevHold h;
+  // A guest close or dup2 can target the private duplicate. Move the watch
+  // while fd is still occupied, then leave fd itself to the caller.
+  if (fd >= kEdgeFdMin) {
+    for (int i = 0; i < g_knote_end; ++i) {
+      auto& k = g_knotes[i];
+      if (!k.used || k.edge_fd != fd) continue;
+      if (int err = watch_edge(i)) return err;
+      epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+      break;
+    }
+  }
   // A later socket may reuse this kqueue's fd. Don't signal the socket or
   // close it in a forked child. -1 is reserved for workloops and workqueues.
   int queue = kq_from_fd(fd);
@@ -1401,6 +1427,7 @@ void fd_closed(int fd) {
       drop(i);
     }
   }
+  return 0;
 }
 
 void reset_after_fork() {
