@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import android.view.InputDevice;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 
@@ -107,6 +109,15 @@ public final class GamepadPairingTest {
     }
 
     public static void main(String[] args) {
+        int controls = InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK;
+        int normal = controls | InputDevice.SOURCE_MOUSE;
+        int captured = controls | InputDevice.SOURCE_MOUSE_RELATIVE;
+        check(GamepadPairing.sameSources(normal, captured) && GamepadPairing.sameSources(captured, normal),
+                "pointer capture or release replaced the controller");
+        check(!GamepadPairing.sameSources(normal, InputDevice.SOURCE_GAMEPAD), "lost joystick ignored");
+        int delayed = GamepadPairing.nextFeedbackId(2);
+        int replacement = GamepadPairing.nextFeedbackId(2);
+        check((replacement & 255) == 2 && delayed != replacement, "replacement accepted stale feedback");
         heldAcrossPairing();
         feedback();
         full();

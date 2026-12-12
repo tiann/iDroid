@@ -117,7 +117,7 @@ func TestDNSJob(t *testing.T) {
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, and v10 still disabled photoanalysisd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -156,12 +156,15 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		}
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	const policyKey = "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist"
+	policy := map[string]any{"Label": "com.apple.gamepolicyd", "MachServices": map[string]any{"com.example.policy": true}}
 	const photoKey = "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist"
 	photoServices := map[string]any{"com.example.photos": true}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	if err := writePlist(cache+".orig", map[string]any{
 		"LaunchDaemons": map[string]any{
+			policyKey: policy,
 			chronodKey: map[string]any{
 				"Label": "com.apple.chronod", "RunAtLoad": true,
 				"MachServices": map[string]any{"com.apple.chronoservices": true}},
@@ -183,7 +186,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		}
 	}
 	if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{
-		"com.apple.chronod": true, "com.apple.photoanalysisd": true,
+		"com.apple.chronod": true, "com.apple.photoanalysisd": true, "com.apple.gamepolicyd": true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +200,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	jobs := doc["LaunchDaemons"].(map[string]any)
 	job, ok := jobs[chronodKey].(map[string]any)
+	if !reflect.DeepEqual(jobs[policyKey], policy) {
+		t.Errorf("gamepolicyd job = %#v, want its Mach services restored", jobs[policyKey])
+	}
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
@@ -216,6 +222,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	if _, ok := disabled["com.apple.chronod"]; ok {
 		t.Error("chronod still in disabled.plist")
+	}
+	if _, ok := disabled["com.apple.gamepolicyd"]; ok {
+		t.Error("gamepolicyd still in disabled.plist")
 	}
 	if _, ok := disabled["com.apple.photoanalysisd"]; ok {
 		t.Error("photoanalysisd still in disabled.plist")

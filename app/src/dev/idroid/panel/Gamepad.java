@@ -81,7 +81,8 @@ final class Gamepad {
         for (int i = 0; i < SLOTS; i++) {
             GamepadPairing pair = groups[i];
             if (pair == null) continue;
-            if (old != null && old[i] == pair && previous[i].first.device.getSources() == pair.first.input.getSources()) {
+            if (old != null && old[i] == pair && GamepadPairing.sameSources(
+                    previous[i].first.device.getSources(), pair.first.input.getSources())) {
                 Slot s = previous[i];
                 s.first.refresh(pair.first.input);
                 if (s.right != null) s.right.refresh(pair.right.input);
@@ -200,31 +201,34 @@ final class Gamepad {
         }
     }
 
-    synchronized void playerLights(PanelLink source, int slot, int mask) {
-        if (source != link || !online || slot < 0 || slot >= SLOTS) return;
-        Slot s = slots[slot];
+    private Slot feedback(PanelLink source, int id) {
+        int index = id & 255;
+        if (source != link || !online || index >= SLOTS) return null;
+        Slot s = slots[index];
+        return s != null && s.feedbackId == id ? s : null;
+    }
+
+    synchronized void playerLights(PanelLink source, int id, int mask) {
+        Slot s = feedback(source, id);
         if (s == null) return;
         s.playerMask = mask & 15;
         if (focused) s.playerLights();
     }
 
-    synchronized void color(PanelLink source, int slot, int rgb) {
-        if (source != link || !online || slot < 0 || slot >= SLOTS) return;
-        Slot s = slots[slot];
+    synchronized void color(PanelLink source, int id, int rgb) {
+        Slot s = feedback(source, id);
         if (s == null) return;
         s.rgb = rgb & 0xffffff;
         if (focused) s.playerLights();
     }
 
-    synchronized void motionEnabled(PanelLink source, int slot, boolean enabled) {
-        if (source != link || !online || slot < 0 || slot >= SLOTS) return;
-        Slot s = slots[slot];
+    synchronized void motionEnabled(PanelLink source, int id, boolean enabled) {
+        Slot s = feedback(source, id);
         if (s != null) s.extras.motionEnabled(enabled);
     }
 
-    synchronized void vibrate(PanelLink source, int slot, int motors, int pulse) {
-        if (source != link || !online || slot < 0 || slot >= SLOTS) return;
-        Slot s = slots[slot];
+    synchronized void vibrate(PanelLink source, int id, int motors, int pulse) {
+        Slot s = feedback(source, id);
         if (s == null) return;
         if (s.first.channels == 0 && (s.right == null || s.right.channels == 0)) return;
         if (s.right == null) s.first.output.offer(motors, pulse);
@@ -329,7 +333,7 @@ final class Gamepad {
 
     private static final class Slot {
         final GamepadInput.Report report = new GamepadInput.Report();
-        final int index;
+        final int index, feedbackId;
         final GamepadPairing pair;
         final Pad first, right;
         final GamepadExtras extras;
@@ -337,6 +341,7 @@ final class Gamepad {
 
         Slot(int index, GamepadPairing pair, Handler handler) {
             this.index = index;
+            feedbackId = GamepadPairing.nextFeedbackId(index);
             this.pair = pair;
             first = new Pad(pair.first);
             right = pair.right == null ? null : new Pad(pair.right);
@@ -365,7 +370,7 @@ final class Gamepad {
         }
 
         void publish(PanelLink link, int flags) {
-            link.gamepadDevice(index, pair.vendor(), pair.product(), pair.name(), pair.uuid, flags);
+            link.gamepadDevice(feedbackId, pair.vendor(), pair.product(), pair.name(), pair.uuid, flags);
             sentFlags = flags;
             send(link, 0);
         }

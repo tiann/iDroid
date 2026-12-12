@@ -12,6 +12,15 @@ import java.util.UUID;
  * among free halves. Android reports no association between two Bluetooth IDs. */
 final class GamepadPairing {
     static final int SLOTS = 4;
+    private static int generation;
+
+    // IDGD and its feedback share a slot word. Samples still use the bare index.
+    static synchronized int nextFeedbackId(int index) { return ++generation << 8 | index; }
+
+    static boolean sameSources(int before, int after) {
+        int mouse = InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_MOUSE_RELATIVE;
+        return (before & ~mouse) == (after & ~mouse);
+    }
     static final int NINTENDO = 0x057e;
     private static final int LEFT = 0x2006, RIGHT = 0x2007;
 

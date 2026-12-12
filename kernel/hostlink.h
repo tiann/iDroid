@@ -36,7 +36,8 @@
 //   a phone button: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
 //   a keyboard or mouse: u32 'IDKB' or 'IDMD', u32 slot (0..7 per kind), DeviceInfo (zero for detach);
 //   a keyboard key: u32 'IDKK', u32 slot, u32 HID page, u32 usage, u32 down;
-//   a controller: u32 'IDGD', u32 slot (0..3), DeviceInfo (zero for detach);
+//   a controller: u32 'IDGD', u32 generation << 8 | slot (0..3), DeviceInfo (zero for detach);
+//     IDGL, IDGC, IDGE and IDGV echo the entire slot word. Input samples use the slot alone.
 //   a game controller's state, 32 bytes: u32 'IDGP', u32 buttons (bit 0 A, 1 B, 2 X, 3 Y,
 //     4 left shoulder, 5 right shoulder, 8 left stick's button, 9 right stick's, 12 up,
 //     13 down, 14 left, 15 right, 16 menu, 17 options, 18 home, 19 share, 20..23 M1..M4,
@@ -183,7 +184,7 @@ void power(bool on);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
-void gamepad_owner(unsigned slot, int source);
+void gamepad_owner(unsigned slot, int source, uint32_t generation = 0);
 void gamepad_color(unsigned slot, uint32_t rgb);
 void gamepad_motion(unsigned slot, bool enabled);
 // A whole Xbox LEDMode or a single MFi player indicator, in one update.

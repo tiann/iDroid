@@ -83,6 +83,7 @@ constexpr uint32_t kPadEnableMagic = 0x45474449;     // 'IDGE'
 // transient separate from sustained levels so a subsequent level cannot erase it.
 struct PadOutput {
   int owner = -1;
+  uint32_t generation = 0;
   uint32_t lights = 0, motors = 0, sent = 0;
   uint8_t pulses[4] = {}, peaks[4] = {};
   bool send_lights = false, send_motors = false;
@@ -210,6 +211,10 @@ void* touch_main(void* arg) {
       memcpy(in.motion, w + 1, 12);
       if (magic == kPadTouchMagic && !read_bytes(in.motion + 3, 4)) break;
     } else if (magic == kKeyboardMagic || magic == kMouseDeviceMagic || magic == kGamepadDeviceMagic) {
+      if (magic == kGamepadDeviceMagic) {
+        in.a = w[0] >> 8;
+        w[0] &= 0xff;
+      }
       if (w[0] >= (magic == kKeyboardMagic ? kKeyboards : magic == kMouseDeviceMagic ? kMice : kGamepads)) break;
       device.vendor = w[1];
       device.product = w[2];
@@ -398,7 +403,7 @@ void* serve_client(void* arg) {
       g_keyboard_leds[slot].pending = false;
     } else if (unsigned pad = changed_pad(); pad < kGamepads) {
       auto& p = g_outputs[pad];
-      hdr[3] = pad;
+      hdr[3] = p.generation << 8 | pad;
       if (p.motion >= 0) {
         hdr[0] = kPadEnableMagic;
         hdr[1] = p.motion;
@@ -1320,12 +1325,12 @@ void keyboard_leds(unsigned slot, int source, uint32_t mask) {
   pthread_mutex_unlock(&g_lock);
 }
 
-void gamepad_owner(unsigned slot, int source) {
+void gamepad_owner(unsigned slot, int source, uint32_t generation) {
   pthread_mutex_lock(&g_lock);
   auto& p = g_outputs[slot];
   // The first panel inherits the player number assigned during boot, never a pulse.
   uint32_t lights = source < 0 ? 0 : p.lights;
-  p = {source, lights};
+  p = {source, generation, lights};
   if (lights) {
     p.send_lights = true;
     pthread_cond_broadcast(&g_cond);

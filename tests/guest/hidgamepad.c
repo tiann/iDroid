@@ -386,7 +386,13 @@ int main(int argc, char** argv) {
                          "fac6134c-769e-4959-b969-03dce91d547b", "Xbox Wireless Controller"};
   const struct Device second = {"IDGD", 3, 0x045e, 0x0b13, 5,
                                 "ae577881-a3dd-424e-8be8-96c6b4ad505b", "Xbox Wireless Controller"};
+  io_iterator_t cancelled;
+  CHECK(!IOServiceAddMatchingNotification(notifications, "IOServiceFirstMatch", IOServiceNameMatching("gamepad"),
+                                          matched, &attached, &cancelled));
+  CHECK(!IOIteratorNext(cancelled));
   device(fd, &first);
+  barrier(fd);
+  CHECK(!IOObjectRelease(cancelled));  // leave the first match unread through subsequent hotplugs
   report(fd, 0, 1 | Share, rest);
   report(fd, 0, 0, rest);
   report(fd, 0, 0x9115 | Menu, sticks);
@@ -455,7 +461,7 @@ int main(int argc, char** argv) {
 
   // Direct replacement, without an intervening detach. The old client still
   // owns its unread neutral report; the next inherits neither rumble nor LEDs.
-  const struct Device other = {"IDGD", 0, 0x1234, 0xabcd, 9,
+  const struct Device other = {"IDGD", 0x80000100, 0x1234, 0xabcd, 9,
                                "03db43cb-2a56-447c-a2e4-55f0e732f88b", "USB Controller"};
   device(fd, &other);
   state(&a, 0, rest);
@@ -478,9 +484,9 @@ int main(int argc, char** argv) {
   state(&c, 1, rest);
   key(&c, 0xb2, 1);
   light(&c, 1);
-  feedback(fd, "IDGL", 0, 2, 0);
+  feedback(fd, "IDGL", other.slot, 2, 0);
   CHECK(!output(&c, CFSTR("iDroidGamepadMotor"), 0x41));
-  feedback(fd, "IDGV", 0, 0x41, 0);
+  feedback(fd, "IDGV", other.slot, 0x41, 0);
 
   // Another connection takes over the same controller. Neither stale reports
   // nor an old detach can change the new owner's state or receive its output.

@@ -1367,13 +1367,21 @@ std::vector<Interest> g_interest;
 // termination filters before clearing the departing device's properties.
 void service_changed(int node, bool attached) {
   std::erase_if(g_matching, [&](Matching& m) {
-    if ((m.header.type == 102) == attached || !matches(node, m.filter)) return false;
     Iterator& it = g_iters[m.iterator];
+    if (!ipc::io_interest_alive(m.notifier)) {
+      it = Iterator({});
+      return true;
+    }
+    if ((m.header.type == 102) == attached || !matches(node, m.filter)) return false;
     // IOIteratorNext returning null arms the next wakeup.
     bool wake = it.items.empty();
     uint64_t data = object_data(node);
     if (std::find(it.items.begin() + it.pos, it.items.end(), data) == it.items.end()) it.items.push_back(data);
-    return wake && !ipc::io_interest_notify(m.notifier, 53, &m.header, sizeof m.header);
+    if (wake && !ipc::io_interest_notify(m.notifier, 53, &m.header, sizeof m.header)) {
+      it = Iterator({});
+      return true;
+    }
+    return false;
   });
   if (attached) return;
   std::erase_if(g_interest, [&](Interest& c) {
@@ -2691,7 +2699,7 @@ void open_input(HidService& d) {
 
 // Boot identities are visible before the first panel snapshot. A replacement
 // connection can take over a slot; only its owner may subsequently release it.
-void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next) {
+void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, uint32_t generation = 0) {
   bool present = next && (next->flags & 1);
   if (m.node < 0 || (!present && m.source != source && (m.source != -1 || !next))) return;
   std::lock_guard<std::mutex> hold(g_iter_lock);
@@ -2720,7 +2728,7 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next) 
       if (m.source >= 0) gamepad_report(pad, 0, neutral, 0, false, touched);
       if (had && !same) hostlink::gamepad_owner(node.gamepad, -1);
       if (present) {
-        hostlink::gamepad_owner(node.gamepad, source);
+        hostlink::gamepad_owner(node.gamepad, source, generation);
         if (same) {
           shm::Hold guard(g_inputs->lock);
           const auto& settings = g_inputs->settings[node.gamepad];
@@ -2775,7 +2783,7 @@ void input_from_host(const hostlink::Input& in) {
     return;
   }
   if (in.kind == hostlink::Input::kMouseDevice) return hotplug_device(g_mice[in.slot], in.source, in.device);
-  if (in.kind == hostlink::Input::kGamepadDevice) return hotplug_device(g_gamepads[in.slot], in.source, in.device);
+  if (in.kind == hostlink::Input::kGamepadDevice) return hotplug_device(g_gamepads[in.slot], in.source, in.device, in.a);
   if (in.kind == hostlink::Input::kGamepad || in.kind == hostlink::Input::kPadTouch ||
       in.kind == hostlink::Input::kPadSensor) {
     auto& pad = g_gamepads[in.slot];
