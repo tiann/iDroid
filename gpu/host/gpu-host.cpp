@@ -461,6 +461,7 @@ class Host {
   friend struct DisplayImportTest;
   friend struct PresentCompletionTest;
   friend struct SurfaceWriteTest;
+  friend struct SubmitBatchTest;
  public:
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
@@ -1152,40 +1153,58 @@ class Host {
     return post(message, reply_type, reply, nullptr, nullptr);
   }
 
-  // Posts `count` whole messages lying back to back at `messages`, each header's type and size
+  // Posts `bytes` of whole messages lying back to back at `messages`, each header's type and size
   // set, which no one waits for, on the control ring in their order under one hold of it, and
   // rings its doorbell once after them (the kext's postRun).
-  void post_run(const uint8_t* messages, uint32_t count) {
+  void post_run(uint8_t* messages, size_t bytes) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     std::lock_guard<std::mutex> posting(post_lock_);
-    for (uint32_t i = 0; i < count; i++) {
+    auto* ring = ring0_submit();
+    uint8_t* end = messages + bytes;
+    const uint64_t offset = produced_ % data;
+    // The sole producer can reserve the whole run from one consumer snapshot.
+    // Stamp the private receive buffer, then copy its contiguous bytes to the device.
+    if (bytes <= data - offset && bytes <= data - (produced_ - load64(ring + kConsumer))) {
+      for (uint8_t* at = messages; at != end;) {
+        RgfxMsgHeader h;
+        memcpy(&h, at, sizeof h);
+        h.seqno = ++seqno_;
+        memcpy(at + offsetof(RgfxMsgHeader, seqno), &h.seqno, sizeof h.seqno);
+        at += h.size;
+      }
+      memcpy(const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + offset), messages, bytes);
+      produced_ += bytes;
+      messages = end;
+    }
+    // A run crossing the ring end or filling it posts as much as the consumer can take.
+    while (messages != end) {
       RgfxMsgHeader h = {};
       memcpy(&h, messages, sizeof h);
       h.seqno = ++seqno_;
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < h.size ? left : 0;
       // Room for it: the host takes what is published so far as the ring is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + h.size; spins++) {
-        store64(ring0_submit() + kProducer, produced_);
+      for (int spins = 0; data - (produced_ - load64(ring + kConsumer)) < pad + h.size; spins++) {
+        store64(ring + kProducer, produced_);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+        if (load32(ring + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
       }
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
-        memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data), words,
+        memcpy(const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + produced_ % data), words,
                sizeof words);
         produced_ += pad;
       }
-      uint8_t* at = const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data);
+      uint8_t* at = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + produced_ % data);
       memcpy(at, &h, sizeof h);
       memcpy(at + sizeof h, messages + sizeof h, h.size - sizeof h);
       produced_ += h.size;
       messages += h.size;
     }
-    store64(ring0_submit() + kProducer, produced_);
+    store64(ring + kProducer, produced_);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+    if (load32(ring + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
   }
 
   // A pipeline create's identity, for refused_pipelines_: its type, the libraries its
@@ -1878,12 +1897,14 @@ class Host {
           return obj_id;
         };
         uint32_t count = 0;
+        uint64_t first_destroy = size;
         for (uint64_t at = 0; at < size; count++) {
           if (size - at < sizeof(RgfxMsgHeader) + sizeof(uint64_t)) return kIOReturnBadArgument;
           const RgfxMsgHeader h = header_at(at);
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != id) return kIOReturnBadArgument;
+          if (rgfxSubmitRoutesQueueDestroy(h.type) && first_destroy == size) first_destroy = at;
           at += h.size;
         }
         if (g_trace)
@@ -1895,24 +1916,20 @@ class Host {
         };
         // In their order: the runs between the client's queues' destroys under one hold of the
         // ring each, and each queue's destroy routed as Submit routes it.
-        uint64_t from_at = 0, at = 0;
-        for (uint32_t i = 0, from = 0; i <= count; i++) {
-          if (i < count && !(rgfxSubmitRoutesQueueDestroy(header_at(at).type) && queue_listed(obj_at(at)))) {
-            at += header_at(at).size;
-            continue;
+        uint64_t from = 0;
+        for (uint64_t at = first_destroy; at < size;) {
+          const auto h = header_at(at);
+          if (rgfxSubmitRoutesQueueDestroy(h.type) && queue_listed(obj_at(at))) {
+            if (at > from) post_run(struct_in + from, at - from);
+            if (!destroy_queue_if_tracked(c, obj_at(at))) post_run(struct_in + at, h.size);
+            from = at + h.size;
           }
-          if (i > from) post_run(struct_in + from_at, i - from);
-          if (i < count) {
-            if (!destroy_queue_if_tracked(c, obj_at(at))) post_run(struct_in + at, 1);
-            at += header_at(at).size;
-          }
-          from = i + 1;
-          from_at = at;
+          at += h.size;
         }
+        if (from < size) post_run(struct_in + from, size - from);
         // The creates posted for a context that closed since: destroyed behind them.
         if (c.closed()) {
-          at = 0;
-          for (uint32_t i = 0; i < count; i++) {
+          for (uint64_t at = 0; at < size;) {
             if (rgfxSubmitDestroysBehind(header_at(at).type, true, false, true)) {
               RgfxObjectDestroy destroy = {};
               destroy.header.type = RGFX_CMD_OBJECT_DESTROY;

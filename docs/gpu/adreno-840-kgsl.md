@@ -276,6 +276,36 @@ requested 8.33 ms, a pair took 8.45 ms before and 9.85 µs after (41 samples
 per run, medians of the run medians). The injected hold models contention;
 the phone capture did not measure how long this mutex was held.
 
+### Submitting a batch to the control ring
+
+The host validates each record before it publishes any part of a batch. If a run
+fits in the contiguous free space, the producer now reads the consumer index once,
+stamps sequence numbers in the connection's receive buffer and copies the run
+into the ring in one operation. A run that reaches the ring boundary or catches
+the consumer still publishes individual records and wrap padding. A tracked
+queue's destruction splits a run at its original position.
+
+The table gives microseconds per SubmitBatch call for 32-byte BUFFER_ESCAPED
+records, with a simulated consumer acknowledging each batch. Both binaries were
+built at -O2 using the Android NDK. Each number is the median of eleven alternating
+runs, with 16,000 measured calls per batch size after two warm-up passes. The
+comparison starts at `42ecef8`. The final two columns run directly on the x86-64
+development machine. Neither workload executes the commands on a GPU.
+
+| Records per call | arm64/QEMU before | arm64/QEMU after | Native x86-64 before | Native x86-64 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.491 | 3.457 | 0.0412 | 0.0426 |
+| 4 | 5.548 | 3.486 | 0.0478 | 0.0455 |
+| 16 | 13.754 | 3.638 | 0.1041 | 0.0690 |
+| 64 | 46.395 | 4.216 | 0.3237 | 0.2124 |
+| 128 | 89.789 | 4.961 | 0.6178 | 0.4157 |
+
+Build `gpu/tests/submit-batch.cpp` with the display-import test's flags above.
+It verifies record contents and sequence numbers, ring and counter wraparound,
+a partial publication while the consumer stalls, and a tracked queue destroy
+between two ordinary records. An invalid trailing record must leave the queue
+and ring untouched. Run the binary with `--bench` for the timing workload.
+
 ## Touch and IOSurface contention
 
 The Android phone panel previously queried the GPU layer's frame count on every
