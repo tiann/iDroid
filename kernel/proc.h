@@ -47,6 +47,7 @@ inline constexpr int32_t kProcessGroup = 1;
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
+int32_t pid_of_host_pid(int32_t host_pid);  // -1: no such process
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
@@ -87,6 +88,9 @@ void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// Returns and updates TASK_DYLD_INFO metadata for a process.
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
+void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
