@@ -247,6 +247,7 @@ class FrameHint {
       n = kMaxSessionThreads;
       if (try_threads(ranked, n)) return;
     } else if (try_threads(all_, n)) return;
+    const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
       if (ranked.empty()) ranked = preferred();
       const size_t cap = platform_limit();
@@ -256,7 +257,7 @@ class FrameHint {
       }
     }
     if (!session_) tids_.clear();
-    refused(all_.size());
+    refused(first);
   }
 
   // The log's one line for a refused session, for as long as none is taken.
