@@ -156,6 +156,15 @@ public final class SettingsActivity extends Activity {
 
     // ---- the pages ----
 
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == MicLink.REQUEST) {
+            MicLink.toggle(this, results.length > 0 && results[0] == 0);
+            render();
+        }
+    }
+
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
@@ -234,6 +243,14 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            boolean optedIn = MicLink.optedIn(this);
+            ui.switchRow(guest, getString(R.string.mic_input),
+                    getString(!optedIn ? R.string.mic_disabled :
+                            MicLink.enabled(this) ? R.string.mic_enabled : R.string.mic_revoked), optedIn,
+                    (button, checked) -> {
+                        MicLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
