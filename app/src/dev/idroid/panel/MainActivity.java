@@ -36,6 +36,8 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    /** The host bridges in iOS's userland (guest/hostd); features register their files on it. */
+    private HostBridge host;
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
@@ -95,6 +97,10 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) {  // idroid-hostd is built for iOS (GuestFiles)
+            host = new HostBridge(this);
+            host.on(Brightness.FILE, new Brightness(this));  // iOS's brightness slider is this screen's
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
@@ -469,7 +475,31 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (host != null) {
+            host.start();
+            Notifications.start(this, true);  // iOS's notifications go to the shade while it is not shown
+            new Thread(() -> IosApps.publish(app), "apps").start();  // iOS's apps in iDroid's long-press menu
+            PhotosOut.start(this);  // iOS's new photos and screenshots in Android's gallery
+            ContactsSync.start(this);  // Android's contacts in iOS's Contacts (with the permission)
+            CalendarSync.start(this);  // Android's events in iOS's Calendar (with the permission)
+            // Asked together, each once ever: a refusal is not asked again (kept in preferences;
+            // Android's settings for the app grant it later).
+            android.content.SharedPreferences asked = getSharedPreferences("panel", MODE_PRIVATE);
+            java.util.ArrayList<String> ask = new java.util.ArrayList<>();
+            if (!Notifications.permitted(this)) ask.add(android.Manifest.permission.POST_NOTIFICATIONS);
+            if (!ContactsSync.permitted(this)) ask.add(android.Manifest.permission.READ_CONTACTS);
+            if (!CalendarSync.permitted(this)) ask.add(android.Manifest.permission.READ_CALENDAR);
+            ask.removeIf(perm -> asked.getBoolean("asked:" + perm, false));
+            if (!ask.isEmpty()) {
+                android.content.SharedPreferences.Editor ed = asked.edit();
+                for (String perm : ask) ed.putBoolean("asked:" + perm, true);
+                ed.apply();
+                requestPermissions(ask.toArray(new String[0]), HOST_REQUEST);
+            }
+        }
     }
+
+    private static final int HOST_REQUEST = 72;
 
     /**
      * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
@@ -536,6 +566,10 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == HOST_REQUEST) {  // each starts only with its permission
+            ContactsSync.start(this);
+            CalendarSync.start(this);
+        }
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
@@ -565,6 +599,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (host != null) host.stop();
+        Notifications.shown(false);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

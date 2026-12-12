@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The contacts module (contacts.m) writes the contact store: TCC's address book service
+     granted by entitlement, as the system's own clients have it (unverified on this
+     firmware; the module's log says whether saves take). -->
+<plist version="1.0">
+<dict>
+  <key>com.apple.private.tcc.allow</key>
+  <array>
+    <string>kTCCServiceAddressBook</string>
+  </array>
+</dict>
+</plist>

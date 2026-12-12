@@ -18,6 +18,15 @@
     <!-- iOS's haptics (HapticLink). -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- iOS's Clock alarms and timers are kept by Android's alarm clock (Alarms), and set again
+         at its start, so that they ring when iOS is not running. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Android's contacts and calendar events go to iOS's Contacts and Calendar
+         (ContactsSync, CalendarSync), read only. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
 
     <application
         android:label="iDroid"
@@ -54,6 +63,14 @@
             android:exported="false"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
+        <receiver
+            android:name=".Alarms$Ringer"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
@@ -97,6 +114,60 @@
                 <data android:mimeType="application/x-ios-app" />
                 <data android:mimeType="application/x-itunes-ipa" />
                 <data android:mimeType="application/vnd.iphone" />
+            </intent-filter>
+        </activity>
+        <!-- Photos and videos shared to iOS's photo library (PhotosInActivity, guest/hostd/photos.m). -->
+        <activity
+            android:name=".PhotosInActivity"
+            android:exported="true"
+            android:label="@string/photos_target"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+        </activity>
+        <!-- iOS's apps, listed and pinned to Android's home screen (IosApps); a shortcut's target (IosApps$Launch). -->
+        <activity
+            android:name=".IosApps"
+            android:exported="true"
+            android:label="@string/ios_apps"
+            android:theme="@android:style/Theme.DeviceDefault.DayNight"
+            android:taskAffinity="dev.idroid.panel.apps"
+            android:excludeFromRecents="true" />
+        <activity
+            android:name=".IosApps$Launch"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
+        <!-- Web links opened in iOS: as a browser Android offers, and shared text (OpenInIosActivity). -->
+        <activity
+            android:name=".OpenInIosActivity"
+            android:exported="true"
+            android:label="@string/openurl_target"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
     </application>
