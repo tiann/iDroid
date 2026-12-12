@@ -658,6 +658,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 			files = append(files, p)
 		}
 	}
+	if len(files) == 0 {
+		return fmt.Errorf("no %s* in %s", cachePrefix(dir), dir)
+	}
 	// The files are independent of each other: `workers` at once.
 	var done atomic.Int64
 	var failure error
