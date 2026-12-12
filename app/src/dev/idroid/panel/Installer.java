@@ -27,8 +27,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -43,7 +42,6 @@ import java.util.zip.ZipInputStream;
 final class Installer {
     private static final String TAG = "iDroid";
     static final String ACTION = "dev.idroid.panel.INSTALL";
-    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
 
     private Installer() { }
 
@@ -58,11 +56,30 @@ final class Installer {
         return null;
     }
 
+    // 切换数据环境、解包和回收暂存文件共用一个队列。先恢复卷，再访问安装记录及收件箱。
+    private static void enqueue(Context app, Device device, Consumer<File> work) {
+        if (device == Device.PHONE && BackupActivity.busy) {
+            toast(app, app.getString(R.string.backup_busy));
+            return;
+        }
+        File home = device.home(app);
+        Volumes.transfers.execute(() -> {
+            if (device == Device.PHONE) {
+                try { Volumes.recover(home); }
+                catch (IOException e) {
+                    Log.e(TAG, "Data volume unavailable", e);
+                    toast(app, app.getString(R.string.ipa_status_error));
+                    return;
+                }
+            }
+            work.accept(home);
+        });
+    }
+
     static void recover(Context c) {
         Device device = Device.current(c);
         if (!device.ios()) return;
-        File home = device.home(c);
-        worker.execute(() -> {
+        enqueue(c.getApplicationContext(), device, home -> {
             try { new InstallJobs(home).recover(); }
             catch (IOException e) { Log.w(TAG, "Cannot recover IPA jobs", e); }
         });
@@ -75,9 +92,8 @@ final class Installer {
         // 固定选择时的系统目录。排队期间切换设备不会把安装包投递给另一个系统。
         Device device = Device.current(app);
         if (!device.ios()) return;
-        File home = device.home(app);
         ClipData clip = intent.getClipData();
-        worker.execute(() -> {
+        enqueue(app, device, home -> {
             try {
                 InstallJobs store = new InstallJobs(home);
                 try { store.recover(); }
@@ -148,19 +164,16 @@ final class Installer {
 
     static void installClip(Context context) {
         Context c = context.getApplicationContext();
-        worker.execute(() -> {
-            File inbox = new InstallJobs(Device.PHONE.home(c)).inbox;
-            // Use the IPA worker's staging names so recovery can reclaim interrupted copies.
-            // No job record: Clip is bundled with the app and keeps the guest's error alerts.
-            File entry = new File(inbox, InstallJobs.newId());
-            File stage = new File(entry + ".part");
+        enqueue(c, Device.PHONE, home -> {
+            InstallJobs store = new InstallJobs(home);
             try {
-                if (GuestFiles.copy(c, "assets/clip/", stage) < 2 || !stage.renameTo(entry))
-                    throw new IOException("Could not stage Clip");
-                wake(new File(inbox, ".wake"));
+                if (!store.stageClip(Device.PHONE.installed(c), stage -> GuestFiles.copy(c, "assets/clip/", stage))) {
+                    toast(c, c.getString(R.string.ipa_no_ios));
+                    return;
+                }
+                wake(new File(store.inbox, ".wake"));
                 toast(c, c.getString(R.string.clip_pending));
             } catch (IOException e) {
-                InstallJobs.deletePart(stage);
                 toast(c, c.getString(R.string.clip_failed));
             }
         });
