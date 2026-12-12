@@ -13,6 +13,9 @@
     <string name="welcome_title">欢迎使用 iDroid</string>
     <string name="welcome_body">iDroid 在这个 App 里运行 iPhone 的系统 iOS。\n\n第一次启动前，App 会检查这台设备，然后从 Apple 的服务器下载 iOS 固件（约 %1$s）并做准备。固件是 Apple 的软件，下载即表示你同意按 Apple 的许可协议使用它。\n\n这些只需要做一次，比较花时间。下载期间可以离开 App。</string>
     <string name="welcome_start">开始</string>
+    <string name="welcome_choose">选择要运行的设备。其他设备以后可以在设置里添加。</string>
+    <string name="welcome_download">需下载 %1$s</string>
+    <string name="welcome_installed">已安装</string>
 
     <string name="device_title">设备检查</string>
     <string name="device_body">iOS 直接在这台设备的处理器上运行，需要：</string>

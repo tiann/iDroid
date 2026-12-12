@@ -12,8 +12,8 @@ import java.nio.file.Files;
 /**
  * Each device has its own firmware (tools/fwprep/install.go lists the same members).
  * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
- * and files/mac/ respectively. Settings selects one device at a time and records its
- * model in files/device, absent for the phone.
+ * and files/mac/ respectively. The guide's welcome step or Settings selects one device at
+ * a time and records its model in files/device, absent for the phone.
  */
 enum Device {
     PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
@@ -119,6 +119,12 @@ enum Device {
         File d = new File(c.getFilesDir(), subdirectory);
         d.mkdirs();
         return d;
+    }
+
+    /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
+    boolean installed(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        return new File(home, "root/sbin/launchd").exists();
     }
 
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
