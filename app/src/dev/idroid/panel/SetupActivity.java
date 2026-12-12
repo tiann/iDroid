@@ -374,7 +374,6 @@ public final class SetupActivity extends Activity {
         Setup.Phantom p = Setup.phantom(this);
         shownPhantom = p;
         switch (p) {
-            case NONE: item(R.string.phantom_item, getString(R.string.phantom_not_needed), GREEN); break;
             case OFF: item(R.string.phantom_item, getString(R.string.phantom_off), GREEN); break;
             case ADB: item(R.string.phantom_item, getString(R.string.phantom_adb_confirmed), GREEN); break;
             case ON: item(R.string.phantom_item, getString(R.string.phantom_on), RED); break;

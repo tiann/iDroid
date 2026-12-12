@@ -84,7 +84,8 @@ The in-app setup guide checks your device automatically. See
 | Requirement | Details |
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 5.13 or later (5.10 on some devices) |
+| **Android** | Android 12 or later |
+| **Kernel** | Linux 5.13 or later (5.4 where the processor has no pointer authentication, such as an Armv8.2 phone) |
 | **Memory** | 8 GB RAM |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
 | **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno); falls back to CPU rendering otherwise |
@@ -107,7 +108,8 @@ The in-app setup guide checks your device automatically. See
 
 ### Running in Docker
 
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
+You can also run iDroid on an `arm64` Linux host (Linux 5.13+, or 5.4 where the processor
+has no pointer authentication) or an Apple Silicon Mac
 (via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
 (on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
 

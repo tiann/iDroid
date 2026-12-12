@@ -67,13 +67,16 @@ no issue.
 
 | Requirement | Notes |
 | --- | --- |
+| Android 12 or later | The functions this app uses don't work properly below Android 12. |
 | LSE atomics | Older cores such as Cortex-A73/A53 (the Snapdragon 685's) lack them and **will not be supported**: iOS has about a million of these instructions, and doing them in software would make it too slow (#17). |
-| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI); 5.10 where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
+| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI); Linux 5.4 where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
 | 8 GB of memory | |
 | 50 GB of free storage | |
 
 Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement in
-[v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20).
+[v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20). 
+The same processors skip the PAC key-control prctl, so Linux 5.4 is enough for them. Before 5.6 there is no `pidfd_getfd`, so a descriptor passed between iOS processes (an XPC file descriptor) is reopened through
+`/proc`: that works for regular files, but not for pipes or sockets.
 
 ## GPU
 

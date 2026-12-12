@@ -33,6 +33,86 @@ static void check_pointer_auth(void) {
   assert(code == repeated && (uint32_t)code == 0);
 }
 
+static void check_pointer_auth_forms(void) {
+  const uint64_t pointer = 0x0000000123456780ull;
+  uint64_t a = pointer, b = pointer, c = pointer, d = pointer;
+  asm volatile("pacib %0, %3\n\t"
+               "autib %0, %3\n\t"
+               "pacda %0, %3\n\t"
+               "autda %0, %3\n\t"
+               "pacdb %1, %3\n\t"
+               "autdb %1, %3\n\t"
+               "paciza %2\n\t"
+               "autiza %2\n\t"
+               "pacizb %2\n\t"
+               "autizb %2"
+               : "+r"(a), "+r"(b), "+r"(c)
+               : "r"(0ull));
+  asm volatile("xpaci %0\n\txpacd %0" : "+r"(d));
+  assert(a == pointer && b == pointer && c == pointer && d == pointer);
+}
+
+static void check_pointer_auth_branches(void) {
+  uint64_t got = 0;
+  asm volatile("adr x9, 1f\n\t"
+               "mov x10, #7\n\t"
+               "braaz x9\n\t"
+               "brk #0\n"
+               "1: mov %0, x10"
+               : "=&r"(got) : : "x9", "x10");
+  assert(got == 7);
+  asm volatile("adr x9, 1f\n\t"
+               "blraaz x9\n\t"
+               "b 2f\n"
+               "1: mov x10, #9\n\t"
+               "ret\n"
+               "2: mov %0, x10"
+               : "=&r"(got) : : "x9", "x10", "x30");
+  assert(got == 9);
+  asm volatile("adr x9, 1f\n\t"
+               "mov x30, x9\n\t"
+               "retaa\n\t"
+               "brk #0\n"
+               "1: mov %0, #11"
+               : "=&r"(got) : : "x9", "x30");
+  assert(got == 11);
+}
+
+static void check_ldapr(void) {
+  uint8_t byte = 0x5a;
+  uint16_t half = 0x1234;
+  uint32_t word = 0x89abcdefu;
+  uint64_t dword = 0x0123456789abcdefull;
+  uint32_t b, h, w;
+  uint64_t d;
+  asm volatile("ldaprb %w0, [%4]\n\t"
+               "ldaprh %w1, [%5]\n\t"
+               "ldapr %w2, [%6]\n\t"
+               "ldapr %3, [%7]"
+               : "=&r"(b), "=&r"(h), "=&r"(w), "=&r"(d)
+               : "r"(&byte), "r"(&half), "r"(&word), "r"(&dword)
+               : "memory");
+  assert(b == 0x5a && h == 0x1234 && w == 0x89abcdefu && d == 0x0123456789abcdefull);
+}
+
+static void check_ldraa(void) {
+  static uint64_t table[300];
+  for (unsigned i = 0; i < sizeof table / sizeof table[0]; ++i) table[i] = 0x1000 + i;
+  uint64_t value;
+  uint64_t* base = &table[33];
+  asm volatile("ldraa %0, [%1, #-264]" : "=&r"(value) : "r"(base) : "memory");
+  assert(value == table[0]);
+  base = &table[0];
+  asm volatile("ldrab %0, [%1, #2040]" : "=&r"(value) : "r"(base) : "memory");
+  assert(value == table[255]);
+  base = &table[10];
+  asm volatile("ldraa %0, [%1, #-8]!" : "=&r"(value), "+r"(base) : : "memory");
+  assert(value == table[9] && base == &table[9]);
+  uint64_t code;
+  asm volatile("pacga %0, %1, sp" : "=r"(code) : "r"(0x1234567890abcdefull));
+  assert((uint32_t)code == 0);
+}
+
 int main(void) {
   check_conversion(0x4045000000000000ull, 42, 1, 0);
   check_conversion(0xc045c00000000000ull, 0xffffffd5u, 0, 1 << 4);
@@ -47,5 +127,9 @@ int main(void) {
   asm volatile("msr fpcr, %0" : : "r"(fpcr));
 
   check_pointer_auth();
+  check_pointer_auth_forms();
+  check_pointer_auth_branches();
+  check_ldapr();
+  check_ldraa();
   puts("done");
 }

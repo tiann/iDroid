@@ -105,7 +105,10 @@ final class Setup {
         final String missingRequired;
         /** The features done without, or null. */
         final String emulated;
-        /** Pointer authentication: its keys need Linux 5.13. null where it cannot be read. */
+        /**
+         * Pointer authentication: its keys need Linux 5.13, while a processor without it
+         * runs on 5.4. null where it cannot be read.
+         */
         final Boolean pauth;
 
         CpuCheck(String missingRequired, String emulated, Boolean pauth) {
@@ -147,18 +150,20 @@ final class Setup {
 
     /**
      * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
-     * that is the version the fallback below needs. Not tried below 6.1.
+     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.4 otherwise. What else
+     * ikernel uses is older or has a fallback: pidfd_getfd (5.6) is missing from 5.4, where
+     * ikernel takes the descriptor through /proc instead, and MADV_POPULATE_WRITE (5.14) is
+     * the best I can do. Unknown counts as 5.13: that is the version the probe below needs.
      */
     static int kernelMinor(Boolean pauth) {
-        return Boolean.FALSE.equals(pauth) ? 10 : 13;
+        return Boolean.FALSE.equals(pauth) ? 4 : 13;
     }
 
     static boolean kernelOk(Boolean pauth) {
         if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
         // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
-        // selected, so this process's key state does not change.
+        // selected, so this process's key state does not change. A processor without PAuth
+        // does not need the prctl at all as it was let through by the version check above.
         try {
             Os.prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0, 0, 0, 0);
             return true;
@@ -217,8 +222,6 @@ final class Setup {
     // ---- what would stop iOS ----
 
     enum Phantom {
-        /** Android before 12: no limit. */
-        NONE,
         /** The limit's monitor is off (Developer options, or `settings put`). */
         OFF,
         /** The user lifted the limit with ADB (device_config, which an app cannot read). */
@@ -235,7 +238,6 @@ final class Setup {
      * raises) cannot be read by an app: the user tells.
      */
     static Phantom phantom(Context c) {
-        if (Build.VERSION.SDK_INT < 31) return Phantom.NONE;
         final String flag = "settings_enable_monitor_phantom_procs";
         String v = null;
         try {

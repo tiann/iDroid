@@ -92,7 +92,7 @@ git-ignored `work/` directory:
 | Path | What | Used by |
 | --- | --- | --- |
 | `work/fw/24B156-iPhone14,7/…/dyld_shared_cache_arm64e*` | The shared cache as shipped in the IPSW | `scripts/sym.sh` |
-| `work/cache/24B156/` | The prepared shared cache: `build/host/fwprep cache -from CACHE_DIR work/cache/24B156` (build host `fwprep` via `scripts/build-fwprep.sh host`) | `fwprep cache -patch-only` |
+| `work/cache/24B156/` | The prepared shared cache: `build/host/fwprep cache -from CACHE_DIR work/cache/24B156` (build host `fwprep` via `scripts/build-fwprep.sh host`; add `-ldar -nopauth` when preparing for a phone without RCpc or PAuth, since the Mac has both) | `fwprep cache -patch-only` |
 | `work/fw/dt/d27ap.dtree` | The phone's device tree | `scripts/boot.sh`, `scripts/demo.sh` |
 | `work/rootfs/` | The unpacked root filesystem | `scripts/demo.sh` (when staging a root) |
 
