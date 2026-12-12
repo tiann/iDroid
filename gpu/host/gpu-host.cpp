@@ -65,6 +65,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -244,6 +245,18 @@ void store64(volatile uint8_t* p, uint64_t v) {
 }
 void store32(volatile uint8_t* p, uint32_t v) {
   __atomic_store_n(reinterpret_cast<volatile uint32_t*>(p), v, __ATOMIC_SEQ_CST);
+}
+
+// The clock the completion records' gpu_start_ns/gpu_end_ns are taken on: metal2vulkan's runtime
+// counts CLOCK_MONOTONIC on Android, and the pinned reims-vgpu forwards those times unchanged
+// (Domain::Device - an offset between the clocks leaves a run's length as it is), so the third time
+// of a latency is read on CLOCK_MONOTONIC too. CLOCK_MONOTONIC_RAW here would measure the NTP slew
+// between the two clocks as well as the delay, which is the one thing this line exists to tell
+// apart.
+static uint64_t record_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
@@ -426,6 +439,11 @@ struct Client {
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  // The delivery of completions, as the record's own times say: from the GPU ending a command
+  // buffer to this process reading its completion record. 1 ms buckets to 255, the rest in the
+  // last one: the distribution says whether the wait is the GPU or the delivery.
+  uint64_t lat_ms[256] = {};
+  uint64_t lat_count = 0, lat_sum_ms = 0, lat_max_ms = 0, lat_run_ns = 0, lat_first_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
@@ -2190,8 +2208,11 @@ class Host {
           moved = true;
         }
         RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
+        }
+        if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2446,6 +2467,53 @@ class Host {
       at += words[1];
     }
     q.posted_seen = producer;
+  }
+
+  // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
+  // this look at its record, both on record_now_ns's clock. 1 ms buckets; the line is printed once
+  // a second of observations. Costs a clock read and an array increment per completion, and changes
+  // no wait, poll or present.
+  //
+  // The gap is an upper bound, not the delivery itself: the decoder splits a command buffer between
+  // encoders by itself (reims-vgpu's decode/split.rs), and the record's end falls before the last
+  // part's own end by the GPU's waits between parts (wire.rs RgfxCbComplete), so a gap measured
+  // from it counts those waits too. The host cannot tell such a buffer apart: it does not offer
+  // RGFX_FEATURE_CB_PARTS, so no RGFX_CMD_COMMAND_BUFFER_PART reaches it.
+  void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
+    if (!end_ns || end_ns < start_ns) return;
+    const uint64_t now = record_now_ns();
+    if (now < end_ns) return;
+    const uint64_t gap_ms = (now - end_ns) / 1000000ull;
+    ++c.lat_count;
+    c.lat_sum_ms += gap_ms;
+    if (gap_ms > c.lat_max_ms) c.lat_max_ms = gap_ms;
+    ++c.lat_ms[gap_ms < 255 ? gap_ms : 255];
+    c.lat_run_ns += end_ns - start_ns;
+    if (!c.lat_first_ns) c.lat_first_ns = now;
+    if (now - c.lat_first_ns < 1000000000ull) return;
+    // A ceiling rank, so that a percentile of a small sample is a bucket that holds a sample (p50 of
+    // one is that one), and a flag each so bucket 0 - under a millisecond - is reported as 0 rather
+    // than read as "not found".
+    auto rank = [](uint64_t n, uint64_t p) { return (n * p + 99) / 100; };
+    const uint64_t want50 = rank(c.lat_count, 50), want95 = rank(c.lat_count, 95), want99 = rank(c.lat_count, 99);
+    uint64_t p50 = 0, p95 = 0, p99 = 0, seen = 0;
+    bool got50 = false, got95 = false, got99 = false;
+    for (int i = 0; i < 256; ++i) {
+      seen += c.lat_ms[i];
+      if (!got50 && seen >= want50) { p50 = static_cast<uint64_t>(i); got50 = true; }
+      if (!got95 && seen >= want95) { p95 = static_cast<uint64_t>(i); got95 = true; }
+      if (!got99 && seen >= want99) { p99 = static_cast<uint64_t>(i); got99 = true; }
+    }
+    say("delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
+        "completions over a %.1f s window, the GPU ran %.1f ms of them, each seen this long after the "
+        "GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
+        c.name.c_str(), (unsigned long long)c.lat_count, (now - c.lat_first_ns) / 1e9,
+        c.lat_run_ns / 1e6, (unsigned long long)p50, (unsigned long long)p95,
+        (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
+        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1)));
+    c.lat_first_ns = now;
+    memset(c.lat_ms, 0, sizeof c.lat_ms);
+    c.lat_count = c.lat_sum_ms = c.lat_max_ms = c.lat_run_ns = 0;
   }
 
   // -v: once a second while a client's command buffers complete, how many did and how long
