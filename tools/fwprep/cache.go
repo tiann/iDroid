@@ -414,6 +414,10 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
+	if cachePrefix(dir) != "dyld_shared_cache_arm64e" {
+		activePatches = nil // no pointer-auth cache, so none of the iOS 27 addresses apply
+		return
+	}
 	f, err := os.Open(filepath.Join(dir, cachePrefix(dir)))
 	if err != nil {
 		return
