@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor <victorwkyalo@gmail.com>
+Date: Sat, 12 Dec 2026 21:28:09 +0300
+Subject: [PATCH] Make sampleRateShading optional in the floor
+
+A fragment function that reads its [[sample_id]] or an interpolant at a
+sample runs once per covered sample where the device reports
+sampleRateShading. Elsewhere the translator runs each fragment once per
+covered sample without sample rate shading. No answer chooses a second
+form.
+
+This leaves sampleRateShading optional for ARM Mali devices such as the
+Mali-G68 (Samsung A26, Exynos, ARM Mali proprietary driver r38p1,
+Vulkan 1.3) whose driver may not report it, alongside the already
+optional robustImageAccess2, nullDescriptor, logicOp and dualSrcBlend.
+
+Signed-off-by: Victor <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  2 +-
+ crates/metal2vulkan-runtime/src/floor.rs      | 16 +++++++++++---
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 21 ++++++++++++-------
+ .../profiles/runtime-floor.json               |  1 -
+ 4 files changed, 27 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 23ae3f369de5fc4a27f8d8ed1ea2164dd107763f..2266318c1d641c4a1ba5415dbb984144a2984c39 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7249,7 +7249,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
+ | `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
+-| `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
+ | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+ | `shaderDrawParameters` | `VkPhysicalDeviceVulkan11Features` | a vertex function's `[[base_vertex]]` and `[[base_instance]]` as the draw's own `BaseVertex` and `BaseInstance`, and a post-tessellation vertex function's `[[base_instance]]` as the synthesized vertex stage's `BaseInstance`, which the control stage hands on, so no draw pushes its bases; Vulkan 1.1 requires it where the device lists `VK_KHR_shader_draw_parameters`, Roadmap 2024 of every device |
+@@ -7598,6 +7597,7 @@ The other six are one feature each:
+ | `maintenance8` | `VkPhysicalDeviceMaintenance8FeaturesKHR` | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand; where it is false, the sample branches over the offset's values, each branch with its value as `ConstOffset`, which costs compile time (Known gaps of pipeline states) |
+ | `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | unowned texture slots use native null descriptors where enabled. Otherwise shader-side occupancy checks guard reads and writes; updates to the bitset precede the submission on the runtime queue. |
+ | `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; where it is false, the translator emits an in-shader bounds check |
++| `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; where it is false, each fragment runs once per covered sample without sample rate shading |
+ 
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+ where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..b1d49d228f035216aa50a997ec44765d5d8c5f20 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -702,9 +702,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
+     // of every device.
+     feature!(core.large_points),
+-    // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
+-    // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
+-    feature!(core.sample_rate_shading => SampleRateShading),
+     // A `Counting` visibility result is the count of samples that passed: a precise occlusion
+     // query's, which `Boolean` takes too. Roadmap 2022 requires it of every device, and every
+     // venue's driver reports it.
+@@ -792,6 +789,10 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     // reported; elsewhere the translator emits an in-shader bounds check.
+     feature!(robustness2.robust_image_access2 => RobustImageAccess2),
+     feature!(robustness2.null_descriptor => NullDescriptor),
++    // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
++    // per covered sample, as Metal runs it. Where the device reports it, enabled; elsewhere the
++    // translator takes the per-sample form with no sample rate shading.
++    feature!(core.sample_rate_shading => SampleRateShading),
+ ];
+ 
+ /// The feature device creation enables where the device reports it, for a render pipeline's logic
+@@ -808,6 +809,13 @@ pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
+ pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] =
+     &[feature!(core.dual_src_blend => DualSrcBlend)];
+ 
++/// The feature device creation enables where the device reports it, for a fragment function that
++/// reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal
++/// runs it. On a device without it the translator runs each fragment once per covered sample
++/// without sample rate shading. No answer chooses a second form.
++pub(crate) const SAMPLE_RATE_SHADING: &[Feature] =
++    &[feature!(core.sample_rate_shading => SampleRateShading)];
++
+ /// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
+ /// device reads attachments and reports it, and not otherwise; a device that reads attachments
+ /// without it reads through a copy of the image.
+@@ -1021,6 +1029,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     OPTIONAL,
+     LOGIC_OPS,
+     DUAL_SOURCE_BLENDS,
++    SAMPLE_RATE_SHADING,
+     ATTACHMENT_READS,
+     RASTER_ORDER,
+     STEP_RATES,
+@@ -1694,6 +1703,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+         .chain(LOGIC_OPS)
+         .chain(DUAL_SOURCE_BLENDS)
++        .chain(SAMPLE_RATE_SHADING)
+         .chain(STEP_RATES)
+         .chain(MIN_LOD_CLAMPS)
+         .chain(FILL_MODES)
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index aab6ed217cf7575c9df46de3878c698432b8cd0d..fcb3815c1ba0cc0058e02c61a2cc855a28a96b5d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -13,7 +13,8 @@ use crate::floor::{
+     LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, OPTIONAL,
+     OPTIONAL_EXTENSIONS,
+     OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+-    PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY,
++    PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SAMPLE_RATE_SHADING,
++    SHARED_MEMORY,
+     STEP_RATES, TESS_POINT_SIZES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION, VERTEX_STORES,
+     VIEWPORT_INDEX,
+ };
+@@ -108,7 +109,7 @@ pub(super) fn at_the_floor() -> Queried {
+     features.core.fragment_stores_and_atomics = vk::TRUE;
+     features.core.tessellation_shader = vk::TRUE;
+     features.core.dual_src_blend = vk::TRUE;
+-    features.core.sample_rate_shading = vk::TRUE;
++    features.core.sample_rate_shading = vk::FALSE;
+     features.core.occlusion_query_precise = vk::TRUE;
+     features.vulkan11.multiview = vk::TRUE;
+     features.vulkan11.shader_draw_parameters = vk::TRUE;
+@@ -532,7 +533,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 58] = [
++    let cases: [(Clear, Missing); 57] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -693,10 +694,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.tessellation_shader = vk::FALSE,
+             feature(CORE, "tessellationShader"),
+         ),
+-        (
+-            |f| f.core.sample_rate_shading = vk::FALSE,
+-            feature(CORE, "sampleRateShading"),
+-        ),
+         (
+             |f| f.core.occlusion_query_precise = vk::FALSE,
+             feature(CORE, "occlusionQueryPrecise"),
+@@ -2089,7 +2086,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 10] = [
++    let cases: [(Set, &str); 11] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2127,6 +2124,10 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.robustness2.null_descriptor = vk::TRUE,
+             "null_descriptor",
+         ),
++        (
++            |f| f.core.sample_rate_shading = vk::TRUE,
++            "sample_rate_shading",
++        ),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -2157,6 +2158,10 @@ fn the_optional_features_decide_the_capabilities() {
+                 "null_descriptor",
+                 capabilities.features.robustness2.null_descriptor == vk::TRUE,
+             ),
++            (
++                "sample_rate_shading",
++                capabilities.features.core.sample_rate_shading == vk::TRUE,
++            ),
+         ];
+         for (name, value) in answers {
+             assert_eq!(
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 4cd7246fdadc2863b68b43255e7e96f81ef8e4ac..8fdc72df4a0025a86723a77bfb90634d5e3b0e05 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1139,7 +1139,6 @@
+           "depthClamp": true,
+           "tessellationShader": true,
+           "largePoints": true,
+-          "sampleRateShading": true,
+           "occlusionQueryPrecise": true
+         },
+         "VkPhysicalDeviceVulkan11Features": {

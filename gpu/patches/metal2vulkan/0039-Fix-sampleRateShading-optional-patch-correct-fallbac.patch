@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor <victorwkyalo@gmail.com>
+Date: Sat, 12 Dec 2026 23:07:18 +0300
+Subject: [PATCH] Fix sampleRateShading optional patch: correct fallback
+ description
+
+Fix the README and floor.rs comments to describe per-pipeline refusal
+instead of per-sample fallback, as the translator rejects sample-qualified
+inputs and SampleId when sampleRateShading is absent (stage_io::plan).
+
+Upstream-Status: Pending
+Signed-off-by: Victor <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md    | 2 +-
+ crates/metal2vulkan-runtime/src/floor.rs | 7 ++++---
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 2266318c1d641c4a1ba5415dbb984144a2984c39..c7dd1903fdab4b8b0f0fdac900b14ce9edebf6b4 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7597,7 +7597,7 @@ The other six are one feature each:
+ | `maintenance8` | `VkPhysicalDeviceMaintenance8FeaturesKHR` | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand; where it is false, the sample branches over the offset's values, each branch with its value as `ConstOffset`, which costs compile time (Known gaps of pipeline states) |
+ | `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | unowned texture slots use native null descriptors where enabled. Otherwise shader-side occupancy checks guard reads and writes; updates to the bitset precede the submission on the runtime queue. |
+ | `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; where it is false, the translator emits an in-shader bounds check |
+-| `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; where it is false, each fragment runs once per covered sample without sample rate shading |
++| `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; where it is false, pipelines requiring sample-qualified inputs or `SampleId` are refused (`stage_io::plan`) |
+ 
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+ where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index b1d49d228f035216aa50a997ec44765d5d8c5f20..44ded76627dbebeef95caaf356300c61bae4b9f3 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -791,7 +791,8 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     feature!(robustness2.null_descriptor => NullDescriptor),
+     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
+     // per covered sample, as Metal runs it. Where the device reports it, enabled; elsewhere the
+-    // translator takes the per-sample form with no sample rate shading.
++    // translator refuses pipelines that require sample-qualified inputs or `SampleId`
++    // (`stage_io::plan`). No answer chooses a second form.
+     feature!(core.sample_rate_shading => SampleRateShading),
+ ];
+ 
+@@ -811,8 +812,8 @@ pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] =
+ 
+ /// The feature device creation enables where the device reports it, for a fragment function that
+ /// reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal
+-/// runs it. On a device without it the translator runs each fragment once per covered sample
+-/// without sample rate shading. No answer chooses a second form.
++/// runs it. On a device without it the translator refuses pipelines that require sample-qualified
++/// inputs or `SampleId` (`stage_io::plan`). No answer chooses a second form.
+ pub(crate) const SAMPLE_RATE_SHADING: &[Feature] =
+     &[feature!(core.sample_rate_shading => SampleRateShading)];
+ 
