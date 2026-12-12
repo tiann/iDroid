@@ -117,7 +117,7 @@ func TestDNSJob(t *testing.T) {
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, and v10 still disabled photoanalysisd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }

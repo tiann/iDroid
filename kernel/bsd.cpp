@@ -43,6 +43,7 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
+#include "wifi.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -64,7 +65,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
-Sys csops(Ctx& c, const uint64_t* a);
+Sys csops(Ctx& c, const uint64_t* a, bool audittoken);
 
 namespace {
 
@@ -76,7 +77,6 @@ T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
-
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
@@ -264,6 +264,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kMicDevice)) {
+    if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (lflags & O_ACCMODE) != O_RDONLY)
+      return Sys::fail(d::EACCES_);
+    return host(hostlink::mic_open(lflags & O_CLOEXEC));
+  }
   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
@@ -1133,9 +1138,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
-      ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      int fd = static_cast<int>(a[0]);
+      if (hostlink::is_mic_fd(fd)) {
+        ssize_t r = hostlink::mic_read(fd, gp<void>(a[1]), a[2]);
+        if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
+          r = hostlink::mic_read(fd, gp<void>(a[1]), a[2]);
+        return host(r);
+      }
+      ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+        r = read(fd, gp<void>(a[1]), a[2]);
       return host(r);
     }
     case B_write: case B_write_nocancel: {
@@ -1212,6 +1224,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
+        if (hostlink::mic_close(fd)) return Sys::ok();
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
       Sys r = host(close(fd));
@@ -1253,6 +1266,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        (void)hostlink::mic_close(to);
         lo = net_lo_closing(to);
       }
       Sys r = host(dup2(from, to));
@@ -1267,6 +1281,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        (void)hostlink::mic_close(to);
         lo = net_lo_closing(to);
       }
       Sys r = host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
@@ -1424,11 +1439,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (hpgrp <= 0) return Sys::fail(d::EPERM_);
         return host(ioctl(fd, 0x5410u, &hpgrp));
       }
+      if (req == 0xc02869c9u || req == 0x802869c8u) {  // SIOCGA80211 / SIOCSA80211
+        Sys wifi_res;
+        if (wifi::handle_ioctl(fd, req, a[2], &wifi_res)) return wifi_res;
+      }
       Sys net_res;
       if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {
-        case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
-          return Sys::ok();
+        case 0x800c6502u: {  // SIOCSKEVFILT: the kernel event socket's filter
+          Sys kev_res;
+          wifi::set_kev_filter(fd, a[2], &kev_res);
+          return kev_res;
+        }
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
           if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
           return Sys::ok();
@@ -1695,7 +1717,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!vm::range_in_guest(a[0], 8)) return Sys::fail(d::EFAULT_);
       memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
       return Sys::ok();
-    case B_csops: case B_csops_audittoken: return csops(c, a);
+    case B_csops: case B_csops_audittoken: return csops(c, a, n == B_csops_audittoken);
     case B_ptrace:
       // PT_DENY_ATTACH (31): no debugger is attached; accept cleanly.
       return a[0] == 31 ? Sys::ok() : Sys::fail(d::EPERM_);

@@ -18,10 +18,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #ifndef __NR_pidfd_open
 #define __NR_pidfd_open 434
 #endif
-
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "wifi.h"
 #include "log.h"
 #include "shm.h"
 #include "torch.h"
@@ -436,6 +437,68 @@ void* battery_main(void*) {
   return nullptr;
 }
 
+// ---- Wi-Fi ----
+
+constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
+std::mutex g_wifi_fds_lock;
+int g_wifi_listener = -1;
+int g_wifi_client = -1;
+
+bool valid_wifi_report(const wifi::Report& r) {
+  return (r.powered == 0 || r.powered == 1) &&
+         (r.associated == 0 || r.associated == 1) &&
+         r.ssid_len <= sizeof(r.ssid);
+}
+
+void* wifi_main(void*) {
+  const int ls = g_wifi_listener;
+  const uid_t uid = getuid();
+  while (true) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int fd;
+    {
+      std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_wifi_client = fd;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+      uint8_t record[4 + sizeof(wifi::Report)];
+      size_t have = 0;
+      while (true) {
+        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        have += static_cast<size_t>(r);
+        if (have < sizeof record) continue;
+        have = 0;
+        uint32_t magic;
+        memcpy(&magic, record, 4);
+        if (magic != kWifiMagic) break;
+        wifi::Report reading;
+        memcpy(&reading, record + 4, sizeof reading);
+        if (valid_wifi_report(reading)) wifi::report(reading);
+      }
+    }
+    std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+    close(fd);
+    g_wifi_client = -1;
+  }
+  std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+  close(ls);
+  g_wifi_listener = -1;
+  return nullptr;
+}
+
 // ---- the torch ----
 
 std::mutex g_torch_fds_lock;
@@ -689,6 +752,224 @@ int audio_open(bool cloexec) {
     return -1;
   }
   return pair[1];
+}
+
+// ---- the microphone ----
+
+const char* g_mic_socket = nullptr;  // beside the root: app's LocalServerSocket (SO_PEERCRED verified)
+
+constexpr uint32_t kMicMagic = 0x434d4449;  // 'IDMC'
+constexpr uint32_t kMicStop = 0x504f5453;   // 'STOP'
+constexpr size_t kMicRingCap = 19200;       // 200 ms @ 48 kHz mono 16-bit PCM
+
+bool mic_peer_authorized(uid_t peer_uid, uid_t self_uid) { return peer_uid == self_uid; }
+
+std::mutex g_mic_mu;
+int g_mic_fd = -1;
+int g_mic_stop_fd = -1;
+pthread_t g_mic_thread{};
+bool g_mic_thread_running = false;
+uint8_t g_mic_ring[kMicRingCap];
+size_t g_mic_head = 0;
+size_t g_mic_tail = 0;
+size_t g_mic_count = 0;
+
+void mic_ring_push(const uint8_t* data, size_t n) {
+  if (!n) return;
+  std::lock_guard<std::mutex> lock(g_mic_mu);
+  if (n >= kMicRingCap) {
+    data += n - kMicRingCap;
+    memcpy(g_mic_ring, data, kMicRingCap);
+    g_mic_head = 0;
+    g_mic_tail = 0;
+    g_mic_count = kMicRingCap;
+    return;
+  }
+  if (g_mic_count + n > kMicRingCap) {
+    size_t drop = (g_mic_count + n) - kMicRingCap;
+    g_mic_tail = (g_mic_tail + drop) % kMicRingCap;
+    g_mic_count -= drop;
+  }
+  size_t first = std::min(n, kMicRingCap - g_mic_head);
+  memcpy(g_mic_ring + g_mic_head, data, first);
+  if (n > first) memcpy(g_mic_ring, data + first, n - first);
+  g_mic_head = (g_mic_head + n) % kMicRingCap;
+  g_mic_count += n;
+}
+
+void* mic_main(void* arg) {
+  const int stop_fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  const char* path = g_mic_socket;
+  if (!path || !path[0]) {
+    pollfd w{stop_fd, POLLIN, 0};
+    while (poll(&w, 1, -1) < 0 && errno == EINTR) {}
+    return nullptr;
+  }
+  sockaddr_un sa{};
+  sa.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof sa.sun_path) {
+    logf("ikernel: mic link: socket path too long");
+    pollfd w{stop_fd, POLLIN, 0};
+    while (poll(&w, 1, -1) < 0 && errno == EINTR) {}
+    return nullptr;
+  }
+  strcpy(sa.sun_path, path);
+
+  uint8_t buf[4096];
+  const uid_t self_uid = getuid();
+  while (true) {
+    {
+      pollfd s{stop_fd, POLLIN, 0};
+      if (poll(&s, 1, 0) > 0 && (s.revents & (POLLIN | POLLHUP | POLLERR))) break;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) {
+      if (fd >= 0) close(fd);
+      pollfd w{stop_fd, POLLIN, 0};
+      if (poll(&w, 1, 100) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+      continue;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 ||
+        !mic_peer_authorized(peer.uid, self_uid)) {
+      logf("ikernel: mic link: rejected unauthorized peer uid=%u", peer.uid);
+      close(fd);
+      pollfd w{stop_fd, POLLIN, 0};
+      if (poll(&w, 1, 200) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+      continue;
+    }
+    uint32_t hdr[4] = {kMicMagic, 48000, 1, 16};
+    if (send(fd, hdr, sizeof hdr, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof hdr)) {
+      close(fd);
+      pollfd w{stop_fd, POLLIN, 0};
+      if (poll(&w, 1, 100) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+      continue;
+    }
+    bool stopping = false;
+    while (true) {
+      pollfd fds[2] = {{stop_fd, POLLIN, 0}, {fd, POLLIN, 0}};
+      if (poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        stopping = true;
+        break;
+      }
+      if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        ssize_t r = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (r > 0) mic_ring_push(buf, static_cast<size_t>(r));
+        else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+      }
+    }
+    if (stopping) {
+      uint32_t stop_msg = kMicStop;
+      send(fd, &stop_msg, sizeof stop_msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+      close(fd);
+      break;
+    }
+    close(fd);
+    pollfd w{stop_fd, POLLIN, 0};
+    if (poll(&w, 1, 100) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+  }
+  return nullptr;
+}
+
+int mic_open(bool cloexec) {
+  std::lock_guard<std::mutex> lock(g_mic_mu);
+  if (g_mic_fd >= 0) {
+    errno = EBUSY;
+    return -1;
+  }
+  int fd = eventfd(0, EFD_NONBLOCK | (cloexec ? EFD_CLOEXEC : 0));
+  if (fd < 0) return -1;
+  int stop_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (stop_fd < 0) {
+    close(fd);
+    return -1;
+  }
+  g_mic_head = g_mic_tail = g_mic_count = 0;
+  int e = create_host_thread(&g_mic_thread, nullptr, mic_main, reinterpret_cast<void*>(static_cast<intptr_t>(stop_fd)));
+  if (e != 0) {
+    close(stop_fd);
+    close(fd);
+    errno = e;
+    return -1;
+  }
+  g_mic_fd = fd;
+  g_mic_stop_fd = stop_fd;
+  g_mic_thread_running = true;
+  return fd;
+}
+
+bool is_mic_fd(int fd) {
+  if (fd < 0) return false;
+  std::lock_guard<std::mutex> lock(g_mic_mu);
+  return fd == g_mic_fd;
+}
+
+ssize_t mic_read(int fd, void* buf, size_t len) {
+  size_t aligned = len & ~size_t(1);
+  if (!aligned) return 0;
+  std::lock_guard<std::mutex> lock(g_mic_mu);
+  if (fd < 0 || fd != g_mic_fd) {
+    errno = EBADF;
+    return -1;
+  }
+  if (g_mic_count < 2) {
+    errno = EAGAIN;
+    return -1;
+  }
+  size_t avail = g_mic_count & ~size_t(1);
+  size_t take = std::min(aligned, avail);
+  size_t first = std::min(take, kMicRingCap - g_mic_tail);
+  memcpy(buf, g_mic_ring + g_mic_tail, first);
+  if (take > first) memcpy(static_cast<uint8_t*>(buf) + first, g_mic_ring, take - first);
+  g_mic_tail = (g_mic_tail + take) % kMicRingCap;
+  g_mic_count -= take;
+  return static_cast<ssize_t>(take);
+}
+
+bool mic_close(int fd) {
+  if (fd < 0) return false;
+  pthread_t t{};
+  bool running = false;
+  int stop_fd = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_mic_mu);
+    if (fd != g_mic_fd) return false;
+    t = g_mic_thread;
+    running = g_mic_thread_running;
+    stop_fd = g_mic_stop_fd;
+  }
+  if (stop_fd >= 0) {
+    uint64_t one = 1;
+    (void)write(stop_fd, &one, sizeof one);
+  }
+  if (running) pthread_join(t, nullptr);
+  std::lock_guard<std::mutex> lock(g_mic_mu);
+  if (stop_fd >= 0) close(stop_fd);
+  if (g_mic_fd == fd) close(fd);
+  g_mic_fd = -1;
+  g_mic_stop_fd = -1;
+  g_mic_thread_running = false;
+  g_mic_head = g_mic_tail = g_mic_count = 0;
+  return true;
+}
+
+void mic_before_fork() { g_mic_mu.lock(); }
+
+void mic_after_fork(bool child) {
+  if (child) {
+    if (g_mic_stop_fd >= 0) close(g_mic_stop_fd);
+    if (g_mic_fd >= 0) close(g_mic_fd);
+    g_mic_fd = -1;
+    g_mic_stop_fd = -1;
+    g_mic_thread_running = false;
+    g_mic_head = g_mic_tail = g_mic_count = 0;
+  }
+  g_mic_mu.unlock();
 }
 
 // ---- the speaker's volume ----
@@ -946,6 +1227,80 @@ void battery_after_fork(bool child) {
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
+}
+
+bool serve_wifi(const char* path) {
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof addr.sun_path) {
+    logf("ikernel: wifi link: socket path is too long");
+    return false;
+  }
+  strcpy(addr.sun_path, path);
+  auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };
+  struct stat st;
+  auto stale = [&]() {
+    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+    for (int tries = 0; tries < 20; ++tries) {
+      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (probe < 0) return false;
+      const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+      const int err = errno;
+      close(probe);
+      if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
+      usleep(50000);
+    }
+    return false;
+  };
+  auto still_there = [&]() {
+    struct stat now;
+    return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
+  };
+  char lock_path[sizeof addr.sun_path + 8];
+  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+    logf("ikernel: wifi link: cannot lock %s: errno %d", lock_path, errno);
+    if (lock >= 0) close(lock);
+    return false;
+  }
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  bool ok = fd >= 0 && bound(fd);
+  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
+  ok = ok && listen(fd, 1) == 0;
+  const int listen_errno = errno;
+  close(lock);
+  if (!ok) {
+    logf("ikernel: wifi link: cannot listen on %s: errno %d", path, listen_errno);
+    if (fd >= 0) close(fd);
+    return false;
+  }
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  g_wifi_listener = fd;
+  int err = create_host_thread(&t, &attr, wifi_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: wifi link: cannot start listener: errno %d", err);
+    close(fd);
+    g_wifi_listener = -1;
+    unlink(path);
+    return false;
+  }
+  return true;
+}
+
+void wifi_before_fork() { g_wifi_fds_lock.lock(); }
+
+void wifi_after_fork(bool child) {
+  if (child) {
+    if (g_wifi_client >= 0) close(g_wifi_client);
+    if (g_wifi_listener >= 0) close(g_wifi_listener);
+    g_wifi_client = g_wifi_listener = -1;
+  }
+  g_wifi_fds_lock.unlock();
 }
 
 bool serve_torch(const char* path) {

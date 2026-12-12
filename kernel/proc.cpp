@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "wifi.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -52,14 +53,20 @@ constexpr int kMaxProcs = 512;
 pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
+  wifi::before_fork();
+  hostlink::wifi_before_fork();
   hostlink::volume_before_fork();
+  hostlink::mic_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
+  hostlink::mic_after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
+  hostlink::wifi_after_fork(child == 0);
+  wifi::after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   errno = saved_errno;
@@ -90,6 +97,8 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
+  uint64_t dyld_info_addr;        // TASK_DYLD_INFO: address of dyld_all_image_infos
+  uint64_t dyld_info_size;        // TASK_DYLD_INFO: size of dyld_all_image_infos
 };
 
 struct Table {
@@ -356,6 +365,15 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  uint64_t info_addr = 0, info_size = 0, cache_dyld_mh = 0;
+  if (!loader::in_cache_dyld_info(&info_addr, &info_size, &cache_dyld_mh)) {
+    loader::make_fallback_dyld_info(cache_dyld_mh ? cache_dyld_mh : dyld.mh, &info_addr, &info_size);
+  }
+  {
+    shm::Hold h(g->lock);
+    self().dyld_info_addr = info_addr;
+    self().dyld_info_size = info_size;
+  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -915,6 +933,8 @@ trap::Sys fork() {
     p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
+    p.dyld_info_addr = self().dyld_info_addr;
+    p.dyld_info_size = self().dyld_info_size;
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
     memcpy(p.comm, self().comm, sizeof p.comm);
@@ -1383,6 +1403,23 @@ bool info_of_pid(int32_t pid, Info* out) {
   out->cred = p->cred;
   out->exited = p->exited;
   return true;
+}
+
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  *addr = p->dyld_info_addr;
+  *size = p->dyld_info_size;
+  return true;
+}
+
+void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return;
+  p->dyld_info_addr = addr;
+  p->dyld_info_size = size;
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }

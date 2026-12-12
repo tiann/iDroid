@@ -69,6 +69,7 @@
 // little-endian; peer UID checked with SO_PEERCRED. Guest processes open /dev/idroid-torch
 // (kernel/torch.h) to read status and write requests (op 0 or 1).
 #pragma once
+#include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
 
@@ -102,6 +103,12 @@ void set_input_sink(InputSink sink);
 bool serve_battery(const char* path);
 void battery_before_fork();
 void battery_after_fork(bool child);
+
+// Serves the Wi-Fi link from the first process: Android's WifiLink writes 88-byte
+// 'IDWF' records (4-byte magic + wifi::Report) whenever host Wi-Fi state changes.
+bool serve_wifi(const char* path);
+void wifi_before_fork();
+void wifi_after_fork(bool child);
 
 // Serves the torch link from the first process. Status goes to and requests come from
 // kernel/torch.h.
@@ -157,6 +164,19 @@ void changed(bool shown_by_host = false);
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
+
+// Microphone input (/dev/idroid-mic): non-blocking 48 kHz mono 16-bit PCM stream from
+// the Android host over an app-private Unix socket (g_mic_socket), peer-verified with
+// SO_PEERCRED. Reads never block and return EAGAIN on underrun.
+inline constexpr char kMicDevice[] = "/dev/idroid-mic";
+extern const char* g_mic_socket;
+bool mic_peer_authorized(uid_t peer_uid, uid_t self_uid);
+int mic_open(bool cloexec);
+bool is_mic_fd(int fd);
+ssize_t mic_read(int fd, void* buf, size_t len);
+bool mic_close(int fd);
+void mic_before_fork();
+void mic_after_fork(bool child);
 
 // The speaker's volume, from the driver in the guest to the app that plays its sound:
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume

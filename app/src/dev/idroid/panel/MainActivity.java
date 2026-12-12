@@ -25,9 +25,11 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
+    private MicLink mic;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
+    private android.net.wifi.WifiManager.MulticastLock multicastLock;
     private android.media.AudioManager audio;
     private int maxVolume;
     private float guestVolume = -1;  // iOS's, the last said
@@ -76,6 +78,7 @@ public final class MainActivity extends Activity {
             return;
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
+        WifiLink.start(this);     // the phone's Wi-Fi, for iOS's en0 bridge
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
@@ -436,6 +439,10 @@ public final class MainActivity extends Activity {
         final PanelLink startLink = link;
         final AudioLink startSound = new AudioLink();
         sound = startSound;
+        final MicLink startMic = new MicLink(this);
+        mic = startMic;
+        startMic.start();
+        acquireMulticastLock(app);
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
@@ -538,6 +545,8 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        if (request == MicLink.REQUEST && mic != null)
+            mic.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
 
     /**
@@ -573,10 +582,36 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        if (mic != null) { mic.stop(); mic = null; }
         link.stop();
         if (homeReady != null) homeReady.stop();
+        releaseMulticastLock();
         link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();
+    }
+
+    private void acquireMulticastLock(final android.content.Context app) {
+        try {
+            android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)
+                    app.getApplicationContext().getSystemService(android.content.Context.WIFI_SERVICE);
+            if (wifi != null && multicastLock == null) {
+                multicastLock = wifi.createMulticastLock("iDroidMulticast");
+                multicastLock.setReferenceCounted(false);
+                multicastLock.acquire();
+            }
+        } catch (Throwable e) {
+            android.util.Log.w("iDroidNet", "Cannot acquire MulticastLock", e);
+        }
+    }
+
+    private void releaseMulticastLock() {
+        if (multicastLock != null) {
+            try {
+                if (multicastLock.isHeld()) multicastLock.release();
+            } catch (Throwable ignored) {
+            }
+            multicastLock = null;
+        }
     }
 }

@@ -71,6 +71,8 @@ final class Kernel {
         cmd.add(new File(home, "root").getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
+        cmd.add("--wifi-socket");
+        cmd.add(WifiLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
@@ -303,7 +305,7 @@ final class Kernel {
             if ("--panel-port".equals(arg) && i + 1 < args.size()) {
                 try {
                     int p = Integer.parseInt(args.get(++i));
-                    port = p > 0 && p < 65535 ? p : 0;
+                    port = p > 0 && p < 65534 ? p : 0;
                 } catch (NumberFormatException e) {
                     port = 0;
                 }
@@ -326,7 +328,7 @@ final class Kernel {
                 android.os.SystemClock.sleep(50);
                 continue;
             }
-            for (int port = PanelLink.PORT + 2; port < PanelLink.PORT + 34; port += 2) {
+            for (int port = PanelLink.PORT + 2; port < PanelLink.PORT + 32; port += 2) {
                 if (canBind(port) && canBind(port + 1)) {
                     Log.w(TAG, "another program has port " + PanelLink.PORT + ": the panel link on " + port);
                     return port;
@@ -356,7 +358,7 @@ final class Kernel {
         java.util.List<String> saved = lines(portFile(c));
         try {
             int port = saved.isEmpty() ? PanelLink.PORT : Integer.parseInt(saved.get(0));
-            return port >= 0 && port < 65535 ? port : PanelLink.PORT;
+            return port >= 0 && port < 65534 ? port : PanelLink.PORT;
         } catch (NumberFormatException e) {
             return PanelLink.PORT;
         }
