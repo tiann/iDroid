@@ -305,6 +305,11 @@ invariants, and performance analysis.
 On devices without rasterization ordering, eligible single-sample triangle-list
 draws that use `[[color(n)]]` restart the render pass once before the first
 triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
+The restart is left out where the render pass has drawn nothing since it began or
+last restarted, and where the draw before was itself such a split draw: the in-pass
+barrier orders those as it orders the split's own triangles. On an Adreno 750 this
+removes 40 to 50% of the restarts Core Animation's material layers cause; the
+`reims-vgpu: passes over` line in the GPU host's log counts them.
 The workaround skips draws with visibility results and
 non-indexed draws whose vertex shader reads draw bases.
 
