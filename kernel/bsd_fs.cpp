@@ -139,19 +139,24 @@ int fd_guest_path(int fd, char* out) {
   return 0;
 }
 
-// (dirfd, path) -> host path, guest path.
-int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr) {
+// (dirfd, path) -> host path, guest path. nofollow, when given, says the path carried the
+// guest's "/.nofollow/" prefix: the resolver has then left the last component unresolved,
+// and the host call made on the result has to take the link itself too - a chmod, a chown,
+// a truncate or an xattr write would otherwise follow it and change what it points at.
+int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
+            bool* nofollow = nullptr, bool no_link_anywhere = false) {
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out);
+    return path::resolve(g, follow, host_out, guest_out, nullptr, nofollow, no_link_anywhere);
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base);
+  return path::resolve(g, follow, host_out, guest_out, base, nofollow, no_link_anywhere);
 }
 
-int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr) {
+int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
+       bool* nofollow = nullptr, bool no_link_anywhere = false) {
   const char* g = gstr(p);
   if (!g) return d::EFAULT_;
-  return at_path(dirfd, g, follow, host_out, guest_out);
+  return at_path(dirfd, g, follow, host_out, guest_out, nofollow, no_link_anywhere);
 }
 
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
@@ -575,12 +580,13 @@ constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x
 constexpr uint64_t kAttrMaxBuffer = 8192;
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
-// The two restrictions a lookup can carry (no symbolic link on the way, nothing outside the
-// starting directory) are not ones ikernel can keep: a path is resolved to a host path
+// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
+// The other restriction a lookup can carry - nothing outside the starting directory,
+// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
 // here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for one is refused
+// was checked is not held until the file is changed. A call that asks for it is refused
 // before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptNoFollowAny | kFsoptResolveBeneath;
+constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -925,17 +931,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_chmod_extended: {
       // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
       // not kept.
-      if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
+      bool nofollow = false;
+      if ((e = at(d::AT_FDCWD_, a[0], true, hp, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       int r = 0;
-      if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+      if (static_cast<int32_t>(a[3]) != -1)
+        r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]), !nofollow);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
     case B_chmod: case B_fchmodat: {
       bool isat = n == B_fchmodat;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
-      int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
+      bool nofollow = false;
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp,
+                  nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
+      int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]), !nofollow);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
@@ -950,8 +960,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20 /*AT_SYMLINK_NOFOLLOW*/));
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
       if (fd < 0) {
-        e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp) : path::resolve(gstr(a[0]), follow, hp);
+        bool nofollow = false;
+        e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp, nullptr, &nofollow)
+                            : path::resolve(gstr(a[0]), follow, hp, nullptr, nullptr, &nofollow);
         if (e) { *out = Sys::fail(e); return true; }
+        if (nofollow) follow = false;  // the prefix asks for the link's own owner
       }
       int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
       if (r != 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -968,8 +981,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_chflags: {
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
-      int r = d::set_guest_flags(hp, -1, static_cast<uint32_t>(a[1]), true);
+      bool nofollow = false;
+      if ((e = path::resolve(gstr(a[0]), true, hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
+      int r = d::set_guest_flags(hp, -1, static_cast<uint32_t>(a[1]), !nofollow);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
@@ -992,16 +1006,36 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = host(futimes(static_cast<int>(a[0]), tp));
         return true;
       }
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      bool nofollow = false;
+      if ((e = path::resolve(gstr(a[0]), true, hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (nofollow) {
+        // utimes(2) sets the times of what a path names after following it; the prefix asks
+        // for the link's own, which utimensat(2) gives with AT_SYMLINK_NOFOLLOW.
+        struct timespec ts[2];
+        if (tp) {
+          ts[0] = {tv[0].tv_sec, static_cast<long>(tv[0].tv_usec) * 1000};
+          ts[1] = {tv[1].tv_sec, static_cast<long>(tv[1].tv_usec) * 1000};
+        }
+        *out = host(utimensat(AT_FDCWD, hp, tp ? ts : nullptr, AT_SYMLINK_NOFOLLOW));
+        return true;
+      }
       *out = host(utimes(hp, tp));
       return true;
     }
-    case B_truncate:
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+    case B_truncate: {
+      bool nofollow = false;
+      if ((e = path::resolve(gstr(a[0]), true, hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      // A link has no length of its own: truncate(2) would shorten its target instead, and
+      // XNU answers EINVAL for anything but a regular file.
+      if (nofollow) {
+        struct stat st;
+        if (lstat(hp, &st) == 0 && !S_ISREG(st.st_mode)) { *out = Sys::fail(d::EINVAL_); return true; }
+      }
       *out = host(truncate(hp, static_cast<off_t>(a[1])));
       return true;
+    }
     case B_ftruncate:
       if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
       if (is_log_file(static_cast<int>(a[0]))) {
@@ -1132,7 +1166,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1), hp, gpath))) { *out = Sys::fail(e); return true; }
+      bool nofollow = false;
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1), hp,
+                  gpath, &nofollow))) { *out = Sys::fail(e); return true; }
+      // The prefix asks for the link's own attributes, which is FSOPT_NOFOLLOW to the host.
+      if (nofollow) opts |= kFsoptNoFollow;
       *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
       return true;
     }
@@ -1167,7 +1205,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // anything else is ENOTDIR (the resolver drops the slash).
       size_t len = strlen(name);
       const bool dir_only = len > 0 && name[len - 1] == '/';
-      const bool follow = dir_only || !(opts & kFsoptNoFollow);
+      bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
       // A relative path starts from a directory: a descriptor of anything else is ENOTDIR,
       // before ".." could make a sibling's name of the file's own.
       if (name[0] != '/' && static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
@@ -1175,7 +1213,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (fstat(static_cast<int>(dirfd), &ds) != 0) { *out = Sys::fail(d::EBADF_); return true; }
         if (!S_ISDIR(ds.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
       }
-      if ((e = at_path(dirfd, name, follow, hp))) { *out = Sys::fail(e); return true; }
+      bool nofollow = false;
+      // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
+      // component: the resolver answers ELOOP for one in the middle.
+      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
+      if ((e = at_path(dirfd, name, follow, hp, nullptr, &nofollow, no_links))) { *out = Sys::fail(e); return true; }
+      if (nofollow) follow = false;  // the guest's own prefix asks for the link itself
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
       int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
@@ -1324,8 +1367,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       ssize_t r;
       if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+        bool nofollow = false;
+        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
+        const bool link = (a[5] & 1) || nofollow;
+        r = link ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
@@ -1339,9 +1384,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
       } else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        bool nofollow = false;
+        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        r = (a[5] & 1) || nofollow ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], 0)
+                                   : setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
       }
       *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
       return true;
@@ -1354,9 +1401,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+        // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
+        bool nofollow = false;
+        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = removexattr(hp, nm);
+        r = (a[2] & 1) || nofollow ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
