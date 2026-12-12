@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="remove_system">卸载系统</string>
+    <string name="remove_detail">选择已安装的系统，释放存储空间</string>
+    <string name="remove_none">没有已安装的系统</string>
+    <string name="remove_switch_first">这是当前选中的设备。请先在设置里切换到其他设备，无需安装另一套固件。</string>
+    <string name="remove_title">卸载 %1$s？</string>
+    <string name="remove_warning">这会永久删除 %1$s、其应用、用户数据和 iDroid 内的固件下载文件。其他系统和自行选择的 IPSW 文件会保留。请先备份需要的数据。</string>
+    <string name="remove_confirm">确认卸载</string>
+    <string name="remove_working">正在卸载，可以离开设置。</string>
+    <string name="remove_done">已卸载系统</string>
+    <string name="remove_failed">卸载未完成。请检查当前选择的设备，在设置中重试。</string>
+    <string name="remove_retry">继续清理</string>
+    <string name="remove_retry_title">继续清理 %1$s？</string>
+    <string name="remove_retry_detail">只清理上次卸载 %1$s 时留下的文件。已重装的系统会保留。</string>
+    <string name="remove_cleaned">清理完成</string>
+    <string name="remove_installed">已安装</string>
+</resources>

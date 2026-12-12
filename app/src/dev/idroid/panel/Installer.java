@@ -47,6 +47,8 @@ final class Installer {
 
     private Installer() { }
 
+    static void afterInstalls(Runnable task) { worker.execute(task); }
+
     /** The name a content provider gives the file, or null. */
     static String displayName(Context c, Uri u) {
         if ("file".equals(u.getScheme())) return u.getLastPathSegment();
@@ -63,6 +65,7 @@ final class Installer {
         if (!device.ios()) return;
         File home = device.home(c);
         worker.execute(() -> {
+            if (!device.installed(c)) return;
             try { new InstallJobs(home).recover(); }
             catch (IOException e) { Log.w(TAG, "Cannot recover IPA jobs", e); }
         });
@@ -79,6 +82,7 @@ final class Installer {
         ClipData clip = intent.getClipData();
         worker.execute(() -> {
             try {
+                if (!device.installed(app)) { toast(app, app.getString(R.string.ipa_no_ios)); return; }
                 InstallJobs store = new InstallJobs(home);
                 try { store.recover(); }
                 catch (IOException e) { Log.w(TAG, "Cannot recover earlier IPA jobs", e); }
@@ -149,6 +153,7 @@ final class Installer {
     static void installClip(Context context) {
         Context c = context.getApplicationContext();
         worker.execute(() -> {
+            if (!Device.PHONE.installed(c)) { toast(c, c.getString(R.string.ipa_no_ios)); return; }
             File inbox = new InstallJobs(Device.PHONE.home(c)).inbox;
             // Use the IPA worker's staging names so recovery can reclaim interrupted copies.
             // No job record: Clip is bundled with the app and keeps the guest's error alerts.

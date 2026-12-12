@@ -156,6 +156,8 @@ public final class SettingsActivity extends Activity {
 
     // ---- the pages ----
 
+    void refreshDevices() { if (page == Page.MAIN) render(); }
+
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
@@ -166,8 +168,10 @@ public final class SettingsActivity extends Activity {
         for (Device d : Device.listed()) {
             boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            if (!now && d.installed(this)) detail += " · " + getString(R.string.remove_installed);
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        row(g, getString(R.string.remove_system), getString(R.string.remove_detail), v -> RemoveSystem.choose(this));
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));

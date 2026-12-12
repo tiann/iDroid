@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="remove_system">Uninstall a system</string>
+    <string name="remove_detail">Choose an installed device to free space</string>
+    <string name="remove_none">No systems installed</string>
+    <string name="remove_switch_first">This is the selected device. Switch to a different device in Settings first. You can switch without installing its firmware.</string>
+    <string name="remove_title">Uninstall %1$s?</string>
+    <string name="remove_warning">This permanently deletes %1$s, its apps, user data and downloaded firmware from iDroid. Other systems and IPSW files you selected stay on your device. Back up anything you need before continuing.</string>
+    <string name="remove_confirm">Uninstall</string>
+    <string name="remove_working">Uninstall in progress. You can leave Settings.</string>
+    <string name="remove_done">System uninstalled</string>
+    <string name="remove_failed">Could not finish uninstalling. Check the selected device and retry in Settings.</string>
+    <string name="remove_retry">Finish cleanup</string>
+    <string name="remove_retry_title">Finish cleaning up %1$s?</string>
+    <string name="remove_retry_detail">Only files from the previous %1$s uninstall will be removed. Any new installation is kept.</string>
+    <string name="remove_cleaned">Cleanup complete</string>
+    <string name="remove_installed">Installed</string>
+</resources>
