@@ -756,6 +756,28 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_info: {
+      // thread_info is queried just after pthread_create by H264SW. A missing
+      // reply makes its constructor free the context of an already live worker.
+      // Public Mach thread_info.h flavors/counts; scheduler policy is timeshare,
+      // as thread_policy_get reports below.
+      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4);
+      uint32_t reply[11] = {};
+      uint32_t count = flavor == 3 ? 10 : flavor == 10 ? 5 : 0;
+      if (kind != Kobj::kThread || !count || want < count) {
+        n = r.simple(4 /*KERN_INVALID_ARGUMENT*/);
+        return 0;
+      }
+      reply[0] = count;
+      if (flavor == 3) thread_basic_info_port(rq.remote, reinterpret_cast<int32_t*>(reply + 1));
+      else {
+        // thread_sched_timeshare_info: max/base/current priority, depressed,
+        // depression priority. No guest real-time scheduler is installed.
+        reply[1] = 63; reply[2] = 31; reply[3] = 31;
+      }
+      n = r.simple(KERN_SUCCESS, reply, 4 * (count + 1));
+      return 0;
+    }
     case gen::MIG_thread_policy_get: {
       // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
       // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
