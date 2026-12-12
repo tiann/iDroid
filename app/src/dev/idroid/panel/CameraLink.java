@@ -231,16 +231,36 @@ final class CameraLink implements Closeable {
         // On 8 GB devices, pairing a 12 MP YUV_420_888 burst stream with preview causes
         // Android's camera HAL (DMA-BUF/ISP rings), ImageReader, and guest pixel-buffer
         // pools to spike hundreds of megabytes and trigger Android LMK seconds after
-        // opening Camera. Reuse the preview stream for stills on 8 GB phones.
-        if (!constrainedMemory(context)) {
-            int[] caps = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
-            if (caps != null) {
-                for (int cap : caps)
-                    if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)
-                        return selectSize(sizes, 4096, 3072);
-            }
+        // opening Camera. Reuse the preview stream for stills on 8 GB phones, falling
+        // back to the smallest valid YUV size if no preview size fits the display.
+        if (constrainedMemory(context)) {
+            Size preview = previewSize(context, sizes);
+            if (preview != null) return preview;
+            return selectSmallestSize(sizes, 4096, 3072);
+        }
+        int[] caps = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps != null) {
+            for (int cap : caps)
+                if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)
+                    return selectSize(sizes, 4096, 3072);
         }
         return previewSize(context, sizes);
+    }
+
+    static Size selectSmallestSize(Size[] sizes, int maxLongSide, int maxShortSide) {
+        Size best = null;
+        long bestArea = Long.MAX_VALUE;
+        for (Size size : sizes) {
+            int w = size.getWidth(), h = size.getHeight();
+            long longSide = Math.max(w, h), shortSide = Math.min(w, h);
+            if (((w | h) & 1) != 0 || longSide > maxLongSide || shortSide > maxShortSide) continue;
+            long area = (long) w * h;
+            if (area < bestArea) {
+                best = size;
+                bestArea = area;
+            }
+        }
+        return best;
     }
 
     // Prefer pixels that survive the guest sensor's 4:3 crop within the stream's budget.
