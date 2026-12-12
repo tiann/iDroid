@@ -38,15 +38,22 @@ using namespace idroid;
 
 static int failures;
 
-// Resolves path; it has to fail with want (0: succeed), into host_want when given.
-static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true) {
+// Resolves path; it has to fail with want (0: succeed), into host_want when given, and to
+// report want_nofollow (when not -1) as whether the path asked for its last link not to be
+// followed.
+static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true,
+                   int want_nofollow = -1) {
   char host[path::kMax];
-  int e = path::resolve(path, follow, host);
+  bool nofollow = false;
+  int e = path::resolve(path, follow, host, nullptr, nullptr, &nofollow);
   if (e != want) {
     fprintf(stderr, "FAIL %s: errno %d, want %d\n", path, e, want);
     ++failures;
   } else if (want == 0 && host_want && strcmp(host, host_want) != 0) {
     fprintf(stderr, "FAIL %s: host %s, want %s\n", path, host, host_want);
+    ++failures;
+  } else if (want_nofollow >= 0 && nofollow != (want_nofollow != 0)) {
+    fprintf(stderr, "FAIL %s: nofollow %d, want %d\n", path, nofollow, want_nofollow);
     ++failures;
   } else {
     printf("ok %s\n", path);
@@ -138,6 +145,25 @@ int main() {
     snprintf(want, sizeof want, "%s/", root);
     expect("..", 0, want);
   }
+
+  // "/.nofollow/" is the guest's way of saying the last component is not a link: the path
+  // under it is the path, and a link there is what the caller wanted to see, not to follow.
+  // The resolver also says so, because the host call has to be told too - open(2) with
+  // O_NOFOLLOW, stat(2)'s lstat - or it would follow the link itself. The two lines below
+  // are the same call with and without the prefix: only one of them follows the link.
+  at("/dir/file", want);
+  expect("/.nofollow/dir/file", 0, want, true, 1);
+  at("/link", want);
+  expect("/link", 0, want, true, 0);
+  expect("/.nofollow/link", 0, want, true, 1);
+  at("/dir", want);
+  expect("/.nofollow/link/../dir", 0, want, true, 1);  // ".." is the link's target's
+  at("/dir/file", want);
+  expect("/.nofollow/dir/../dir/file", 0, want);
+  expect("/.nofollow/missing", 0, nullptr);  // resolve does not look: the host call reports it
+  // The name alone is not the prefix: it is an ordinary component, which is not there.
+  snprintf(want, sizeof want, "%s/.nofollow", root);
+  expect("/.nofollow", 0, want, true, 0);
 
   // Clean up.
   at("/dir/file", p); unlink(p);

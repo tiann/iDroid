@@ -86,13 +86,31 @@ int chdir(const char* guest) {
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base) {
+            const char* base, bool* nofollow) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
+  if (nofollow) *nofollow = false;
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
+  // "/.nofollow/" is how the guest's own libraries ask for a path to be taken without its
+  // last component being followed: the Files app hands the file it is deleting to lstat and
+  // rename this way, and ArchiveService opens the folder it compresses this way. It is not a
+  // directory - the guest has none - and the firmware's libc passes the string to the system
+  // call as it stands, so on a device the kernel is what takes it off. Walking it as a
+  // component makes every such path ENOENT, which is just what the deletion and the
+  // compression failed with. Take it off and resolve the rest with the last component not
+  // followed, which is what the prefix asks for; the calls that never follow one anyway -
+  // lstat, rename, unlink - are unaffected. The caller is told as well: leaving the link
+  // alone here is not enough for open(2) and stat(2), which would follow it themselves.
+  static constexpr char kNoFollow[] = "/.nofollow/";
+  if (plen > sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
+    memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
+    pending[0] = '/';
+    follow_last = false;
+    if (nofollow) *nofollow = true;
+  }
   size_t olen;
   if (guest[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;

@@ -138,15 +138,17 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_blksize = 4096;
 }
 
-// Resolves (dirfd, path) to a host path.
-int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
+// Resolves (dirfd, path) to a host path. nofollow, when given, says the path carried the
+// guest's "/.nofollow/" prefix: its last component is not to be followed, and the host
+// call has to be told that itself, not only the resolver.
+int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, bool* nofollow = nullptr) {
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
   if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(gpth, follow, host_out);
+    return path::resolve(gpth, follow, host_out, nullptr, nullptr, nofollow);
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
-  return path::resolve(gpth, follow, host_out, nullptr, base);
+  return path::resolve(gpth, follow, host_out, nullptr, base, nofollow);
 }
 
 Sys open_camera(int flags, uint8_t stream) {
@@ -218,8 +220,12 @@ Sys open_haptic(int flags) {
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  bool nofollow = false;
+  if (int e = at_path(dirfd, p, follow, host_path, &nofollow)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags);
+  // "/.nofollow/" asks for the last component not to be followed. Leaving it to the
+  // resolver is not enough: open(2) would look at the link itself and follow it.
+  if (nofollow) lflags |= O_NOFOLLOW;
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
       d::is_macos_sealed_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
@@ -1245,6 +1251,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // protection classes do not exist here; the file is opened as usual.
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
+    // open_extended(path, flags, uid, gid, mode, xsecurity): the owner a new file is to get
+    // and an ACL it is to carry. Ownership here is the guest's own record, kept beside the file
+    // (an extended attribute, darwin::set_owner), and a new file takes its creator's
+    // credentials there, so an explicit uid and gid are not acted on: the file is the caller's.
+    // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
+    case B_open_extended: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: return host(dup(static_cast<int>(a[0])));
     case B_dup2: {
@@ -1309,7 +1321,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
+      bool nofollow = false;
+      if (int e = path::resolve(gstr(a[0]), follow, hp, nullptr, nullptr, &nofollow)) return Sys::fail(e);
+      // The prefix asks for the link itself; stat(2) is the call that does not follow one.
+      if (nofollow) follow = false;
       Sys r = do_stat(hp, follow, a[1]);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
@@ -1323,7 +1338,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
-      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp)) return Sys::fail(e);
+      bool nofollow = false;
+      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp, &nofollow)) return Sys::fail(e);
+      if (nofollow) follow = false;  // the prefix asks for the link itself
       return do_stat(hp, follow, a[2]);
     }
     case B_access: case B_faccessat: {
