@@ -41,11 +41,15 @@ import java.util.Locale;
  * The files iOS has, from Android: one folder at a time, both directions of a copy, and the
  * actions a file manager has (open, copy across, delete).
  *
- * It opens at the guest's root, the whole of iOS: every file the firmware has, at the path
- * iOS itself uses, so that a path seen in either system names the same file in the other.
- * Starting inside one folder of the firmware ("My iPhone", /private/var/mobile/Media) showed
- * that folder's files and nothing else, and the two sides' trees looked unrelated. The
- * shared folder is one entry of the menu, not the top of the screen.
+ * It opens at "My iPhone", the folder iOS's Files app shows first: that is the place a user
+ * of either system starts from, and the one the two sides really share. The rest of the
+ * firmware is one entry of the menu, at the paths iOS itself uses, so that a path seen in
+ * either system names the same file in the other.
+ *
+ * A name can be found without walking the tree by hand (search, from the menu), and a path
+ * can be typed (Go to path): the two ways into a firmware this deep that a finger alone does
+ * not reach. Leaving the screen is the menu's, so that the back arrow can keep meaning "one
+ * folder up" all the way to the top.
  *
  * There is no protocol between the two sides: iOS's root is this app's files/root, so a copy
  * is a write to it (IosFiles).
@@ -53,7 +57,7 @@ import java.util.Locale;
 public final class TransferActivity extends Activity {
     private static final int PICK = 0x4653;
 
-    /** The guest's root: the top of the firmware, and of what the two systems share. */
+    /** The guest's root: the top of the firmware. */
     private static final String HOME = "/";
 
     /**
@@ -65,9 +69,21 @@ public final class TransferActivity extends Activity {
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84;
     private static final int CARD = 0xFF1C1C1E, BG = 0xFF000000;
 
+    /** Where the screen opens, and the top the back arrow stops at: "My iPhone". */
+    private File top;
+    private boolean topIsFilesApp;
     private File dir;
     private boolean hidden;
-    private final List<File> shown = new ArrayList<>();
+    /** A search's words while its results are what the list shows, else null. */
+    private String found;
+    private final List<Entry> shown = new ArrayList<>();
+
+    /** One line of the list: a file, and the words to show instead of its name and size. */
+    private static final class Entry {
+        final File file;
+        final String name, note;
+        Entry(File file, String name, String note) { this.file = file; this.name = name; this.note = note; }
+    }
 
     private TextView title, crumb, empty;
     private BaseAdapter adapter;
@@ -76,8 +92,11 @@ public final class TransferActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (saved != null) hidden = saved.getBoolean("hidden", false);
-        dir = location(HOME);
-        if (dir == null) dir = IosFiles.root(this);
+        top = IosFiles.filesApp(this);
+        topIsFilesApp = top != null && top.isDirectory();
+        if (!topIsFilesApp) top = location(HOME);
+        if (top == null) top = IosFiles.root(this);
+        dir = top;
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -94,7 +113,7 @@ public final class TransferActivity extends Activity {
         list.setClipToPadding(false);
         adapter = new Adapter();
         list.setAdapter(adapter);
-        list.setOnItemClickListener((parent, view, position, id) -> open(shown.get(position)));
+        list.setOnItemClickListener((parent, view, position, id) -> open(shown.get(position).file));
         page.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         empty = new TextView(this);
@@ -197,17 +216,19 @@ public final class TransferActivity extends Activity {
 
     private final class Adapter extends BaseAdapter {
         @Override public int getCount() { return shown.size(); }
-        @Override public Object getItem(int i) { return shown.get(i); }
+        @Override public Object getItem(int i) { return shown.get(i).file; }
         @Override public long getItemId(int i) { return i; }
 
         @Override
         public View getView(int i, View reuse, ViewGroup parent) {
             Row row = reuse != null && reuse.getTag() instanceof Row ? (Row) reuse.getTag() : new Row();
-            File f = shown.get(i);
+            Entry entry = shown.get(i);
+            File f = entry.file;
             boolean isDir = f.isDirectory();
             row.icon.setFolder(isDir);
-            row.name.setText(f.getName());
-            row.detail.setText(isDir ? getString(R.string.transfer_folder) : size(f));
+            row.name.setText(entry.name != null ? entry.name : f.getName());
+            row.detail.setText(entry.note != null ? entry.note
+                    : isDir ? getString(R.string.transfer_folder) : size(f));
             row.more.setOnClickListener(v -> actions(f));
             row.item.setOnClickListener(v -> open(f));
             row.item.setOnLongClickListener(v -> {
@@ -316,29 +337,30 @@ public final class TransferActivity extends Activity {
         return f != null && f.isDirectory() ? f : null;
     }
 
+    /** One folder up. At the top there is nowhere to go: leaving is the menu's own item. */
     private void up() {
-        if (atHome()) {
-            finish();
+        if (found != null) {  // out of a search first, back to the folder it was made in
+            found = null;
+            reload();
+            return;
+        }
+        if (atTop()) {
+            toast(getString(R.string.transfer_at_top));
             return;
         }
         File parent = dir.getParentFile();
         String guest = parent == null ? null : IosFiles.guestPath(this, parent);
-        if (guest != null) {
-            dir = parent;
-            reload();
-        } else {
-            dir = location(HOME);
-            reload();
-        }
+        dir = guest != null ? parent : top;
+        reload();
     }
 
-    private boolean atHome() {
-        String guest = IosFiles.guestPath(this, dir);
-        return guest != null && guest.equals(HOME);
+    private boolean atTop() {
+        return dir.getAbsolutePath().equals(top.getAbsolutePath());
     }
 
     private void open(File f) {
         if (f.isDirectory()) {
+            found = null;
             dir = f;
             reload();
         } else {
@@ -346,71 +368,181 @@ public final class TransferActivity extends Activity {
         }
     }
 
+    /**
+     * Shows the folder, or a search's results.
+     *
+     * A search walks the tree under the folder it was started in: breadth first, hidden
+     * entries skipped as the list skips them, and it stops after a number of folders that
+     * says "this is a firmware, narrow it down" rather than keeping the screen waiting.
+     */
     private void reload() {
         shown.clear();
-        File[] files = dir.listFiles();
-        if (files != null) {
-            Arrays.sort(files, (a, b) -> {
-                if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
-                return a.getName().compareToIgnoreCase(b.getName());
-            });
-            for (File f : files) {
-                if (!hidden && f.getName().startsWith(".")) continue;
-                if (f.getName().endsWith(".part")) continue;  // a copy still arriving
-                shown.add(f);
+        if (found != null) {
+            searchInto(shown);
+        } else {
+            File[] files = dir.listFiles();
+            if (files != null) {
+                Arrays.sort(files, (a, b) -> {
+                    if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                    return a.getName().compareToIgnoreCase(b.getName());
+                });
+                for (File f : files) {
+                    if (!hidden && f.getName().startsWith(".")) continue;
+                    if (f.getName().endsWith(".part")) continue;  // a copy still arriving
+                    shown.add(new Entry(f, null, null));
+                }
             }
         }
         title.setText(title());
         crumb.setText(crumb());
         adapter.notifyDataSetChanged();
+        empty.setText(found != null ? R.string.transfer_no_match : R.string.transfer_empty);
         empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
     }
 
-    /** "My iPhone" at the shared folder, else the folder's own name. */
+    /** The words of a search, lower case, matched against a name. */
+    private void searchInto(List<Entry> out) {
+        final int kFolders = 20000;
+        String words = found.toLowerCase(Locale.ROOT);
+        List<File> queue = new ArrayList<>();
+        queue.add(dir);
+        int visited = 0;
+        for (int head = 0; head < queue.size() && visited < kFolders; ++head) {
+            File folder = queue.get(head);
+            String at = IosFiles.guestPath(this, folder);
+            File[] files = folder.listFiles();
+            if (files == null) continue;
+            ++visited;
+            Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File f : files) {
+                if (!hidden && f.getName().startsWith(".")) continue;
+                if (f.getName().toLowerCase(Locale.ROOT).contains(words)) {
+                    String where = at == null ? null : at + (at.endsWith("/") ? "" : "/");
+                    out.add(new Entry(f, f.getName(), where));
+                }
+                if (f.isDirectory()) queue.add(f);
+            }
+        }
+    }
+
+    /** "My iPhone" at the top, else the folder's own name. */
     private String title() {
-        if (atHome()) return getString(R.string.transfer_root_title);
+        if (atTop()) return getString(topIsFilesApp ? R.string.transfer_media : R.string.transfer_root_title);
         String name = dir.getName();
         return name.isEmpty() ? "/" : name;
     }
 
-    /** The path with the shared folder written as its name, as Files shows it. */
+    /** The path, written as the Files app writes it ("My iPhone / a / b"). */
     private String crumb() {
+        if (found != null) {
+            String where = IosFiles.guestPath(this, dir);
+            return getString(R.string.transfer_search_note, found, where == null ? "/" : where);
+        }
         String guest = IosFiles.guestPath(this, dir);
         if (guest == null) return "/";
-        if (guest.equals(HOME)) return getString(R.string.transfer_root_summary);
-        if (guest.startsWith(HOME + "/")) {
-            return getString(R.string.transfer_root_title) + " / "
-                    + guest.substring(HOME.length() + 1).replace("/", " / ");
+        String shownPath = guest;
+        File filesApp = IosFiles.filesApp(this);
+        String shared = filesApp == null ? null : IosFiles.guestPath(this, filesApp);
+        if (shared != null && guest.startsWith(shared)) {
+            String rest = guest.substring(shared.length());
+            shownPath = getString(R.string.transfer_media) + (rest.replace("/", " / "));
+        } else if (guest.equals(HOME)) {
+            return getString(R.string.transfer_root_summary);
         }
-        return guest;
+        return shownPath.isEmpty() ? getString(R.string.transfer_media) : shownPath;
     }
 
     private void menu() {
         final List<String> items = new ArrayList<>();
-        items.add(getString(R.string.transfer_home));
         items.add(getString(R.string.transfer_media));
+        items.add(getString(R.string.transfer_home));
+        items.add(getString(R.string.transfer_search));
+        items.add(getString(R.string.transfer_go_path));
         items.add(hidden ? getString(R.string.transfer_hide_hidden) : getString(R.string.transfer_show_hidden));
         items.add(getString(R.string.transfer_receive));
+        items.add(getString(R.string.transfer_exit));
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setItems(items.toArray(new String[0]), (d, which) -> {
                     if (which == 0) {
-                        dir = location(HOME);
-                        reload();
-                    } else if (which == 1) {
                         File filesApp = IosFiles.filesApp(this);
                         if (filesApp != null && filesApp.isDirectory()) {
+                            found = null;
                             dir = filesApp;
                             reload();
                         } else {
                             toast(getString(R.string.transfer_no_files_app));
                         }
+                    } else if (which == 1) {
+                        File root = location(HOME);
+                        if (root != null) {
+                            found = null;
+                            dir = root;
+                            reload();
+                        }
                     } else if (which == 2) {
+                        ask(R.string.transfer_search_hint, text -> {
+                            found = text;
+                            reload();
+                        });
+                    } else if (which == 3) {
+                        ask(R.string.transfer_go_path_hint, this::goTo);
+                    } else if (which == 4) {
                         hidden = !hidden;
                         reload();
-                    } else {
+                    } else if (which == 5) {
                         receiveAll();
+                    } else {
+                        finish();
                     }
                 }).show();
+    }
+
+    /** One line of text, then a callback with it. */
+    private void ask(int hint, java.util.function.Consumer<String> then) {
+        final android.widget.EditText box = new android.widget.EditText(this);
+        box.setHint(hint);
+        box.setSingleLine();
+        box.setTextColor(WHITE);
+        box.setHintTextColor(GREY);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> then.accept(box.getText().toString().trim()))
+                .show();
+    }
+
+    /**
+     * Goes to a typed path: a folder is shown, a file gets its menu. The path is the guest's,
+     * so what iOS shows as "My iPhone / a" is accepted as the path it really is, both the
+     * firmware's (/private/var/...) and the same path reached through /var.
+     */
+    private void goTo(String guest) {
+        if (guest == null || guest.isEmpty()) return;
+        String path = guest.startsWith("/") ? guest : "/" + guest;
+        File f = IosFiles.resolve(this, path);
+        if (f == null || !f.exists()) {
+            // "My iPhone / a / b": the name the screen shows, as the path it is.
+            File filesApp = IosFiles.filesApp(this);
+            String shared = filesApp == null ? null : IosFiles.guestPath(this, filesApp);
+            String named = getString(R.string.transfer_media);
+            if (shared != null && (path.equals("/" + named) || path.startsWith("/" + named + "/")))
+                f = IosFiles.resolve(this, shared + path.substring(named.length() + 1));
+        }
+        if (f == null || !f.exists()) {
+            toast(getString(R.string.transfer_no_such_path, path));
+            return;
+        }
+        found = null;
+        if (f.isDirectory()) {
+            dir = f;
+            reload();
+        } else {
+            dir = f.getParentFile() != null ? f.getParentFile() : dir;
+            reload();
+            actions(f);
+        }
     }
 
     /** What can be done with one entry: open it, copy it either way, or delete it. */
@@ -538,18 +670,38 @@ public final class TransferActivity extends Activity {
 
     private void delete(final File f) {
         new Thread(() -> {
-            final boolean ok = deleteTree(f);
+            final String why = deleteTree(f);
             runOnUiThread(() -> {
-                if (!ok) toast(getString(R.string.transfer_delete_failed, f.getName()));
+                if (why != null) toast(getString(R.string.transfer_delete_failed, f.getName()) + ": " + why);
                 reload();
             });
         }).start();
     }
 
-    private static boolean deleteTree(File f) {
+    /**
+     * Removes a file or a folder with what it holds; null, or why it could not.
+     *
+     * The reason is worth carrying: a deletion here is this app's own write to the tree, not
+     * the guest's, so a refusal names the host's problem (a folder this app may not write in,
+     * a file owned by someone else), which is a different one from the guest's -43. File's own
+     * delete() drops the errno, so the two calls that keep it are used directly.
+     */
+    private static String deleteTree(File f) {
         File[] files = f.isDirectory() ? f.listFiles() : null;
-        if (files != null) for (File c : files) if (!deleteTree(c)) return false;
-        return f.delete();
+        if (files != null) {
+            for (File c : files) {
+                String why = deleteTree(c);
+                if (why != null) return why;
+            }
+        }
+        try {
+            android.system.Os.remove(f.getPath());  // remove(3): a file, or a folder now empty
+            return null;
+        } catch (android.system.ErrnoException e) {
+            return e.errno + " " + e.getMessage();
+        } catch (RuntimeException e) {
+            return String.valueOf(e.getMessage());
+        }
     }
 
     // ---- odds and ends ---------------------------------------------------------------

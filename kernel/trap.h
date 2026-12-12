@@ -58,6 +58,9 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 int32_t volume_dev(const char* host_path);
 int32_t volume_dev(int fd);
 
+// The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
+int32_t audit_auid_of(int32_t asid);
+
 // The table fsgetpath answers from (bsd_fs.cpp): the paths of the object ids seen by
 // getattrlist. Built in the shared arena before the first fork, so that the process that
 // lists a directory and the one that later names an entry by its id see the same table.
