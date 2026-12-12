@@ -466,9 +466,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f]);
             pointerOfFinger[f] = -1;
         }
+        if (quickFinger >= 0) {
+            pointerOfFinger[quickFinger] = -1;
+            quickFinger = -1;
+        }
         if (waking) {
             waking = false;
             refreshControls();
+            notifyIosState();
             link.key(PanelLink.USAGE_POWER, false);
         }
     }
@@ -1034,11 +1039,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /**
      * A synthetic swipe on the panel, 0..1 each way, with a pause before the finger lifts
-     * (holdMs). It takes the same kind of finger slot as the back swipe, and one at a time.
+     * (holdMs), one at a time. It takes a slot no finger holds (the back swipe's own is not
+     * free while it lasts), and gives it up when a finger of the user's takes it: iOS has then
+     * cancelled the contact, and what is left of the swipe must not move the new one.
      */
     private void quickSwipe(float x0, float y0, float x1, float y1, int steps, int stepMs, int holdMs) {
         if (!showsIos() || quickFinger >= 0) return;
-        final int f = fingerOf(QUICK, true);
+        final int f = quickSlot();
         if (f < 0) return;
         quickFinger = f;
         final long t0 = System.nanoTime();
@@ -1046,16 +1053,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         for (int i = 1; i <= steps; ++i) {
             final float k = (float) i / steps;
             postDelayed(() -> {
-                if (quickFinger != f || !showsIos()) return;
+                if (!quickHeld(f) || !showsIos()) return;
                 sendNorm(System.nanoTime(), f, PanelLink.MOVE, x0 + (x1 - x0) * k, y0 + (y1 - y0) * k);
             }, (long) i * stepMs);
         }
         postDelayed(() -> {
-            if (quickFinger != f) return;
+            if (!quickHeld(f)) return;
             sendNorm(System.nanoTime(), f, PanelLink.UP, x1, y1);
             pointerOfFinger[f] = -1;
             quickFinger = -1;
         }, (long) steps * stepMs + holdMs);
+    }
+
+    /** A slot no finger holds, physical or synthetic, taken for the quick gesture. */
+    private int quickSlot() {
+        for (int f = 0; f < MAX_FINGERS; ++f) {
+            if (pointerOfFinger[f] == -1) {
+                pointerOfFinger[f] = QUICK;
+                return f;
+            }
+        }
+        return -1;
+    }
+
+    /** Whether slot f is still the quick gesture's: a finger coming down takes a free slot. */
+    private boolean quickHeld(int f) {
+        if (quickFinger != f) return false;
+        if (pointerOfFinger[f] == QUICK) return true;
+        quickFinger = -1;  // taken, and iOS has cancelled the contact
+        return false;
     }
 
     /** A touch on the panel at 0..1 each way, without this view's own rectangle to map through. */
@@ -1233,6 +1259,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 waking = false;
                 refreshControls();
+                notifyIosState();
                 link.key(PanelLink.USAGE_POWER, false);
             }
             return true;

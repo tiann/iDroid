@@ -83,6 +83,10 @@ final class QuickTray extends FrameLayout {
         actions.setOrientation(LinearLayout.VERTICAL);
         actions.setPadding(dp(6), dp(6), dp(6), dp(6));
         actions.setBackground(round(0xEE17232D, dp(16)));
+        // Its padding and the gaps between the buttons are the tray's too: a tap there must
+        // not go through to the iOS control it hides. The rest of the overlay is transparent
+        // and takes no touch.
+        actions.setClickable(true);
         actions.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         actions.addView(action(R.drawable.ic_tray_home, R.string.tray_home, panel::quickHome), actionParams(false));
         actions.addView(action(R.drawable.ic_tray_back, R.string.tray_back, panel::quickBack), actionParams(true));
