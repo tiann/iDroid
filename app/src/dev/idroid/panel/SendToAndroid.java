@@ -96,9 +96,16 @@ final class SendToAndroid {
         watched = dir.getPath();
         watchedSince = System.currentTimeMillis();
         watch = new FileObserver(watched, FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO | FileObserver.MODIFY
-                | FileObserver.CREATE | FileObserver.MOVED_FROM | FileObserver.DELETE) {
+                | FileObserver.CREATE | FileObserver.MOVED_FROM | FileObserver.DELETE
+                | FileObserver.DELETE_SELF | FileObserver.MOVE_SELF) {
             @Override
             public void onEvent(int event, String name) {
+                if ((event & (FileObserver.DELETE_SELF | FileObserver.MOVE_SELF)) != 0) {
+                    // The folder itself went (deleted or renamed in Files): the next look makes
+                    // it again and watches the new one.
+                    handler.post(() -> unwatch());
+                    return;
+                }
                 if (name == null) return;
                 if ((event & (FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO)) != 0) closed.add(name);
                 else closed.remove(name);  // written to, made, moved away or deleted: not done
@@ -107,7 +114,19 @@ final class SendToAndroid {
         watch.startWatching();
     }
 
+    private void unwatch() {
+        if (watch != null) watch.stopWatching();
+        watch = null;
+        watched = null;
+        closed.clear();
+    }
+
     private boolean done(File f) {
+        // An Android app writing through IosFiles (a document it made, then opened to save into)
+        // is not done until it closes the descriptor, whatever closes came before.
+        if (IosFiles.writing(f)) return false;
+        // An empty file is a document made but not yet saved into (IosFiles.createDocument).
+        if (f.length() == 0) return false;
         if (closed.contains(f.getName())) return true;
         return f.lastModified() < watchedSince && System.currentTimeMillis() - f.lastModified() >= QUIET_MS;
     }

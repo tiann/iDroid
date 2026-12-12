@@ -293,15 +293,35 @@ public final class IosFiles extends DocumentsProvider {
         if ((access & ParcelFileDescriptor.MODE_WRITE_ONLY) == 0)  // (MODE_READ_WRITE has its bit too)
             return ParcelFileDescriptor.open(f, access);
         // Written: iOS is told when the writer closes it, so a Files window that shows the
-        // folder in Android redraws too.
+        // folder in Android redraws too. Until then the file is being written (writing()).
+        String key = f.getAbsolutePath();
+        synchronized (WRITERS) {
+            WRITERS.merge(key, 1, Integer::sum);
+        }
         try {
             return ParcelFileDescriptor.open(f, access, new android.os.Handler(android.os.Looper.getMainLooper()),
                     e -> {
+                        synchronized (WRITERS) {
+                            WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
+                        }
                         shared(f);
                         changed(parent(id));
                     });
         } catch (IOException e) {
+            synchronized (WRITERS) {
+                WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
+            }
             throw new FileNotFoundException(id + ": " + e.getMessage());
+        }
+    }
+
+    /** Files an Android app has open for writing through this provider: path -> how many. */
+    private static final java.util.Map<String, Integer> WRITERS = new java.util.HashMap<>();
+
+    /** Whether an Android app has f open for writing through this provider (SendToAndroid waits). */
+    static boolean writing(File f) {
+        synchronized (WRITERS) {
+            return WRITERS.containsKey(f.getAbsolutePath());
         }
     }
 
