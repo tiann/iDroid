@@ -1210,7 +1210,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
-        kevent::fd_closed(fd);
+        if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
@@ -1251,7 +1251,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        kevent::fd_closed(to);
+        if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
@@ -1265,7 +1265,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        kevent::fd_closed(to);
+        if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
