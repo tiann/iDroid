@@ -511,6 +511,33 @@ puts 103 additional updates into commits already updating the same layer.
 The panel's display history recorded 1,594 distinct presents over the contact.
 The commit and present counts use the same time window at different stages.
 
+### Ten minutes on the first Home Screen
+
+With the cache enabled, one uninterrupted 600.01-second horizontal drag
+delivered 71,997 MOVE injections and 59,097 actual panel presents. The
+SurfaceFlinger histories overlapped throughout the gesture. Battery
+temperature rose from 37.9 to 42.0 °C.
+
+| Window | Actual FPS | P99 interval | Longest interval | Intervals over 100 ms | Fewest presents in a full second |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First 120 seconds | 101.02 | 24.95 ms | 124.73 ms | 7 | 83 |
+| Last 120 seconds | 95.91 | 41.59 ms | 149.73 ms | 86 | 76 |
+| Entire gesture | 98.49 | 24.95 ms | 149.73 ms | 201 | 76 |
+
+All 201 intervals over 100 ms also exceeded 100 ms between the two
+buffers becoming ready. The median ready interval for these pairs was
+123.86 ms. The longest displayed interval had a ready interval of 144.25 ms.
+
+An independent 16-second trace immediately afterwards had 11 intervals
+over 100 ms, totaling 1,389.04 ms. In these intervals the reconstructed
+SpringBoard main-thread schedule spent 1,370.63 ms running, 6.56 ms runnable
+and 11.84 ms asleep. Perfetto reported four discarded chunks, eight
+skipped scheduler switches and three skipped wakeups in the whole trace.
+Together with the page-boundary experiment and main-thread stacks above,
+this localizes the recurring long stalls to synchronous Home Screen work
+during page transitions. Rendering and display still missed refreshes
+between these transitions.
+
 ## Repeating the display measurement
 
 Build the input fixture with a JDK and Android SDK, then install it on the test phone.
