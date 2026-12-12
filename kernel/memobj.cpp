@@ -98,43 +98,59 @@ struct LocalGuard {
   ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
 };
 
-// Per-process record of recently realized remote mappings. Allows a peer thread whose first-access
-// SIGSEGV arrived before realization completed to retry once even after the pending slot is freed,
-// while still letting genuine protection faults report SIGSEGV on the immediate second fault.
-struct CompletedRemote {
+// A peer can take a fault just before a mapping is realized or made writable.
+// Keep the completed range long enough to give that peer one retry per page and generation.
+struct CompletedRange {
   uint64_t lo, hi;
   uint64_t gen;  // 0 = empty
 };
 
-constexpr int kCompletedRemote = 64;
-CompletedRemote g_completed[kCompletedRemote];
-uint32_t g_completed_next = 0;
-uint64_t g_completed_gen = 0;
-std::atomic_flag g_completed_lock = ATOMIC_FLAG_INIT;
-std::atomic<uint32_t> g_completed_count{0};
+constexpr int kCompletedRanges = 64;
+struct CompletedHistory {
+  CompletedRange ranges[kCompletedRanges]{};
+  uint32_t next = 0;
+  uint64_t generation = 0;
+  std::atomic_flag lock = ATOMIC_FLAG_INIT;
+  std::atomic<uint32_t> count{0};
 
-struct CompletedGuard {
-  CompletedGuard() { while (g_completed_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~CompletedGuard() { g_completed_lock.clear(std::memory_order_release); }
+  // Exec and fork have one thread, even if a vanished thread held the lock.
+  void reset() {
+    lock.clear(std::memory_order_relaxed);
+    memset(ranges, 0, sizeof ranges);
+    next = 0;
+    generation = 0;
+    count.store(0, std::memory_order_relaxed);
+  }
 };
 
-void record_completed_remote(uint64_t lo, uint64_t hi) {
-  CompletedGuard cg;
-  uint64_t gen = ++g_completed_gen;
-  CompletedRemote& slot = g_completed[g_completed_next++ % kCompletedRemote];
-  if (slot.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
+CompletedHistory g_remote_completed;
+CompletedHistory g_cow_completed;
+
+struct CompletedGuard {
+  CompletedHistory& history;
+  explicit CompletedGuard(CompletedHistory& h) : history(h) {
+    while (history.lock.test_and_set(std::memory_order_acquire)) {}
+  }
+  ~CompletedGuard() { history.lock.clear(std::memory_order_release); }
+};
+
+void record_completed(CompletedHistory& history, uint64_t lo, uint64_t hi) {
+  CompletedGuard cg(history);
+  uint64_t gen = ++history.generation;
+  CompletedRange& slot = history.ranges[history.next++ % kCompletedRanges];
+  if (slot.gen == 0) history.count.fetch_add(1, std::memory_order_relaxed);
   slot = {lo, hi, gen};
 }
 
-void invalidate_completed_remote(uint64_t u0, uint64_t u1) {
-  if (g_completed_count.load(std::memory_order_relaxed) == 0) return;
-  CompletedGuard cg;
-  for (int i = 0; i < kCompletedRemote; ++i) {
-    CompletedRemote& s = g_completed[i];
+void invalidate_completed(CompletedHistory& history, uint64_t u0, uint64_t u1) {
+  if (history.count.load(std::memory_order_relaxed) == 0) return;
+  CompletedGuard cg(history);
+  for (int i = 0; i < kCompletedRanges; ++i) {
+    CompletedRange& s = history.ranges[i];
     if (s.gen == 0 || s.hi <= u0 || s.lo >= u1) continue;
     if (u0 <= s.lo && u1 >= s.hi) {
       s = {};
-      g_completed_count.fetch_sub(1, std::memory_order_relaxed);
+      history.count.fetch_sub(1, std::memory_order_relaxed);
     } else if (u0 <= s.lo) {
       s.lo = u1;
     } else if (u1 >= s.hi) {
@@ -143,22 +159,23 @@ void invalidate_completed_remote(uint64_t u0, uint64_t u1) {
       uint64_t right_hi = s.hi;
       uint64_t gen = s.gen;
       s.hi = u0;
-      int idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
-      if (idx == i) idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
-      CompletedRemote& right = g_completed[idx];
-      if (right.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
+      int idx = static_cast<int>(history.next++ % kCompletedRanges);
+      if (idx == i) idx = static_cast<int>(history.next++ % kCompletedRanges);
+      CompletedRange& right = history.ranges[idx];
+      if (right.gen == 0) history.count.fetch_add(1, std::memory_order_relaxed);
       right = {u1, right_hi, gen};
     }
   }
 }
 
-bool retry_completed_remote(uint64_t fault_addr) {
-  if (g_completed_count.load(std::memory_order_relaxed) == 0) return false;
+template <CompletedHistory& history>
+bool retry_completed(uint64_t fault_addr) {
+  if (history.count.load(std::memory_order_relaxed) == 0) return false;
   uint64_t best_gen = 0;
   {
-    CompletedGuard cg;
-    for (int i = 0; i < kCompletedRemote; ++i) {
-      const CompletedRemote& s = g_completed[i];
+    CompletedGuard cg(history);
+    for (int i = 0; i < kCompletedRanges; ++i) {
+      const CompletedRange& s = history.ranges[i];
       if (s.gen > best_gen && fault_addr >= s.lo && fault_addr < s.hi) best_gen = s.gen;
     }
   }
@@ -880,20 +897,19 @@ void port_gone(uint64_t index) {
 }
 
 bool on_write_fault(uint64_t addr) {
-  if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
-  LocalGuard lg;
-  for (int i = 0; i < g_local_used; ++i) {
-    LocalMap& m = g_local[i];
-    if (m.cow_ro && addr >= m.lo && addr < m.hi) {
+  if (g_cow_count.load(std::memory_order_relaxed) != 0) {
+    LocalGuard lg;
+    for (int i = 0; i < g_local_used; ++i) {
+      LocalMap& m = g_local[i];
+      if (!m.cow_ro || addr < m.lo || addr >= m.hi) continue;
       if (!(m.orig_prot & PROT_WRITE)) return false;
-      uint64_t lo = m.lo, hi = m.hi;
-      int prot = m.orig_prot;
+      if (mprotect(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.orig_prot) != 0) return false;
+      record_completed(g_cow_completed, m.lo, m.hi);
       erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(lo), hi - lo, prot);
       return true;
     }
   }
-  return false;
+  return retry_completed<g_cow_completed>(addr);
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
@@ -907,8 +923,9 @@ bool prepare_write(uint64_t addr, uint64_t len) {
     if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
       uint64_t mlo = m.lo, mhi = m.hi;
       int prot = m.orig_prot;
+      if (mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot) != 0) continue;
+      record_completed(g_cow_completed, mlo, mhi);
       erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot);
       changed = true;
     }
   }
@@ -977,26 +994,30 @@ void on_unmap(uint64_t addr, uint64_t len) {
           rm.state.store(1, std::memory_order_release);
         } else {
           if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy || imm))
-            record_completed_remote(m0, m1);
+            record_completed(g_remote_completed, m0, m1);
           rm.state.store(0, std::memory_order_release);
           port_gone(static_cast<uint64_t>(eid));
         }
       }
     }
-    invalidate_completed_remote(u0, u1);
+    invalidate_completed(g_remote_completed, u0, u1);
   }
-  if (g_local_count.load(std::memory_order_relaxed) == 0) return;
+  if (g_local_count.load(std::memory_order_relaxed) == 0 &&
+      g_cow_completed.count.load(std::memory_order_relaxed) == 0) return;
   LocalGuard lg;
+  invalidate_completed(g_cow_completed, u0, u1);
   remove_overlap_locked(u0, u1);
 }
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
   if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
-    invalidate_completed_remote(addr, addr + len);
-  if (g_local_count.load(std::memory_order_relaxed) == 0) return;
+    invalidate_completed(g_remote_completed, addr, addr + len);
+  if (g_local_count.load(std::memory_order_relaxed) == 0 &&
+      g_cow_completed.count.load(std::memory_order_relaxed) == 0) return;
   uint64_t lo = addr, hi = addr + len;
   LocalGuard lg;
+  invalidate_completed(g_cow_completed, lo, hi);
   if ((new_prot & PROT_WRITE) || !(new_prot & PROT_READ)) {
     // Becoming writable (may be dirtied without faulting) or unreadable: drop CoW/shared tracking.
     remove_overlap_locked(lo, hi);
@@ -1044,20 +1065,14 @@ void reset_local() {
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
-  g_completed_lock.clear(std::memory_order_relaxed);
-  memset(g_completed, 0, sizeof g_completed);
-  g_completed_next = 0;
-  g_completed_gen = 0;
-  g_completed_count.store(0, std::memory_order_relaxed);
+  g_remote_completed.reset();
+  g_cow_completed.reset();
 }
 
 void reset_lock_after_fork() {
   g_local_lock.clear(std::memory_order_relaxed);
-  g_completed_lock.clear(std::memory_order_relaxed);
-  memset(g_completed, 0, sizeof g_completed);
-  g_completed_next = 0;
-  g_completed_gen = 0;
-  g_completed_count.store(0, std::memory_order_relaxed);
+  g_remote_completed.reset();
+  g_cow_completed.reset();
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
@@ -1629,7 +1644,7 @@ bool on_remote_fault(uint64_t fault_addr) {
       int prot = rm.prot;
       bool use_private = rm.copy || rm.immutable;
       bool ok = realize_remote_map(eid, m0, len, offset, prot, use_private);
-      if (ok) record_completed_remote(m0, m1);
+      if (ok) record_completed(g_remote_completed, m0, m1);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
       port_gone(static_cast<uint64_t>(eid));
@@ -1640,7 +1655,7 @@ bool on_remote_fault(uint64_t fault_addr) {
   // A peer thread may have finished realizing the mapping and cleared its pending slot before
   // we entered this handler. Allow a single retry for that completed mapping generation; a second
   // fault on the same page and generation is a genuine protection fault and returns false.
-  return retry_completed_remote(fault_addr);
+  return retry_completed<g_remote_completed>(fault_addr);
 }
 
 }  // namespace idroid::memobj
