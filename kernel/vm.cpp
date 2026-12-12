@@ -329,7 +329,13 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     addr = round_down(addr);
     len = aligned_end - addr;
     if (!len) return 4;
-    if (!range_in_guest(addr, len)) return 1;  // KERN_INVALID_ADDRESS
+    if (addr < kGuestLo) return 1;  // KERN_INVALID_ADDRESS
+    if (!range_in_guest(addr, len)) {
+      // An address at the end of the guest range has no page to map: invalid.
+      // A fixed pointer-range probe past it (macOS libmalloc asks for the 40-bit
+      // range) is no space instead, as XNU says.
+      return addr == kGuestHi ? 1 : 3;  // KERN_INVALID_ADDRESS : KERN_NO_SPACE
+    }
     if (!(flags & 0x4000) && !is_free(addr, len)) return 3;  // KERN_NO_SPACE
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);

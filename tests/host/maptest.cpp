@@ -38,7 +38,7 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace idroid::memobj
 
 namespace idroid::shm {
-bool wait(std::atomic<uint32_t>*, uint32_t, int64_t) { return false; }
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return false; }
 }  // namespace idroid::shm
 
 using namespace idroid;
