@@ -75,6 +75,8 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+  int edge_fd = -1;
+  uint64_t edge_token;
   bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -330,6 +332,36 @@ void update_epoll(int fd) {
   if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
 }
 
+// EPOLL_CTL_MOD polls again, so sharing the one-shot registration with
+// EV_CLEAR would replay writable events every time the read side is armed.
+bool persistent_edge(uint16_t flags) {
+  return (flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH)) == EV_CLEAR;
+}
+
+uint64_t edge_generation;
+int watch_edge(int i) {
+  Knote& k = g_knotes[i];
+  int fd = fcntl(static_cast<int>(k.kev.ident), F_DUPFD_CLOEXEC, 900);
+  if (fd < 0) return d::EMFILE_;
+  epoll_event ev{};
+  ev.events = epoll_events(k) | EPOLLET;
+  ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) {
+    close(fd);
+    return d::EINVAL_;
+  }
+  k.edge_fd = fd;
+  k.edge_token = ev.data.u64;
+  return 0;
+}
+
+void unwatch_edge(Knote& k) {
+  epoll_ctl(g_epoll, EPOLL_CTL_DEL, k.edge_fd, nullptr);
+  close(k.edge_fd);
+  k.edge_fd = -1;
+  k.edge_token = 0;
+}
+
 void* epoll_main(void*) {
   epoll_event evs[64];
   while (true) {
@@ -339,6 +371,14 @@ void* epoll_main(void*) {
     for (int i = 0; i < n; ++i) {
       int fd = evs[i].data.fd;
       uint32_t events = evs[i].events;
+      if (evs[i].data.u64 >> 63) {
+        int j = fd & 0xffff;
+        Knote& k = g_knotes[j];
+        if (k.edge_token != evs[i].data.u64) continue;
+        if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
+        activate(j);
+        continue;
+      }
       for (int j = 0; j < g_knote_end; ++j) {
         auto& k = g_knotes[j];
         if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
@@ -558,7 +598,7 @@ void kick_timers() {
 
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
-  if (k.in_epoll || !epoll_events(k)) return;
+  if (k.edge_fd >= 0 || k.in_epoll || !epoll_events(k)) return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
 }
@@ -604,6 +644,7 @@ int find(int kq, uint64_t ident, int16_t filter, uint64_t udata, bool udata_spec
 
 void drop(int i) {
   Knote& k = g_knotes[i];
+  if (k.edge_fd >= 0) unwatch_edge(k);
   // Out of service before g_lock is dropped below: no collector may produce it then.
   k.enabled = false;
   k.active = false;
@@ -688,6 +729,11 @@ int apply(int kq, const Kev& c) {
       case EVFILT_READ:
       case EVFILT_WRITE:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        if (persistent_edge(c.flags)) {
+          int err = watch_edge(i);
+          if (err) detach_knote(i);
+          return err;
+        }
         epoll_arm(i);
         break;
       case EVFILT_SOCK:
@@ -724,6 +770,17 @@ int apply(int kq, const Kev& c) {
   // Modify an existing knote.
   Knote& k = g_knotes[i];
   if (c.flags & EV_ADD) {
+    if ((c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) &&
+        persistent_edge(c.flags) != persistent_edge(k.kev.flags)) {
+      if (persistent_edge(c.flags)) {
+        if (int err = watch_edge(i)) return err;
+        k.in_epoll = false;
+        update_epoll(static_cast<int>(c.ident));
+      } else {
+        unwatch_edge(k);
+        epoll_arm(i);
+      }
+    }
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
     if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
@@ -805,7 +862,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
       }
       out->data = avail;
-      k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
+      k.active = false;
       break;
     }
     case EVFILT_MACHPORT: {
@@ -1326,6 +1383,10 @@ void fd_closed(int fd) {
   set_sock_connecting(fd, false);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
+    if (queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0) {
+      drop(i);
+      continue;
+    }
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
     if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
     if (k.busy) {
@@ -1350,7 +1411,10 @@ void reset_after_fork() {
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
-    if (g_knotes[i].used) g_knotes[i] = {};
+    if (g_knotes[i].used) {
+      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
+      g_knotes[i] = {};
+    }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
   }
   g_knote_end = 0;
