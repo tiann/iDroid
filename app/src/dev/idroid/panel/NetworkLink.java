@@ -90,13 +90,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         } catch (IOException e) {
             tmp.delete();
             file.delete();
+            // No routes were published, so no DNS servers of this network either:
+            // clear the previous network's list rather than leave it stale.
+            writeDns(null);
             Log.w("iDroid", "Cannot update network-v4", e);
         }
     }
 
     // The default network's DNS servers, one per line, for the kernel's UDP resolver
-    // fallback: an app UID cannot connect to Android's dnsproxyd socket and Android
-    // phones have no /etc/resolv.conf, so this file is the only usable server list.
+    // fallback on devices where Android's dnsproxyd socket is not connectable from an
+    // app UID (and there is no /etc/resolv.conf to fall back on).
     private void writeDns(LinkProperties properties) {
         File dns = new File(file.getParentFile(), "network-dns");
         File tmp = new File(file.getParentFile(), "network-dns.tmp");
