@@ -12,15 +12,17 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.util.Log;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 
 /**
  * The phone's microphone, for iOS (/dev/idroid-mic, kernel/hostlink.cpp).
@@ -48,11 +50,19 @@ final class MicLink {
     private volatile boolean restartCapture;
     private Thread thread;
     private AudioDeviceCallback deviceCallback;
+    private File socketPath;
+    private LocalSocket bound;
+    private LocalServerSocket listener;
+    private volatile LocalSocket activePeer;
 
     MicLink(Activity activity) {
         this.activity = activity;
         this.audioManager = (AudioManager) activity.getSystemService(Context.AUDIO_SERVICE);
         filter.reload(activity);
+    }
+
+    static boolean isPeerAuthorized(int peerUid, int myUid) {
+        return peerUid == myUid;
     }
 
     static void reloadConfig(Context c) {
@@ -63,11 +73,27 @@ final class MicLink {
         }
     }
 
-    void start(final int port) {
+    void start() {
+        File path = new File(Kernel.home(activity), "mic.sock");
+        path.delete();
+        LocalSocket b = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalServerSocket ls;
+        try {
+            b.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            ls = new LocalServerSocket(b.getFileDescriptor());
+        } catch (IOException e) {
+            try { b.close(); } catch (IOException ignored) { }
+            path.delete();
+            Log.w(TAG, "Cannot bind " + path, e);
+            return;
+        }
+        socketPath = path;
+        bound = b;
+        listener = ls;
         running = true;
         activeInstance = this;
         registerDeviceCallback();
-        thread = new Thread(() -> runLoop(port), "mic-link");
+        thread = new Thread(this::runLoop, "mic-link");
         thread.start();
     }
 
@@ -75,6 +101,22 @@ final class MicLink {
         running = false;
         if (activeInstance == this) activeInstance = null;
         unregisterDeviceCallback();
+        LocalSocket peer = activePeer;
+        if (peer != null) {
+            try { peer.close(); } catch (IOException ignored) { }
+        }
+        if (listener != null) {
+            try { listener.close(); } catch (IOException ignored) { }
+            listener = null;
+        }
+        if (bound != null) {
+            try { bound.close(); } catch (IOException ignored) { }
+            bound = null;
+        }
+        if (socketPath != null) {
+            socketPath.delete();
+            socketPath = null;
+        }
         if (thread != null) thread.interrupt();
         synchronized (permLock) {
             permDone = true;
@@ -120,23 +162,29 @@ final class MicLink {
         }
     }
 
-    private void runLoop(int port) {
-        while (running) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
-                s.setTcpNoDelay(true);
-                serve(s);
-            } catch (IOException | SecurityException e) {
-                try {
-                    Thread.sleep(100);
-                } catch (InterruptedException ie) {
-                    return;
+    private void runLoop() {
+        LocalServerSocket ls = listener;
+        while (running && ls != null) {
+            try (LocalSocket peer = ls.accept()) {
+                if (!running) break;
+                int peerUid = peer.getPeerCredentials().getUid();
+                if (!isPeerAuthorized(peerUid, android.os.Process.myUid())) {
+                    Log.w(TAG, "Rejected unauthorized mic peer uid=" + peerUid);
+                    continue;
                 }
+                activePeer = peer;
+                try {
+                    serve(peer);
+                } finally {
+                    if (activePeer == peer) activePeer = null;
+                }
+            } catch (IOException e) {
+                if (running) Log.w(TAG, "Mic listener error", e);
             }
         }
     }
 
-    private void serve(Socket s) throws IOException {
+    private void serve(LocalSocket s) throws IOException {
         DataInputStream in = new DataInputStream(s.getInputStream());
         int magic = Integer.reverseBytes(in.readInt());
         int rate = Integer.reverseBytes(in.readInt());

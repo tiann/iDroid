@@ -180,6 +180,47 @@ int main() {
   close(server);
   close(client);
   close(listener);
+
+  // TCP listeners remain confined to loopback regardless of executable path (no user-app bypass).
+  auto probe_bind_dev = [&](const char* exe, char* out_dev, size_t cap) -> bool {
+    snprintf(idroid::g_exe_path, sizeof idroid::g_exe_path, "%s", exe);
+    int fd = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
+    if (fd < 0) return false;
+    darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+    if (call(B_bind, {static_cast<uint64_t>(fd), G(kAddr), 16}).err != 0) {
+      close(fd);
+      return false;
+    }
+    *P<uint32_t>(kLen) = 16;
+    if (call(B_getsockname, {static_cast<uint64_t>(fd), G(kAddr), G(kLen)}).err != 0) {
+      close(fd);
+      return false;
+    }
+    uint16_t p = 0;
+    memcpy(&p, gmem + kAddr + 2, sizeof p);
+    if (call(B_listen, {static_cast<uint64_t>(fd), 4}).err != 0) {
+      close(fd);
+      return false;
+    }
+    socklen_t dlen = static_cast<socklen_t>(cap);
+    if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, out_dev, &dlen) != 0) out_dev[0] = 0;
+    int c = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
+    darwin_in(kAddr, p, htonl(INADDR_LOOPBACK));
+    bool ok = c >= 0 && call(B_connect, {static_cast<uint64_t>(c), G(kAddr), 16}).err == 0;
+    *P<uint32_t>(kLen) = 16;
+    trap::Sys ar = ok ? call(B_accept, {static_cast<uint64_t>(fd), G(kPeer), G(kLen)}) : trap::Sys::fail(-1);
+    ok = ok && ar.err == 0;
+    if (ar.err == 0) close(static_cast<int>(ar.v0));
+    if (c >= 0) close(c);
+    close(fd);
+    return ok;
+  };
+  char sys_dev[16] = {}, app_dev[16] = {};
+  check("system listener bind/accept", probe_bind_dev("/usr/libexec/lockdownd", sys_dev, sizeof sys_dev));
+  check("app listener loopback isolation matches system",
+        probe_bind_dev("/var/containers/Bundle/Application/TEST/App.app/App", app_dev, sizeof app_dev) &&
+            strcmp(sys_dev, app_dev) == 0);
+
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
     return 1;

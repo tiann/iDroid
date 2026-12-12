@@ -843,16 +843,10 @@ bool loopback(const sockaddr_storage& ss) {
 // that would put them on its Wi-Fi. Bound to the loopback interface where the host allows it
 // (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
 // turns away what arrives where it does not.
-bool is_user_app() {
-  std::string_view exe(g_exe_path);
-  return exe.find("/Containers/Bundle/Application/") != std::string_view::npos;
-}
-
 Sys listen_socket(int fd, int backlog) {
   int domain = 0;
   socklen_t len = sizeof domain;
-  if (!is_user_app() &&
-      !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) &&
+  if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) &&
       (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
@@ -872,7 +866,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   char dev[16] = {};
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
-  if (!local && !is_user_app() && !loopback(peer.storage)) {
+  if (!local && !loopback(peer.storage)) {
     close(conn);
     return Sys::fail(d::err(ECONNABORTED));
   }

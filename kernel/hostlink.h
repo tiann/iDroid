@@ -166,8 +166,11 @@ inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
 
 // Microphone input (/dev/idroid-mic): non-blocking 48 kHz mono 16-bit PCM stream from
-// the Android host on g_port + 2. Reads never block and return EAGAIN on underrun.
+// the Android host over an app-private Unix socket (g_mic_socket), peer-verified with
+// SO_PEERCRED. Reads never block and return EAGAIN on underrun.
 inline constexpr char kMicDevice[] = "/dev/idroid-mic";
+extern const char* g_mic_socket;
+bool mic_peer_authorized(uid_t peer_uid, uid_t self_uid);
 int mic_open(bool cloexec);
 bool is_mic_fd(int fd);
 ssize_t mic_read(int fd, void* buf, size_t len);

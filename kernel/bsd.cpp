@@ -264,7 +264,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
-  if (!strcmp(host_path, hostlink::kMicDevice)) return host(hostlink::mic_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kMicDevice)) {
+    if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (lflags & O_ACCMODE) != O_RDONLY)
+      return Sys::fail(d::EACCES_);
+    return host(hostlink::mic_open(lflags & O_CLOEXEC));
+  }
   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,

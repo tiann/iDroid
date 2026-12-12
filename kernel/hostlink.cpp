@@ -756,9 +756,13 @@ int audio_open(bool cloexec) {
 
 // ---- the microphone ----
 
+const char* g_mic_socket = nullptr;  // beside the root: app's LocalServerSocket (SO_PEERCRED verified)
+
 constexpr uint32_t kMicMagic = 0x434d4449;  // 'IDMC'
 constexpr uint32_t kMicStop = 0x504f5453;   // 'STOP'
 constexpr size_t kMicRingCap = 19200;       // 200 ms @ 48 kHz mono 16-bit PCM
+
+bool mic_peer_authorized(uid_t peer_uid, uid_t self_uid) { return peer_uid == self_uid; }
 
 std::mutex g_mic_mu;
 int g_mic_fd = -1;
@@ -795,63 +799,80 @@ void mic_ring_push(const uint8_t* data, size_t n) {
 
 void* mic_main(void* arg) {
   const int stop_fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    const char* bind_label = "127.0.0.1";
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 2));
-    sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: mic link: cannot listen on %s:%d: errno %d", bind_label, g_port + 2, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: mic link on %s:%d", bind_label, g_port + 2);
-    }
+  const char* path = g_mic_socket;
+  if (!path || !path[0]) {
+    pollfd w{stop_fd, POLLIN, 0};
+    while (poll(&w, 1, -1) < 0 && errno == EINTR) {}
+    return nullptr;
   }
-  int client = -1;
+  sockaddr_un sa{};
+  sa.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof sa.sun_path) {
+    logf("ikernel: mic link: socket path too long");
+    pollfd w{stop_fd, POLLIN, 0};
+    while (poll(&w, 1, -1) < 0 && errno == EINTR) {}
+    return nullptr;
+  }
+  strcpy(sa.sun_path, path);
+
   uint8_t buf[4096];
-  auto drop_client = [&] {
-    if (client >= 0) close(client);
-    client = -1;
-  };
+  const uid_t self_uid = getuid();
   while (true) {
-    pollfd fds[3] = {{stop_fd, POLLIN, 0}, {ls, POLLIN, 0}, {client, POLLIN, 0}};
-    if (poll(fds, 3, -1) < 0) {
-      if (errno == EINTR) continue;
-      break;
+    {
+      pollfd s{stop_fd, POLLIN, 0};
+      if (poll(&s, 1, 0) > 0 && (s.revents & (POLLIN | POLLHUP | POLLERR))) break;
     }
-    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
-    if (fds[1].revents & POLLIN) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-      if (fd >= 0) {
-        drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        uint32_t hdr[4] = {kMicMagic, 48000, 1, 16};
-        if (send(fd, hdr, sizeof hdr, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof hdr)) {
-          client = fd;
-        } else {
-          close(fd);
-        }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) {
+      if (fd >= 0) close(fd);
+      pollfd w{stop_fd, POLLIN, 0};
+      if (poll(&w, 1, 100) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+      continue;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 ||
+        !mic_peer_authorized(peer.uid, self_uid)) {
+      logf("ikernel: mic link: rejected unauthorized peer uid=%u", peer.uid);
+      close(fd);
+      pollfd w{stop_fd, POLLIN, 0};
+      if (poll(&w, 1, 200) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+      continue;
+    }
+    uint32_t hdr[4] = {kMicMagic, 48000, 1, 16};
+    if (send(fd, hdr, sizeof hdr, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof hdr)) {
+      close(fd);
+      pollfd w{stop_fd, POLLIN, 0};
+      if (poll(&w, 1, 100) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
+      continue;
+    }
+    bool stopping = false;
+    while (true) {
+      pollfd fds[2] = {{stop_fd, POLLIN, 0}, {fd, POLLIN, 0}};
+      if (poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        stopping = true;
+        break;
+      }
+      if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        ssize_t r = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (r > 0) mic_ring_push(buf, static_cast<size_t>(r));
+        else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
       }
     }
-    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
-      ssize_t r = recv(client, buf, sizeof buf, MSG_DONTWAIT);
-      if (r > 0) mic_ring_push(buf, static_cast<size_t>(r));
-      else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
+    if (stopping) {
+      uint32_t stop_msg = kMicStop;
+      send(fd, &stop_msg, sizeof stop_msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+      close(fd);
+      break;
     }
+    close(fd);
+    pollfd w{stop_fd, POLLIN, 0};
+    if (poll(&w, 1, 100) > 0 && (w.revents & (POLLIN | POLLHUP | POLLERR))) break;
   }
-  if (client >= 0) {
-    uint32_t stop_msg = kMicStop;
-    send(client, &stop_msg, sizeof stop_msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-    drop_client();
-  }
-  if (ls >= 0) close(ls);
   return nullptr;
 }
 

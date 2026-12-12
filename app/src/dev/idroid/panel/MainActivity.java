@@ -441,6 +441,7 @@ public final class MainActivity extends Activity {
         sound = startSound;
         final MicLink startMic = new MicLink(this);
         mic = startMic;
+        startMic.start();
         acquireMulticastLock(app);
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
@@ -452,7 +453,6 @@ public final class MainActivity extends Activity {
             if (state != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);
                 startSound.start(port + 1);
-                startMic.start(port + 2);
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
