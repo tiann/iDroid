@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The host bridges' (guest/hostd) notifications on Android's side. -->
+<resources>
+    <string name="ios_notification_channel">iOS notifications</string>
+    <string name="ios_alarm_channel">iOS alarms</string>
+    <string name="ios_alarm_title">iOS alarm</string>
+    <string name="ios_timer_title">iOS timer</string>
+    <string name="ios_alarm_text">Tap to open iOS</string>
+</resources>

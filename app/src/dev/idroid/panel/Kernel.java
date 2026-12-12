@@ -242,6 +242,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
+        Notifications.stop();  // its bridge watches the old device's files
         ExitReport.finish();
         killAll();
         stats = null;
@@ -252,6 +253,7 @@ final class Kernel {
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
+        Alarms.schedule(c);  // the new device's alarms, none for one without them
     }
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
@@ -259,6 +261,16 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /**
+     * Whether iOS runs, started by this app process or an earlier one (whose panel port was
+     * saved). Not on the main thread: it may ask the panel's port.
+     */
+    static boolean running(Context c) {
+        Process p = process;
+        if (p != null) return p.isAlive();
+        return panelAnswers(savedPort(c));
     }
 
     /** Powers the phone off: ends every guest process. */
@@ -277,7 +289,10 @@ final class Kernel {
      * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
      */
     private static boolean panelAnswers() {
-        int port = panelPort;
+        return panelAnswers(panelPort);
+    }
+
+    private static boolean panelAnswers(int port) {
         if (port <= 0) return false;
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", port), 300);
