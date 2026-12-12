@@ -53,6 +53,9 @@ mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 }  // namespace ipc
 namespace gpu {
+// The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
+uint32_t g_rows = 64;
+uint32_t surface_row_alignment() { return g_rows; }
 bool surface_ram(int*, uint64_t*) { return false; }
 bool surface_gone(uint32_t) { return true; }
 void surface_lock(uint32_t, bool) {}
@@ -218,6 +221,89 @@ int main() {
     p.alloc_size = 3839;
     check(!iosurface::layout(p), "640x2 24RGB short of full rows refused");
   }
+  // A GPU host whose linear images take rows of 256 bytes in place (Turnip, RADV): the rows and
+  // plane offsets IOSurface works out are multiples of 256, as the bundle's placeInPlace needs.
+  gpu::g_rows = 256;
+  {
+    iosurface::Props p{};
+    p.width = 1179;  // a phone's full width: 4716 bytes of BGRA a row
+    p.height = 10;
+    p.pixel_format = 0x42475241;  // 'BGRA'
+    check(iosurface::layout(p), "1179x10 BGRA at 256");
+    check(p.bytes_per_row == 4864 && p.alloc_size == vm::round_up(4864 * 10),
+          "1179x10 BGRA rows aligned to 256");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 100;
+    p.height = 3;
+    p.pixel_format = 0x34323076;  // '420v'
+    check(iosurface::layout(p), "100x3 420v at 256");
+    check(p.planes[0].bytes_per_row == 256 && p.planes[1].bytes_per_row == 256 &&
+              p.planes[1].offset == 768,
+          "420v rows and second plane's offset aligned to 256");
+  }
+  {
+    // A creator's own stride is kept, aligned or not.
+    iosurface::Props p{};
+    p.width = 514;
+    p.height = 514;
+    p.pixel_format = 0x52474241;
+    p.bytes_per_row = 2080;
+    p.alloc_size = 0x105028;
+    check(iosurface::layout(p) && p.bytes_per_row == 2080, "explicit stride kept at 256");
+  }
+  {
+    // A single row sized to its elements still fits a wider derived stride.
+    iosurface::Props p{};
+    p.width = 360;
+    p.height = 1;
+    p.pixel_format = 0x41303038;  // 'A008'
+    p.alloc_size = 0x168;
+    check(iosurface::layout(p) && p.bytes_per_row == 512, "360x1 A008 derives bpr=512 at 256");
+  }
+  // A layout that fits at 64 bytes but not at the host's wider rows keeps its 64-byte layout
+  // (the surface is then a copy for the GPU), never refused and never overlapping.
+  {
+    // A first plane with its stride left out before a second plane at an offset the creator gave:
+    // 256-byte rows would run the first plane's second row into the second plane.
+    iosurface::Props p{};
+    p.plane_count = 2;
+    p.planes[0] = {128, 2, 0, 0, 0, 1, 1, 1};
+    p.planes[1] = {64, 1, 256, 0, 0, 1, 1, 1};
+    check(iosurface::layout(p), "explicit second plane offset at 256");
+    check(p.planes[0].bytes_per_row == 128 && p.planes[0].size == 256 && p.planes[1].offset == 256,
+          "first plane keeps 64-byte rows before an explicit offset");
+  }
+  {
+    // Two rows sized to the last row's elements at 64-byte rows: 128 + 100.
+    iosurface::Props p{};
+    p.width = 100;
+    p.height = 2;
+    p.pixel_format = 0x41303038;  // 'A008'
+    p.alloc_size = 228;
+    check(iosurface::layout(p) && p.bytes_per_row == 128, "100x2 A008 of 228 bytes keeps 64-byte rows");
+  }
+  {
+    // A whole surface's size the creator gave for two planes at 64-byte rows.
+    iosurface::Props p{};
+    p.plane_count = 2;
+    p.planes[0] = {100, 2, 0, 0, 0, 1, 1, 1};
+    p.planes[1] = {50, 1, 0, 0, 0, 2, 1, 1};
+    p.alloc_size = 384;  // 2 * 128, then 128
+    check(iosurface::layout(p) && p.planes[0].bytes_per_row == 128 && p.planes[1].offset == 256,
+          "two planes in 384 bytes keep 64-byte rows");
+  }
+  {
+    // A single row sized to its elements fits 256-byte rows: no fallback needed.
+    iosurface::Props p{};
+    p.width = 128;
+    p.height = 1;
+    p.pixel_format = 0x41303038;
+    p.alloc_size = 128;
+    check(iosurface::layout(p) && p.bytes_per_row == 256, "128x1 A008 of 128 bytes at 256");
+  }
+  gpu::g_rows = 64;
 
   if (failures) {
     fprintf(stderr, "iosurfacetest: %d failed\n", failures);

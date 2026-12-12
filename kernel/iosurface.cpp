@@ -119,18 +119,23 @@ bool local(uint32_t id, Local* out) {
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
-// IOSurface reports dimensions in pixels, even when one element stores a tile.
-// `bytes_known`: the element's bytes are the creator's or its format's, not a guess. `extent` is
-// what full rows of the stride take, which a size the creator gave may stop short of.
+// IOSurface's own alignment of the rows and plane offsets it works out.
+constexpr uint64_t kRowAlign = 64;
+
+// IOSurface reports dimensions in pixels, even when one element stores a tile. A stride left out
+// is the row's bytes rounded up to `row_align`. `bytes_known`: the element's bytes are the
+// creator's or its format's, not a guess. `extent` is what full rows of the stride take, which a
+// size the creator gave may stop short of.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
-                 bool bytes_known, uint64_t& stride, uint64_t& size, uint64_t& extent) {
+                 uint64_t row_align, bool bytes_known, uint64_t& stride, uint64_t& size,
+                 uint64_t& extent) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
   uint64_t row_bytes;
   if (__builtin_mul_overflow(columns, bytes, &row_bytes)) return false;
   if (!stride) {
-    if (row_bytes > UINT64_MAX - 63) return false;
-    stride = align(row_bytes, 64);
+    if (row_bytes > UINT64_MAX - (row_align - 1)) return false;
+    stride = align(row_bytes, row_align);
   } else if (!bytes_known) {
     // A row's elements of a guessed size say nothing of the creator's stride: hold it to full rows.
     row_bytes = stride;
@@ -299,8 +304,10 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 }  // namespace
 
-// Fills in what the creator left out, the way IOSurface derives it.
-bool layout(Props& p) {
+namespace {
+
+// layout() with the strides and plane offsets it derives aligned to `row_align`.
+bool layout_at(Props& p, uint64_t row_align) {
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
@@ -326,8 +333,8 @@ bool layout(Props& p) {
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
       uint64_t extent;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
-      if (!pl.offset && i) pl.offset = align(at, 64);
+                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
+      if (!pl.offset && i) pl.offset = align(at, row_align);
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       if (extent > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
@@ -350,7 +357,7 @@ bool layout(Props& p) {
       }
     }
     if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     bytes_known, p.bytes_per_row, p.alloc_size, backed)) return false;
+                     row_align, bytes_known, p.bytes_per_row, p.alloc_size, backed)) return false;
   }
   // A size the creator gave that stops short of the last row's padding is backed to the end of
   // that padding, so that no copy of whole rows passes the surface's memory.
@@ -359,6 +366,37 @@ bool layout(Props& p) {
   if (p.alloc_size > (1ull << 31)) return false;
   p.alloc_size = vm::round_up(p.alloc_size);
   return true;
+}
+
+// Whether two of the planes laid out share bytes.
+bool planes_overlap(const Props& p) {
+  for (uint32_t i = 0; i < p.plane_count; ++i)
+    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
+      const Plane& a = p.planes[i];
+      const Plane& b = p.planes[j];
+      if (a.size && b.size && a.offset < b.offset + b.size && b.offset < a.offset + a.size) return true;
+    }
+  return false;
+}
+
+}  // namespace
+
+// Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
+// linear images in place only at rows wider than IOSurface's 64 bytes (gpu::surface_row_alignment),
+// the strides and plane offsets left out are aligned to that, so that the GPU can work on the
+// surface's own pages. A layout the wider rows no longer fit (a size the creator gave, or a plane
+// at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
+// copy of the surface, and no surface that a 64-byte layout takes is refused.
+bool layout(Props& p) {
+  const uint64_t host = gpu::surface_row_alignment();
+  if (host > kRowAlign) {
+    Props wide = p;
+    if (layout_at(wide, host) && !planes_overlap(wide)) {
+      p = wide;
+      return true;
+    }
+  }
+  return layout_at(p, kRowAlign);
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
@@ -468,7 +506,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
     case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
-      uint32_t align_masks[2] = {63, 63};  // 64-byte alignment for plane offsets and row strides (matches layout())
+      // The alignment masks of plane offsets and row strides, as layout() works them out: 64 bytes,
+      // or the GPU host's linear images' alignment where it is more (gpu::surface_row_alignment),
+      // as reims-vgpu's guest kext updates IOSurfaceRoot's limits with it.
+      const uint32_t mask = gpu::surface_row_alignment() - 1;
+      uint32_t align_masks[2] = {mask, mask};
       memcpy(struct_out.data(), align_masks, sizeof align_masks);
       uint64_t v[3] = {16384ull * 16, 16384, 16384};
       memcpy(struct_out.data() + 8, v, sizeof v);
