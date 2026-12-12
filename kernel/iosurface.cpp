@@ -308,6 +308,19 @@ namespace {
 
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
+  // Apple's lossless-compression formats (the '&' ones) are served as their linear
+  // equivalents: nothing here compresses or decompresses, so a surface asked for in a
+  // compressed format is backed linearly and reported as the linear format — which every
+  // reader and writer (the guest's Metal, the GPU host) then agrees on. Only the three
+  // asked for today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r
+  // the AGX form of w30r); any other '&' format is refused at create, for a retry as
+  // linear to find (#949, #1045).
+  switch (p.pixel_format) {
+    case 0x26424741: p.pixel_format = 0x42475241; break;  // &BGA -> BGRA
+    case 0x26526841: p.pixel_format = 0x52476841; break;  // &RhA -> RGhA
+    case 0x26773372: p.pixel_format = 0x77333072; break;  // &w3r -> w30r
+    default: break;
+  }
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
@@ -451,19 +464,18 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-      // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
-        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
-        return kIOReturnUnsupported;
-      }
       Props p = *props;
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;
+      }
+      // A compressed format with no linear equivalent mapped in layout(): a caller that
+      // cannot get one retries with a linear surface (WebKit does, through
+      // CVPixelBufferCreate's fallback), and an allocation that succeeded would leave its
+      // tiles blank, since nothing here compresses or decompresses them.
+      if ((p.pixel_format >> 24) == '&') {
+        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
+        return kIOReturnUnsupported;
       }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
