@@ -257,12 +257,13 @@ final class IosFiles {
     /** As above, under the name the caller knows it by (a picked folder's own listing). */
     static File put(Context c, Uri u, File dir, String name) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
-        // The name the file will have, decided before the bytes arrive: a name taken already
-        // gets a free one, so an earlier transfer is never overwritten. The bytes arrive in a
-        // file of their own (TransferNames.part): Android makes its name, so two copies of one
-        // name at once never share it, and its dot keeps it out of what the list shows.
-        File to = TransferNames.free(dir, TransferNames.safe(name));
+        // The bytes arrive in a file of their own (TransferNames.part): Android makes its
+        // name, so two copies of one name at once never share it, and its dot keeps it out
+        // of what the list shows. The name the file will have is taken by making it
+        // (TransferNames.reserve), so a copy that finishes at the same moment cannot take
+        // the same one: an earlier transfer is never overwritten.
         File part = TransferNames.part(dir);
+        File to = null;
         try {
             try (InputStream in = c.getContentResolver().openInputStream(u)) {
                 if (in == null) throw new IOException("no stream for " + u);
@@ -271,9 +272,11 @@ final class IosFiles {
                     for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
                 }
             }
+            to = TransferNames.reserve(dir, TransferNames.safe(name));
             if (!part.renameTo(to)) throw new IOException("cannot rename " + part);
         } catch (IOException | RuntimeException e) {
             part.delete();  // no half file, and no temporary one left behind
+            if (to != null) to.delete();  // nor a name taken for a file that never arrived
             throw e;
         }
         to.setReadable(true, false);

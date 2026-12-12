@@ -87,6 +87,11 @@ public final class TransferActivity extends Activity {
     private String target;
     /** No Files container yet: the screen says so rather than quietly showing the root. */
     private boolean missingFiles;
+    /**
+     * The user went somewhere themselves: the top is then a place they asked for, not the
+     * one the screen falls back to when there is no Files container.
+     */
+    private boolean choseTop;
     /** Counts the searches, so that an older one's answers are dropped, not shown. */
     private int searchToken;
     /** The last search stopped at its limit: the list is not everything there is. */
@@ -590,6 +595,7 @@ public final class TransferActivity extends Activity {
                             ++searchToken;
                             dir = root;
                             dirName = null;  // the folder shown is the tree's, not an app's
+                            choseTop = true;  // the firmware root, asked for by name
                             reload();
                         }
                     } else if (which == 2) {
@@ -657,6 +663,7 @@ public final class TransferActivity extends Activity {
         dirName = null;
         if (f.isDirectory()) {
             dir = f;
+            choseTop = true;  // a place typed out is one the user asked for
             reload();
         } else {
             dir = f.getParentFile() != null ? f.getParentFile() : dir;
@@ -700,7 +707,7 @@ public final class TransferActivity extends Activity {
         // Nothing to send into: the screen is not at "On My iPhone", whose absence is what
         // the list is saying. Copying into the firmware root instead would be somewhere iOS
         // shows nothing.
-        if (!TransferNames.maySendInto(atTop(), missingFiles)) {
+        if (!TransferNames.maySendInto(atTop(), missingFiles, choseTop)) {
             toast(getString(R.string.transfer_no_files_app));
             return;
         }
@@ -819,8 +826,9 @@ public final class TransferActivity extends Activity {
                 if (docId == null) continue;
                 Uri doc = DocumentsContract.buildDocumentUriUsingTree(parent, docId);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    File sub = new File(into, TransferNames.safe(name, "folder"));
-                    if (!sub.isDirectory() && !sub.mkdirs()) throw new IOException("cannot make " + sub);
+                    // Made here, under a name of its own: two folders whose names only look
+                    // alike once they are file names get a directory each.
+                    File sub = TransferNames.mkdir(into, name);
                     n += copyChildren(doc, sub);
                 } else {
                     IosFiles.put(this, doc, into, name);
@@ -839,7 +847,7 @@ public final class TransferActivity extends Activity {
     private void copyOne(final File f) {
         new Thread(() -> {
             try {
-                final int n = pull(f);
+                final int n = pull(f, true);  // one file, which the user asked for itself
                 runOnUiThread(() -> {
                     toast(getString(R.string.transfer_received, n));
                     reload();
@@ -854,11 +862,14 @@ public final class TransferActivity extends Activity {
     private void receiveAll() {
         // The same refusal as Send here: at a top with no "On My iPhone" the folder shown is
         // the firmware root, and copying all of that is not what the screen offers.
-        if (!TransferNames.maySendInto(atTop(), missingFiles)) {
+        if (!TransferNames.maySendInto(atTop(), missingFiles, choseTop)) {
             toast(getString(R.string.transfer_no_files_app));
             return;
         }
         final File from = dir;
+        // The visibility the copy is made with is the one it was started with: a later toggling
+        // of it cannot change a walk that is already running.
+        final boolean withHidden = hidden;
         // At "On My iPhone" that is the whole of what the list shows: the shared storage
         // and each app's own folder, which is not below it.
         final List<File> also = new ArrayList<>();
@@ -868,8 +879,8 @@ public final class TransferActivity extends Activity {
             int n = 0;
             String why = null;
             try {
-                n = pull(from);
-                for (File f : also) n += pull(f);
+                n = pull(from, withHidden);
+                for (File f : also) n += pull(f, withHidden);
             } catch (IOException | RuntimeException e) {
                 why = String.valueOf(e.getMessage());
             }
@@ -889,15 +900,15 @@ public final class TransferActivity extends Activity {
      * A folder is walked by the rule the list keeps: hidden entries are left out unless they
      * are being shown, and a copy still arriving is left out always.
      */
-    private int pull(File f) throws IOException {
+    private int pull(File f, boolean withHidden) throws IOException {
         if (f.isDirectory()) {
             int n = 0;
             File[] files = f.listFiles();
             if (files == null) return 0;
             for (File c : files) {
                 if (c.getName().endsWith(".part")) continue;  // a copy still arriving
-                if (!hidden && c.getName().startsWith(".")) continue;
-                n += pull(c);
+                if (!withHidden && c.getName().startsWith(".")) continue;
+                n += pull(c, withHidden);
             }
             return n;
         }

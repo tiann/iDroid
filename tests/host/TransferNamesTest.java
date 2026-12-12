@@ -2,6 +2,7 @@
 package dev.idroid.panel;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -24,20 +25,36 @@ public final class TransferNamesTest {
         check(TransferNames.safe(".Photos", "folder").equals("folder"));
 
         File dir = Files.createTempDirectory("transfer-names-test").toFile();
-        // A name taken already gets a free one: an earlier transfer is never overwritten.
-        check(TransferNames.free(dir, "a.txt").equals(new File(dir, "a.txt")));
-        Files.write(new File(dir, "a.txt").toPath(), "one".getBytes(StandardCharsets.UTF_8));
-        check(TransferNames.free(dir, "a.txt").equals(new File(dir, "a 2.txt")));
-        Files.write(new File(dir, "a 2.txt").toPath(), "two".getBytes(StandardCharsets.UTF_8));
-        check(TransferNames.free(dir, "a.txt").equals(new File(dir, "a 3.txt")));
-        Files.write(new File(dir, "noext").toPath(), "x".getBytes(StandardCharsets.UTF_8));
-        check(TransferNames.free(dir, "noext").equals(new File(dir, "noext 2")));
+
+        // A name is taken by making the file: a name taken already gets the next one, and
+        // an earlier transfer is never overwritten.
+        File one = TransferNames.reserve(dir, "a.txt");
+        check(one.equals(new File(dir, "a.txt")) && one.isFile());
+        Files.write(one.toPath(), "one".getBytes(StandardCharsets.UTF_8));
+        File two = TransferNames.reserve(dir, "a.txt");
+        check(two.equals(new File(dir, "a 2.txt")) && two.isFile());
+        File three = TransferNames.reserve(dir, "a.txt");
+        check(three.equals(new File(dir, "a 3.txt")));
+        File noext = TransferNames.reserve(dir, "noext");
+        check(noext.equals(new File(dir, "noext")));
+        check(TransferNames.reserve(dir, "noext").equals(new File(dir, "noext 2")));
+        // Two at once cannot take the same name: the making refuses the second.
+        check(!TransferNames.reserve(dir, "weekend.mov").equals(TransferNames.reserve(dir, "weekend.mov")));
+
+        // An imported folder gets one of its own: two names that only look alike once they
+        // are file names do not land in one directory.
+        File a = TransferNames.mkdir(dir, "a/b");
+        File b = TransferNames.mkdir(dir, "a_b");
+        check(a.isDirectory() && b.isDirectory());
+        check(!a.equals(b));
+        check(b.equals(new File(dir, "a_b 2")));
+        check(TransferNames.mkdir(dir, "a_b").equals(new File(dir, "a_b 3")));
 
         // Two copies of one name at once do not share a temporary file.
-        File one = TransferNames.part(dir), two = TransferNames.part(dir);
-        check(!one.equals(two));
-        check(one.isFile() && two.isFile());
-        check(one.getName().startsWith(".") && one.getName().endsWith(".part"));
+        File part1 = TransferNames.part(dir), part2 = TransferNames.part(dir);
+        check(!part1.equals(part2));
+        check(part1.isFile() && part2.isFile());
+        check(part1.getName().startsWith(".") && part1.getName().endsWith(".part"));
 
         // The picker's answer names the tree itself; the folders below it name documents.
         check(TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents")));
@@ -45,13 +62,19 @@ public final class TransferNamesTest {
         check(!TransferNames.treeRoot(Collections.emptyList()));
         check(!TransferNames.treeRoot(Arrays.asList("document", "1")));
 
-        // At a top that has no "On My iPhone", nothing is copied into the firmware root.
-        check(!TransferNames.maySendInto(true, true));
-        check(TransferNames.maySendInto(true, false));
-        check(TransferNames.maySendInto(false, true));
+        // At a top that has no "On My iPhone", nothing is copied into the firmware root -
+        // unless that is where the user went themselves.
+        check(!TransferNames.maySendInto(true, true, false));
+        check(TransferNames.maySendInto(true, true, true));
+        check(TransferNames.maySendInto(true, false, false));
+        check(TransferNames.maySendInto(false, true, false));
 
         File[] made = dir.listFiles();
-        if (made != null) for (File f : made) check(f.delete());
+        if (made != null) for (File f : made) {
+            File[] inner = f.isDirectory() ? f.listFiles() : null;
+            if (inner != null) for (File g : inner) check(g.delete());
+            check(f.delete());
+        }
         check(dir.delete());
         System.out.println("TransferNamesTest: all ok");
     }

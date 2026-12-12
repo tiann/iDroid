@@ -10,10 +10,10 @@ import java.util.List;
  * What a transfer decides about names and places, with nothing of Android's in it.
  *
  * These are the parts of sending and receiving files that can be wrong without a device to
- * see it on: the name a copied file gets, the temporary name its bytes arrive under, the id
- * a picked folder's Uri carries, and whether there is anywhere to copy into at all. Kept
- * here, they are one owner each - the picker and "Copy all" ask the same question - and
- * they are tested on a host (tests/host/TransferNamesTest.java).
+ * see it on: the name a copied file gets and the one it is held under while its bytes
+ * arrive, the id a picked folder's Uri carries, and whether there is anywhere to copy into
+ * at all. Kept here, they are one owner each - the picker and "Copy all" ask the same
+ * question - and they are tested on a host (tests/host/TransferNamesTest.java).
  */
 final class TransferNames {
     /**
@@ -29,18 +29,39 @@ final class TransferNames {
         return s.isEmpty() || s.startsWith(".") ? fallback : s;
     }
 
-    /** A name no other file in the directory has, for a new file of that name. */
-    static File free(File dir, String name) {
-        File f = new File(dir, name);
-        if (!f.exists()) return f;
-        String base = name, ext = "";
-        int dot = name.lastIndexOf('.');
-        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
-        for (int i = 2; i < 1000; ++i) {
-            f = new File(dir, base + " " + i + ext);
-            if (!f.exists()) return f;
-        }
-        return new File(dir, base + " " + System.currentTimeMillis() + ext);
+    /**
+     * A new file of that name in the directory, made here and empty, so that no other copy
+     * arriving at the same time can take the name too: the making is what takes it, not a
+     * look followed by a later rename. The caller fills it and renames onto a name of its
+     * own choosing only if it must.
+     */
+    static File reserve(File dir, String name) throws IOException {
+        for (String candidate : candidates(safe(name)))
+            if (new File(dir, candidate).createNewFile()) return new File(dir, candidate);
+        throw new IOException("cannot make a file in " + dir);
+    }
+
+    /**
+     * A new directory of that name in the directory, for an imported folder. Made, not
+     * looked up: two folders of a picked tree whose names only look alike after being made
+     * into file names ("a/b" and "a_b") get one directory each, instead of the second one's
+     * files landing in the first's.
+     */
+    static File mkdir(File dir, String name) throws IOException {
+        for (String candidate : candidates(safe(name, "folder")))
+            if (new File(dir, candidate).mkdir()) return new File(dir, candidate);
+        throw new IOException("cannot make a directory in " + dir);
+    }
+
+    /** `name`, then `base 2.ext`, `base 3.ext`, ... - the names a new entry is tried under. */
+    private static java.util.List<String> candidates(String clean) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        int dot = clean.lastIndexOf('.');
+        String base = dot > 0 ? clean.substring(0, dot) : clean;
+        String ext = dot > 0 ? clean.substring(dot) : "";
+        for (int i = 1; i < 1000; ++i) out.add(i == 1 ? clean : base + " " + i + ext);
+        out.add(base + " " + System.currentTimeMillis() + ext);
+        return out;
     }
 
     /**
@@ -65,9 +86,10 @@ final class TransferNames {
     /**
      * Whether a copy into the folder shown may start. At the top with no "On My iPhone" the
      * list shows the firmware root only because there is no Files container to open; a copy
-     * sent there is somewhere iOS shows nothing. Every way in asks this one.
+     * sent there is somewhere iOS shows nothing. A place the user went to themselves is not
+     * that: the picker's destination is one they asked for, whatever it is.
      */
-    static boolean maySendInto(boolean atTop, boolean missingFiles) {
-        return !(atTop && missingFiles);
+    static boolean maySendInto(boolean atTop, boolean missingFiles, boolean chosen) {
+        return !(atTop && missingFiles && !chosen);
     }
 }
