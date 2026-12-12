@@ -469,6 +469,8 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
+        if (Device.current(this).ios()) SendToAndroid.start(this);
     }
 
     /**
