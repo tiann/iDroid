@@ -239,6 +239,16 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        boolean logging = panel.getBoolean(KernelLog.KEY, false);
+        ui.switchRow(g, getString(R.string.settings_kernel_log),
+                getString(logging ? R.string.settings_kernel_log_on : R.string.settings_kernel_log_off),
+                logging, (button, checked) -> {
+                    panel.edit().putBoolean(KernelLog.KEY, checked).apply();
+                    button.post(this::render);  // (not inside the switch's own callback)
+                });
+        // A boot already running keeps the command line it was started with.
+        ui.footer(g, hint != null ? hint : getString(R.string.settings_kernel_log_next));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         g = group(null);

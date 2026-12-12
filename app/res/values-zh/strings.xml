@@ -194,6 +194,10 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <string name="settings_kernel_log">内核调试日志</string>
+    <string name="settings_kernel_log_on">内核会记录它处理的每个文件调用，用于问题报告</string>
+    <string name="settings_kernel_log_off">关闭：不记录内核调用，日志也更小</string>
+    <string name="settings_kernel_log_next">下次启动生效</string>
     <string name="diag_title">启动与显示诊断</string>
     <string name="diag_none">本次应用运行期间没有本地启动记录。</string>
     <string name="diag_ended">已结束</string>
