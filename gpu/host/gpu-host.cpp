@@ -54,6 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -523,6 +524,7 @@ class Host {
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
     service_ = std::thread([this] { service_loop(); });
+    release_thread_ = std::thread([this] { release_loop(); });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
     // A context's units hold twice the device's largest buffer.
@@ -1261,6 +1263,16 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
+    {
+      std::unique_lock<std::mutex> hold(lock_);
+      auto ctx_releasing = [&] {
+        if (releasing_ && releasing_context_ == c.context) return true;
+        for (const auto& r : release_queue_)
+          if (r.context == c.context) return true;
+        return false;
+      };
+      release_done_cv_.wait(hold, [&] { return !ctx_releasing(); });
+    }
     surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
@@ -1500,11 +1512,15 @@ class Host {
         const uint64_t bytes = (size + kPage - 1) & ~(kPage - 1);
         uint64_t offset = 0;
         {
-          std::lock_guard<std::mutex> hold(lock_);
+          std::unique_lock<std::mutex> hold(lock_);
           if (!c.has_context) return kIOReturnBadArgument;
-          if (!take_block(bytes, align, &offset)) {
-            say("context %u: no room for a block of %llu bytes", c.context, (unsigned long long)bytes);
-            return kIOReturnNoMemory;
+          while (!take_block(bytes, align, &offset)) {
+            if (release_queue_.empty() && releasing_ == 0) {
+              say("context %u: no room for a block of %llu bytes", c.context, (unsigned long long)bytes);
+              return kIOReturnNoMemory;
+            }
+            release_done_cv_.wait(hold);
+            if (!c.has_context) return kIOReturnBadArgument;
           }
           c.blocks[offset] = bytes;
         }
@@ -1523,11 +1539,13 @@ class Host {
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
         uint64_t bytes = 0;
+        uint32_t context = 0;
         {
           std::lock_guard<std::mutex> hold(lock_);
           auto it = c.blocks.find(in[0]);
           if (it == c.blocks.end()) return kIOReturnBadArgument;
           bytes = it->second;
+          context = c.context;
           // No longer the client's to name. A queue whose ring lies in it is the client's to
           // destroy first; one left is no longer watched.
           c.blocks.erase(it);
@@ -1540,29 +1558,11 @@ class Host {
             c.queues.erase(rm, c.queues.end());
             queues_changed_.notify_all();
           }
+          // Defer RGFX_CMD_BLOCK_RELEASE completion + give_block off the client IPC thread so
+          // the compositor never stalls waiting for GPU queue drain on unmapped blocks.
+          release_queue_.push_back({context, in[0], bytes});
         }
-        // Given out again once the device has answered its release OK.
-        RgfxBlockRelease release = {};
-        release.header.type = RGFX_CMD_BLOCK_RELEASE;
-        release.context = c.context;
-        release.offset = in[0];
-        release.size = bytes;
-        std::vector<uint8_t> reply;
-        // The device answers once nothing uses the block, and the display uses the block of the
-        // surface it shows until it is told another: a release that waits while one is shown has
-        // the display show none (the framebuffer's surfaces go as the panel is turned off).
-        bool asked = false;
-        post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-          if (!asked) asked = present_none("a block's release waits", release.offset);
-          return false;
-        });
-        if (status_of(reply) != RGFX_STATUS_OK) {
-          say("context %u: the release of the block at %#llx was answered %u; it stays held",
-              c.context, (unsigned long long)in[0], status_of(reply));
-          return kIOReturnSuccess;
-        }
-        std::lock_guard<std::mutex> hold(lock_);
-        give_block(in[0], bytes);
+        release_cv_.notify_one();
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodQueueCreate: {
@@ -3170,6 +3170,71 @@ class Host {
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_;
+
+  struct PendingRelease {
+    uint32_t context;
+    uint64_t offset;
+    uint64_t bytes;
+  };
+  std::vector<PendingRelease> release_queue_;
+  std::condition_variable release_cv_, release_done_cv_;
+  size_t releasing_ = 0;
+  uint32_t releasing_context_ = 0;
+  bool release_stop_ = false;
+  std::thread release_thread_;
+
+  void release_loop() {
+    prctl(PR_SET_NAME, "rel-worker", 0, 0, 0);
+    for (;;) {
+      PendingRelease rel;
+      {
+        std::unique_lock<std::mutex> hold(lock_);
+        release_cv_.wait(hold, [&] { return !release_queue_.empty() || release_stop_; });
+        if (release_queue_.empty()) break;
+        rel = release_queue_.front();
+        release_queue_.erase(release_queue_.begin());
+        ++releasing_;
+        releasing_context_ = rel.context;
+      }
+      // Given out again once the device has answered its release OK.
+      RgfxBlockRelease release = {};
+      release.header.type = RGFX_CMD_BLOCK_RELEASE;
+      release.context = rel.context;
+      release.offset = rel.offset;
+      release.size = rel.bytes;
+      std::vector<uint8_t> reply;
+      // The device answers once nothing uses the block, and the display uses the block of the
+      // surface it shows until it is told another: a release that waits while one is shown has
+      // the display show none (the framebuffer's surfaces go as the panel is turned off).
+      bool asked = false;
+      post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
+        if (!asked) asked = present_none("a block's release waits", release.offset);
+        return false;
+      });
+      const uint32_t st = status_of(reply);
+      if (st != RGFX_STATUS_OK) {
+        say("context %u: the release of the block at %#llx was answered %u; it stays held",
+            rel.context, (unsigned long long)rel.offset, st);
+      }
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        if (st == RGFX_STATUS_OK) give_block(rel.offset, rel.bytes);
+        --releasing_;
+        releasing_context_ = 0;
+      }
+      release_done_cv_.notify_all();
+    }
+  }
+
+ public:
+  ~Host() {
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      release_stop_ = true;
+    }
+    release_cv_.notify_all();
+    if (release_thread_.joinable()) release_thread_.join();
+  }
 };
 
 }  // namespace
