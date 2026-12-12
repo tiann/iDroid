@@ -171,7 +171,7 @@ jobs:
               -o "$PANVK_DIR/panvk-licenses/$license"
           done
 
-          # Mesa's LICENSES directory at the exact Mesa commit recorded by this PanVK release.
+          # Mesa's lowercase licenses directory at the exact Mesa commit recorded by this PanVK release.
           # Fail the build rather than shipping the binary if the upstream notices cannot be read.
           python3 - "$MESA_COMMIT" "$PANVK_DIR/mesa-licenses" <<'PY'
           import json
@@ -188,7 +188,7 @@ jobs:
           page = 1
           while True:
               query = urllib.parse.urlencode({
-                  "path": "LICENSES", "ref": commit, "recursive": "true",
+                  "path": "licenses", "ref": commit, "recursive": "true",
                   "per_page": 100, "page": page,
               })
               request = urllib.request.Request(
@@ -207,7 +207,7 @@ jobs:
               raise RuntimeError("Mesa LICENSES directory was empty or unavailable")
 
           for path in sorted(files):
-              relative = pathlib.PurePosixPath(path).relative_to("LICENSES")
+              relative = pathlib.PurePosixPath(path).relative_to("licenses")
               output = destination.joinpath(*relative.parts)
               output.parent.mkdir(parents=True, exist_ok=True)
               url = (
