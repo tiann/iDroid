@@ -20,7 +20,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -197,6 +197,43 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
+// Installer Progress and SecurityAgent) emit these without a runtime capability check,
+// trapping with SIGILL on ARMv8.2-A CPUs like Cortex-A76/A55.
+bool sha3(mcontext_t& m, uint32_t insn) {
+  auto* fp = fp_context(m);
+  if (!fp) return false;
+  const unsigned rd = insn & 31;
+  const unsigned rn = (insn >> 5) & 31;
+  const unsigned rm = (insn >> 16) & 31;
+  if ((insn & 0xffe08000u) == 0xce000000u) {  // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
+    const unsigned ra = (insn >> 10) & 31;
+    fp->vregs[rd] = fp->vregs[rn] ^ fp->vregs[rm] ^ fp->vregs[ra];
+  } else if ((insn & 0xffe08000u) == 0xce200000u) {  // BCAX Vd.16B, Vn.16B, Vm.16B, Va.16B
+    const unsigned ra = (insn >> 10) & 31;
+    fp->vregs[rd] = fp->vregs[rn] ^ (fp->vregs[rm] & ~fp->vregs[ra]);
+  } else if ((insn & 0xffe0fc00u) == 0xce608c00u) {  // RAX1 Vd.2D, Vn.2D, Vm.2D
+    uint64_t n[2], b[2], d[2];
+    memcpy(n, &fp->vregs[rn], sizeof n);
+    memcpy(b, &fp->vregs[rm], sizeof b);
+    d[0] = n[0] ^ std::rotl(b[0], 1);
+    d[1] = n[1] ^ std::rotl(b[1], 1);
+    memcpy(&fp->vregs[rd], d, sizeof d);
+  } else if ((insn & 0xffe00000u) == 0xce800000u) {  // XAR Vd.2D, Vn.2D, Vm.2D, #imm6
+    const int imm6 = static_cast<int>((insn >> 10) & 63u);
+    uint64_t n[2], b[2], d[2];
+    memcpy(n, &fp->vregs[rn], sizeof n);
+    memcpy(b, &fp->vregs[rm], sizeof b);
+    d[0] = std::rotr(n[0] ^ b[0], imm6);
+    d[1] = std::rotr(n[1] ^ b[1], imm6);
+    memcpy(&fp->vregs[rd], d, sizeof d);
+  } else {
+    return false;
+  }
+  m.pc += 4;
+  return true;
+}
+
 }  // namespace
 
 void init() {
@@ -205,11 +242,13 @@ void init() {
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
+  g_sha3 = !(hwcap & HWCAP_SHA3);
   if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s", g_jscvt ? " JSCVT" : "",
-         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "");
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -242,9 +281,11 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
+  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
+    return sha3(m, insn);
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
