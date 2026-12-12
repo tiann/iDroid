@@ -27,15 +27,15 @@ struct SurfaceWriteTest {
     b.making = false;
   }
 
-  void request(const gpulink::Request& rq, const uint64_t* input = nullptr) {
+  void request(const gpulink::Request& rq, uint64_t* input = nullptr) {
     gpulink::Reply rp{};
     std::vector<uint8_t> out;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(input);
+    auto* bytes = reinterpret_cast<uint8_t*>(input);
     assert(host.call(client, -1, rq, bytes, rp, out) == kIOReturnSuccess);
   }
 
   void write(uint32_t id, uint64_t queue, uint64_t seq) {
-    const uint64_t input[] = {queue, seq, 1, uint64_t{id} << 12, id};
+    uint64_t input[] = {queue, seq, 1, uint64_t{id} << 12, id};
     gpulink::Request rq{};
     rq.op = gpulink::kMethod;
     rq.selector = kRgfxAccelMethodSurfaceWrites;

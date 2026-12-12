@@ -297,6 +297,24 @@ cycle with 1,024 surfaces fell from 10.881 to 7.944 µs. With one surface it
 was 7.885 and 7.947 µs. The prior phone capture did not record map counts
 or time spent contending for this lock.
 
+## Cost of rearming Mach timers
+
+The per-process timer worker keeps a heap of armed ports. Rearming a port wakes
+the worker only when its current wait would miss the new deadline. The shared
+IPC lock arbitrates expiration, cancellation and receive-right handoff.
+
+An Android arm64 benchmark under QEMU set up 1, 256 or 4,096 timers with a
+deadline five minutes ahead. It then rearmed the timers round-robin 16,000
+times, varying the deadline by up to three ticks. The table gives the median
+across seven alternating runs against upstream `bb5e85d`. Process CPU time
+includes the caller and the worker.
+
+| Armed timers | Upstream time/call | Candidate time/call | Upstream CPU/call | Candidate CPU/call |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.03 µs | 0.79 µs | 2.02 µs | 0.79 µs |
+| 256 | 2.14 µs | 0.78 µs | 4.17 µs | 0.78 µs |
+| 4,096 | 10.87 µs | 0.81 µs | 12.05 µs | 0.81 µs |
+
 ## Repeating the display measurement
 
 Build the input fixture with a JDK and Android SDK, then install it on the test phone.

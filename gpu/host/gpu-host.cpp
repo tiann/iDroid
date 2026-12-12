@@ -1415,7 +1415,7 @@ class Host {
     return true;
   }
 
-  int32_t call(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
+  int32_t call(Client& c, int fd, const gpulink::Request& rq, uint8_t* struct_in,
                gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -1473,7 +1473,7 @@ class Host {
     c.calls_noted.clear();
   }
 
-  int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
+  int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, uint8_t* struct_in,
                    gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
@@ -1793,14 +1793,9 @@ class Host {
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
-        std::string_view payload(reinterpret_cast<const char*>(struct_in), size);
-        std::vector<uint8_t> texture_message;
-        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
-          texture_message.assign(struct_in, struct_in + size);
-          prepare_surface_texture(c, texture_message);
-          payload = {reinterpret_cast<const char*>(texture_message.data()), size};
-        }
-        int32_t r = post(payload, reply_type, &reply, &seqno, gone);
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface))
+          prepare_surface_texture(c, struct_in);
+        int32_t r = post({reinterpret_cast<const char*>(struct_in), size}, reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
           std::lock_guard<std::mutex> hold(lock_);
@@ -2548,9 +2543,9 @@ class Host {
     return false;
   }
 
-  void prepare_surface_texture(const Client& c, std::vector<uint8_t>& message) {
+  void prepare_surface_texture(const Client& c, uint8_t* message) {
     RgfxTextureFromIOSurface texture;
-    memcpy(&texture, message.data(), sizeof texture);
+    memcpy(&texture, message, sizeof texture);
     auto& d = texture.desc;
     constexpr uint32_t kShaderRead = 1, kRenderTarget = 4;
     if (d.usage == kShaderRead) wait_for_surface_writers(c.context, texture.iosurface_id);
@@ -2572,8 +2567,9 @@ class Host {
     std::lock_guard<std::mutex> hold(surface_lock_);
     auto it = surfaces_.find(texture.iosurface_id);
     if (it == surfaces_.end() || !it->second.poster) return;
-    d.swizzle = kRgbOne;
-    memcpy(message.data(), &texture, sizeof texture);
+    // The connection owns the receive buffer until post has copied the command to the ring.
+    memcpy(message + offsetof(RgfxTextureFromIOSurface, desc) + offsetof(decltype(texture.desc), swizzle),
+           &kRgbOne, sizeof d.swizzle);
     VERBOSE("opaque poster view of surface %u", texture.iosurface_id);
   }
 
