@@ -36,6 +36,10 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    /** The host bridges in iOS's userland (guest/hostd); features register their files on it. */
+    private HostBridge host;
+    private SystemModes modes;  // iOS's Low Power Mode, Do Not Disturb and appearance follow Android's
+    private boolean askedNotifications;  // asked once: a refusal is not asked again by this activity
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
@@ -95,6 +99,11 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) {  // idroid-hostd is built for iOS (GuestFiles)
+            host = new HostBridge(this);
+            host.on(Brightness.FILE, new Brightness(this));  // iOS's brightness slider is this screen's
+            modes = new SystemModes(this, host);
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
@@ -469,7 +478,18 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (host != null) {
+            host.start();
+            modes.start();
+            Notifications.start(this, true);  // iOS's notifications go to the shade while it is not shown
+            if (!Notifications.permitted(this) && !askedNotifications) {
+                askedNotifications = true;
+                requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS_REQUEST);
+            }
+        }
     }
+
+    private static final int NOTIFICATIONS_REQUEST = 72;
 
     /**
      * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
@@ -564,7 +584,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (modes != null) modes.appearance(config);  // Android's night mode (configChanges has uiMode)
+    }
+
+    @Override
     protected void onStop() {
+        if (host != null) {
+            host.stop();
+            modes.stop();
+        }
+        Notifications.shown(false);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
