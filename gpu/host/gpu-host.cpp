@@ -267,45 +267,17 @@ bool peer_gone(int fd) {
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
 }
 
-// Android ADPF + heterogeneous big.LITTLE P-core placement for render/display threads.
+// The big.LITTLE placement of this process's render/display threads: a thread that wakes per
+// frame gets the render priority, and on a heterogeneous CPU the performance cores. The ADPF
+// session those threads report their frames to is FrameHint's (frame_hint.hpp), which keeps the
+// process's one session and times each frame from the compositor's swap to the window's picture.
 struct GpuPerf {
-  using MgrFn = void* (*)();
-  using CreateFn = void* (*)(void*, const int32_t*, size_t, int64_t);
-  using CloseFn = void (*)(void*);
-  using SetThreadsFn = int (*)(void*, const int32_t*, size_t);
-  using ReportFn = int (*)(void*, int64_t);
-  // This revision uses the Android 13+ work-duration session API and omits the
-  // Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
-
   bool has_p_cores = false;
   int p_cpus = 0;
   cpu_set_t p_mask{};
-  MgrFn get_mgr = nullptr;
-  CreateFn create_sess = nullptr;
-  CloseFn close_sess = nullptr;
-  SetThreadsFn set_threads = nullptr;
-  ReportFn report_work = nullptr;
-
-  void* session = nullptr;
-  std::mutex lock;
-  std::vector<int32_t> tracked_tids;
-  int32_t service_tid = 0;
-
-
-  static int64_t mono_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-  }
+  std::mutex lock;  // one look at /proc at a time
 
   void init() {
-    // Resolve ADPF symbols dynamically (Android 13+/14+/15+); harmless no-op on older Android.
-    get_mgr = reinterpret_cast<MgrFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_getManager"));
-    create_sess = reinterpret_cast<CreateFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_createSession"));
-    close_sess = reinterpret_cast<CloseFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession"));
-    set_threads = reinterpret_cast<SetThreadsFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads"));
-    report_work = reinterpret_cast<ReportFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration"));
-
     // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
     struct Pol { long max_khz; cpu_set_t mask; int count; };
     Pol pols[16]{};
@@ -375,10 +347,12 @@ struct GpuPerf {
     if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
   }
 
-  void scan_and_register() {
+  // Each thread of this process whose work is a frame's: its window draw, its submissions and
+  // their completions. Never "reims-vgpu.grap": Linux truncates a thread's comm to 15 bytes, so
+  // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
+  // and is no part of a frame.
+  void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
-    std::vector<int32_t> tids;
-    if (service_tid > 0) tids.push_back(service_tid);
     if (DIR* d = opendir("/proc/self/task")) {
       while (dirent* e = readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
@@ -390,55 +364,12 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        // Only boost actual display/submit/completion threads. Never match "reims-vgpu.grap":
-        // Linux truncates /proc/self/task/*/comm to 15 bytes, so the background shader
-        // compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix and must
-        // stay out of render scheduling and the ADPF session.
         if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0) {
+            strncmp(comm, "m2v-complete", 12) == 0)
           boost_tid(tid, -8, true);
-          tids.push_back(tid);
-        }
       }
       closedir(d);
     }
-    std::sort(tids.begin(), tids.end());
-    tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
-    if (tids.empty()) return;
-    if (!get_mgr || !create_sess) return;
-    // Commit tracked_tids only after Android accepts the list so a transient failure
-    // (e.g. a thread exiting mid-scan) is retried on the next scan. On Android 13 where
-    // setThreads is absent, replace the session when membership changes.
-    if (!session) {
-      void* mgr = get_mgr();
-      if (mgr) {
-        session = create_sess(mgr, tids.data(), tids.size(), 8333333LL);
-        if (session) {
-          tracked_tids = tids;
-          say("ADPF hint session active for %zu GPU/display threads (P-cores=%d)", tracked_tids.size(), p_cpus);
-        }
-      }
-    } else if (tids != tracked_tids) {
-      if (set_threads) {
-        if (set_threads(session, tids.data(), tids.size()) == 0) tracked_tids = tids;
-      } else if (close_sess) {
-        void* mgr = get_mgr();
-        if (mgr) {
-          void* next = create_sess(mgr, tids.data(), tids.size(), 8333333LL);
-          if (next) {
-            close_sess(session);
-            session = next;
-            tracked_tids = tids;
-          }
-        }
-      }
-    }
-  }
-
-  void report_cpu_work(int64_t dur_ns) {
-    if (dur_ns <= 0) return;
-    std::lock_guard<std::mutex> hold(lock);
-    if (session && report_work) report_work(session, dur_ns);
   }
 };
 
@@ -603,7 +534,7 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
-    perf_.scan_and_register();
+    perf_.apply_placement();
     return true;
   }
 
@@ -964,11 +895,7 @@ class Host {
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
-      {
-        std::lock_guard<std::mutex> hold(perf_.lock);
-        perf_.service_tid = tid;
-      }
-      perf_.scan_and_register();
+      perf_.apply_placement();
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
@@ -978,7 +905,6 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
-      const int64_t work_t0 = GpuPerf::mono_ns();
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -1038,7 +964,6 @@ class Host {
         }
         if (completed) queues_changed_.notify_all();
       }
-      perf_.report_cpu_work(GpuPerf::mono_ns() - work_t0);
     }
   }
 
@@ -1639,7 +1564,7 @@ class Host {
             queues_changed_.notify_all();
           }
         } else {
-          perf_.scan_and_register();
+          perf_.apply_placement();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
