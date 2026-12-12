@@ -285,16 +285,18 @@ final class IosFiles {
     }
 
     /**
-     * Copies an iOS file into Android's Downloads/iDroid, returning the Uri it is at: a
-     * MediaStore download, which needs no storage permission. (iDroid needs a 5.13 kernel, so
-     * the versions before Android 10 are not ones it runs on.)
+     * Copies an iOS file into Android's Downloads/iDroid under `into` (a folder below that,
+     * or null for the top), returning the Uri it is at: a MediaStore download, which needs no
+     * storage permission. (iDroid needs a 5.13 kernel, so the versions before Android 10 are
+     * not ones it runs on.) The folder named is made by MediaStore as part of the insert.
      */
-    static Uri pull(Context c, File f) throws IOException {
+    static Uri pull(Context c, File f, String into) throws IOException {
         if (Build.VERSION.SDK_INT < 29) throw new IOException("Android 10 or later");
         ContentValues v = new ContentValues();
         v.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
         v.put(MediaStore.Downloads.MIME_TYPE, mime(f));
-        v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iDroid");
+        v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iDroid"
+                + (into == null || into.isEmpty() ? "" : "/" + into));
         // Pending until the bytes are all there: a copy this app is killed in the middle of
         // stays a pending item, which nothing lists and MediaStore collects, rather than half
         // a file with the name the user asked for. It is the same rule that keeps a copy

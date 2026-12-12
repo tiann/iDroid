@@ -86,6 +86,16 @@ final class TransferNames {
     }
 
     /**
+     * A folder below Downloads/iDroid, given the one it is in (null at the top) and its own
+     * name: what an export keeps of the tree it copies, so that two folders holding a file
+     * of one name give two files. A name made a file name first, as a file's is.
+     */
+    static String under(String into, String name) {
+        String clean = safe(name, "folder");
+        return into == null || into.isEmpty() ? clean : into + "/" + clean;
+    }
+
+    /**
      * Whether an entry the list shows is something an export can read: a folder, or a file
      * with bytes in it. A named pipe or a socket has none, and a read of one never returns
      * - the guest installer's FIFO is such an entry - so a folder's copy leaves it out

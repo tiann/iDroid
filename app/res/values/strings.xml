@@ -165,7 +165,7 @@
     <string name="transfer_open">Open</string>
     <string name="transfer_copy_android">Copy to Android</string>
     <string name="transfer_delete">Delete</string>
-    <string name="transfer_delete_confirm">Delete “%1$s”? A folder is deleted with what it holds.</string>
+    <string name="transfer_delete_confirm">Delete “%1$s” for good? A folder is deleted with what it holds, and iOS\'s Recently Deleted cannot bring it back.</string>
     <string name="transfer_delete_failed">Could not delete %1$s</string>
     <string name="transfer_home">The whole iPhone</string>
     <string name="transfer_search">Search here</string>

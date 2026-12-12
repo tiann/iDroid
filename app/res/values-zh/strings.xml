@@ -163,7 +163,7 @@
     <string name="transfer_open">打开</string>
     <string name="transfer_copy_android">复制到安卓</string>
     <string name="transfer_delete">删除</string>
-    <string name="transfer_delete_confirm">删除“%1$s”？文件夹会连同里面的内容一起删除。</string>
+    <string name="transfer_delete_confirm">永久删除“%1$s”？文件夹会连同里面的内容一起删除，iOS 的“最近删除”也找不回来。</string>
     <string name="transfer_delete_failed">无法删除 %1$s</string>
     <string name="transfer_home">整个 iPhone</string>
     <string name="transfer_search">在这里搜索</string>

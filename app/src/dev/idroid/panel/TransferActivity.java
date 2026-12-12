@@ -856,7 +856,7 @@ public final class TransferActivity extends Activity {
                 // and "Copy all" walk it, so that a hidden entry is left out where it is
                 // not being shown.
                 final boolean withHidden = !f.isDirectory() || hidden;
-                final int n = pull(f, withHidden);
+                final int n = pull(f, withHidden, null, true);
                 runOnUiThread(() -> {
                     toast(getString(R.string.transfer_received, n));
                     reload();
@@ -882,14 +882,28 @@ public final class TransferActivity extends Activity {
         // At "On My iPhone" that is the whole of what the list shows: the shared storage
         // and each app's own folder, which is not below it.
         final List<File> also = new ArrayList<>();
+        final List<String> alsoName = new ArrayList<>();
         if (atTop() && topIsFilesApp)
-            for (IosFiles.AppFolder app : IosFiles.appFolders(this)) also.add(app.documents);
+            for (IosFiles.AppFolder app : IosFiles.appFolders(this)) {
+                also.add(app.documents);
+                alsoName.add(app.name);
+            }
         new Thread(() -> {
             int n = 0;
             String why = null;
             try {
-                n = pull(from, withHidden);
-                for (File f : also) n += pull(f, withHidden);
+                // Each entry of the folder shown is a copy of its own, so the folder's own
+                // name is not a level of Downloads/iDroid that "Copy all" invents.
+                File[] kids = from.listFiles();
+                if (kids != null) for (File kid : kids) {
+                    if (kid.getName().endsWith(".part")) continue;  // a copy still arriving
+                    if (!withHidden && kid.getName().startsWith(".")) continue;
+                    n += pull(kid, withHidden, null, true);
+                }
+                // An app's folder keeps its name in Downloads/iDroid: it is not below "On My
+                // iPhone", so nothing else says which app a file came from.
+                for (int i = 0; i < also.size(); ++i)
+                    n += pullContents(also.get(i), withHidden, TransferNames.safe(alsoName.get(i), "folder"));
             } catch (IOException | RuntimeException e) {
                 why = String.valueOf(e.getMessage());
             }
@@ -904,36 +918,48 @@ public final class TransferActivity extends Activity {
     }
 
     /**
-     * Copies a file or a folder into Android's Downloads/iDroid, returning how many.
+     * Copies a file, or a folder with what it holds, into Android's Downloads/iDroid under
+     * `into`, returning how many files. The folder structure is kept, so two files of one
+     * name in two folders stay two files.
      *
      * A folder is walked by the rule the list keeps: hidden entries are left out unless they
      * are being shown, and a copy still arriving is left out always.
+     *
+     * `chosen`: this entry is one the user named - the one the list was asked to copy, or one
+     * of the folder shown that "Copy all" copies. Only such an entry may be a symbolic link,
+     * because the list shows it as what it points at (/var/mobile is one such link). A link
+     * below it is left out rather than followed: it may point back at a folder that holds it,
+     * which is a walk with no end, or out of the tree the user asked for.
      */
-    private int pull(File f, boolean withHidden) throws IOException {
-        if (!TransferNames.mayCopy(kind(f))) return 0;  // a pipe or a socket: no bytes in it
-        if (f.isDirectory()) {
-            int n = 0;
-            File[] files = f.listFiles();
-            if (files == null) return 0;
-            for (File c : files) {
-                if (c.getName().endsWith(".part")) continue;  // a copy still arriving
-                if (!withHidden && c.getName().startsWith(".")) continue;
-                n += pull(c, withHidden);
-            }
-            return n;
-        }
-        IosFiles.pull(this, f);
+    private int pull(File f, boolean withHidden, String into, boolean chosen) throws IOException {
+        if (!TransferNames.mayCopy(kind(f, chosen))) return 0;  // a pipe, a socket, or a link below
+        if (f.isDirectory()) return pullContents(f, withHidden, TransferNames.under(into, f.getName()));
+        IosFiles.pull(this, f, into);
         return 1;
     }
 
+    /** Copies what a folder holds into Downloads/iDroid/`into`, returning how many files. */
+    private int pullContents(File dir, boolean withHidden, String into) throws IOException {
+        File[] files = dir.listFiles();
+        if (files == null) return 0;
+        int n = 0;
+        for (File c : files) {
+            if (c.getName().endsWith(".part")) continue;  // a copy still arriving
+            if (!withHidden && c.getName().startsWith(".")) continue;
+            n += pull(c, withHidden, into, false);
+        }
+        return n;
+    }
+
     /**
-     * An entry's kind (st_mode's file-type bits); 0 if it cannot be asked. A link is asked
-     * through: a folder reached through one is a folder to copy, as the list shows it, and a
-     * link to a pipe is still a pipe, which is what the answer is used to leave out.
+     * An entry's kind (st_mode's file-type bits); 0 if it cannot be asked. Whether a link is
+     * asked through is `follow`: an entry the user named is, because the list shows it as
+     * what it points at, and one below such an entry is not - it is the link itself, which a
+     * copy leaves out.
      */
-    private static int kind(File f) {
+    private static int kind(File f, boolean follow) {
         try {
-            return android.system.Os.stat(f.getPath()).st_mode;
+            return (follow ? android.system.Os.stat(f.getPath()) : android.system.Os.lstat(f.getPath())).st_mode;
         } catch (android.system.ErrnoException e) {
             return 0;
         }

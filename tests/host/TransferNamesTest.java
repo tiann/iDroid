@@ -65,6 +65,13 @@ public final class TransferNamesTest {
         check(!TransferNames.mayCopy(0020000));  // a character device
         check(!TransferNames.mayCopy(0));        // could not be asked at all
 
+        // An export keeps the tree: a folder below Downloads/iDroid is named by the folder it
+        // is in, so two folders holding a file of one name give two files there.
+        check("a".equals(TransferNames.under(null, "a")));       // a folder at the top
+        check("a/b".equals(TransferNames.under("a", "b")));       // a folder below one
+        check("b".equals(TransferNames.under("", "b")));          // an empty folder above is the top
+        check("a/b_c".equals(TransferNames.under("a", "b/c")));   // a name made a file name first
+
         // The picker's answer names the tree itself; the folders below it name documents.
         check(TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents")));
         check(!TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents", "document", "primary:Documents/a")));
