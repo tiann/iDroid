@@ -267,10 +267,10 @@ public final class TransferActivity extends Activity {
             row.name.setText(entry.name != null ? entry.name : f.getName());
             row.detail.setText(entry.note != null ? entry.note
                     : isDir ? getString(R.string.transfer_folder) : size(f));
-            row.more.setOnClickListener(v -> actions(f));
+            row.more.setOnClickListener(v -> actions(entry));
             row.item.setOnClickListener(v -> open(entry));
             row.item.setOnLongClickListener(v -> {
-                actions(f);
+                actions(entry);
                 return true;
             });
             return row.item;
@@ -422,7 +422,7 @@ public final class TransferActivity extends Activity {
             dirName = appFolder ? e.name : null;
             reload();
         } else {
-            actions(e.file);
+            actions(e);
         }
     }
 
@@ -672,22 +672,23 @@ public final class TransferActivity extends Activity {
         } else {
             dir = f.getParentFile() != null ? f.getParentFile() : dir;
             reload();
-            actions(f);
+            actions(new Entry(f, null, null));
         }
     }
 
     /** What can be done with one entry: open it, copy it either way, or delete it. */
-    private void actions(final File f) {
+    private void actions(final Entry entry) {
+        final File f = entry.file;
         final List<String> items = new ArrayList<>();
         if (f.isDirectory()) items.add(getString(R.string.transfer_open));
         items.add(getString(R.string.transfer_copy_android));
         items.add(getString(R.string.transfer_delete));
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(f.getName())
+                .setTitle(entry.name != null ? entry.name : f.getName())
                 .setItems(items.toArray(new String[0]), (d, which) -> {
                     String picked = items.get(which);
                     if (picked.equals(getString(R.string.transfer_open))) showFolder(f);
-                    else if (picked.equals(getString(R.string.transfer_copy_android))) copyOne(f);
+                    else if (picked.equals(getString(R.string.transfer_copy_android))) copyOne(f, entry.name);
                     else confirmDelete(f);
                 }).show();
     }
@@ -848,7 +849,12 @@ public final class TransferActivity extends Activity {
 
     // ---- iOS to Android --------------------------------------------------------------
 
-    private void copyOne(final File f) {
+    /**
+     * Copies one entry, under `shown` when the list shows it under a name of its own: an app's
+     * folder is called what the app calls itself, and that name is the only thing that says
+     * which app a file of the copy came from.
+     */
+    private void copyOne(final File f, final String shown) {
         new Thread(() -> {
             try {
                 // A file asked for itself is copied even when it is hidden - it is the one
@@ -856,7 +862,7 @@ public final class TransferActivity extends Activity {
                 // and "Copy all" walk it, so that a hidden entry is left out where it is
                 // not being shown.
                 final boolean withHidden = !f.isDirectory() || hidden;
-                final int n = pull(f, withHidden, null, true);
+                final int n = pull(f, withHidden, null, true, shown);
                 runOnUiThread(() -> {
                     toast(getString(R.string.transfer_received, n));
                     reload();
@@ -893,12 +899,14 @@ public final class TransferActivity extends Activity {
             String why = null;
             try {
                 // Each entry of the folder shown is a copy of its own, so the folder's own
-                // name is not a level of Downloads/iDroid that "Copy all" invents.
+                // name is not a level of Downloads/iDroid that "Copy all" invents. A row of
+                // "On My iPhone" that is an app's folder is copied under its shown name, and
+                // none of these is a link the user named: the list shows them as they are.
                 File[] kids = from.listFiles();
                 if (kids != null) for (File kid : kids) {
                     if (kid.getName().endsWith(".part")) continue;  // a copy still arriving
                     if (!withHidden && kid.getName().startsWith(".")) continue;
-                    n += pull(kid, withHidden, null, true);
+                    n += pull(kid, withHidden, null, false, null);
                 }
                 // An app's folder keeps its name in Downloads/iDroid: it is not below "On My
                 // iPhone", so nothing else says which app a file came from.
@@ -931,22 +939,36 @@ public final class TransferActivity extends Activity {
      * below it is left out rather than followed: it may point back at a folder that holds it,
      * which is a walk with no end, or out of the tree the user asked for.
      */
-    private int pull(File f, boolean withHidden, String into, boolean chosen) throws IOException {
+    private int pull(File f, boolean withHidden, String into, boolean chosen, String shown)
+            throws IOException {
         if (!TransferNames.mayCopy(kind(f, chosen))) return 0;  // a pipe, a socket, or a link below
-        if (f.isDirectory()) return pullContents(f, withHidden, TransferNames.under(into, f.getName()));
-        IosFiles.pull(this, f, into);
+        // The list may show an entry under a name of its own - an app's folder is called what
+        // the app calls itself - and that is the name its copy takes.
+        String name = shown != null ? shown : f.getName();
+        if (f.isDirectory()) return pullContents(f, withHidden, TransferNames.under(into, name));
+        IosFiles.pull(this, f, into, name);
         return 1;
     }
 
-    /** Copies what a folder holds into Downloads/iDroid/`into`, returning how many files. */
+    /**
+     * Copies what a folder holds into Downloads/iDroid/`into`, returning how many files.
+     *
+     * Two folders of one name cannot be here (a folder holds one entry of a name), but two
+     * names can become one export name - "a/b" and "a_b" both do - so the names taken at this
+     * level are kept and a later one is given a free one. A folder with nothing to copy in it
+     * is not made: MediaStore makes a folder as part of inserting a file, and there is no
+     * other way to make one in Downloads.
+     */
     private int pullContents(File dir, boolean withHidden, String into) throws IOException {
         File[] files = dir.listFiles();
         if (files == null) return 0;
+        java.util.Set<String> taken = new java.util.HashSet<>();
         int n = 0;
         for (File c : files) {
             if (c.getName().endsWith(".part")) continue;  // a copy still arriving
             if (!withHidden && c.getName().startsWith(".")) continue;
-            n += pull(c, withHidden, into, false);
+            String shown = c.isDirectory() ? TransferNames.uniqueIn(taken, c.getName()) : null;
+            n += pull(c, withHidden, into, false, shown);
         }
         return n;
     }

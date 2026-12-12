@@ -96,6 +96,20 @@ final class TransferNames {
     }
 
     /**
+     * A folder's name for an export, made free among the names already taken at its level:
+     * two names of the tree can become one file name ("a/b" and "a_b" both do), and a copy
+     * that merged them would lose the tree the export is meant to keep. The names taken are
+     * added here, lowercased, because a file system that ignores case would merge them too.
+     */
+    static String uniqueIn(java.util.Set<String> taken, String name) {
+        String clean = safe(name, "folder");
+        String free = clean;
+        for (int i = 2; !taken.add(free.toLowerCase(java.util.Locale.ROOT)); ++i)
+            free = clean + " " + i;
+        return free;
+    }
+
+    /**
      * Whether an entry the list shows is something an export can read: a folder, or a file
      * with bytes in it. A named pipe or a socket has none, and a read of one never returns
      * - the guest installer's FIFO is such an entry - so a folder's copy leaves it out

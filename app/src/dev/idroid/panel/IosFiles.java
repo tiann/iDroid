@@ -290,10 +290,10 @@ final class IosFiles {
      * storage permission. (iDroid needs a 5.13 kernel, so the versions before Android 10 are
      * not ones it runs on.) The folder named is made by MediaStore as part of the insert.
      */
-    static Uri pull(Context c, File f, String into) throws IOException {
+    static Uri pull(Context c, File f, String into, String name) throws IOException {
         if (Build.VERSION.SDK_INT < 29) throw new IOException("Android 10 or later");
         ContentValues v = new ContentValues();
-        v.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
+        v.put(MediaStore.Downloads.DISPLAY_NAME, name != null ? name : f.getName());
         v.put(MediaStore.Downloads.MIME_TYPE, mime(f));
         v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iDroid"
                 + (into == null || into.isEmpty() ? "" : "/" + into));

@@ -72,6 +72,14 @@ public final class TransferNamesTest {
         check("b".equals(TransferNames.under("", "b")));          // an empty folder above is the top
         check("a/b_c".equals(TransferNames.under("a", "b/c")));   // a name made a file name first
 
+        // Two names of the tree can become one file name ("a/b" and "a_b" both do), so the
+        // names taken at a level are kept and a later one is given a free one.
+        java.util.Set<String> taken = new java.util.HashSet<>();
+        check("a_b".equals(TransferNames.uniqueIn(taken, "a/b")));   // first one keeps the name
+        check("a_b 2".equals(TransferNames.uniqueIn(taken, "a_b"))); // the second is told apart
+        check("a_b 3".equals(TransferNames.uniqueIn(taken, "a_b"))); // and so is the third
+        check("c".equals(TransferNames.uniqueIn(taken, "c")));       // an unused name is not touched
+
         // The picker's answer names the tree itself; the folders below it name documents.
         check(TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents")));
         check(!TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents", "document", "primary:Documents/a")));
