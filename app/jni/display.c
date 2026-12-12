@@ -95,7 +95,8 @@ static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
 static APerformanceHintSession* g_hint_session;
-static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate
+static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
+static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
 
 static int64_t mono_ns(void) {
   struct timespec ts;
@@ -121,7 +122,10 @@ static void hint_init_for_tid(int32_t tid) {
   int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
   g_hint_target_ns = target;
   g_hint_session = g_hint_create(mgr, &tid, 1, target);
-  if (g_hint_session) LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+  if (g_hint_session) {
+    g_hint_applied_ns = target;
+    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+  }
 }
 
 // This revision uses the Android 13+ work-duration session API and omits the
@@ -468,8 +472,18 @@ static void serve(int fd) {
         pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
       }
-      // ADPF: the work this frame took here (the copy's apply, or the release handed off),
-      // reported to the panel's hint session. Both branches above let go of g_lock already.
+      // ADPF, every call of it made here on the listener: it created the session, it retargets
+      // the panel's rate, and it reports the work this frame took (the copy's apply, or the
+      // release handed off). Android 13's updateTargetWorkDuration clears the same sample
+      // vectors that reportActualWorkDuration appends to (native/android/performance_hint.cpp),
+      // so a setter calling in from the panel's thread would race this one.
+      int64_t want;
+      pthread_mutex_lock(&g_lock);
+      want = g_hint_target_ns;
+      pthread_mutex_unlock(&g_lock);
+      if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
+          g_hint_update_target(g_hint_session, want) == 0)
+        g_hint_applied_ns = want;
       if (g_hint_session && g_hint_report_work) {
         int64_t dt = mono_ns() - t0;
         if (dt > 0) g_hint_report_work(g_hint_session, dt);
@@ -651,10 +665,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
-  if (hz > 10.0f) {
-    g_hint_target_ns = (int64_t)(1000000000.0 / hz);
-    if (g_hint_session && g_hint_update_target) g_hint_update_target(g_hint_session, g_hint_target_ns);
-  }
+  // Only recorded here: the listener applies a changed target before the next frame it
+  // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
+  if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
