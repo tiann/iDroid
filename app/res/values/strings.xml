@@ -117,7 +117,7 @@
     <string name="notification_title">Downloading the iOS firmware</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Install IPA</string>
-    <string name="ipa_pick_detail">Choose a local .ipa file to install in iOS</string>
+    <string name="ipa_pick_detail">Choose a local .ipa file to install in %1$s</string>
     <string name="ipa_no_picker">No file picker available.</string>
     <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
     <string name="ipa_target">Install in iOS</string>
@@ -128,6 +128,9 @@
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
     <string name="ipa_phone_only">Apps are installed on the iPhone or the iPad: switch to one in Settings first.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
+
+    <string name="pad_zoom_guest">Use two fingers in iPadOS</string>
+    <string name="pad_zoom_panel">Use two fingers to zoom the iPad screen</string>
 
     <string name="local_open">Open local IPSW</string>
     <string name="local_install">Preparing from local IPSW</string>

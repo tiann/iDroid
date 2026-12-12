@@ -76,10 +76,12 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        watch = Device.current(this) == Device.WATCH;
+        Device device = Device.current(this);
+        watch = device == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
-        if (!watch) homeReady = new HomeReady(this, panel);
+        if (device.ios()) homeReady = new HomeReady(this, panel);
         if (watch) setContentView(withWatchCase(panel));
+        else if (device == Device.PAD) setContentView(panel.withZoomButton());
         else {
             setContentView(panel);
             if (hasPip(this)) panel.onLayout(this::updatePip);
@@ -290,7 +292,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean wantsPip() {
-        return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
+        return Device.current(this) == Device.PHONE && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
     }
 
     // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.

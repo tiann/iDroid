@@ -115,7 +115,7 @@
     <string name="notification_title">正在下载 iOS 固件</string>
     <!-- 安装分享给 iDroid 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
     <string name="ipa_pick">安装 IPA</string>
-    <string name="ipa_pick_detail">从安卓本地选择 .ipa 文件并安装到 iOS</string>
+    <string name="ipa_pick_detail">从安卓本地选择 .ipa 文件并安装到 %1$s</string>
     <string name="ipa_no_picker">无法打开系统文件选择器</string>
     <string name="ipa_invalid_selection">无法读取所选文件，请重新选择本地 IPA 文件</string>
     <string name="ipa_target">安装到 iOS</string>
@@ -126,6 +126,9 @@
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
     <string name="ipa_phone_only">App 只能安装到 iPhone 或 iPad：请先在设置中切换。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
+
+    <string name="pad_zoom_guest">将双指手势交给 iPadOS</string>
+    <string name="pad_zoom_panel">用双指缩放 iPad 屏幕</string>
 
     <string name="local_open">打开本地 IPSW</string>
     <string name="local_install">正在从本地 IPSW 准备系统</string>

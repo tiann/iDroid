@@ -96,7 +96,7 @@ enum Device {
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this != WATCH;
+        return this == PHONE || this == PAD;
     }
 
     /** The device tree's file name (the download keeps the base name). */
