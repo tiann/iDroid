@@ -59,6 +59,8 @@
 // serves it from the start: a process reads whether there is a battery once (MobileGestalt's
 // gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
 #pragma once
+#include <sys/types.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace idroid::hostlink {
@@ -92,6 +94,12 @@ bool serve_battery(const char* path);
 void battery_before_fork();
 void battery_after_fork(bool child);
 
+// Serves the Wi-Fi link from the first process: Android's WifiLink writes 88-byte
+// 'IDWF' records (4-byte magic + wifi::Report) whenever host Wi-Fi state changes.
+bool serve_wifi(const char* path);
+void wifi_before_fork();
+void wifi_after_fork(bool child);
+
 // The panel is switched on or off (it starts on).
 void power(bool on);
 
@@ -118,6 +126,16 @@ void changed(bool shown_by_host = false);
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
+
+// Microphone input (/dev/idroid-mic): non-blocking 48 kHz mono 16-bit PCM stream from
+// the Android host on g_port + 2. Reads never block and return EAGAIN on underrun.
+inline constexpr char kMicDevice[] = "/dev/idroid-mic";
+int mic_open(bool cloexec);
+bool is_mic_fd(int fd);
+ssize_t mic_read(int fd, void* buf, size_t len);
+bool mic_close(int fd);
+void mic_before_fork();
+void mic_after_fork(bool child);
 
 // The speaker's volume, from the driver in the guest to the app that plays its sound:
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume
