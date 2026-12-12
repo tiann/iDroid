@@ -67,10 +67,12 @@
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -777,15 +779,17 @@ class Host {
   using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
   struct SizeDescHash {
     size_t operator()(const SizeDescKey& k) const {
-      uint64_t h = 1469598103934665603ull;
-      for (uint8_t b : k) {
-        h ^= b;
-        h *= 1099511628211ull;
-      }
-      return static_cast<size_t>(h);
+      // Hash the full binary descriptor in blocks, including any embedded zeros.
+      return std::hash<std::string_view>{}({reinterpret_cast<const char*>(k.data()), k.size()});
     }
   };
   static constexpr size_t kSizeCacheGenMax = 8192;
+
+  // Keep both generations' buckets across rotations (size_cache_lock_ held).
+  void rotate_size_cache() {
+    size_cache_cur_.swap(size_cache_prev_);
+    size_cache_cur_.clear();
+  }
 
   bool lookup_size_cache(const SizeDescKey& key, RgfxSizeAndAlign* out_val) {
     std::lock_guard<std::mutex> hold(size_cache_lock_);
@@ -796,24 +800,22 @@ class Host {
     }
     auto pit = size_cache_prev_.find(key);
     if (pit == size_cache_prev_.end()) return false;
-    *out_val = pit->second;
-    size_cache_prev_.erase(pit);
-    if (size_cache_cur_.size() >= kSizeCacheGenMax) {
-      size_cache_prev_ = std::move(size_cache_cur_);
-      size_cache_cur_.clear();
-    }
-    size_cache_cur_.emplace(key, *out_val);
+    // Detach before rotating: the old generation may be cleared beneath this hit.
+    auto node = size_cache_prev_.extract(pit);
+    *out_val = node.mapped();
+    if (size_cache_cur_.size() >= kSizeCacheGenMax) rotate_size_cache();
+    size_cache_cur_.insert(std::move(node));
     return true;
   }
 
   void store_size_cache(const SizeDescKey& key, const RgfxSizeAndAlign& val) {
     std::lock_guard<std::mutex> hold(size_cache_lock_);
-    if (size_cache_cur_.count(key)) return;
     if (size_cache_cur_.size() >= kSizeCacheGenMax) {
-      size_cache_prev_ = std::move(size_cache_cur_);
-      size_cache_cur_.clear();
+      // A concurrent answer for an existing key must not age out the previous generation.
+      if (size_cache_cur_.count(key)) return;
+      rotate_size_cache();
     }
-    size_cache_cur_.emplace(key, val);
+    size_cache_cur_.try_emplace(key, val);
   }
 
   // ---- the device --------------------------------------------------------------------------
