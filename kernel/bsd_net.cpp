@@ -808,7 +808,8 @@ Sys resolve4(const uint64_t* a) {
     return Sys::fail(d::EFAULT_);
   const char* name = gp<char>(a[4]);
   for (size_t i = 0; i < a[5]; ++i)
-    if (static_cast<unsigned char>(name[i]) <= ' ') return Sys::fail(d::EINVAL_);
+    if (static_cast<unsigned char>(name[i]) <= ' ' || name[i] == '"' || name[i] == '\\')
+      return Sys::fail(d::EINVAL_);
   auto* len = gp<size_t>(a[3]);
   size_t cap = *len;
   *len = 0;

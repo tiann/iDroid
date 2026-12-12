@@ -12,10 +12,10 @@
 #include <unistd.h>
 
 // Check the bridge separately from the system resolver. AAAA has no records,
-// and a dot or NUL inside one wire label must never turn into another host.
+// and a label that cannot be forwarded verbatim must receive FORMERR.
 static int query(int fd, uint8_t middle, int rcode) {
   uint8_t request[] = {0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-                       3, 'a', middle, 'b', 0, 0, 28, 0, 1};
+                       3, 'a', middle, 'b', 0, 0, rcode ? 1 : 28, 0, 1};
   struct sockaddr_in server = {.sin_len = sizeof server, .sin_family = AF_INET, .sin_port = htons(53),
                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   if (sendto(fd, request, sizeof request, 0, (struct sockaddr*)&server, sizeof server) != sizeof request)
@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
   if (ok) printf("getaddrinfo(%s): %s\n", name, ip);
   freeaddrinfo(list);
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  ok = ok && fd >= 0 && query(fd, 'z', 0) && query(fd, '.', 1) && query(fd, 0, 1);
+  ok = ok && fd >= 0 && query(fd, 'z', 0) && query(fd, '.', 1) && query(fd, 0, 1) &&
+       query(fd, '"', 1) && query(fd, '\\', 1) && query(fd, ' ', 1);
   if (fd >= 0) close(fd);
   puts(ok ? "done" : "FAILED");
   return !ok;

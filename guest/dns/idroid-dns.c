@@ -137,13 +137,17 @@ static void reply(struct Query* q) {
   if ((p[2] & 0x78) || p[4] || p[5] != 1) rcode = (p[2] & 0x78) ? 4 : 1;  // NOTIMP / FORMERR
   while (!rcode && at < q->len && p[at]) {
     size_t label = p[at++];
-    // A wire label containing a dot or NUL cannot be passed verbatim through
-    // a dotted C string. Do not resolve a different name in its place.
-    if (label > 63 || at + label > q->len || at + label - kDnsHeader > 254 ||
-        memchr(p + at, 0, label) || memchr(p + at, '.', label)) {
+    if (label > 63 || at + label > q->len || at + label - kDnsHeader > 254) {
       rcode = 1;
       break;
     }
+    // Preserve label boundaries in the dotted C string and pass only bytes
+    // that Android's dnsproxyd command parser will leave alone.
+    for (size_t i = 0; i < label; ++i) {
+      uint8_t c = p[at + i];
+      if (c <= ' ' || c == '.' || c == '"' || c == '\\') { rcode = 1; break; }
+    }
+    if (rcode) break;
     if (name_len) name[name_len++] = '.';
     memcpy(name + name_len, p + at, label);
     name_len += label;
