@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -74,6 +76,72 @@ final class IosFiles {
             if (isGroup(plist, LOCAL_STORAGE_GROUP)) return new File(container, "File Provider Storage");
         }
         return null;
+    }
+
+    /** One app's folder of "On My iPhone": the app container's own Documents directory. */
+    static final class AppFolder {
+        final String bundle;
+        final File documents;
+        AppFolder(String bundle, File documents) { this.bundle = bundle; this.documents = documents; }
+    }
+
+    /**
+     * The app folders "On My iPhone" shows beside the shared storage: every app container that
+     * has a Documents directory, under /private/var/mobile/Containers/Data/Application.
+     *
+     * iOS shows an app's own Documents inside "On My iPhone" (for the apps that open their
+     * documents in place), so Files lists such a folder - EasyTier's among them - where the
+     * shared storage's own listing has nothing: the folder is in that app's container, not in
+     * File Provider Storage. A container is named by the bundle id its metadata plist carries;
+     * one whose name cannot be read is left out rather than shown as a UUID.
+     */
+    static List<AppFolder> appFolders(Context c) {
+        List<AppFolder> found = new ArrayList<>();
+        File apps = new File(root(c), "private/var/mobile/Containers/Data/Application");
+        File[] containers = apps.listFiles();
+        if (containers == null) return found;
+        for (File container : containers) {
+            File documents = new File(container, "Documents");
+            if (!documents.isDirectory()) continue;
+            String bundle = bundleId(new File(container, ".com.apple.mobile_container_manager.metadata.plist"));
+            if (bundle != null) found.add(new AppFolder(bundle, documents));
+        }
+        found.sort((a, b) -> a.bundle.compareToIgnoreCase(b.bundle));
+        return found;
+    }
+
+    /**
+     * The bundle id a container's metadata plist names, or null.
+     *
+     * The plist keeps its strings as bytes whether it is written as XML or as a binary plist,
+     * so the identifier is read as the first reverse-domain name in it that is not the
+     * container manager's own - the app's, and the only one there of that shape.
+     */
+    private static String bundleId(File plist) {
+        if (!plist.isFile()) return null;
+        byte[] bytes = new byte[(int) Math.min(plist.length(), 8192)];
+        int n = 0;
+        try (java.io.InputStream in = new java.io.FileInputStream(plist)) {
+            while (n < bytes.length) {
+                int r = in.read(bytes, n, bytes.length - n);
+                if (r < 0) break;
+                n += r;
+            }
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "cannot read " + plist, e);
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("[A-Za-z][A-Za-z0-9-]*(?:\\.[A-Za-z0-9-]+){2,}")
+                .matcher(new String(bytes, 0, n, java.nio.charset.StandardCharsets.ISO_8859_1));
+        String apple = null;
+        while (m.find()) {
+            String s = m.group();
+            if (s.startsWith("com.apple.mobile_container_manager")) continue;
+            if (!s.startsWith("com.apple.")) return s;
+            if (apple == null) apple = s;
+        }
+        return apple;
     }
 
     /**

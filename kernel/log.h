@@ -41,7 +41,7 @@ inline bool log_on(Log l) { return (g_log_mask & static_cast<uint32_t>(l)) != 0;
 // match it to. The table is shared by every forked process (made before the first fork), and
 // an entry is printed at most three times per program, so a boot stays readable.
 void log_init_fails();
-void log_fail(int num, int err, const char* name, const char* program);
+void log_fail(int num, int err, const char* name, const char* program, const char* path);
 void log_fail_summary();
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));

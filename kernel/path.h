@@ -23,6 +23,10 @@ const char* shm_dir();
 const char* cwd();
 // Changes the working directory; returns 0 or a Darwin errno.
 int chdir(const char* guest);
+// The guest path this thread resolved last, "" before the first. A caller's own message
+// names the operation, not the file, so a failing system call is otherwise a number with
+// nothing to look at: the failure table prints this beside it.
+const char* last_path();
 
 // Resolves a guest path (relative to cwd or dirfd_guest_path if not null) to a host path.
 // follow_last: resolve a symbolic link in the last component. Returns 0 or a Darwin

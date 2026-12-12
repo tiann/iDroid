@@ -157,6 +157,7 @@
     <string name="transfer_root_summary">The whole of iOS, at the paths iOS itself uses</string>
     <string name="transfer_media">My iPhone</string>
     <string name="transfer_no_files_app">My iPhone is not there yet: open the Files app once, then try again.</string>
+    <string name="transfer_app_folder">this app\'s own folder</string>
     <string name="transfer_empty">Nothing here yet</string>
     <string name="transfer_folder">Folder</string>
     <string name="transfer_open">Open</string>

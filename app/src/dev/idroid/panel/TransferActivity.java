@@ -73,12 +73,14 @@ public final class TransferActivity extends Activity {
     private File top;
     private boolean topIsFilesApp;
     private File dir;
+    /** The name of the folder shown, where it is not the folder's own ("On My iPhone" apps). */
+    private String dirName;
     private boolean hidden;
     /** A search's words while its results are what the list shows, else null. */
     private String found;
     private final List<Entry> shown = new ArrayList<>();
 
-    /** One line of the list: a file, and the words to show instead of its name and size. */
+    /** One line of the list, and the words to show instead of the file's name and size. */
     private static final class Entry {
         final File file;
         final String name, note;
@@ -113,7 +115,7 @@ public final class TransferActivity extends Activity {
         list.setClipToPadding(false);
         adapter = new Adapter();
         list.setAdapter(adapter);
-        list.setOnItemClickListener((parent, view, position, id) -> open(shown.get(position).file));
+        list.setOnItemClickListener((parent, view, position, id) -> open(shown.get(position)));
         page.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         empty = new TextView(this);
@@ -230,7 +232,7 @@ public final class TransferActivity extends Activity {
             row.detail.setText(entry.note != null ? entry.note
                     : isDir ? getString(R.string.transfer_folder) : size(f));
             row.more.setOnClickListener(v -> actions(f));
-            row.item.setOnClickListener(v -> open(f));
+            row.item.setOnClickListener(v -> open(entry));
             row.item.setOnLongClickListener(v -> {
                 actions(f);
                 return true;
@@ -344,6 +346,12 @@ public final class TransferActivity extends Activity {
             reload();
             return;
         }
+        if (dirName != null) {  // an app's own folder: its container is not a place to show
+            dirName = null;
+            dir = top;
+            reload();
+            return;
+        }
         if (atTop()) {
             toast(getString(R.string.transfer_at_top));
             return;
@@ -358,13 +366,22 @@ public final class TransferActivity extends Activity {
         return dir.getAbsolutePath().equals(top.getAbsolutePath());
     }
 
-    private void open(File f) {
-        if (f.isDirectory()) {
+    /** Opens a folder in the list; a row keeps the name the list gives it. */
+    private void showFolder(File f) {
+        found = null;
+        dir = f;
+        dirName = null;
+        reload();
+    }
+
+    private void open(Entry e) {
+        if (e.file.isDirectory()) {
             found = null;
-            dir = f;
+            dir = e.file;
+            dirName = e.name;
             reload();
         } else {
-            actions(f);
+            actions(e.file);
         }
     }
 
@@ -391,6 +408,13 @@ public final class TransferActivity extends Activity {
                     if (f.getName().endsWith(".part")) continue;  // a copy still arriving
                     shown.add(new Entry(f, null, null));
                 }
+            }
+            // Files shows each app's own Documents in "On My iPhone" as well: those folders
+            // are in the apps' containers, so the shared storage has no entry for them.
+            if (atTop() && topIsFilesApp) {
+                String note = getString(R.string.transfer_app_folder);
+                for (IosFiles.AppFolder app : IosFiles.appFolders(this))
+                    shown.add(new Entry(app.documents, app.bundle, note));
             }
         }
         title.setText(title());
@@ -427,6 +451,7 @@ public final class TransferActivity extends Activity {
 
     /** "My iPhone" at the top, else the folder's own name. */
     private String title() {
+        if (dirName != null) return dirName;
         if (atTop()) return getString(topIsFilesApp ? R.string.transfer_media : R.string.transfer_root_title);
         String name = dir.getName();
         return name.isEmpty() ? "/" : name;
@@ -434,6 +459,7 @@ public final class TransferActivity extends Activity {
 
     /** The path, written as the Files app writes it ("My iPhone / a / b"). */
     private String crumb() {
+        if (dirName != null) return getString(R.string.transfer_media) + " / " + dirName;
         if (found != null) {
             String where = IosFiles.guestPath(this, dir);
             return getString(R.string.transfer_search_note, found, where == null ? "/" : where);
@@ -535,6 +561,7 @@ public final class TransferActivity extends Activity {
             return;
         }
         found = null;
+        dirName = null;
         if (f.isDirectory()) {
             dir = f;
             reload();
@@ -555,7 +582,7 @@ public final class TransferActivity extends Activity {
                 .setTitle(f.getName())
                 .setItems(items.toArray(new String[0]), (d, which) -> {
                     String picked = items.get(which);
-                    if (picked.equals(getString(R.string.transfer_open))) open(f);
+                    if (picked.equals(getString(R.string.transfer_open))) showFolder(f);
                     else if (picked.equals(getString(R.string.transfer_copy_android))) copyOne(f);
                     else confirmDelete(f);
                 }).show();

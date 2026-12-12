@@ -26,6 +26,9 @@ char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
+// Per thread: a path is resolved by the thread that then uses it (a blocked call does not
+// hand it on), so one buffer each is enough and no lock is needed.
+thread_local char t_last[kMax];
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -85,8 +88,11 @@ int chdir(const char* guest) {
   return 0;
 }
 
+const char* last_path() { return t_last; }
+
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
             const char* base) {
+  if (guest) snprintf(t_last, sizeof t_last, "%s", guest);
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);

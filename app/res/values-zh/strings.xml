@@ -155,6 +155,7 @@
     <string name="transfer_root_summary">整个 iOS 文件系统，路径与 iOS 自己用的相同</string>
     <string name="transfer_media">我的 iPhone</string>
     <string name="transfer_no_files_app">还没有“我的 iPhone”：先打开一次“文件”App，再回来。</string>
+    <string name="transfer_app_folder">这个 App 自己的文件夹</string>
     <string name="transfer_empty">这里还没有文件</string>
     <string name="transfer_folder">文件夹</string>
     <string name="transfer_open">打开</string>

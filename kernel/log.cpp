@@ -71,7 +71,7 @@ void log_init_fails() {
   if (p != MAP_FAILED) g_fails = static_cast<FailSlot*>(p);
 }
 
-void log_fail(int num, int err, const char* name, const char* program) {
+void log_fail(int num, int err, const char* name, const char* program, const char* path) {
   uint64_t prog = program_hash(program);
   uint32_t shown = 0;
   if (g_fails) {
@@ -92,7 +92,12 @@ void log_fail(int num, int err, const char* name, const char* program) {
       }
     }
   }
-  if (shown < 3) logf("ikernel: fail %s(%d) = errno %d in %s%s", name, num, err, program ? program : "?", shown ? " (again)" : "");
+  // The path is the one this thread resolved last: for a call that takes a path that is the
+  // file it failed on, and for the rest it is the file the program was working on.
+  if (shown < 3)
+    logf("ikernel: fail %s(%d) = errno %d in %s%s%s%s", name, num, err, program ? program : "?",
+         path && path[0] ? " path " : "", path && path[0] ? path : "",
+         shown ? " (again)" : "");
 }
 
 void log_fail_summary() {
