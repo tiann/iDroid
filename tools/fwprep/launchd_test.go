@@ -107,14 +107,16 @@ func TestDNSJob(t *testing.T) {
 		if installed && job["MachServices"].(map[string]any)[service] != true {
 			t.Fatal("bridge did not claim DNS-SD")
 		}
+		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
+			t.Fatalf("bridge does not start with the system: %#v", job)
+		}
 	}
 }
 
-// `fwprep job` on a root an older fwprep pruned, stamped or not: chronod and the posters come
-// back, without a firmware install. v7 is the stamp an installed root carries today, the one
-// the eager chronod job has to reach.
+// `fwprep job` restores previously pruned jobs and extensions without a firmware install.
+// v7 predates eager chronod, and v10 still disabled photoanalysisd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v8\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -153,12 +155,19 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		}
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	const photoKey = "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist"
+	photoServices := map[string]any{"com.example.photos": true}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	if err := writePlist(cache+".orig", map[string]any{
-		"LaunchDaemons": map[string]any{chronodKey: map[string]any{
-			"Label": "com.apple.chronod", "RunAtLoad": true,
-			"MachServices": map[string]any{"com.apple.chronoservices": true}}},
+		"LaunchDaemons": map[string]any{
+			chronodKey: map[string]any{
+				"Label": "com.apple.chronod", "RunAtLoad": true,
+				"MachServices": map[string]any{"com.apple.chronoservices": true}},
+			photoKey: map[string]any{
+				"Label": "com.apple.photoanalysisd", "MachServices": photoServices,
+				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}},
+		},
 		"AppExtensions": map[string]any{poster: map[string]any{}},
 	}); err != nil {
 		t.Fatal(err)
@@ -172,7 +181,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			t.Fatal(err)
 		}
 	}
-	if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{"com.apple.chronod": true}); err != nil {
+	if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{
+		"com.apple.chronod": true, "com.apple.photoanalysisd": true,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobCmd([]string{"-root", root}); err != nil {
@@ -183,11 +194,15 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	job, ok := doc["LaunchDaemons"].(map[string]any)[chronodKey].(map[string]any)
+	jobs := doc["LaunchDaemons"].(map[string]any)
+	job, ok := jobs[chronodKey].(map[string]any)
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
-	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
+	if !reflect.DeepEqual(jobs[photoKey], map[string]any{"Label": "com.apple.photoanalysisd", "MachServices": photoServices}) {
+		t.Errorf("photoanalysisd job = %#v, want its Mach services only on demand", jobs[photoKey])
+	}
+	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
@@ -200,6 +215,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	if _, ok := disabled["com.apple.chronod"]; ok {
 		t.Error("chronod still in disabled.plist")
+	}
+	if _, ok := disabled["com.apple.photoanalysisd"]; ok {
+		t.Error("photoanalysisd still in disabled.plist")
 	}
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
 		t.Errorf("stamp = %q", b)
@@ -295,6 +313,32 @@ func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
 		}
 		if got := stamp(root); got != c.want {
 			t.Errorf("%s cache=%v: stamp %q, want %q", c.product, c.cache, got, c.want)
+		}
+	}
+
+	// macOS roots refresh cache patches under System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld.
+	for _, hasCache := range []bool{false, true} {
+		root := mk("macOS", false)
+		if hasCache {
+			dir := filepath.Join(root, "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), make([]byte, 4096), 0o555); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			if err := refreshMacCachePatches(root); err != nil {
+				t.Fatalf("macOS cache=%v: %v", hasCache, err)
+			}
+		}
+		want := ""
+		if hasCache {
+			want = macCachePatchVersion
+		}
+		if got := stamp(root); got != want {
+			t.Errorf("macOS cache=%v: stamp %q, want %q", hasCache, got, want)
 		}
 	}
 }
@@ -434,5 +478,40 @@ func TestLocationdIsThePhonesAlone(t *testing.T) {
 		if _, off := disabled["com.apple.locationd"]; off != watch {
 			t.Errorf("watch %t: locationd disabled %t", watch, off)
 		}
+	}
+}
+
+// sharingd is not disabled: it serves the share sheet's activity list, and an old root that
+// has it disabled gets it back.
+func TestSharingdServesTheShareSheet(t *testing.T) {
+	for _, l := range launchdDisabledLabels {
+		if l == "com.apple.sharingd" {
+			t.Fatal("sharingd is in launchdDisabledLabels")
+		}
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{"com.apple.sharingd": true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, off := disabled["com.apple.sharingd"]; off {
+		t.Error("sharingd still disabled on a root that had it so")
 	}
 }

@@ -4,13 +4,8 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.content.res.ColorStateList;
 import android.database.Cursor;
-import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -19,13 +14,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.TextUtils;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 
@@ -42,8 +34,8 @@ import java.io.InputStream;
 public final class SettingsActivity extends Activity {
     private enum Page { MAIN, ABOUT, LICENSES, TEXT }
 
-    private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
-            CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private Ui ui;
+    private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
 
@@ -51,20 +43,57 @@ public final class SettingsActivity extends Activity {
 
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
+    private String hint;       // a choice just made, said under the card it belongs to
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
+    private final BootDiagnostics diagnostics = new BootDiagnostics();
+
+    @Override protected void onStart() {
+        super.onStart();
+        diagnostics.resume();
+    }
+
+    @Override protected void onStop() {
+        diagnostics.pause();
+        super.onStop();
+    }
     private boolean checking, collecting;
     private AudioManager audioManager;
     private AudioDeviceCallback micCallback;
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        InstallActivity.picked(this, requestCode, resultCode, data);
+        if (requestCode == PICK_CALIBRATION && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            String name = displayNameForUri(uri);
+            try {
+                MicCalibration.importFromUri(this, uri, name);
+                MicLink.reloadConfig(this);
+                render();
+            } catch (IOException | RuntimeException e) {
+                android.widget.Toast.makeText(this,
+                        getString(R.string.settings_mic_cal_error, String.valueOf(e.getMessage())),
+                        android.widget.Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        WindowBrightness.apply(this);
+        ui = new Ui(this);
+        WHITE = ui.textPrimary;
+        GREY = ui.textSecondary;
+        GREEN = ui.ok;
+        RED = ui.error;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.BLACK);
+        root.setBackgroundColor(ui.bg);
         root.setFitsSystemWindows(true);
 
         LinearLayout bar = new LinearLayout(this);
@@ -75,6 +104,7 @@ public final class SettingsActivity extends Activity {
         back.setTextSize(34);
         back.setTextColor(GREEN);
         back.setPadding(dp(8), 0, dp(12), dp(4));
+        back.setContentDescription(getString(R.string.back));
         back.setOnClickListener(v -> goBack());
         bar.addView(back);
         title = new TextView(this);
@@ -91,6 +121,7 @@ public final class SettingsActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(16), dp(8), dp(16), dp(24));
         scroll.addView(body);
+        ui.column(body);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
 
@@ -135,24 +166,6 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == PICK_CALIBRATION && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            Uri uri = data.getData();
-            String name = displayNameForUri(uri);
-            try {
-                MicCalibration.importFromUri(this, uri, name);
-                MicLink.reloadConfig(this);
-                render();
-            } catch (IOException | RuntimeException e) {
-                android.widget.Toast.makeText(this,
-                        getString(R.string.settings_mic_cal_error, String.valueOf(e.getMessage())),
-                        android.widget.Toast.LENGTH_LONG).show();
-            }
-        }
-    }
-
-    @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
@@ -180,6 +193,7 @@ public final class SettingsActivity extends Activity {
 
     private void go(Page p) {
         page = p;
+        hint = null;  // a choice's note belongs to the page it was made on
         render();
         scroll.scrollTo(0, 0);
     }
@@ -203,27 +217,88 @@ public final class SettingsActivity extends Activity {
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
-        for (Device d : Device.values()) {
-            boolean now = d == Device.current(this);
+        Device current = Device.current(this);
+        for (Device d : Device.listed()) {
+            boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if (Device.current(this) == Device.WATCH) {
+        if (current.ios()) {
+            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
+                    v -> InstallActivity.pick(this));
+            row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
+                    v -> { Installer.recover(this); InstallHistory.show(this); });
+        }
+        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.PIP, false);
+            ui.switchRow(g, getString(R.string.settings_pip),
+                    getString(on ? R.string.settings_pip_on : R.string.settings_pip_off, current.words(current.kind)), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.PIP, checked).apply();
+                        button.post(this::render);  // (not inside the switch's own callback)
+                    });
+        }
+        if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
-            row(g, getString(R.string.settings_watch_charger),
-                    getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
-                    v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
+            ui.switchRow(g, getString(R.string.settings_watch_charger),
+                    getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off), on,
+                    (button, checked) -> {
+                        BatteryLink.setWatchOnCharger(this, checked);
+                        button.post(this::render);
+                    });
+        }
+        if (Device.current(this) == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
+            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
+                    prefs.getInt(PhoneDisplay.SCALE, 3));
+            LinearLayout screen = group(getString(R.string.phone_display));
+            row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
+                    v -> chooseDisplay(prefs, display, true));
+            row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
+                    v -> chooseDisplay(prefs, display, false));
+            // The default is worth knowing only while these still are; a choice just made says what it takes.
+            ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
+        }
+        g = group(getString(R.string.panel_brightness));
+        android.widget.SeekBar brightness = new android.widget.SeekBar(this);
+        android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
+        follow.setText(null);
+        ui.controlRow(g, getString(R.string.panel_brightness_follow), null, follow, null);
+        LinearLayout.LayoutParams bar = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        bar.leftMargin = bar.rightMargin = dp(16);
+        bar.bottomMargin = dp(12);
+        g.addView(brightness, bar);
+        if (Gpu.carriesTurnip(this)) {
+            Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+            LinearLayout gpu = group(null);
+            row(gpu, getString(R.string.settings_turnip_mode),
+                    getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
+            ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
+        }
+        if (Device.current(this) == Device.PHONE) {
+            // The features of the running iOS, apart from how it is shown.
+            LinearLayout guest = group(null);
+            row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
+                startActivity(new android.content.Intent(this, MainActivity.class)
+                        .setAction(GuestQuickActions.ACTION)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            });
+            row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(getString(R.string.settings_microphone));
         row(g, getString(R.string.settings_mic_input), micInputDetail(), v -> chooseMicInput());
         boolean calOn = MicCalibration.isEnabled(this);
-        toggleRow(g, getString(R.string.settings_mic_cal_mode),
+        ui.switchRow(g, getString(R.string.settings_mic_cal_mode),
                 getString(calOn ? R.string.settings_mic_cal_on : R.string.settings_mic_cal_off),
-                calOn, v -> {
-                    MicCalibration.setEnabled(this, !calOn);
+                calOn, (button, checked) -> {
+                    MicCalibration.setEnabled(this, checked);
                     MicLink.reloadConfig(this);
-                    render();
+                    button.post(this::render);
                 });
         String calSummary = MicCalibration.summary(this);
         row(g, getString(R.string.settings_mic_cal_file),
@@ -237,6 +312,8 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
+        row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
@@ -350,6 +427,16 @@ public final class SettingsActivity extends Activity {
         return last != null ? last : "mic_calibration.txt";
     }
 
+    private void chooseTurnipMode(Gpu.TurnipMode current) {
+        Gpu.TurnipMode[] modes = Gpu.TurnipMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        ui.choose(getString(R.string.settings_turnip_mode), labels, current.ordinal(), which -> {
+            modes[which].save(this);
+            render();
+        });
+    }
+
     /**
      * Makes the app the other device: the one that runs is powered off, and the app opens
      * again as the other, at the guide's firmware step if that one has none yet. Not while a
@@ -377,6 +464,23 @@ public final class SettingsActivity extends Activity {
                     }, "switch device").start();
                 })
                 .show();
+    }
+
+    private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
+        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3};
+        String[] labels = new String[choices.length];
+        int checked = 0;
+        for (int i = 0; i < choices.length; i++) {
+            int n = choices[i];
+            if (n == (zoom ? current.points : current.scale)) checked = i;
+            PhoneDisplay mode = zoom ? new PhoneDisplay(n, current.scale) : new PhoneDisplay(current.points, n);
+            labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
+        }
+        ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
+            prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();
+            hint = getString(R.string.phone_next_boot);
+            render();
+        });
     }
 
     private void about() {
@@ -552,109 +656,38 @@ public final class SettingsActivity extends Activity {
     // ---- the pieces ----
 
     private int dp(float v) {
-        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+        return ui.dp(v);
     }
 
     private TextView label(LinearLayout parent, CharSequence s, float sp, int color) {
-        TextView t = new TextView(this);
-        t.setText(s);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setLineSpacing(0, 1.15f);
-        parent.addView(t);
-        return t;
+        return ui.label(parent, s, sp, color);
     }
 
     private void paragraph(CharSequence s) {
-        TextView t = label(body, s, 14, GREY);
-        t.setPadding(dp(4), dp(16), dp(4), 0);
+        ui.paragraph(body, s);
     }
 
     /** A card of rows, with a heading above it if one is given. */
     private LinearLayout group(String heading) {
-        if (heading != null) {
-            TextView h = label(body, heading.toUpperCase(java.util.Locale.getDefault()), 13, GREY);
-            h.setPadding(dp(16), dp(24), dp(16), 0);
-        }
-        LinearLayout g = new LinearLayout(this);
-        g.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD);
-        bg.setCornerRadius(dp(12));
-        g.setBackground(bg);
-        g.setClipToOutline(true);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(heading != null ? 8 : 20);
-        body.addView(g, lp);
-        return g;
+        return ui.card(body, heading);
     }
 
     /** A row of a card: its label, a line under it if given (returned, to change), and a chevron. */
     private TextView row(LinearLayout group, String label, String detail, View.OnClickListener click) {
-        return row(group, label, detail, true, click);
+        return ui.row(group, label, detail, click);
     }
 
     private TextView row(LinearLayout group, String label, String detail, boolean enabled,
                          View.OnClickListener click) {
-        TextView chevron = new TextView(this);
-        chevron.setText("›");
-        chevron.setTextSize(22);
-        chevron.setTextColor(GREY);
-        chevron.setPadding(dp(8), 0, 0, dp(2));
-        return addRow(group, label, detail, enabled, click, chevron);
-    }
-
-    private TextView toggleRow(LinearLayout group, String label, String detail, boolean checked,
-                               View.OnClickListener click) {
-        Switch sw = new Switch(this);
-        sw.setChecked(checked);
-        sw.setClickable(false);
-        sw.setFocusable(false);
-        int[][] states = new int[][]{{android.R.attr.state_checked}, {}};
-        sw.setThumbTintList(new ColorStateList(states, new int[]{GREEN, WHITE}));
-        sw.setTrackTintList(new ColorStateList(states, new int[]{0x803DDC84, 0xFF3A3A3C}));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(8);
-        sw.setLayoutParams(lp);
-        return addRow(group, label, detail, true, click, sw);
-    }
-
-    private TextView addRow(LinearLayout group, String label, String detail, boolean enabled,
-                            View.OnClickListener click, View trailing) {
-        if (group.getChildCount() > 0) {
-            View line = new View(this);
-            line.setBackgroundColor(LINE);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1);
-            lp.leftMargin = dp(16);
-            group.addView(line, lp);
-        }
-        LinearLayout r = new LinearLayout(this);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(dp(16), dp(12), dp(12), dp(12));
-        r.setMinimumHeight(dp(52));
-        if (enabled) {
-            r.setBackground(ripple());
-            r.setOnClickListener(click);
-        } else {
+        TextView d = ui.row(group, label, detail, enabled ? click : null);
+        if (!enabled) {
+            View r = group.getChildAt(group.getChildCount() - 1);
+            r.setBackground(null);
             r.setEnabled(false);
             r.setClickable(false);
             r.setAlpha(0.4f);
         }
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        label(texts, label, 17, WHITE);
-        TextView d = detail != null ? label(texts, detail, 13, GREY) : null;
-        r.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        r.addView(trailing);
-        group.addView(r);
         return d;
-    }
-
-    private Drawable ripple() {
-        return new RippleDrawable(android.content.res.ColorStateList.valueOf(0x33FFFFFF), null,
-                new android.graphics.drawable.ColorDrawable(Color.WHITE));
     }
 
     private boolean hasAsset(String name) {

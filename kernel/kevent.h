@@ -14,6 +14,8 @@ trap::Sys kqueue_create();
 void socket_connecting(int fd);
 void socket_listening(int fd);
 void fd_closed(int fd);
+// The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
+void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
