@@ -2539,11 +2539,11 @@ void pointer_event(HidService& d, uint32_t previous, uint32_t buttons, double x,
   for (unsigned i = 0; i < std::size(q.children); ++i) {
     if (!((buttons ^ previous) & (1u << i))) continue;
     uint32_t down = (buttons >> i) & 1;
-    auto& b = q.children[q.h.event_count - 1];
     // Low byte: one-based button number. Next byte: click count.
-    b = {q.h, sizeof b - sizeof b.h, 2, kHidOptAbsolute, 1, buttons, down << 16, 0x101 + i, down};
+    decltype(q)::Button b{q.h, sizeof b - sizeof b.h, 2, kHidOptAbsolute, 1, buttons, down << 16, 0x101 + i, down};
     b.h.options = kHidOptAbsolute;
     b.h.event_count = 1;
+    q.children[q.h.event_count - 1] = b;
     ++q.h.event_count;
   }
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + (q.h.event_count - 1) * sizeof q.children[0]);
