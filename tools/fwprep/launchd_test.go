@@ -115,9 +115,10 @@ func TestDNSJob(t *testing.T) {
 }
 
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
-// v7 predates eager chronod, and v10 still disabled photoanalysisd.
+// v7 predates eager chronod, v10 still disabled photoanalysisd, and v11 duetexpertd and
+// mobileassetd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -156,19 +157,26 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		}
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
-	const photoKey = "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist"
-	photoServices := map[string]any{"com.example.photos": true}
+	// Daemons an older prune disabled that now start on demand.
+	onDemand := []string{"com.apple.photoanalysisd", "com.apple.duetexpertd", "com.apple.mobileassetd"}
+	onDemandKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
+	onDemandServices := func(label string) map[string]any { return map[string]any{label + ".service": true} }
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
+	origJobs := map[string]any{
+		chronodKey: map[string]any{
+			"Label": "com.apple.chronod", "RunAtLoad": true,
+			"MachServices": map[string]any{"com.apple.chronoservices": true}},
+	}
+	oldDisabled := map[string]any{"com.apple.chronod": true}
+	for _, label := range onDemand {
+		origJobs[onDemandKey(label)] = map[string]any{
+			"Label": label, "MachServices": onDemandServices(label),
+			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+		oldDisabled[label] = true
+	}
 	if err := writePlist(cache+".orig", map[string]any{
-		"LaunchDaemons": map[string]any{
-			chronodKey: map[string]any{
-				"Label": "com.apple.chronod", "RunAtLoad": true,
-				"MachServices": map[string]any{"com.apple.chronoservices": true}},
-			photoKey: map[string]any{
-				"Label": "com.apple.photoanalysisd", "MachServices": photoServices,
-				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}},
-		},
+		"LaunchDaemons": origJobs,
 		"AppExtensions": map[string]any{poster: map[string]any{}},
 	}); err != nil {
 		t.Fatal(err)
@@ -182,9 +190,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			t.Fatal(err)
 		}
 	}
-	if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{
-		"com.apple.chronod": true, "com.apple.photoanalysisd": true,
-	}); err != nil {
+	if err := writePlist(filepath.Join(db, "disabled.plist"), oldDisabled); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobCmd([]string{"-root", root}); err != nil {
@@ -200,8 +206,10 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
-	if !reflect.DeepEqual(jobs[photoKey], map[string]any{"Label": "com.apple.photoanalysisd", "MachServices": photoServices}) {
-		t.Errorf("photoanalysisd job = %#v, want its Mach services only on demand", jobs[photoKey])
+	for _, label := range onDemand {
+		if !reflect.DeepEqual(jobs[onDemandKey(label)], map[string]any{"Label": label, "MachServices": onDemandServices(label)}) {
+			t.Errorf("%s job = %#v, want its Mach services only on demand", label, jobs[onDemandKey(label)])
+		}
 	}
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
@@ -217,8 +225,10 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if _, ok := disabled["com.apple.chronod"]; ok {
 		t.Error("chronod still in disabled.plist")
 	}
-	if _, ok := disabled["com.apple.photoanalysisd"]; ok {
-		t.Error("photoanalysisd still in disabled.plist")
+	for _, label := range onDemand {
+		if _, ok := disabled[label]; ok {
+			t.Errorf("%s still in disabled.plist", label)
+		}
 	}
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
 		t.Errorf("stamp = %q", b)

@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11\n"
+const launchdPruneVersion = "p1-2-v12\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -116,7 +116,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -217,7 +216,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -282,6 +280,12 @@ var launchdDisabledLabels = []string{
 //	shows nothing, and an app's activity never shows on the Lock Screen.
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
+//	com.apple.duetexpertd: Settings' and the Lock Screen's wallpaper gallery (Add New
+//	Wallpaper) is the poster suggestions it serves: with the daemon gone the gallery waits on
+//	its spinner for good (issue #847).
+//	com.apple.mobileassetd: duetexpertd has it make the data vault of its
+//	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
+//	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -295,6 +299,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.photoanalysisd",
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
