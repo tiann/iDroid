@@ -354,7 +354,7 @@ final class CameraLink implements Closeable {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
         int payload = 1 + Long.BYTES;
         byte[] frame = new byte[payload + width * height * 3 / 2];
-        byte[] row = new byte[width];
+        CameraYuv yuv = new CameraYuv(width, height, rotation);
         frame[0] = (byte) tag;
         ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3);
@@ -369,9 +369,11 @@ final class CameraLink implements Closeable {
                     if (image == null || sending) return;
                     header.putLong(1, image.getTimestamp());
                     Image.Plane[] planes = image.getPlanes();
-                    copyPlane(planes[0], frame, payload, width, height, 1, row, rotation);
-                    copyPlane(planes[1], frame, payload + width * height, width / 2, height / 2, 2, row, rotation);
-                    copyPlane(planes[2], frame, payload + width * height + 1, width / 2, height / 2, 2, row, rotation);
+                    Image.Plane y = planes[0], u = planes[1], v = planes[2];
+                    yuv.copy(frame, payload,
+                            y.getBuffer(), y.getRowStride(), y.getPixelStride(),
+                            u.getBuffer(), u.getRowStride(), u.getPixelStride(),
+                            v.getBuffer(), v.getRowStride(), v.getPixelStride());
                     if (tag == 0) {
                         frame[0] = (byte) (previewShot ? 1 : 0);
                         previewShot = false;
@@ -403,43 +405,6 @@ final class CameraLink implements Closeable {
                 }
             }, handler);
         } catch (CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
-    }
-
-    private static void copyPlane(Image.Plane plane, byte[] frame, int offset, int width,
-                                  int height, int step, byte[] rowBuffer, int rotation) {
-        ByteBuffer data = plane.getBuffer();
-        int first = data.position(), stride = plane.getPixelStride();
-        int rowStep = width * step, columnStep = step;
-        switch (rotation) {
-            case 90:
-                offset += (height - 1) * step;
-                rowStep = -step;
-                columnStep = height * step;
-                break;
-            case 180:
-                offset += (width * height - 1) * step;
-                rowStep = -width * step;
-                columnStep = -step;
-                break;
-            case 270:
-                offset += (width - 1) * height * step;
-                rowStep = step;
-                columnStep = -height * step;
-                break;
-        }
-        for (int y = 0; y < height; y++) {
-            int row = first + y * plane.getRowStride();
-            data.position(row);
-            if (rotation == 0 && step == 1 && stride == 1) {
-                data.get(frame, offset, width);
-            } else if ((width - 1) * stride < rowBuffer.length) {
-                data.get(rowBuffer, 0, (width - 1) * stride + 1);
-                for (int x = 0; x < width; x++) frame[offset + columnStep * x] = rowBuffer[stride * x];
-            } else {
-                for (int x = 0; x < width; x++) frame[offset + columnStep * x] = data.get(row + stride * x);
-            }
-            offset += rowStep;
-        }
     }
 
     private void releaseCameraIf(Client owner) {
