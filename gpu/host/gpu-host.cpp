@@ -438,8 +438,9 @@ struct Client {
   bool begin_close() { return !(call_state.fetch_or(kClosing, std::memory_order_acq_rel) & kClosing); }
   bool closed() const { return (call_state.load(std::memory_order_acquire) & kClosing) != 0; }
   uint32_t calls() const { return call_state.load(std::memory_order_acquire) & ~kClosing; }
-  bool has_context = false;
-  uint32_t context = 0;
+  // OpenContext publishes a nonzero id to submissions on other connections.
+  std::atomic<uint32_t> context_id{0};
+  uint32_t context() const { return context_id.load(std::memory_order_acquire); }
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::vector<Queue> queues;
@@ -794,7 +795,7 @@ class Host {
           w.sent_type, w.type);
     for (auto& [id, c] : clients_) {
       say("client %llu (%s): context %llu, %zu queues, %u calls in flight, wakes %llu%s", (unsigned long long)id,
-          c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls(),
+          c->name.c_str(), (unsigned long long)c->context(), c->queues.size(), c->calls(),
           (unsigned long long)c->wakes, c->closed() ? ", closing" : "");
       for (Queue& q : c->queues) {
         volatile uint8_t* submit = region_ + q.create.submit_offset;
@@ -1332,14 +1333,14 @@ class Host {
   void close_context(Client& c) {
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
-    bool had;
+    uint32_t id;
     {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       if (!queues.empty()) queues_changed_.notify_all();
-      had = c.has_context;
+      id = c.context();
     }
-    if (!had) return;
+    if (!id) return;
     surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
@@ -1349,19 +1350,19 @@ class Host {
     }
     RgfxContextClose close = {};
     close.header.type = RGFX_CMD_CONTEXT_CLOSE;
-    close.context = c.context;
+    close.context = id;
     std::vector<uint8_t> reply;
     post(bytes_of(close), RGFX_EVT_COMPLETE, &reply);
     const uint32_t status = status_of(reply);
     if (status != RGFX_STATUS_OK)
-      say("context %u: its close was answered %u", c.context, status);
+      say("context %u: its close was answered %u", id, status);
     std::lock_guard<std::mutex> hold(lock_);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
     blocks.swap(c.blocks);
     for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
     rgfxContextSlotsGive(slots_, c.first_unit, c.units);
-    c.has_context = false;
-    VERBOSE("context %u closed (%zu queues, %zu blocks)", c.context, queues.size(), blocks.size());
+    c.context_id.store(0, std::memory_order_release);
+    VERBOSE("context %u closed (%zu queues, %zu blocks)", id, queues.size(), blocks.size());
   }
 
   // ---- blocks (lock_ held) -----------------------------------------------------------------
@@ -1522,7 +1523,8 @@ class Host {
         const bool span_asked = n_out == 6;
         if (n_in != 0 || (n_out != 5 && !span_asked)) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(lock_);
-        if (!c.has_context) {
+        uint32_t id = c.context();
+        if (!id) {
           const uint32_t want = span_asked ? context_units_ : kRgfxContextOldSpanUnits;
           uint32_t first = 0;
           if (!rgfxContextSlotsTake(slots_, want, true, &first)) {
@@ -1532,16 +1534,16 @@ class Host {
           }
           c.first_unit = first;
           c.units = want;
-          c.context = next_context_;
+          id = next_context_;
           next_context_ = next_context_ + 1 < kContextNumberLimit ? next_context_ + 1 : 1;
-          c.has_context = true;
-          VERBOSE("client %llu: context %u at unit %u (%u units)", (unsigned long long)c.id, c.context,
+          c.context_id.store(id, std::memory_order_release);
+          VERBOSE("client %llu: context %u at unit %u (%u units)", (unsigned long long)c.id, id,
                   first, want);
         }
         const uint64_t span = static_cast<uint64_t>(c.units) * RGFX_CONTEXT_VA_UNIT;
         if (!span_asked && span < RGFX_CONTEXT_VA_SPAN) return kIOReturnBadArgument;
-        out[0] = c.context;
-        out[1] = static_cast<uint64_t>(c.context) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+        out[0] = id;
+        out[1] = static_cast<uint64_t>(id) << RGFX_CONTEXT_OBJ_ID_SHIFT;
         out[2] = rgfxContextBase(c.first_unit);
         out[3] = 0;  // the window's base: ikernel's, in the process
         out[4] = size_;
@@ -1553,17 +1555,17 @@ class Host {
         RgfxIdGrant g;
         {
           std::lock_guard<std::mutex> hold(lock_);
-          if (!c.has_context) return kIOReturnBadArgument;
+          if (!c.context()) return kIOReturnBadArgument;
           g = rgfxIdChunkGrant(id_owners_, word, &c);
         }
         if (g.first < 0) {
-          say("context %u: every resource-id chunk is held", c.context);
+          say("context %u: every resource-id chunk is held", c.context());
           return kIOReturnNoResources;
         }
         // The device learns of the chunk before the process does.
         RgfxResourceIdChunk grant = {};
         grant.header.type = g.type;
-        grant.context = c.context;
+        grant.context = c.context();
         grant.chunk = g.chunk;
         post(bytes_of(grant));
         out[0] = g.firstId;
@@ -1579,9 +1581,9 @@ class Host {
         uint64_t offset = 0;
         {
           std::lock_guard<std::mutex> hold(lock_);
-          if (!c.has_context) return kIOReturnBadArgument;
+          if (!c.context()) return kIOReturnBadArgument;
           if (!take_block(bytes, align, &offset)) {
-            say("context %u: no room for a block of %llu bytes", c.context, (unsigned long long)bytes);
+            say("context %u: no room for a block of %llu bytes", c.context(), (unsigned long long)bytes);
             return kIOReturnNoMemory;
           }
           c.blocks[offset] = bytes;
@@ -1589,7 +1591,7 @@ class Host {
         // Its grant is on the control ring before the process learns of the block.
         RgfxBlockGrant grant = {};
         grant.header.type = RGFX_CMD_BLOCK_GRANT;
-        grant.context = c.context;
+        grant.context = c.context();
         grant.offset = offset;
         grant.size = bytes;
         post(bytes_of(grant));
@@ -1622,7 +1624,7 @@ class Host {
         // Given out again once the device has answered its release OK.
         RgfxBlockRelease release = {};
         release.header.type = RGFX_CMD_BLOCK_RELEASE;
-        release.context = c.context;
+        release.context = c.context();
         release.offset = in[0];
         release.size = bytes;
         std::vector<uint8_t> reply;
@@ -1636,7 +1638,7 @@ class Host {
         });
         if (status_of(reply) != RGFX_STATUS_OK) {
           say("context %u: the release of the block at %#llx was answered %u; it stays held",
-              c.context, (unsigned long long)in[0], status_of(reply));
+              c.context(), (unsigned long long)in[0], status_of(reply));
           return kIOReturnSuccess;
         }
         std::lock_guard<std::mutex> hold(lock_);
@@ -1666,7 +1668,8 @@ class Host {
           std::lock_guard<std::mutex> hold(lock_);
           // The queue's id is in the context's range, and each of its rings lies in one of
           // the client's own blocks.
-          if (!c.has_context || (open.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context ||
+          const uint32_t id = c.context();
+          if (!id || (open.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != id ||
               !in_blocks(c, open.submit_offset, RGFX_RING_HEADER_SIZE + uint64_t{open.submit_data_size}) ||
               !in_blocks(c, open.complete_offset, RGFX_RING_HEADER_SIZE + uint64_t{open.complete_data_size}))
             return kIOReturnBadArgument;
@@ -1710,7 +1713,8 @@ class Host {
         memcpy(&type, struct_in, sizeof type);
         memcpy(&obj_id, struct_in + sizeof(RgfxMsgHeader), sizeof obj_id);
         // Creates and destroys of the client's own objects only.
-        if (!c.has_context || !rgfxSubmitAdmitted(type) || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
+        const uint32_t id = c.context();
+        if (!id || !rgfxSubmitAdmitted(type) || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != id)
           return kIOReturnBadArgument;
         // A destroy of one of the client's queues goes the way QueueDestroy does.
         if (rgfxSubmitRoutesQueueDestroy(type) && destroy_queue_if_tracked(c, obj_id)) {
@@ -1859,7 +1863,8 @@ class Host {
         // each checked as Submit checks one, all before any is posted.
         const bool publishes = n_in == 3;
         const uint64_t size = rq.struct_in_size;
-        if (!c.has_context || (n_in != 0 && !publishes) || n_out != (publishes ? 2u : 1u) || size == 0 ||
+        const uint32_t id = c.context();
+        if (!id || (n_in != 0 && !publishes) || n_out != (publishes ? 2u : 1u) || size == 0 ||
             size > kRgfxSubmitBatchBytes || (publishes && (in[2] & ~uint64_t{kRgfxPublishFlags}) != 0))
           return kIOReturnBadArgument;
         auto header_at = [&](uint64_t at) {
@@ -1878,7 +1883,7 @@ class Host {
           const RgfxMsgHeader h = header_at(at);
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
-          if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
+          if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != id) return kIOReturnBadArgument;
           at += h.size;
         }
         if (g_trace)
@@ -2024,7 +2029,7 @@ class Host {
     if (!rgfxPortIdsInContext(ctx, event, listen)) return kIOReturnBadArgument;
     {
       std::lock_guard<std::mutex> hold(lock_);
-      if (!c.has_context || c.context != ctx ||
+      if (!ctx || c.context() != ctx ||
           std::none_of(c.queues.begin(), c.queues.end(),
                        [&](const Queue& q) { return q.create.obj_id == listen; }))
         return kIOReturnBadArgument;
@@ -2053,7 +2058,7 @@ class Host {
       }
       // A name posted and refused, or not answered, may still be taken: let go of behind it.
       if (!named) post(bytes_of(rgfxSharedEventUnnameMessage(name)));
-      VERBOSE("context %u: event %#llx is port %llu's (status %u)", c.context,
+      VERBOSE("context %u: event %#llx is port %llu's (status %u)", c.context(),
               (unsigned long long)event, (unsigned long long)name, status);
       rp.out[0] = status;
       return r;
@@ -2555,7 +2560,7 @@ class Host {
     memcpy(&texture, message, sizeof texture);
     auto& d = texture.desc;
     constexpr uint32_t kShaderRead = 1, kRenderTarget = 4;
-    if (d.usage == kShaderRead) wait_for_surface_writers(c.context, texture.iosurface_id);
+    if (d.usage == kShaderRead) wait_for_surface_writers(c.context(), texture.iosurface_id);
 
     if (!display_out_ || d.width != display_out_->width() || d.height != display_out_->height()) return;
     constexpr uint32_t kBgra8 = 80, kBgra8Srgb = 81;
@@ -2698,7 +2703,7 @@ class Host {
       if (b.holds[c.id]++ == 0) {
         RgfxBlockGrant share = {};
         share.header.type = RGFX_CMD_BLOCK_SHARE;
-        share.context = c.context;
+        share.context = c.context();
         share.offset = b.offset;
         share.size = b.size;
         post(bytes_of(share));
@@ -2736,7 +2741,7 @@ class Host {
     static_assert(sizeof(RgfxSurfacePages) == RGFX_SURFACE_PAGES_CACHE_OFFSET, "the cache's part follows");
     static_assert(offsetof(decltype(message), layout) == RGFX_SURFACE_PAGES_LAYOUT_OFFSET, "then the layout");
     message.pages.header.type = RGFX_CMD_SURFACE_PAGES;
-    message.pages.context = c.context;
+    message.pages.context = c.context();
     message.pages.run_count = 1;
     message.pages.block_offset = offset;
     message.pages.block_size = kSurfaceTotal;
@@ -2766,7 +2771,7 @@ class Host {
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
     share.header.type = RGFX_CMD_BLOCK_SHARE;
-    share.context = c.context;
+    share.context = c.context();
     share.offset = offset;
     share.size = size;
     post(bytes_of(share));
@@ -2796,7 +2801,7 @@ class Host {
     if (!b.holds.empty()) {
       RgfxBlockGrant unshare = {};
       unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
-      unshare.context = c.context;
+      unshare.context = c.context();
       unshare.offset = b.offset;
       unshare.size = b.size;
       post(bytes_of(unshare));
@@ -2808,7 +2813,7 @@ class Host {
     hold.unlock();
     RgfxBlockRelease release = {};
     release.header.type = RGFX_CMD_BLOCK_RELEASE;
-    release.context = c.context;
+    release.context = c.context();
     release.offset = offset;
     release.size = kSurfaceTotal;
     std::vector<uint8_t> reply;
