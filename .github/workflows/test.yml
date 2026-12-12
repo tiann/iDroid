@@ -124,6 +124,7 @@ jobs:
             build/android/ikernel
             build/android/ikernel-base
             build/host/locktest
+            build/host/porttest
             build/host/pathtest
             build/host/waittest
             build/host/stattest
