@@ -424,6 +424,60 @@ requested value. In a controlled blocking-ready case this reduced underlying
 queries from five to two. The on-device Vulkan timeline regression passed ten
 consecutive runs with the packaged Turnip driver.
 
+### Repeated widget images and page transitions
+
+SpringBoard rereads keyed archives when Home Screen pages change visibility.
+An optional guest-side cache lets the normal secure decoder construct the layer
+and reuses its static CGImage when the complete PNG, image format and mask
+polarity match a previous decode. Live layers keep their images across eviction.
+The cache holds up to 12 images and 24 MiB of estimated image and encoded data.
+It clears its entries on a memory warning or before protected data locks.
+Set `--guest-env IDROID_WIDGET_IMAGE_CACHE=1` for the guest to enable it.
+
+In an isolated guest, drawing both images from a Maps widget archive took
+8.07 ms without reuse and 1.92 ms with reuse (median of six warm-run medians
+per setting). The pixel buffers compared equal. A separate 8-second Home
+Screen drag counted 42 calls to the cache on the SpringBoard main thread and
+42 hits. These images were stencils. An earlier RGB-only build had zero hits
+in 178 calls. The included regression generates its own layer archives and
+checks changed pixels, mask polarity, palette transparency, eviction and
+live images under memory pressure.
+
+On the same APK with and without the cache, two-minute first-page drags
+produced the following actual display intervals. The P99 was essentially
+unchanged. The slower tail varied between runs.
+
+| Cache | Actual FPS | P99 | Longest interval | Intervals over 100 ms | Battery °C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Enabled | 101.46 | 24.94 ms | 124.71 ms | 2 | 37.0–38.1 |
+| Disabled | 101.29 | 24.95 ms | 199.55 ms | 4 | 38.2–39.0 |
+
+```sh
+mkdir -p build/guest
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fno-objc-arc \
+    -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics \
+    -framework CoreFoundation gpu/tests/widget-image-cache.m -o build/guest/widget-image-cache
+codesign -f -s - build/guest/widget-image-cache
+IDROID_TARGET=app scripts/run.sh /usr/local/bin/widget-image-cache
+```
+
+Three 24-second Home Screen runs in one process moved 56% of the screen width
+in each direction in 700 ms. At 15% inset the finger first travels 15% of
+the width, then oscillates at the same speed and distance. The page never
+returns to its touch-down position during those oscillations.
+
+| Inset | Actual FPS | P99 | Longest interval | Intervals over 45 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 0% | 102.61 | 24.94 ms | 108.09 ms | 18 |
+| 15% | 108.22 | 16.63 ms | 24.94 ms | 0 |
+| 0% | 103.61 | 24.94 ms | 91.46 ms | 18 |
+
+Battery temperature stayed between 37.6 and 38.2 °C across the three runs.
+The long intervals recurred at the return to the page boundary. A separate
+SpringBoard main-thread profile during intervals over 45 ms showed page
+appearance transitions, icon-cell visibility changes and Chrono presentation
+updates. The inset run still missed refreshes between page boundaries.
+
 ## Repeating the display measurement
 
 Build the input fixture with a JDK and Android SDK, then install it on the test phone.
@@ -436,6 +490,7 @@ python3 gpu/perf/framebench/build.py "$ANDROID_HOME/platforms/android-36/android
     "$ANDROID_HOME/build-tools/36.0.0" build/gpu/framebench/framebench.apk
 adb install -r build/gpu/framebench/framebench.apk
 python3 gpu/perf/sustained.py --package dev.idroid.perf --axis horizontal --seconds 120 --output home.json
+python3 gpu/perf/sustained.py --package dev.idroid.perf --axis horizontal --inset-percent 15 --seconds 24 --output inset.json
 python3 gpu/perf/sustained.py --package dev.idroid.perf --axis vertical --seconds 120 --output settings.json
 python3 gpu/perf/sustained.py --replay home.json
 ```
@@ -456,6 +511,10 @@ The sampler records actual present times from the panel layer across the complet
 finger-down interval. It checks the overlapping SurfaceFlinger history for lost
 samples and retains long gaps. The output includes the slowest full second,
 P95/P99/P99.9, the longest interval and the temperatures at both ends.
+For each actual present it also saves the frame-ready timestamp when SurfaceFlinger
+provides a unique one. The replay reports the median, P95 and maximum time from
+ready to present and the number of frames with usable pairs. An older capture
+can still be replayed.
 The first present after DOWN can contain a picture already in flight. Measuring
 touch-to-visible-motion requires identifying the first frame showing the response.
 Compare at similar temperatures and repeat the gesture for ten minutes after warm-up

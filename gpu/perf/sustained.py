@@ -29,7 +29,7 @@ def summary(record, hz):
         index = (t - start) // 1_000_000_000
         if index < len(per_second):
             per_second[index] += 1
-    return dict(seconds=round(seconds, 3), frames=len(frames), moves=record.get("moves"),
+    result = dict(seconds=round(seconds, 3), frames=len(frames), moves=record.get("moves"),
                 fps=round(len(frames) / seconds, 2), median_ms=round(statistics.median(intervals), 2),
                 p95_ms=round(quantiles[949], 2), p99_ms=round(quantiles[989], 2),
                 p99_9_ms=round(quantiles[998], 2), max_ms=round(max(intervals), 2),
@@ -38,10 +38,21 @@ def summary(record, hz):
                 first_present_after_down_ms=round((frames[0] - start) / 1e6, 2),
                 last_present_before_up_ms=round((end - frames[-1]) / 1e6, 2),
                 battery_c=record.get("battery_c"), capture_gaps=record.get("capture_gaps"),
-                target_hz=hz)
+                target_hz=hz, inset_percent=record.get("inset_percent", 0))
+    if "ready_ns" in record:
+        ready = record["ready_ns"]
+        if len(ready) != len(frames):
+            raise ValueError("ready times do not match the presented frame records")
+        ages = [(present - t) / 1e6 for present, t in zip(frames, ready) if t is not None and 0 < t <= present]
+        result["ready_to_present_ms"] = {"frames": len(ages)}
+        if ages:
+            p95 = statistics.quantiles(ages, n=100, method="inclusive")[94] if len(ages) > 1 else ages[0]
+            result["ready_to_present_ms"].update(median=round(statistics.median(ages), 2),
+                                                 p95=round(p95, 2), maximum=round(max(ages), 2))
+    return result
 
 
-def parse_latency(output):
+def parse_latency(output, ready_times=None):
     lines = output.splitlines()
     period = int(lines[0]) if lines and lines[0].strip().isdigit() else 0
     if not period:
@@ -53,6 +64,12 @@ def parse_latency(output):
             present = int(fields[1])
             if 0 < present < (1 << 63) - 1:
                 frames.add(present)
+                ready = int(fields[2])
+                if ready_times is not None and 0 < ready <= present:
+                    # Different buffers can share one actual present timestamp.
+                    # Keep the display sample while omitting an ambiguous ready time.
+                    if ready_times.setdefault(present, ready) != ready:
+                        ready_times[present] = None
     return period, frames
 
 
@@ -154,12 +171,13 @@ def capture(args):
         raise ValueError("unable to read Android display size")
     width, height = sizes[-1]
     timestamps, gaps, periods = set(), [], set()
+    ready_times = {}
     last = None
     sampled = False
 
     def sample():
         nonlocal last, sampled
-        period, current = parse_latency(shell("dumpsys SurfaceFlinger --latency " + shlex.quote(layer)))
+        period, current = parse_latency(shell("dumpsys SurfaceFlinger --latency " + shlex.quote(layer)), ready_times)
         periods.add(period)
         if current:
             if sampled and last is None and len(current) >= 127:
@@ -174,7 +192,7 @@ def capture(args):
 
     before = temperature()
     sample()
-    command = (f"am instrument -w -r -e seconds {args.seconds} -e axis {args.axis} "
+    command = (f"am instrument -w -r -e seconds {args.seconds} -e axis {args.axis} -e insetPercent {args.inset_percent} "
                f"-e width {width} -e height {height} dev.idroid.framebench/.Drag")
     proc = subprocess.Popen([*adb, "shell", command], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
@@ -200,15 +218,18 @@ def capture(args):
                 proc.kill()
                 proc.wait()
     output = proc.communicate()[0]
-    fields = dict(re.findall(r"INSTRUMENTATION_RESULT: (startNs|endNs|moves|downEventNs|upEventNs)=(\d+)", output))
+    fields = dict(re.findall(r"INSTRUMENTATION_RESULT: (startNs|endNs|moves|downEventNs|upEventNs|insetPercent)=(\d+)", output))
     if proc.returncode or not {"startNs", "endNs", "moves"} <= fields.keys() or "INSTRUMENTATION_CODE: -1" not in output:
         raise ValueError("input instrumentation failed: " + output[-500:])
+    if int(fields.get("insetPercent", "0")) != args.inset_percent:
+        raise ValueError("installed framebench did not apply the requested inset")
     start, end = int(fields["startNs"]), int(fields["endNs"])
+    frames = sorted(t for t in timestamps if start <= t <= end)
     return dict(start_ns=start, end_ns=end, moves=int(fields["moves"]), axis=args.axis, layer=layer,
                 down_event_ns=int(fields["downEventNs"]) if "downEventNs" in fields else None,
                 up_event_ns=int(fields["upEventNs"]) if "upEventNs" in fields else None,
-                display_size=[int(width), int(height)], battery_c=[before, temperature()],
-                refresh_periods_ns=sorted(periods), timestamps_ns=sorted(t for t in timestamps if start <= t <= end),
+                display_size=[int(width), int(height)], inset_percent=args.inset_percent, battery_c=[before, temperature()],
+                refresh_periods_ns=sorted(periods), timestamps_ns=frames, ready_ns=[ready_times.get(t) for t in frames],
                 capture_gaps=[g for g in gaps if g[1] >= start and g[0] <= end])
 
 
@@ -219,6 +240,8 @@ def main():
     mode.add_argument("--output", type=Path, help="save the timestamps of a new gesture")
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--axis", choices=["horizontal", "vertical"], default="horizontal")
+    parser.add_argument("--inset-percent", type=int, default=0,
+                        help="lead in by this percentage of the screen before oscillating (0-20)")
     parser.add_argument("--hz", type=int, default=120)
     parser.add_argument("--package", default="dev.idroid.panel")
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
@@ -227,6 +250,8 @@ def main():
     args = parser.parse_args()
     if args.seconds < 1 or args.hz < 1:
         parser.error("duration and target refresh must be positive")
+    if not 0 <= args.inset_percent <= 20:
+        parser.error("inset must be between 0 and 20 percent")
     record = json.loads(args.replay.read_text()) if args.replay else capture(args)
     if args.output:
         args.output.write_text(json.dumps(record))

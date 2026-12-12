@@ -42,6 +42,11 @@ public final class Drag extends Instrumentation {
             int width = Integer.parseInt(args.getString("width"));
             int height = Integer.parseInt(args.getString("height"));
             boolean vertical = "vertical".equals(args.getString("axis"));
+            int insetPercent = Integer.parseInt(args.getString("insetPercent", "0"));
+            if (insetPercent < 0 || insetPercent > 20) throw new IllegalArgumentException("insetPercent");
+            double inset = insetPercent / 100.0;
+            double span = vertical ? 0.40 : 0.56;
+            long lead = Math.round(inset / span * 700_000_000L);
             x = width * (vertical ? 0.5f : 0.78f);
             y = height * (vertical ? 0.70f : 0.5f);
             int moves = 0;
@@ -52,10 +57,14 @@ public final class Drag extends Instrumentation {
             for (;;) {
                 long elapsed = System.nanoTime() - start;
                 if (elapsed >= duration) break;
-                double phase = (elapsed % 1_400_000_000L) / 700_000_000.0;
-                double travel = phase <= 1 ? phase : 2 - phase;
-                if (vertical) y = (float)(height * (0.70 - 0.40 * travel));
-                else x = (float)(width * (0.78 - 0.56 * travel));
+                // Move at the same speed throughout. After the lead-in, both reversals
+                // stay away from the touch-down point when comparing page visibility.
+                long cycle = Math.max(0, elapsed - lead);
+                double phase = (cycle % 1_400_000_000L) / 700_000_000.0;
+                double travel = elapsed < lead ? span * elapsed / 700_000_000.0
+                        : inset + span * (phase <= 1 ? phase : 2 - phase);
+                if (vertical) y = (float)(height * (0.70 - travel));
+                else x = (float)(width * (0.78 - travel));
                 inject(ui, down, MotionEvent.ACTION_MOVE, x, y);
                 moves++;
                 long next = start + (elapsed / SAMPLE_NS + 1) * SAMPLE_NS;
@@ -69,6 +78,7 @@ public final class Drag extends Instrumentation {
             result.putString("downEventNs", Long.toString(downEvent));
             result.putString("upEventNs", Long.toString(upEvent));
             result.putString("moves", Integer.toString(moves));
+            result.putString("insetPercent", Integer.toString(insetPercent));
             finish(android.app.Activity.RESULT_OK, result);
         } catch (Exception e) {
             if (pressed) {
