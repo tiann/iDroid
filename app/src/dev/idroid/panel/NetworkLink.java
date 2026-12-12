@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
+import android.os.Build;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -100,12 +101,18 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // The default network's DNS servers, one per line, for the kernel's UDP resolver
     // fallback on devices where Android's dnsproxyd socket is not connectable from an
     // app UID (and there is no /etc/resolv.conf to fall back on).
+    //
+    // Never published while Private DNS is active on the default network: the guest
+    // would query these servers in plaintext, bypassing the user's resolver policy
+    // (strict mode must fail rather than fall back to plaintext). The public API
+    // reports active-vs-not, not strict-vs-opportunistic, so active Private DNS
+    // withholds the list entirely.
     private void writeDns(LinkProperties properties) {
         File dns = new File(file.getParentFile(), "network-dns");
         File tmp = new File(file.getParentFile(), "network-dns.tmp");
         try {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
-                if (properties != null)
+                if (properties != null && !privateDnsActive(properties))
                     for (InetAddress a : properties.getDnsServers()) {
                         String host = a.getHostAddress();
                         if (host != null) out.write((host + "\n").getBytes(StandardCharsets.UTF_8));
@@ -117,5 +124,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             dns.delete();
             Log.w("iDroid", "Cannot update network-dns", e);
         }
+    }
+
+    // isPrivateDnsActive is API 29+; Private DNS itself arrived in API 28
+    // (getPrivateDnsServerName), below which there is nothing to respect.
+    private static boolean privateDnsActive(LinkProperties properties) {
+        if (Build.VERSION.SDK_INT >= 29) return properties.isPrivateDnsActive();
+        return Build.VERSION.SDK_INT >= 28 && properties.getPrivateDnsServerName() != null;
     }
 }
