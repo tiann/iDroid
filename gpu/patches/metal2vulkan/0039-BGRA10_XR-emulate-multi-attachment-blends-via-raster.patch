@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 12 Dec 2026 21:08:04 +0700
+Subject: [PATCH] BGRA10_XR: emulate multi-attachment blends via
+ rasterization-order shader reads
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ .../lower/stage_io/extended_unorm_color.rs    | 80 ++++++++++++++++++-
+ .../metal2vulkan/src/pipeline/color_writes.rs |  3 +
+ .../src/pipeline/extended_blend.rs            | 55 +++++++++++++
+ .../src/pipeline/link/graphics.rs             |  8 +-
+ 4 files changed, 140 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..afc3511b3bc10ff62de0face8b49235b9a819011 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -45,8 +45,8 @@ use crate::metal::format::{extended_unorm_field, ExtendedRange};
+ use crate::metal::{BlendFactor, BlendOperation, PixelFormat};
+ use crate::pipeline::artifact::PrecisionNote;
+ use crate::pipeline::extended_blend::{
+-    covered, fixed_plane_multiply, notes, plane_multiply, shader_blend_needs_dst_alpha,
+-    shader_blend_supported,
++    bgra10_covered_needs_dual_source, bgra10_shader_blend_supported, covered, fixed_plane_multiply,
++    notes, plane_multiply, shader_blend_needs_dst_alpha, shader_blend_supported,
+ };
+ use crate::pipeline::facts::RuntimeFact;
+ use crate::pipeline::lower_inputs::{ExtendedUnormBlend, ExtendedUnormColor};
+@@ -100,9 +100,16 @@ pub(super) fn plan(
+         return Err(Unsupported::not_implemented(Feature::Format).into());
+     }
+     if let Some(b) = e.blend {
+-        if covered(e.pixel_format, &b) || fixed_plane_multiply(e.pixel_format, &b, cx.profile) {
++        let bgra10_dual_blocked = e.pixel_format == PixelFormat::BGRA10XR
++            && !b.stores_source(e.pixel_format)
++            && !cx.inputs.rotated_factors.contains_key(&color)
++            && bgra10_covered_needs_dual_source(&b)
++            && bgra10_shader_blend_supported(&b);
++        if !bgra10_dual_blocked
++            && (covered(e.pixel_format, &b) || fixed_plane_multiply(e.pixel_format, &b, cx.profile))
++        {
+             cx.precision.extend(notes(e.pixel_format, &b));
+-        } else if shader_blend_supported(e.pixel_format, &b) {
++        } else if bgra10_dual_blocked || shader_blend_supported(e.pixel_format, &b) {
+             plan_shader_blend(cx, color, e, &b)?;
+         } else {
+             return Err(refused_blend(e));
+@@ -219,6 +226,10 @@ pub(super) fn encode(
+             return Err(cx.fail("shader-emulated extended blend without blend state"));
+         };
+         let raw_dst = crate::lower::fragment::input::texel(cx, fb, color)?;
++        let raw_dst = match four {
++            true => fb.vector_shuffle(raw_dst, raw_dst, &[2, 1, 0, 3])?,
++            false => raw_dst,
++        };
+         let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
+         let dst = match sb.plane_input {
+             Some(slot) => {
+@@ -234,6 +245,13 @@ pub(super) fn encode(
+         };
+         let dst = clamped(fb, dst)?;
+         let result = shader_blend_rgb(fb, b, v, dst)?;
++        let result = match four {
++            true => {
++                let alpha = shader_blend_alpha(fb, b, v, dst)?;
++                fb.vector_shuffle(result, alpha, &[0, 1, 2, 7])?
++            }
++            false => result,
++        };
+         let codes = write_codes(fb, CODES, result)?;
+         let ft = vec4(fb)?;
+         let codes = fb.convert(ConvOp::ConvertUToF, codes, ft)?;
+@@ -243,6 +261,9 @@ pub(super) fn encode(
+         let fields = fb.binary(BinOp::FAdd, fields, offset)?;
+         let k = per_lane_f(fb, [1.0 / max; 4])?;
+         let fractions = fb.binary(BinOp::FMul, fields, k)?;
++        if four {
++            return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
++        }
+         let alpha_val = match e.plane.is_some() {
+             true => per_lane_f(fb, [0.0; 4])?,
+             false => per_lane_f(fb, [1.0; 4])?,
+@@ -448,6 +469,32 @@ fn shader_blend_rgb(
+     }
+ }
+ 
++/// Evaluates Metal's alpha blend equation `b` in the fragment shader for `BGRA10_XR`.
++fn shader_blend_alpha(
++    fb: &mut FunctionBuilder<'_>,
++    b: ExtendedUnormBlend,
++    src: Value,
++    dst: Value,
++) -> BResult<Value> {
++    match b.alpha_operation {
++        BlendOperation::Min => fb.glsl(GlslOp::FMin, &[src, dst]),
++        BlendOperation::Max => fb.glsl(GlslOp::FMax, &[src, dst]),
++        BlendOperation::Add | BlendOperation::Subtract | BlendOperation::ReverseSubtract => {
++            let fs = shader_factor_alpha(fb, b.source_alpha, src, dst)?;
++            let fd = shader_factor_alpha(fb, b.destination_alpha, src, dst)?;
++            let s = fb.binary(BinOp::FMul, fs, src)?;
++            let d = fb.binary(BinOp::FMul, fd, dst)?;
++            match b.alpha_operation {
++                BlendOperation::Add => fb.binary(BinOp::FAdd, s, d),
++                BlendOperation::Subtract => fb.binary(BinOp::FSub, s, d),
++                BlendOperation::ReverseSubtract => fb.binary(BinOp::FSub, d, s),
++                _ => unreachable!(),
++            }
++        }
++        BlendOperation::Unspecialized => Ok(src),
++    }
++}
++
+ /// Evaluates Metal's RGB blend factor `f` for clamped source `src` and decoded destination `dst`.
+ fn shader_factor(
+     fb: &mut FunctionBuilder<'_>,
+@@ -478,3 +525,28 @@ fn shader_factor(
+         _ => zero,
+     })
+ }
++
++/// Evaluates Metal's alpha blend factor `f` for clamped source `src` and decoded destination `dst`.
++fn shader_factor_alpha(
++    fb: &mut FunctionBuilder<'_>,
++    f: BlendFactor,
++    src: Value,
++    dst: Value,
++) -> BResult<Value> {
++    use BlendFactor as F;
++    let one = per_lane_f(fb, [1.0; 4])?;
++    let zero = per_lane_f(fb, [0.0; 4])?;
++    let src_a = fb.vector_shuffle(src, src, &[3, 3, 3, 3])?;
++    let dst_a = fb.vector_shuffle(dst, dst, &[3, 3, 3, 3])?;
++    Ok(match f {
++        F::Zero => zero,
++        F::One | F::SourceAlphaSaturated => one,
++        F::SourceColor | F::SourceAlpha => src_a,
++        F::OneMinusSourceColor | F::OneMinusSourceAlpha => fb.binary(BinOp::FSub, one, src_a)?,
++        F::DestinationColor | F::DestinationAlpha => dst_a,
++        F::OneMinusDestinationColor | F::OneMinusDestinationAlpha => {
++            fb.binary(BinOp::FSub, one, dst_a)?
++        }
++        _ => zero,
++    })
++}
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index b05ec2bd41adbe9062f844bcf31192177bd63a73..175abbd4eab7951b47ff33344b4d55aa005f2596 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -705,6 +705,9 @@ pub(crate) fn rotated_factors(
+                 if !extended_unorm_blended(c) {
+                     return None;
+                 }
++                if crate::pipeline::extended_blend::bgra10_uses_shader_blend(i as u32, colors, p) {
++                    return None;
++                }
+                 let first_alpha =
+                     crate::pipeline::extended_blend::bgr10_uses_first_alpha(i as u32, colors, p);
+                 let blend =
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..55166701d8e37c3a9852291576811360ded9614d 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -392,6 +392,61 @@ pub(crate) fn shader_blend_supported(pf: PixelFormat, b: &ExtendedUnormBlend) ->
+         || (shader_blend_factor(b.source_rgb) && shader_blend_factor(b.destination_rgb))
+ }
+ 
++/// Whether a `BGRA10_XR` attachment's covered blend actually needs a synthesized second
++/// dual-source output (`Read::Synthesized`).
++pub(crate) fn bgra10_covered_needs_dual_source(b: &ExtendedUnormBlend) -> bool {
++    reads(PixelFormat::BGRA10XR, b, false)
++        .is_some_and(|(r, _)| r.iter().any(|x| matches!(x, Read::Synthesized(..))))
++}
++
++/// Whether a `BGRA10_XR` blend's RGB and alpha equations can execute in fragment shader code over
++/// an ordered in-place input attachment read.
++pub(crate) fn bgra10_shader_blend_supported(b: &ExtendedUnormBlend) -> bool {
++    let rgb_ok = b.rgb_operation != BlendOperation::Unspecialized
++        && (!weighs(b.rgb_operation)
++            || (shader_blend_factor(b.source_rgb) && shader_blend_factor(b.destination_rgb)));
++    let alpha_ok = b.alpha_operation != BlendOperation::Unspecialized
++        && (!weighs(b.alpha_operation)
++            || (shader_blend_factor(b.source_alpha) && shader_blend_factor(b.destination_alpha)));
++    rgb_ok && alpha_ok
++}
++
++/// Whether `BGRA10_XR` at `index` in a multi-attachment pipeline on `p` avoids exceeding
++/// `maxFragmentDualSrcAttachments` by emulating its covered dual-source blend via ordered in-place
++/// input reads (`VK_EXT_rasterization_order_attachment_access`).
++pub(crate) fn bgra10_uses_shader_blend(
++    index: u32,
++    colors: &[Option<ColorAttachmentDescriptor>],
++    p: &DeviceProfile,
++) -> bool {
++    let Some(a) = colors.get(index as usize).copied().flatten() else {
++        return false;
++    };
++    if a.pixel_format != PixelFormat::BGRA10XR || !a.blending_enabled {
++        return false;
++    }
++    let a = a.specialized();
++    let b = ExtendedUnormBlend::of(&a);
++    if b.stores_source(PixelFormat::BGRA10XR) {
++        return false;
++    }
++    if !p.fields().fragment.dual_src_blend
++        || !p
++            .fields()
++            .enabled
++            .features
++            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess)
++    {
++        return false;
++    }
++    let max = u64::from(p.fields().limits.max_fragment_dual_src_attachments);
++    let count = colors.iter().flatten().count() as u64;
++    if u64::from(index) < max && count <= max {
++        return false;
++    }
++    bgra10_covered_needs_dual_source(&b) && bgra10_shader_blend_supported(&b)
++}
++
+ /// Whether a shader-emulated RGB blend `b` reads the destination's alpha (`RGB10A8_2P_XR10`'s
+ /// second plane).
+ pub(crate) fn shader_blend_needs_dst_alpha(b: &ExtendedUnormBlend) -> bool {
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..f6e050b50643eba61342dcdbef23544f47f0acc3 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -420,10 +420,14 @@ pub fn graphics_state(
+                             && color_writes::extended_unorm_blended(a)
+                             && fs.is_some_and(|f| {
+                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
+-                                if !crate::pipeline::extended_blend::shader_blend_supported(
++                                if !(crate::pipeline::extended_blend::shader_blend_supported(
+                                     a.pixel_format,
+                                     &b,
+-                                ) || !p.fields().enabled.features.contains(
++                                ) || crate::pipeline::extended_blend::bgra10_uses_shader_blend(
++                                    color,
++                                    &r.color_attachments,
++                                    p,
++                                )) || !p.fields().enabled.features.contains(
+                                     &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
+                                 ) {
+                                     return false;

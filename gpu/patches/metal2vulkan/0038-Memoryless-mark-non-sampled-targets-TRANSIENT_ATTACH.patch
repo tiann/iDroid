@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 12 Dec 2026 21:08:04 +0700
+Subject: [PATCH] Memoryless: mark non-sampled targets TRANSIENT_ATTACHMENT
+ with LAZILY_ALLOCATED and STORE_OP_DONT_CARE
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/src/device.rs  | 11 ++++
+ crates/metal2vulkan-runtime/src/pass.rs    | 12 ++++-
+ crates/metal2vulkan-runtime/src/texture.rs | 62 +++++++++++++++++++---
+ 3 files changed, 75 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..16448e9e5f218a4160d8af8712b7b7c7f3a6a25e 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -265,6 +265,9 @@ pub(crate) struct Core {
+     /// The device-local memory types, one bit each: a texture's image takes the first its
+     /// requirements allow.
+     pub(crate) device_local: u32,
++    /// The lazily-allocated memory types, one bit each: transient `Memoryless` attachments prefer
++    /// these before falling back to `device_local`.
++    pub(crate) lazily_allocated: u32,
+     unified_memory: bool,
+     /// Whether the driver's `vkCmdFillBuffer` writes nothing for some ranges
+     /// ([`Core::fill_skips`]).
+@@ -1001,6 +1004,13 @@ impl Device {
+                     .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
++        let lazily_allocated = (0u32..)
++            .zip(capabilities.memory.memory_types_as_slice())
++            .filter(|(_, kind)| {
++                kind.property_flags
++                    .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
++            })
++            .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
+@@ -1024,6 +1034,7 @@ impl Device {
+             memory_types,
+             coherence,
+             device_local,
++            lazily_allocated,
+             unified_memory,
+             fill_skips,
+             adreno_two_subpasses: fill_skips,
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..754d28ede021cdb0172b4a8a050ca4309945bf64 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1656,11 +1656,19 @@ fn target(
+     texture: &Texture,
+     attachment: Attachment,
+     load: LoadAction,
+-    store: StoreAction,
++    store_action: StoreAction,
+     clear: vk::ClearValue,
+     resolve: Option<Box<Resolve>>,
+ ) -> Result<Target, Error> {
+-    let (load, store) = ops(load, store)?;
++    let (load, store) = ops(load, store_action)?;
++    let store = match store == vk::AttachmentStoreOp::STORE
++        && store_action == StoreAction::DontCare
++        && resolve.is_none()
++        && texture.is_transient()
++    {
++        true => vk::AttachmentStoreOp::DONT_CARE,
++        false => store,
++    };
+     // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
+     // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
+     // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 012f66fa7447d233dd64c376317be9bf3a60f136..979459e79537fce23df3205e45ed17807bd1289e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3849,9 +3849,24 @@ fn planned(
+     // (`crate::render_encoder`): in the feedback layout where the device has the attachment
+     // feedback loop, else through a copy into the image's shadow. The image takes the sampled
+     // usage for it where shaders do not read the texture.
+-    let mut attachment_reads = plan.reads_attachments();
++    // `Memoryless` render targets refuse blits (`MemorylessBlit`) and views (`MemorylessView`).
++    // When shaders do not sample or compute-write them outside a pass, strip transfer and sampled
++    // flags and keep only attachment usages so `TRANSIENT_ATTACHMENT` + `LAZILY_ALLOCATED` works.
++    let memoryless_attachment = d.storage_mode == StorageMode::Memoryless
++        && !plan.read
++        && !d.usage.contains(TextureUsage::SHADER_WRITE)
++        && !plan.resolves
++        && !cube
++        && formats::second_plane(d.pixel_format).is_none();
++    let mut attachment_reads = plan.reads_attachments() && !memoryless_attachment;
+     let looped = attachment_reads && core.feedback_loop;
+     let mut image_usage = plan.usage;
++    if memoryless_attachment {
++        image_usage &= !(vk::ImageUsageFlags::TRANSFER_SRC
++            | vk::ImageUsageFlags::TRANSFER_DST
++            | vk::ImageUsageFlags::SAMPLED
++            | vk::ImageUsageFlags::STORAGE);
++    }
+     if attachment_reads {
+         image_usage |= vk::ImageUsageFlags::SAMPLED;
+     }
+@@ -3949,10 +3964,23 @@ fn planned(
+         && takes(&core.image_format_properties(&info.usage(image_usage | input)));
+     if inputs {
+         image_usage |= input;
+-        if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
+-            plan.home = vk::ImageLayout::GENERAL;
++    }
++    if memoryless_attachment && properties.is_some() && !image_usage.is_empty() {
++        let allowed = vk::ImageUsageFlags::COLOR_ATTACHMENT
++            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
++            | vk::ImageUsageFlags::INPUT_ATTACHMENT;
++        if (image_usage & !allowed).is_empty() {
++            let transient_usage = image_usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
++            let transient_props = core.image_format_properties(&info.usage(transient_usage));
++            if takes(&transient_props) {
++                image_usage = transient_usage;
++                properties = transient_props;
++            }
+         }
+     }
++    if inputs && plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
++        plan.home = vk::ImageLayout::GENERAL;
++    }
+     let properties = properties.ok_or_else(|| gap(TextureFormatCause::ImageQuery))?;
+     size_within(shape.extent, shape.layers, &properties)?;
+     if !d.sample_count.is_power_of_two() || !properties.sample_counts.contains(plan.samples) {
+@@ -5075,10 +5103,14 @@ impl Made {
+         let requirements = needs.memory_requirements;
+         (core.counters).timed(Part::ImageCreate, requirements.size, created, false);
+         let bits = requirements.memory_type_bits;
++        let transient = plan
++            .image_usage()
++            .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
+         // A place in a texture block where the image takes the blocks' memory type and the device
+         // does not require an allocation of its own for it (preferring one is no reason): one of
+         // its own length where it is longer than a block.
+-        let placed = dedicated.requires_dedicated_allocation == vk::FALSE
++        let placed = !transient
++            && dedicated.requires_dedicated_allocation == vk::FALSE
+             && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
+         // Where the device-local memory has no texture block left, memory of its own.
+         let pooled = match placed && matches!(bind, Bind::Pooled) {
+@@ -5119,11 +5151,18 @@ impl Made {
+                 block.base() + place.offset,
+             )
+         } else {
+-            // Vulkan gives every image of no external handle type a device-local type.
++            // Transient `Memoryless` attachments take `LAZILY_ALLOCATED` memory first so tiled
++            // GPUs need not back them in DRAM unless flushed; every other image takes device-local.
++            let lazy = match transient {
++                true => bits & core.lazily_allocated,
++                false => 0,
++            };
+             let local = bits & core.device_local;
+-            let memory_type = match local {
+-                0 => bits.trailing_zeros(),
+-                _ => local.trailing_zeros(),
++            let memory_type = match (lazy & local, lazy, local) {
++                (m, _, _) if m != 0 => m.trailing_zeros(),
++                (_, m, _) if m != 0 => m.trailing_zeros(),
++                (_, _, m) if m != 0 => m.trailing_zeros(),
++                _ => bits.trailing_zeros(),
+             };
+             let mut own = vk::MemoryDedicatedAllocateInfo::default().image(image);
+             let allocate = vk::MemoryAllocateInfo::default()
+@@ -6923,6 +6962,13 @@ impl Texture {
+         self.read_image(bytes, &copy)
+     }
+ 
++    /// Whether this texture's image carries `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`.
++    pub(crate) fn is_transient(&self) -> bool {
++        self.inner
++            .image_of()
++            .is_some_and(|image| image.usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT))
++    }
++
+     /// The image's bytes of `region` of `level` and `slice`, as [`Texture::get_bytes`] reads them
+     /// from a texture without named bytes, once a commit whose encoder declares the texture has
+     /// taken the named ranges of the buffer it lies over (`crate::capture`) and the uploads not yet
