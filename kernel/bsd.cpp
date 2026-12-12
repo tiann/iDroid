@@ -1622,6 +1622,43 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_issetugid: return Sys::ok(0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
     case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
+    case B_getitimer:
+    case B_setitimer: {
+      // Darwin arm64 timeval has 32-bit microseconds followed by padding.
+      // Linux arm64 uses the whole word. Never treat guest padding as time.
+      struct Time { int64_t sec; int32_t usec; int32_t pad; };
+      struct Timer { Time interval, value; };
+      static_assert(sizeof(Timer) == 32);
+      int which = static_cast<int>(a[0]);
+      if (which < ITIMER_REAL || which > ITIMER_PROF) return Sys::fail(d::EINVAL_);
+      // One host process per guest process. The signal bridge maps ALRM, VTALRM and PROF.
+      // On Darwin setitimer(which, NULL, old) queries without disarming.
+      uint64_t out = n == B_getitimer ? a[1] : a[2];
+      if (n == B_getitimer && !out) return Sys::fail(d::EFAULT_);
+      Timer t{};
+      iovec local{&t, sizeof t};
+      itimerval old{};
+      if (n == B_setitimer && a[1]) {
+        iovec src{reinterpret_cast<void*>(a[1]), sizeof t};
+        if (!vm::range_in_guest(a[1], sizeof t) ||
+            process_vm_readv(getpid(), &local, 1, &src, 1, 0) != sizeof t)
+          return Sys::fail(d::EFAULT_);
+        itimerval next{{t.interval.sec, t.interval.usec}, {t.value.sec, t.value.usec}};
+        if (setitimer(which, &next, &old) < 0) return host(-1);
+      } else if (getitimer(which, &old) < 0) {
+        return host(-1);
+      }
+      if (out) {
+        if (!vm::range_in_guest(out, sizeof t)) return Sys::fail(d::EFAULT_);
+        t = {{old.it_interval.tv_sec, static_cast<int32_t>(old.it_interval.tv_usec), 0},
+             {old.it_value.tv_sec, static_cast<int32_t>(old.it_value.tv_usec), 0}};
+        iovec dst{reinterpret_cast<void*>(out), sizeof t};
+        auto write = [&] { return process_vm_writev(getpid(), &local, 1, &dst, 1, 0) == sizeof t; };
+        if (!write() && !(memobj::prepare_write(out, sizeof t) && write()))
+          return Sys::fail(d::EFAULT_);
+      }
+      return Sys::ok();
+    }
     case B_gettimeofday: {
       struct timeval tv;
       gettimeofday(&tv, nullptr);
