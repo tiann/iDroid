@@ -264,9 +264,7 @@ static Float32 db_to_scalar(Float32 db) {
 }
 
 static float scalar_to_linear(Float32 s) {
-  Float32 c = clamp_scalar(s);
-  if (c <= 0.0f) return 0.0f;
-  return powf(10.0f, scalar_to_db(c) / 20.0f);
+  return powf(10.0f, scalar_to_db(s) / 20.0f);
 }
 
 // The value of a property, or with out == NULL its size; kAudioHardwareUnknownPropertyError

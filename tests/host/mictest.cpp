@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -88,6 +89,8 @@ int main() {
   int unexpected_err = 0;
   for (const char* d : dirs) {
     if (!d || !d[0]) continue;
+    struct stat st{};
+    if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
     snprintf(sock_path, sizeof sock_path, "%s/idroid-mictest-%d.sock", d, static_cast<int>(getpid()));
     unlink(sock_path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

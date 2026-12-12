@@ -323,13 +323,13 @@ final class Kernel {
      */
     private static int freePorts() {
         long deadline = android.os.SystemClock.uptimeMillis() + 1000;
-        while (!canBind(PanelLink.PORT) || !canBind(PanelLink.PORT + 1) || !canBind(PanelLink.PORT + 2)) {
+        while (!canBind(PanelLink.PORT) || !canBind(PanelLink.PORT + 1)) {
             if (android.os.SystemClock.uptimeMillis() < deadline) {
                 android.os.SystemClock.sleep(50);
                 continue;
             }
-            for (int port = PanelLink.PORT + 3; port < PanelLink.PORT + 36; port += 3) {
-                if (canBind(port) && canBind(port + 1) && canBind(port + 2)) {
+            for (int port = PanelLink.PORT + 2; port < PanelLink.PORT + 32; port += 2) {
+                if (canBind(port) && canBind(port + 1)) {
                     Log.w(TAG, "another program has port " + PanelLink.PORT + ": the panel link on " + port);
                     return port;
                 }

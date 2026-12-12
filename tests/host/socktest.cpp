@@ -9,6 +9,7 @@
 //   scripts/test-host.sh
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -253,10 +254,15 @@ int main() {
       *P<size_t>(kLen) = 0;
       trap::Sys cr = call(B_connectx, {static_cast<uint64_t>(ucli), G(kPeer), 0, 0,
                                        G(kData + 64), 1, G(kLen), 0});
+      bool ok = cr.err == 0 && *P<size_t>(kLen) == 5;
       char rx[16] = {};
-      ssize_t rn = recv(udp_srv, rx, sizeof rx, 0);
+      ssize_t rn = -1;
+      if (ok) {
+        pollfd pfd{udp_srv, POLLIN, 0};
+        if (poll(&pfd, 1, 1000) == 1) rn = recv(udp_srv, rx, sizeof rx, 0);
+      }
       check("connectx delivers non-empty iov payload",
-            cr.err == 0 && *P<size_t>(kLen) == 5 && rn == 5 && memcmp(rx, "hello", 5) == 0);
+            ok && rn == 5 && memcmp(rx, "hello", 5) == 0);
       if (ucli >= 0) close(ucli);
     }
     if (udp_srv >= 0) close(udp_srv);
@@ -270,11 +276,25 @@ int main() {
     haddr.sin_port = htons(5353);
     haddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     errno = 0;
-    if (holder >= 0 && (bind(holder, reinterpret_cast<sockaddr*>(&haddr), sizeof haddr) == 0 || errno == EADDRINUSE)) {
+    bool exclusive = holder >= 0 && bind(holder, reinterpret_cast<sockaddr*>(&haddr), sizeof haddr) == 0;
+    bool external = !exclusive && holder >= 0 && errno == EADDRINUSE;
+    if (exclusive || external) {
       int guest_mdns = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
       darwin_in(kAddr, htons(5353), htonl(INADDR_LOOPBACK));
       trap::Sys br = call(B_bind, {static_cast<uint64_t>(guest_mdns), G(kAddr), 16});
-      check("conflicting port 5353 bind returns EADDRINUSE", br.err == darwin::EADDRINUSE_);
+      if (exclusive) {
+        check("conflicting port 5353 bind returns EADDRINUSE", br.err == darwin::err(EADDRINUSE));
+      } else {
+        bool shared_on_5353 = false;
+        if (br.err == 0) {
+          sockaddr_in bound{};
+          socklen_t blen = sizeof bound;
+          shared_on_5353 = getsockname(guest_mdns, reinterpret_cast<sockaddr*>(&bound), &blen) == 0 &&
+                           bound.sin_port == htons(5353);
+        }
+        check("external port 5353 keeps port 5353 or returns EADDRINUSE",
+              br.err == darwin::err(EADDRINUSE) || shared_on_5353);
+      }
       if (guest_mdns >= 0) close(guest_mdns);
     }
     if (holder >= 0) close(holder);

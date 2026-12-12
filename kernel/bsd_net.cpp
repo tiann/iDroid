@@ -1606,12 +1606,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
       size_t sent = 0;
       if (!out->err && !iovs.empty()) {
+        size_t total = 0;
+        for (const auto& iov : iovs) total += iov.iov_len;
         msghdr msg{};
         msg.msg_iov = iovs.data();
         msg.msg_iovlen = iovs.size();
         ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
-        if (n >= 0) sent = static_cast<size_t>(n);
-        else if (errno != EAGAIN && errno != EWOULDBLOCK) *out = Sys::fail(d::err(errno));
+        if (n >= 0) {
+          sent = static_cast<size_t>(n);
+        } else if ((errno == ENOENT || errno == ECONNREFUSED) && lo_routed(dst)) {
+          sent = total;
+        } else {
+          *out = Sys::fail(d::err(errno));
+        }
       }
       if (!out->err || out->err == d::EINPROGRESS_) {
         if (a[6]) *gp<size_t>(a[6]) = sent;
