@@ -319,12 +319,24 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       addr = 0;
     }
     if (!addr) return 3;  // KERN_NO_SPACE
-  } else if (addr < kGuestLo || (addr & (kPage - 1))) {
-    return 1;  // KERN_INVALID_ADDRESS
-  } else if (!range_in_guest(addr, len)) {
-    return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-  } else if (!(flags & 0x4000) && !is_free(addr, len)) {
-    return 3;
+  } else {
+    // A fixed address is realigned as XNU does (vm_sanitize's REALIGN_START): the
+    // mapping starts at the page the address is in and covers every page it touches.
+    uint64_t end = addr + size;
+    if (end < addr) return 4;  // KERN_INVALID_ARGUMENT
+    uint64_t aligned_end = round_up(end);
+    if (aligned_end < end) return 4;
+    addr = round_down(addr);
+    len = aligned_end - addr;
+    if (!len) return 4;
+    if (addr < kGuestLo) return 1;  // KERN_INVALID_ADDRESS
+    if (!range_in_guest(addr, len)) {
+      // An address at the end of the guest range has no page to map: invalid.
+      // A fixed pointer-range probe past it (macOS libmalloc asks for the 40-bit
+      // range) is no space instead, as XNU says.
+      return addr == kGuestHi ? 1 : 3;  // KERN_INVALID_ADDRESS : KERN_NO_SPACE
+    }
+    if (!(flags & 0x4000) && !is_free(addr, len)) return 3;  // KERN_NO_SPACE
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
