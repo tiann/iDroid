@@ -23,7 +23,8 @@
 #
 # The Macs are few and every run waited for one, so what `guest-build` makes is kept (a
 # cache) under a key of all it is made from: the tests' sources and XNU's kept records, the
-# scripts that build and compare them, and this file, which names the Xcode. `guest-kept`
+# installer's headers that one of them includes, the scripts that build and compare them,
+# and this file, which names the Xcode. `guest-kept`
 # looks for it on a Linux runner, and where it is there (most changes touch none of that)
 # `guest-build` is skipped and `guest` takes the kept programs: the same sources against the
 # same records were already built and run on XNU once. A new image of the Mac runner (its
@@ -187,10 +188,16 @@ jobs:
       hit: ${{ steps.kept.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v7
+      # git's own list of those files (path, mode, content), so that a renamed source is
+      # another key as a changed one is: a program is named after its source. The installer's
+      # headers are what tests/guest/installtxn.m tests, and it includes them; a test that
+      # includes a file from elsewhere needs that file named here.
       - id: key
-        env:
-          KEY: guest-${{ hashFiles('tests/guest/**', 'tests/abi/**', 'scripts/build-guest.sh', 'scripts/test-abi.sh', 'scripts/abi-compare.py', '.github/workflows/test.yml') }}
-        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+        run: |
+          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' \
+            scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py .github/workflows/test.yml)
+          [ -n "$INPUTS" ]
+          echo "key=guest-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
