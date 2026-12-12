@@ -305,6 +305,36 @@ int main() {
   }
   gpu::g_rows = 64;
 
+  // Lossless-compression formats are served as their linear equivalents, at the sizes
+  // their creators asked for in #949 and #1045.
+  {
+    iosurface::Props p{};
+    p.width = 1088;
+    p.height = 1984;
+    p.pixel_format = 0x26424741;  // '&BGA'
+    p.alloc_size = 0x85cf40;
+    check(iosurface::layout(p) && p.pixel_format == 0x42475241 && p.bytes_per_element == 4,
+          "&BGA is served as BGRA");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 576;
+    p.height = 2048;
+    p.pixel_format = 0x26526841;  // '&RhA'
+    p.alloc_size = 0x910040;
+    check(iosurface::layout(p) && p.pixel_format == 0x52476841 && p.bytes_per_element == 8,
+          "&RhA is served as RGhA");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 1488;
+    p.height = 2266;
+    p.pixel_format = 0x26773372;  // '&w3r'
+    p.alloc_size = 0xd25d28;
+    check(iosurface::layout(p) && p.pixel_format == 0x77333072 && p.bytes_per_element == 4,
+          "&w3r is served as w30r");
+  }
+
   if (failures) {
     fprintf(stderr, "iosurfacetest: %d failed\n", failures);
     return 1;
