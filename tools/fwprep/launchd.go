@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11\n"
+const launchdPruneVersion = "p1-2-v12\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -116,7 +116,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -217,7 +216,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -280,9 +278,14 @@ var launchdDisabledLabels = []string{
 //	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
+//	com.apple.duetexpertd and com.apple.mobileassetd: PosterBoard fetches the wallpaper
+//	gallery from duetexpertd's FaceSuggestions service. DuetExpertCenter needs
+//	mobileassetd to initialize its asset vault before it can answer that request.
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 var launchdReenabledLabels = []string{
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",

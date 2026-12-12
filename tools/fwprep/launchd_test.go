@@ -158,17 +158,28 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	const photoKey = "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist"
 	photoServices := map[string]any{"com.example.photos": true}
+	wallpaperServices := map[string]string{
+		"com.apple.duetexpertd":  "com.apple.proactive.FaceSuggestions.xpc",
+		"com.apple.mobileassetd": "com.apple.mobileassetd.v2",
+	}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
+	originalJobs := map[string]any{
+		chronodKey: map[string]any{
+			"Label": "com.apple.chronod", "RunAtLoad": true,
+			"MachServices": map[string]any{"com.apple.chronoservices": true}},
+		photoKey: map[string]any{
+			"Label": "com.apple.photoanalysisd", "MachServices": photoServices,
+			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}},
+	}
+	for label, service := range wallpaperServices {
+		originalJobs["/System/Library/LaunchDaemons/"+label+".plist"] = map[string]any{
+			"Label": label, "MachServices": map[string]any{service: true},
+			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{},
+		}
+	}
 	if err := writePlist(cache+".orig", map[string]any{
-		"LaunchDaemons": map[string]any{
-			chronodKey: map[string]any{
-				"Label": "com.apple.chronod", "RunAtLoad": true,
-				"MachServices": map[string]any{"com.apple.chronoservices": true}},
-			photoKey: map[string]any{
-				"Label": "com.apple.photoanalysisd", "MachServices": photoServices,
-				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}},
-		},
+		"LaunchDaemons": originalJobs,
 		"AppExtensions": map[string]any{poster: map[string]any{}},
 	}); err != nil {
 		t.Fatal(err)
@@ -184,6 +195,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{
 		"com.apple.chronod": true, "com.apple.photoanalysisd": true,
+		"com.apple.duetexpertd": true, "com.apple.mobileassetd": true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -219,6 +231,16 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	if _, ok := disabled["com.apple.photoanalysisd"]; ok {
 		t.Error("photoanalysisd still in disabled.plist")
+	}
+	for label, service := range wallpaperServices {
+		job := jobs["/System/Library/LaunchDaemons/"+label+".plist"]
+		want := map[string]any{"Label": label, "MachServices": map[string]any{service: true}}
+		if !reflect.DeepEqual(job, want) {
+			t.Errorf("%s job = %#v, want its Mach service only on demand", label, job)
+		}
+		if _, ok := disabled[label]; ok {
+			t.Errorf("%s still in disabled.plist", label)
+		}
 	}
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
 		t.Errorf("stamp = %q", b)
