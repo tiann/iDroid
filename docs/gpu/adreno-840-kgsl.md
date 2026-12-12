@@ -577,6 +577,59 @@ Factory time is cumulative across the measurement. The final enabled run
 had 41 intervals above 100 ms. The tested package retains synchronous package
 construction and the original scene batch behavior.
 
+### Page visibility during a Home Screen drag
+
+One main-thread call chain accounted for 168 of the 1,088 CPU samples in
+displayed intervals over 45 ms. At the end of a page transition SpringBoard
+enumerated the icon views, notified a widget controller that its view had
+disappeared and updated its presentation mode.
+
+A 24-second guest-side trace counted 14,303 list visibility calls. Only 104
+changed the requested state. Calls repeating the existing state spent
+2.45 ms in the original setters combined. One of four lists spent 794.3 ms
+in 34 state changes, switching from hidden to visible during a transition
+and back 17 times. Its transitional state lasted a median of 81.71 ms.
+In a separate geometry trace the left-hand list entered that state with
+2.67–5.33 points of its 390-point width inside the viewport.
+
+The guest bundle has an optional SpringBoard-only policy for this transition.
+Set `--guest-env IDROID_WIDGET_LIST_VISIBILITY=1` to try it. While a finger
+tracks a horizontal page, a hidden full-width list may wait to activate
+until it exposes more than half of its outer layout margin or 10 points,
+whichever comes first. A display link checks pending lists each refresh. A
+subsequent hidden request cancels the transition. The timeout is 150 ms
+and the hook leaves VoiceOver and Switch Control on the usual path.
+
+A switchable build in one SpringBoard process produced the following
+two-minute first-page results. After each switch the test opened the Today
+page and compared the widget area with the reference image.
+
+| Edge deferral | FPS | P99 | Maximum | Intervals over 100 ms | Battery °C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 99.65 | 24.95 ms | 133.09 ms | 31 | 39.9–40.4 |
+| On | 97.56 | 33.27 ms | 116.43 ms | 1 | 40.8–41.0 |
+| Off again | 97.04 | 24.96 ms | 133.09 ms | 81 | 41.0–41.2 |
+
+Of 162 delayed transitions in the enabled run, 56 were canceled and 106
+were delivered. The widget-area pixels matched in the first off/on pair.
+In a separate 24-second trace, the left-hand list also received 17 requests
+to display 28 cells while the list transition was pending. These calls
+spent a cumulative 419 ms in the original cell setter. The list itself
+exposed only 2.33–7.67 points when entering the transition, inside a
+28-point outer layout margin.
+
+The standalone guest regression exercises cancellation and delivery when
+the list enters the viewport, tracking ends, the timeout expires, or a
+pending list is released. Build on a Mac and run against the guest:
+
+```sh
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fno-objc-arc \
+    -framework Foundation -framework CoreGraphics gpu/tests/widget-list-visibility.m \
+    -o build/guest/widget-list-visibility
+codesign -s - build/guest/widget-list-visibility
+IDROID_TARGET=app scripts/run.sh /usr/local/bin/widget-list-visibility
+```
+
 ### Guest framebuffer timing during page transitions
 
 On this guest, backboardd called `IOMobileFramebufferSwapSetTimestamps`.
@@ -596,6 +649,12 @@ The largest interval between consecutive SwapEnd calls anywhere in the drag
 was 90.41 ms. The longest displayed interval was 119.18 ms. This comparison
 uses clock windows across the two stages and does not require matching a
 swap ID to a particular SurfaceFlinger buffer.
+
+With clock logging disabled, two-minute drags on the same APK reached
+100.94 FPS on the first page and 105.59 FPS on the icon page. The first
+page's two displayed intervals above 100 ms were 182.95 and 133.05 ms,
+with buffer-ready gaps of 182.90 and 134.36 ms. The longest interval
+on the icon page was 66.53 ms. Both panel histories retained overlap.
 
 Record the same gesture with `--log swapclock --only backboardd` and replay
 the saved panel history against the kernel log:
