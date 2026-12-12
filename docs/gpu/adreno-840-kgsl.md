@@ -1,0 +1,335 @@
+# Adreno 840 on KGSL
+
+The Xiaomi 25098PN5AC (SM8850, Android 17, OS4.0.8.0.XBLCNXM) uses the bundled Turnip
+profile when the APK contains the patched ICD. The build records this capability under
+`assets/gpu-profiles/a840`. The app requests the profile and Mesa checks the GPU name
+from its device table. Both firmware and package changes invalidate the cached driver choice.
+
+## Display layout
+
+The standalone ICD selected Mesa's fallback gralloc. For the 1170 × 2532 display buffer
+it returned a pixel stride of 1216 and `DRM_FORMAT_MOD_INVALID`. The original default
+tiled layout produced horizontal stripes, including with UBWC disabled. The display
+reader requests CPU-read usage on its RGBA queue, and Turnip respects the linear pitch
+when that usage is present and the native buffer has no explicit modifier. On the phone
+this changed the usage from `0xb00` to `0xb03` and produced a legible Home Screen and
+Settings list. SurfaceFlinger receives the same hardware buffer and acquire fence.
+Eligible private render targets keep UBWC.
+
+## Completion waits
+
+The Metal completion thread waits for any of several Vulkan timeline values, including
+one that can be signaled from the CPU. Turnip on KGSL implements timelines with binary
+points. Without a multi-wait callback Mesa repeatedly probes each timeline with zero
+timeout. Waiting for the first GPU fence alone would stall when a different timeline
+was signaled first.
+
+The profile polls exported KGSL sync files and a private eventfd. A waiter registers
+future values under each timeline's mutex. Installing a GPU point or signaling a host
+value wakes each eligible waiter so it can recheck the values and acquire newly available
+fences. Absolute deadlines survive interruptions. Zero-time queries return immediately
+when the requested point has not been submitted.
+
+Two 12-second scripted Home Screen gestures were traced with Perfetto. The usable
+scheduler windows were 11.77 s before and 15.95 s after the change. Normalized to each
+window, the main completion thread went from 25,115 to 429 runs per second and from
+32.53% to 2.93% of one CPU. In separate 120-second Home Screen runs its wait change
+took the 99th-percentile displayed interval from 33.24 to 24.94 ms. Average throughput
+was 105.69 and 104.62 FPS respectively.
+
+Forcing the translator onto input attachments for this device was also tried. The
+60-second Home Screen run fell to 68.06 FPS. The shipped profile retains the attachment
+feedback loop extension. A 120-second vertical drag in Settings on the build with the timeline wait change
+averaged 113.86 FPS with a 16.63 ms 99th percentile. The display figures count actual
+present timestamps from the iDroid SurfaceFlinger layer within the finger-down interval.
+
+
+On the same APK with diagnostic logging disabled, the system driver averaged
+94.50 FPS on the two-minute Home Screen gesture (P99 72.05 ms), and the
+A840 profile averaged 104.62 FPS (P99 24.94 ms). Battery temperature was
+37.6–38.4 °C in the system run and 34.2–36.0 °C in the custom run.
+
+## Changes since the phone measurement
+
+In the recorded Turnip trace, 36,225 render passes accounted for 6,006 ms. The
+driver attributed 99.9% of their aggregate time to passes forced to system memory
+because attachment feedback might involve a sampled texture. The six-draw
+1170 × 2532 pass alone accounted for 29.7% and averaged 1.03 ms per occurrence.
+
+Turnip sends small submit dependency lists directly to KGSL. It keeps the newest
+timestamp of each GPU context and preserves fence ownership until the ioctl returns.
+Signal-only submissions still build an owned dependency. Dynamic rendering with
+attachment-only layouts can use GMEM when the pipeline permits it. The Metal
+translator sets attachment feedback per draw on devices that expose dynamic
+feedback state. Ambiguous aliasing and indirect accesses take the conservative path.
+
+The translator also reuses physical image capability answers for identical queries and
+tracks allocation-pool changes so that taking a subrange of a live block need not
+schedule the block maker. A 12-second phone trace had 17,866 physical image queries.
+In nine alternating release-build runs on a reference Vulkan device, the median
+caller time went from 88 to 43 ns per query and from 957 to 266 ns per shared 4 KiB
+take/release pair. Seven separate runs with 7,680 pairs inside an already live block
+had a median of 3,333 block-maker schedules on the previous code and zero on the new code.
+
+ikernel indexes timers by deadline and read/write/socket registrations by file
+descriptor. With 8,192 unrelated registrations, the five-run median time to close a
+descriptor in the Android arm64 test binary under QEMU fell from 30.71 to 0.70 µs.
+The new input stream preserves contact timestamps and order across packet boundaries.
+The display bridge reuses held-buffer slots, wakes the thread waiting for the matching
+draw, and keeps Android buffer and release fences through the handoff.
+
+The Metal runtime suite ran in independent processes on a reference Lavapipe build
+from the pinned Mesa tree with Khronos validation 1.4.363 available. Of 1,128
+entries, 1,122 passed and five were marked ignored. The remaining source-policy
+test reports the same ten driver-identity and diagnostic
+environment checks as the previous revision. A separate reference build wired the
+KGSL timeline wait callback into the device. It completed 100 runs of concurrent
+signals, counter queries, interrupted waits, and sync-file import/export with a
+transfer readback. An arm64 executable exercised Turnip's dependency packing on
+one million randomized lists including repeated contexts and timestamp rollover.
+The ikernel timer-queue stress test ran under AddressSanitizer and
+UndefinedBehaviorSanitizer for 7,200 seconds. All 91,579 consecutive seeds matched
+the ordered-set reference over 22,894,750,000 randomized operations.
+
+## Where the Home Screen waited
+
+A 12-second Home Screen trace on the earlier Turnip build contained 912 consecutive
+window submit intervals. In all 198 intervals longer than 12.5 ms, the longest stage
+was between returning from the previous Vulkan present and entering the next acquire.
+In those gaps the window thread spent 5,801 ms asleep, 13.5 ms runnable and 10.6 ms
+running. Perfetto reported one discarded chunk, eight skipped scheduling switches
+and five skipped wakeups. These times describe the CPU window thread; a sleeping
+thread can be waiting on upstream GPU work as well as a new swap.
+
+| Window stage | Median (ms) | P99 (ms) |
+| --- | ---: | ---: |
+| Previous present return to acquire entry | 8.103 | 98.523 |
+| Acquire call | 0.034 | 0.102 |
+| Acquire return to present entry | 0.273 | 1.167 |
+| Present call | 0.165 | 1.235 |
+
+In the same 198 intervals the window had a recorded scheduler wake before acquire.
+For 158, the uninterrupted chain ran from `kgsl-events` through the Metal completion
+thread, the reims runtime, two host threads and two graphics workers. The time from
+that KGSL wake to acquire was 0.625 ms median and 2.903 ms P99 on those 158 intervals.
+The trace does not identify what delayed the original completion. To reproduce the
+walk, add `--wake-chain` to the trace reader. It matches waker thread-state IDs and
+stops at missing records, interrupt context, or the preceding frame.
+
+Over the pre-acquire portion of those 198 intervals, the busiest backboardd thread
+ran for 1,259 ms and was runnable for another 209 ms. Its median CPU time there
+was 5.49 ms, compared with 3.51 ms in the other 714 intervals. It accumulated
+over 8.33 ms of CPU time in 43 of the long intervals. The corresponding SpringBoard
+thread exceeded 8.33 ms in 47. Threads can overlap. The trace has no guest call
+stacks for assigning those times to individual ikernel or iOS functions.
+
+In a separate GPU command trace, 948 single-draw 1170 × 2532 passes on an
+uncompressed RGBA8 target took 1,053 ms in aggregate. The driver measured 497 ms
+of generic clears within those passes. The trace records neither the source encoder
+nor the following draw's pixel coverage, both needed to decide whether a clear can
+be elided.
+
+The window sink now supplies the clipped rectangle of its opaque conversion shaders
+to the Metal translator. A full draw on a single direct colour attachment can then
+discard its previous contents. For a partial draw covering at least half the target,
+the translator clears only the exposed borders. A smaller draw retains the hardware
+load-op clear. Ordinary guest encoders keep the tile initialization a shader can read
+before its first write.
+
+On reference Vulkan, a 1170 × 2532 window was rendered from a 10-bit surface
+with plain, table and matrix conversion, and from a scanout with matrix conversion.
+Each ran with two previous framebuffer colours. The previous build issued 16
+full-target clears. The candidate issued none. Eight draws filled the window and
+the other eight cleared a 2 × 2532 border at x = 1168. Full-frame readbacks for
+all eight source/layout combinations matched the previous build byte for byte on
+both dynamic rendering and render pass objects. A separate first-read test checks
+that an ordinary Metal DontCare pass reusing a blue target still reads zero. The
+archived phone trace does not attribute its 497 ms of clears to these sink draws.
+
+The scanout colour shader also used to allocate a GPU parameter buffer every
+frame for its origin, row stride and first pixel. It now reuses the buffer while
+those four words match. A new binding leaves earlier commands' buffers intact.
+Across five alternating reference runs per version, the two window layouts each
+drew 360 warm frames with three rotating drawables. Parameter allocations fell
+from 720 to zero across the two layouts. The median time to record the draw,
+excluding submit and completion, went from 311 to 307 µs at full width and from
+364 to 274 µs with the two-column border (median of the five run medians).
+These times were measured on the Linux host. Of 30 isolated window-sink tests,
+29 passed on both builds. The remaining colour-table comparison differed by
+one blue-channel level on the reference driver in both builds.
+
+In a separate two-minute Home gesture with ikernel frame logging enabled, SurfaceFlinger
+recorded 105.69 FPS. The log covered 13,245 intervals between completed swaps. For
+146 of the 147 intervals over 25 ms, waiting for the next SwapEnd took longer than
+the work remaining once the swap was available. The longest interval was 126 ms, with
+111 ms before the next swap and 15 ms after. Across 118 input log groups, the
+longest recorded gap between arriving move samples was 13.4 ms.
+
+The compositor also depends on Mach messages reaching its workloop. For a
+receiving Mach-port knote, ikernel now selects a message, dequeues it and checks
+the remaining set members under one IPC lock. It writes the message and requested
+trailer directly to their final address in the kevent buffer. Each subsequent
+message consumes the remaining space, including when filling the buffer forwards.
+XNU describes the buffer direction and returned lengths in its
+[Mach-port filter](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_pset.c).
+
+In an Android arm64 QEMU benchmark using the real kevent entry point, the ready
+sender was the last member in sets of 1, 64 and 512 ports. Each version ran seven
+times, draining 1,280 queued messages per combination of set size and message size.
+The median time per call fell 27–41% across the nine cases. At 4 KiB the medians
+were 8.44 to 6.16 µs for a single member and 11.26 to 7.19 µs for 512 members.
+The device trace contains scheduling events without sampled guest call stacks;
+the share of on-device frame time attributable to this path remains unmeasured.
+
+Mach port sets now index their nonempty member queues under the shared IPC lock.
+Sets of up to 64 members store the ready slots in one word. Larger sets also
+summarize nonempty words and groups. The lowest ready slot preserves the existing
+receive order when several members have messages. Draining a shared member via
+one set also clears its ready bit in every other set.
+
+Seven alternating Android arm64 runs under QEMU measured sending and receiving
+a 24-byte message with the sole active port at the end of the set. Median time
+per message was 4.97 µs on both builds for one member, 5.66 to 4.74 µs for 512,
+and 12.50 to 4.68 µs for 4,097. When all 4,097 ports were queued and then drained,
+the median went from 8.42 to 4.41 µs per message. In a separate seven-run test
+through the kevent entry point, delivering a 4 KiB message took 6.29 to 6.24 µs
+for one member, 7.30 to 6.25 µs for 512, and 14.07 to 6.28 µs for 4,097.
+Sixteen differential runs over
+1.28 million operations matched the previous implementation's results for
+selection, message contents, return codes and readiness after membership changes.
+
+The GPU host used to hold the display mutex across a shared-event import reply. A
+ready event for another frame could wait for that unrelated reply. The host now
+initializes the listen queue once, serializes imports of the same port, and allows
+imports of different ports to overlap. Each timeline wakes its own waiters. A late
+IRQ stays associated with its object, and unname drains an admitted control write
+before destruction.
+
+In a controlled Android arm64 host test under QEMU, the device withheld one
+import reply for 16.67 ms. Reading a previously ready event of another port took
+16.858 ms median on the original code and 0.008 ms on the candidate, across 99
+reads per version. This measures the contention cost under the injected delay.
+The GPU host's ring test also completed 100 runs covering out-of-order replies,
+early IRQs, a refused import and its retry, and unname during import.
+
+After preparing the GPU sources, build the standalone ring test with the Android
+NDK's arm64 C++ compiler. It runs on Android or with QEMU user-mode on Linux.
+
+```sh
+RVG=work/src/reims-vgpu
+"$CXX_aarch64_linux_android" -std=c++17 -O2 -pthread -static -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -I"$RVG/crates/reims-vgpu-c/include" -I"$RVG/crates/reims-vgpu-graphics/include" \
+    -I"$RVG/guest/kext/src" -Ikernel gpu/tests/display-import.cpp -o build/host/display-import
+qemu-aarch64-static build/host/display-import
+```
+
+### Control-ring backpressure
+
+A display submitter formerly held the window copy mutex while waiting for space
+on the control ring. A copy notice and generic completion records could both block
+the IRQ thread behind it. Submissions now serialize separately. The host registers
+the copy and sequence before publishing the producer index, then routes replies by
+sequence. A delayed refusal can only clear the block for its own sequence.
+
+The Android arm64 regression in `gpu/tests/present-completion.cpp` fills the submit
+ring and drives the production IRQ thread. It completed 101 runs with a pending
+window copy, an unrelated reply, and late and refused presents. In a separate A/B
+under QEMU, each version held the next submission for 16.67 ms. Median time from
+injecting the copy and completion records to the ordinary caller returning fell
+from 19.466 to 2.988 ms across 101 alternating samples per version. P99 went
+from 19.877 to 3.737 ms. These timings describe the injected ring stall.
+
+### Retiring IOSurface writes
+
+The two-minute instrumented Home log contained 13,232 surface retirement calls.
+The host used to scan every live surface for each call while holding the surface
+mutex. Each queue now tracks its pending surfaces and reuses its list across
+frames. A CPU download removes only the writes in its snapshot. Surfaces can be
+destroyed and their IDs reused while other queues still have pending writes.
+
+On Android arm64 under QEMU, nine alternating runs timed 4,096 pairs of write
+registration and retirement through the host method dispatcher. With one write
+pending at a time, the median pair took 16.72 µs before and 16.10 µs after among
+32 live surfaces. Among 2,048 it took 36.14 and 18.93 µs. A separate dense test
+kept two writes per surface pending at once. At 1,024 surfaces and eight queues
+its time per surface went from 16.20 to 15.98 µs. With one queue it went from
+15.77 to 15.92 µs. These figures include write registration and retirement.
+
+`gpu/tests/surface-writes.cpp` checks the index against the previous scan with
+duplicate and out-of-order writes, surface ID reuse, unrelated queues, and writes
+arriving during a CPU download. It builds with the same flags as the import test.
+
+## Touch and IOSurface contention
+
+The Android phone panel previously queried the GPU layer's frame count on every
+touch to decide whether a watch face could be tilted. It also acquired the
+canvas lock for each pointer sample's coordinates and to check the boot splash.
+The phone now takes one snapshot of the panel bounds per motion event. The
+watch still checks the frame count, which the display bridge publishes atomically.
+The active splash continues to process touch under the canvas lock.
+
+A desktop JVM fixture ran the panel's touch handler and outgoing stream while a
+renderer held the canvas lock for a requested 16.67 ms. It checked both fingers'
+historical and current coordinates, phases and timestamps on the wire. Across 150
+two-finger MOVE events per version, median handler time fell from 17.725 to
+0.020 ms and P99 from 21.386 to 0.342 ms. The timings end at queuing for the writer.
+
+In ikernel, each process looks up its mapped IOSurfaces by ID. Creating or
+releasing the last mapping leaves the index accessible to work on other IDs.
+Concurrent callers for the same ID share the result of a successful first map.
+Fork waits for mapping changes to finish before taking its copy of the index.
+The arm64 host regression uses surfaces created in a second process and checks
+an allocation failure followed by a retry, concurrent holds, last-reference
+release, and a fork requested during a first mapping.
+
+An Android arm64 benchmark under QEMU paused one allocation for a requested
+16.67 ms and timed an operation on a different surface. Each row has 69 samples
+per version. The fixture uses a shared file for the GPU memory and Linux mmap.
+
+| Concurrent operation | Previous median | Candidate median |
+| --- | ---: | ---: |
+| Retain, look up and release a mapped surface | 16.967 ms | 0.011 ms |
+| First map of a different surface | 16.973 ms | 0.049 ms |
+
+Without an imposed stall, each run performed 32,768 retain/lookup/release cycles
+on pseudorandom live IDs. Across seven alternating runs, the median time per
+cycle with 1,024 surfaces fell from 10.881 to 7.944 µs. With one surface it
+was 7.885 and 7.947 µs. The prior phone capture did not record map counts
+or time spent contending for this lock.
+
+## Repeating the display measurement
+
+Build the input fixture with a JDK and Android SDK, then install it on the test phone.
+The fixture injects a continuous 120 Hz triangular drag into the foreground app.
+Open the iDroid Home Screen for horizontal motion or a scrollable Settings page for
+vertical motion. The guest panel here is 1170 × 2532 on a 1220 × 2656 Android display.
+
+```sh
+python3 gpu/perf/framebench/build.py "$ANDROID_HOME/platforms/android-36/android.jar" \
+    "$ANDROID_HOME/build-tools/36.0.0" build/gpu/framebench/framebench.apk
+adb install -r build/gpu/framebench/framebench.apk
+python3 gpu/perf/sustained.py --package dev.idroid.perf --axis horizontal --seconds 120 --output home.json
+python3 gpu/perf/sustained.py --package dev.idroid.perf --axis vertical --seconds 120 --output settings.json
+python3 gpu/perf/sustained.py --replay home.json
+```
+
+For a run with ikernel frame logging, pass its log with
+`--replay home.json --swap-log ikernel.log`. New fixture captures save the
+Android DOWN and UP event timestamps. The replay matches both to a completed
+guest HID contact and reports how many MOVE samples arrived, how many had valid
+times, and how many reached the queue more than one guest refresh period late.
+The age runs from the Android sample timestamp through HID enqueue and any
+queue notification. A full queue counts as a rejected contact sample. Old
+captures retain their display results. For a simultaneous Perfetto trace with
+Vulkan acquire/present slices and scheduler events, run
+`python3 gpu/perf/window-pipeline.py home.pftrace home.json --trace-processor trace_processor_shell`.
+The trace reader aligns Android monotonic time to the trace clock and reports loss counters.
+
+The sampler records actual present times from the panel layer across the complete
+finger-down interval. It checks the overlapping SurfaceFlinger history for lost
+samples and retains long gaps. The output includes the slowest full second,
+P95/P99/P99.9, the longest interval and the temperatures at both ends.
+The first present after DOWN can contain a picture already in flight. Measuring
+touch-to-visible-motion requires identifying the first frame showing the response.
+Compare at similar temperatures and repeat the gesture for ten minutes after warm-up
+to expose sustained clock limits. The offline candidate's on-device results are pending.

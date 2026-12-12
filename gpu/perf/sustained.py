@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Measure SurfaceFlinger presents throughout one framebench gesture, or replay its JSON."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import statistics
+import subprocess
+import time
+
+
+def summary(record, hz):
+    start, end = record["start_ns"], record["end_ns"]
+    frames = record["timestamps_ns"]
+    if (end <= start or len(frames) < 2 or frames[0] < start or frames[-1] > end
+            or any(b <= a for a, b in zip(frames, frames[1:]))):
+        raise ValueError("incomplete or unordered display timestamps")
+    intervals = [(b - a) / 1e6 for a, b in zip(frames, frames[1:])]
+    quantiles = statistics.quantiles(intervals, n=1000, method="inclusive") if len(intervals) > 1 else intervals * 999
+    period = 1000 / hz
+    missed = sum(max(0, int(ms / period + 0.5) - 1) for ms in intervals)
+    seconds = (end - start) / 1e9
+    per_second = [0] * ((end - start) // 1_000_000_000)
+    for t in frames:
+        index = (t - start) // 1_000_000_000
+        if index < len(per_second):
+            per_second[index] += 1
+    return dict(seconds=round(seconds, 3), frames=len(frames), moves=record.get("moves"),
+                fps=round(len(frames) / seconds, 2), median_ms=round(statistics.median(intervals), 2),
+                p95_ms=round(quantiles[949], 2), p99_ms=round(quantiles[989], 2),
+                p99_9_ms=round(quantiles[998], 2), max_ms=round(max(intervals), 2),
+                estimated_missed_refreshes=missed, gaps_over_100ms=sum(ms > 100 for ms in intervals),
+                worst_full_second_frames=min(per_second, default=None),
+                first_present_after_down_ms=round((frames[0] - start) / 1e6, 2),
+                last_present_before_up_ms=round((end - frames[-1]) / 1e6, 2),
+                battery_c=record.get("battery_c"), capture_gaps=record.get("capture_gaps"),
+                target_hz=hz)
+
+
+def parse_latency(output):
+    lines = output.splitlines()
+    period = int(lines[0]) if lines and lines[0].strip().isdigit() else 0
+    if not period:
+        raise ValueError("SurfaceFlinger returned no refresh period for the selected layer")
+    frames = set()
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) == 3:
+            present = int(fields[1])
+            if 0 < present < (1 << 63) - 1:
+                frames.add(present)
+    return period, frames
+
+
+def swap_intervals(record, path):
+    """Compare the time waiting for a new SwapEnd with the remaining work to publish it."""
+    pattern = re.compile(r"frames: (\d+) swaps .*?last swap at (\d+) monotonic ms;(.+)")
+    intervals = []
+    previous = None
+    incomplete = 0
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            m = pattern.search(line)
+            if not m:
+                continue
+            count, queued = int(m[1]), int(m[2])
+            entries = [(int(a), int(b)) for a, b in re.findall(r"<?(\d+)\+(\d+)", m[3])]
+            if count != len(entries):
+                # The per-second diagnostic line has a bounded text buffer.
+                if record["start_ns"] <= queued * 1_000_000 <= record["end_ns"]:
+                    incomplete += 1
+                previous = None
+                continue
+            queued -= sum(delta for delta, _ in entries)
+            if previous and previous[0] != queued:
+                previous = None
+            for delta, latency in entries:
+                queued += delta
+                done = queued + latency
+                if (previous and record["start_ns"] <= previous[0] * 1_000_000 and
+                        previous[1] <= done and done * 1_000_000 <= record["end_ns"]):
+                    gap = max(0, queued - previous[1])
+                    intervals.append((done - previous[1], gap, done - max(queued, previous[1])))
+                previous = (queued, done)
+    if not intervals:
+        raise ValueError("no complete ikernel swap intervals in the gesture")
+    result = dict(intervals=len(intervals), incomplete_log_groups=incomplete)
+    for ms in (12.5, 25, 40):
+        slow = [row for row in intervals if row[0] > ms]
+        result[f"over_{ms:g}ms"] = dict(count=len(slow),
+                                      waiting_for_next_swap_longer=sum(g > work for _, g, work in slow),
+                                      equal=sum(g == work for _, g, work in slow),
+                                      interval_total_ms=sum(t for t, _, _ in slow),
+                                      waiting_for_next_swap_total_ms=sum(g for _, g, _ in slow))
+    total, gap, work = max(intervals)
+    result["longest_ms"] = dict(interval=total, waiting_for_next_swap=gap, after_swap_available=work)
+    return result
+
+
+def touch_delivery(record, path):
+    """Match Android sample times to the contact seen by the guest's HID service."""
+    down, up = record.get("down_event_ns"), record.get("up_event_ns")
+    if down is None or up is None:
+        return None
+    pattern = re.compile(r"touch delivery: down_ns (\d+) end_ns (\d+) phase (\d+) moves (\d+) timed (\d+) "
+                         r"rejected (\d+) period_ns (\d+) late (\d+) mean_us ([\d.]+) max_us ([\d.]+)")
+    found = []
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            m = pattern.search(line)
+            if m and (int(m[1]), int(m[2]), int(m[3])) == (down, up, 2):
+                found.append(m)
+    if len(found) != 1:
+        return dict(status="unmatched" if not found else "ambiguous", matching_contacts=len(found))
+    m = found[0]
+    moves, timed, rejected, period, late = map(int, m.groups()[3:8])
+    if late > timed or timed > moves or rejected > moves + 2:
+        raise ValueError("inconsistent guest input counts")
+    return dict(status="matched", injected_moves=record.get("moves"), guest_moves=moves,
+                timed_moves=timed, rejected_contact_samples=rejected, target_period_ns=period,
+                moves_over_period=late, mean_ms=float(m[9]) / 1000 if timed else None,
+                max_ms=float(m[10]) / 1000 if timed else None)
+
+
+def capture(args):
+    adb = [args.adb] + (["-s", args.serial] if args.serial else [])
+
+    def shell(command):
+        return subprocess.check_output([*adb, "shell", command], text=True, timeout=12)
+
+    def check_focus():
+        windows = shell("dumpsys window windows")
+        if not any("mCurrentFocus=" in line and args.package + "/" in line for line in windows.splitlines()):
+            raise ValueError(f"{args.package} lost foreground focus")
+
+    def temperature():
+        match = re.search(r"temperature:\s*(-?\d+)", shell("dumpsys battery"))
+        return int(match[1]) / 10 if match else None
+
+    check_focus()
+    layers = [line for line in shell("dumpsys SurfaceFlinger --list").splitlines()
+              if re.fullmatch(r"iDroid panel#\d+", line)]
+    if len(layers) != 1:
+        raise ValueError(f"expected one iDroid panel, found {layers}")
+    layer = layers[0]
+    sizes = re.findall(r"(?:Physical|Override) size:\s*(\d+)x(\d+)", shell("wm size"))
+    if not sizes:
+        raise ValueError("unable to read Android display size")
+    width, height = sizes[-1]
+    timestamps, gaps, periods = set(), [], set()
+    last = None
+    sampled = False
+
+    def sample():
+        nonlocal last, sampled
+        period, current = parse_latency(shell("dumpsys SurfaceFlinger --latency " + shlex.quote(layer)))
+        periods.add(period)
+        if current:
+            if sampled and last is None and len(current) >= 127:
+                gaps.append([0, min(current)])
+            elif last is not None and max(current) > last and current.isdisjoint(timestamps):
+                gaps.append([last, min(t for t in current if t > last)])
+            elif last is not None and max(current) < last:
+                raise ValueError("display latency history moved backwards")
+            last = max(current)
+            timestamps.update(current)
+        sampled = True
+
+    before = temperature()
+    sample()
+    command = (f"am instrument -w -r -e seconds {args.seconds} -e axis {args.axis} "
+               f"-e width {width} -e height {height} dev.idroid.framebench/.Drag")
+    proc = subprocess.Popen([*adb, "shell", command], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    began = time.monotonic()
+    next_focus = began + 2
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now > began + args.seconds + 20:
+                raise TimeoutError("input instrumentation did not finish")
+            if now >= next_focus:
+                check_focus()
+                next_focus = now + 2
+            sample()
+            time.sleep(0.15)
+        sample()
+        check_focus()
+    finally:
+        if proc.poll() is None:
+            try:
+                shell("am force-stop dev.idroid.framebench")
+            finally:
+                proc.kill()
+                proc.wait()
+    output = proc.communicate()[0]
+    fields = dict(re.findall(r"INSTRUMENTATION_RESULT: (startNs|endNs|moves|downEventNs|upEventNs)=(\d+)", output))
+    if proc.returncode or not {"startNs", "endNs", "moves"} <= fields.keys() or "INSTRUMENTATION_CODE: -1" not in output:
+        raise ValueError("input instrumentation failed: " + output[-500:])
+    start, end = int(fields["startNs"]), int(fields["endNs"])
+    return dict(start_ns=start, end_ns=end, moves=int(fields["moves"]), axis=args.axis, layer=layer,
+                down_event_ns=int(fields["downEventNs"]) if "downEventNs" in fields else None,
+                up_event_ns=int(fields["upEventNs"]) if "upEventNs" in fields else None,
+                display_size=[int(width), int(height)], battery_c=[before, temperature()],
+                refresh_periods_ns=sorted(periods), timestamps_ns=sorted(t for t in timestamps if start <= t <= end),
+                capture_gaps=[g for g in gaps if g[1] >= start and g[0] <= end])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--replay", type=Path)
+    mode.add_argument("--output", type=Path, help="save the timestamps of a new gesture")
+    parser.add_argument("--seconds", type=int, default=120)
+    parser.add_argument("--axis", choices=["horizontal", "vertical"], default="horizontal")
+    parser.add_argument("--hz", type=int, default=120)
+    parser.add_argument("--package", default="dev.idroid.panel")
+    parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    parser.add_argument("--adb", default="adb")
+    parser.add_argument("--swap-log", type=Path, help="correlate this run's ikernel --log frames output")
+    args = parser.parse_args()
+    if args.seconds < 1 or args.hz < 1:
+        parser.error("duration and target refresh must be positive")
+    record = json.loads(args.replay.read_text()) if args.replay else capture(args)
+    if args.output:
+        args.output.write_text(json.dumps(record))
+    result = summary(record, args.hz)
+    if args.swap_log:
+        result["ikernel_swap_intervals"] = swap_intervals(record, args.swap_log)
+        delivery = touch_delivery(record, args.swap_log)
+        if delivery is not None:
+            result["android_event_to_guest_hid"] = delivery
+    print(json.dumps(result, indent=2))
+    if record.get("capture_gaps"):
+        raise SystemExit("latency ring lost overlap during the gesture; repeat the capture")
+
+
+if __name__ == "__main__":
+    main()
