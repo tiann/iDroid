@@ -27,6 +27,7 @@
 
 #include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "aio.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
@@ -1159,11 +1160,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_pread: case B_pread_nocancel: {
-      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      return host(r);
+      return host(aio::pread_guest(static_cast<int>(a[0]), a[1], a[2], a[3]));
     }
+    case B_aio_read: return aio::submit(a[0], 1);
+    case B_aio_write: return aio::submit(a[0], 2);
+    case B_aio_fsync:
+      if (a[0] != 0x80) return Sys::fail(d::EINVAL_);  // Darwin O_SYNC
+      return aio::submit(a[1], 3);
+    case B_aio_error: return aio::error(a[0]);
+    case B_aio_return: return aio::result(a[0]);
+    case B_aio_cancel: return aio::cancel(static_cast<int>(a[0]), a[1]);
+    case B_aio_suspend: case B_aio_suspend_nocancel:
+      return aio::suspend(a[0], static_cast<int>(a[1]), a[2]);
     case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
     case B_pwritev: case B_pwritev_nocancel:
       return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
@@ -1209,6 +1217,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd) return Sys::fail(d::EBADF_);
+      aio::Closing closing(fd);
       if (fd >= 0) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
@@ -1250,7 +1259,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      aio::Closing closing(from != to && to >= 0 && fcntl(from, F_GETFD) >= 0 ? to : -1);
+      if (closing.fd >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -1264,7 +1274,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
-      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      aio::Closing closing(to >= 0 && fcntl(from, F_GETFD) >= 0 ? to : -1);
+      if (closing.fd >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
         lo = net_lo_closing(to);

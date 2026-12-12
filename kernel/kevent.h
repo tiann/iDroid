@@ -11,6 +11,8 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+int aio_register(int fd, uint64_t cb, uint64_t value, uint64_t request, int* slot);
+void aio_completed(int slot, uint64_t request, int64_t result, int error);
 void socket_connecting(int fd);
 void fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
