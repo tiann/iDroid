@@ -198,6 +198,7 @@ class DisplayOut {
 
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
+    prctl(PR_SET_NAME, "gpuh-disp", 0, 0, 0);
     for (;;) {
       int sv[2];
       if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {

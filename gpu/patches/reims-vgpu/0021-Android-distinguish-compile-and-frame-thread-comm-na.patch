@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iHyper <ihyper@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:06:01 +0700
+Subject: [PATCH] Android: distinguish compile and frame thread comm names
+
+Linux truncates /proc/self/task/<tid>/comm at 15 bytes, causing
+reims-vgpu.graphics-compile-*, -ring0-*, -queue-*, -control, and
+-refresh* to all collide on 'reims-vgpu.grap'. Use distinct <=15-char
+prefixes on Android so gpu-host and ADPF can boost and pin frame-critical
+decoder/control threads while keeping background shader compile workers
+unpinned at nice 0.
+
+Signed-off-by: iHyper <ihyper@users.noreply.github.com>
+---
+ crates/reims-vgpu-graphics/src/device.rs      | 24 ++++++++++++++++---
+ .../reims-vgpu-graphics/src/device/lanes.rs   |  3 +++
+ crates/reims-vgpu/src/graphics/compile.rs     |  3 +++
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 281774ea9d94f782ac9b7e2fc4ee6fdf0673c678..7571ae0336136bb137537038a4760fc40058c3da 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2232,8 +2232,12 @@ impl Device {
+         // A queue's service thread and completion poster reach the shared state weakly.
+         let _ = shared.weak_self.set(Arc::downgrade(&shared));
+         let control = Arc::clone(&shared);
++        #[cfg(target_os = "android")]
++        let control_name = "reims-vgpu.ctrl".to_owned();
++        #[cfg(not(target_os = "android"))]
++        let control_name = "reims-vgpu.graphics-control".to_owned();
+         std::thread::Builder::new()
+-            .name("reims-vgpu.graphics-control".to_owned())
++            .name(control_name)
+             .spawn(move || {
+                 crate::threads::started();
+                 control.control_thread();
+@@ -2241,6 +2245,12 @@ impl Device {
+             .ok()?;
+         for display in 0..shared.display_count() {
+             let refresh = Arc::clone(&shared);
++            #[cfg(target_os = "android")]
++            let name = match display {
++                0 => "reims-vgpu.rfsh".to_owned(),
++                _ => format!("reims-vgpu.rfsh{display}"),
++            };
++            #[cfg(not(target_os = "android"))]
+             let name = match display {
+                 0 => "reims-vgpu.graphics-refresh".to_owned(),
+                 _ => format!("reims-vgpu.graphics-refresh-{display}"),
+@@ -3468,8 +3478,12 @@ impl Shared {
+                 queues.by_ring.insert(q.submit_offset, Arc::clone(&queue));
+             }
+             let service = Arc::clone(&queue);
++            #[cfg(target_os = "android")]
++            let q_name = format!("reims-vgpu.q-{:#x}", q.obj_id);
++            #[cfg(not(target_os = "android"))]
++            let q_name = format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id);
+             std::thread::Builder::new()
+-                .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
++                .name(q_name)
+                 .spawn(move || me.queue_service_restored(&service))
+                 .map_err(|_| "failed to spawn restored queue thread")?;
+             self.route(&queue);
+@@ -5426,8 +5440,12 @@ impl Shared {
+             self.gate.every();
+         }
+         let service = Arc::clone(&queue);
++        #[cfg(target_os = "android")]
++        let q_name = format!("reims-vgpu.q-{:#x}", q.obj_id);
++        #[cfg(not(target_os = "android"))]
++        let q_name = format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id);
+         let started = std::thread::Builder::new()
+-            .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
++            .name(q_name)
+             .spawn(move || {
+                 crate::threads::started();
+                 me.queue_service(&service);
+diff --git a/crates/reims-vgpu-graphics/src/device/lanes.rs b/crates/reims-vgpu-graphics/src/device/lanes.rs
+index 40d08dcac5e9b1495a595aedb144f97d47e93a9c..4980e5f77ac6bdce07a9730a01a94a1a1f87be3d 100644
+--- a/crates/reims-vgpu-graphics/src/device/lanes.rs
++++ b/crates/reims-vgpu-graphics/src/device/lanes.rs
+@@ -151,6 +151,9 @@ use crate::wire::*;
+ 
+ /// The name of ring 0's thread `index` (the module doc, "Threads").
+ pub(super) fn thread_name(index: usize) -> String {
++    #[cfg(target_os = "android")]
++    return format!("reims-vgpu.rng{index}");
++    #[cfg(not(target_os = "android"))]
+     format!("reims-vgpu.graphics-ring0-{index}")
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 110e305b7e46dadac5ec3dbcb4ec45a6d427043f..a48dcb0c57d1a010dccf93a42eb781c4e1649323 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -205,6 +205,9 @@ impl CompileOf {
+ }
+ 
+ /// The prefix of the pool's threads' names, each `reims-vgpu.graphics-compile-<n>`.
++#[cfg(target_os = "android")]
++pub(crate) const THREAD_PREFIX: &str = "reims-vgpu.cmp-";
++#[cfg(not(target_os = "android"))]
+ pub(crate) const THREAD_PREFIX: &str = "reims-vgpu.graphics-compile-";
+ 
+ /// The bytes of a compile's description the thread's record of it keeps ([`InFlight`]): a
