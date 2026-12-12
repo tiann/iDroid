@@ -38,11 +38,20 @@ public final class LogOptionsTest {
         check(LogOptions.keep("[42] OPEN(0x1, 0x2, 0, 0) = 0", LogOptions.words("open"), false));
         check(!LogOptions.keep("[42] stat64(0x1, 0x2, 0, 0) = 0", LogOptions.words("open"), false));
 
-        // The two rules narrow together: a line that either keeps is kept.
+        // The two rules narrow together: with both on, a line is kept only when it is an
+        // error and holds one of the words.
         String[] words = LogOptions.words("unlink");
-        check(LogOptions.keep("[42] unlink(0x1, 0x2, 0, 0) = 0", words, true));
-        check(LogOptions.keep("[42] open(0x1, 0x2, 0, 0) = errno 0x2", words, true));
+        check(!LogOptions.keep("[42] unlink(0x1, 0x2, 0, 0) = 0", words, true));          // not an error
+        check(!LogOptions.keep("[42] open(0x1, 0x2, 0, 0) = errno 0x2", words, true));    // not the word
+        check(LogOptions.keep("[42] unlink(0x1, 0x2, 0, 0) = errno 0xd", words, true));   // both
         check(!LogOptions.keep("[42] gettimeofday(0, 0, 0, 0) = 0", words, true));
+
+        // An error is not only an errno: the kernel's notes, and what the tools that write
+        // the other logs say when a step of theirs did not happen.
+        check(LogOptions.keep("ikernel: pid 42 (x) truncates the kernel log: refused", none, true));
+        check(LogOptions.keep("fwprep: failed to unpack the image", none, true));
+        check(LogOptions.keep("AndroidRuntime: FATAL EXCEPTION: main", none, true));
+        check(!LogOptions.keep("fwprep: unpacked the image", none, true));
 
         // What the settings say the archive keeps.
         check("16 MB".equals(LogOptions.describe(16, none, false)));

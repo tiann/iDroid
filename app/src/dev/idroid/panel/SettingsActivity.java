@@ -267,7 +267,9 @@ public final class SettingsActivity extends Activity {
         ui.footer(g, getString(R.string.settings_kernel_log_next));
         // What the record holds is not only the calls: a report that carries it is the user's
         // to make, and it should say so before they make it.
-        if (logging) ui.footer(g, getString(R.string.settings_kernel_log_warn));
+        // Said whether or not the record is being written now: an archive kept from an earlier
+        // boot carries the same thing, and it is the sharing that decides who reads it.
+        ui.footer(g, getString(R.string.settings_kernel_log_warn));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         g = group(null);
@@ -395,7 +397,7 @@ public final class SettingsActivity extends Activity {
         ui.footer(g, getString(R.string.logs_filter_detail));
 
         g = group(null);
-        row(g, getString(R.string.logs_what), LogOptions.describe(mb, words, errors), null);
+        row(g, getString(R.string.logs_what), logsSummary(), null);
     }
 
     /** What ikernel records: every call, or the calls that name a file. */
@@ -448,9 +450,19 @@ public final class SettingsActivity extends Activity {
     /** What the archive keeps now, said in one line under the entry. */
     private String logsSummary() {
         android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
-        return LogOptions.describe(LogOptions.tailMb(panel.getString(LogOptions.KEY_TAIL, null)),
-                LogOptions.words(panel.getString(LogOptions.KEY_FILTER, null)),
-                panel.getBoolean(LogOptions.KEY_ERRORS, false));
+        int mb = LogOptions.tailMb(panel.getString(LogOptions.KEY_TAIL, null));
+        String[] words = LogOptions.words(panel.getString(LogOptions.KEY_FILTER, null));
+        boolean errors = panel.getBoolean(LogOptions.KEY_ERRORS, false);
+        String size = mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB";
+        String rule = logRule(words, errors);
+        return rule.isEmpty() ? size : size + ", " + rule;
+    }
+
+    /** What a line has to be to be kept, in the language of the screen; empty when it is anything. */
+    private String logRule(String[] words, boolean errors) {
+        if (words.length == 0) return errors ? getString(R.string.logs_rule_errors) : "";
+        String list = TextUtils.join(", ", words);
+        return getString(errors ? R.string.logs_rule_errors_and_words : R.string.logs_rule_words, list);
     }
 
     private void about() {

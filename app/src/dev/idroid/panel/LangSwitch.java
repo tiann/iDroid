@@ -20,7 +20,17 @@ final class LangSwitch {
         String stored = base.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getString(Lang.KEY, Lang.SYSTEM);
         java.util.Locale locale = Lang.localeOf(stored);
-        if (locale == null) return base;
+        if (locale == null) {
+            // The phone's own language - which is not "keep what the context has": the
+            // process's own context was wrapped at startup with whatever was chosen then, and
+            // a screen's context is made from it, so choosing "follow the phone" after having
+            // chosen a language would otherwise keep that language until the process restarts.
+            // The configuration to go back to is the one the process started with, which the
+            // application keeps (PanelApplication.plain).
+            Context root = PanelApplication.plain();
+            if (root == null || root == base) return base;
+            return base.createConfigurationContext(new Configuration(root.getResources().getConfiguration()));
+        }
         Configuration config = new Configuration(base.getResources().getConfiguration());
         config.setLocale(locale);
         config.setLocales(new LocaleList(locale));

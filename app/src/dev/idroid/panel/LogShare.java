@@ -147,24 +147,27 @@ final class LogShare {
                 for (int n; (n = r.read(buf)) > 0; ) out.write(buf, 0, n);
             } else {
                 long kept = 0, seen = 0;
-                StringBuilder line = new StringBuilder();
+                // The bytes of a line as they are, and the same bytes read as text for the
+                // rule: a name in a log is UTF-8, and reading it a byte to a char and writing
+                // it back as UTF-8 would double every byte over 0x7f - a Chinese file name
+                // would arrive as rubble, and a word typed in Chinese would never match.
+                java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream(256);
                 for (int n; (n = r.read(buf)) > 0; ) {
                     for (int i = 0; i < n; ++i) {
-                        char ch = (char) (buf[i] & 0xff);  // the logs are ASCII
-                        if (ch != '\n') { line.append(ch); continue; }
+                        if (buf[i] != '\n') { line.write(buf[i]); continue; }
                         ++seen;
-                        if (LogOptions.keep(line.toString(), words, errorsOnly)) {
-                            line.append('\n');
-                            out.write(line.toString().getBytes("UTF-8"));
+                        if (LogOptions.keep(new String(line.toByteArray(), "UTF-8"), words, errorsOnly)) {
+                            line.write('\n');
+                            out.write(line.toByteArray());
                             ++kept;
                         }
-                        line.setLength(0);
+                        line.reset();
                     }
                 }
-                if (line.length() > 0) {  // (a last line with no newline of its own)
+                if (line.size() > 0) {  // (a last line with no newline of its own)
                     ++seen;
-                    if (LogOptions.keep(line.toString(), words, errorsOnly)) {
-                        out.write(line.toString().getBytes("UTF-8"));
+                    if (LogOptions.keep(new String(line.toByteArray(), "UTF-8"), words, errorsOnly)) {
+                        out.write(line.toByteArray());
                         ++kept;
                     }
                 }

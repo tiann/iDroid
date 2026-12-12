@@ -61,23 +61,45 @@ final class LogOptions {
     }
 
     /**
-     * Whether a line of the log is kept. A line is kept when it matches any rule that is on,
-     * and every line is kept when none is: the two rules narrow the archive, they do not
-     * decide for each other.
+     * Whether a line of the log is kept. The rules narrow together: with both on, a line is
+     * kept only when it is an error *and* holds one of the words. Every line is kept when no
+     * rule is on - which is the archive of a fault nobody knows the shape of yet.
      *
-     * "Only errors" keeps the lines that carry an error and the kernel's own notes
-     * (`ikernel:`), which is what says a log was cut short or a file was replaced.
+     * "Only errors" keeps the lines that say something went wrong: the answer of a call that
+     * failed (`errno N`), the kernel's own notes (`ikernel:`), and the words the preparation
+     * tools and Android's own programs use for a failure. A log whose setup half failed is a
+     * log about a fault, and those lines are not all `errno`.
      */
     static boolean keep(String line, String[] words, boolean errorsOnly) {
         if (line == null) return false;
         if (words.length == 0 && !errorsOnly) return true;
         String lower = line.toLowerCase(java.util.Locale.ROOT);
+        if (errorsOnly && !isError(lower)) return false;
+        if (words.length == 0) return true;
         for (String w : words) if (lower.contains(w)) return true;
-        if (!errorsOnly) return false;
-        return lower.contains("errno ") || lower.startsWith("ikernel:");
+        return false;
     }
 
-    /** How the settings say what is being kept: the size, and what of it. */
+    /** Whether a line of a log, in lower case, says that something went wrong. */
+    static boolean isError(String lower) {
+        if (lower.startsWith("ikernel:")) return true;  // the kernel's notes: a cut log, a refusal
+        if (lower.contains("errno ")) return true;      // the answer of a call that failed
+        for (String bad : ERROR_WORDS) if (lower.contains(bad)) return true;
+        return false;
+    }
+
+    /** How the tools that write these logs, and Android's own, say a thing did not happen. */
+    private static final String[] ERROR_WORDS = {
+        " failed", " failure", " cannot ", " can't ", " could not", " unable to", " refused",
+        " denied", " error", "exception", "no such file", "not found",
+    };
+
+    /**
+     * What an archive keeps, for the line it writes about itself and for the settings' last
+     * row: the size, and what of it. English, because it is the archive's own metadata, read
+     * by whoever the report goes to; a screen says the same thing out of its own resources
+     * (SettingsActivity.logsSummary), in the language the screen is in.
+     */
     static String describe(int mb, String[] words, boolean errorsOnly) {
         String size = mb <= 0 ? "the whole log" : mb + " MB";
         String rule = rule(words, errorsOnly);
