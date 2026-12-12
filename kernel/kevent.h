@@ -12,6 +12,7 @@ namespace idroid::kevent {
 
 trap::Sys kqueue_create();
 void socket_connecting(int fd);
+void socket_listening(int fd);
 void fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
