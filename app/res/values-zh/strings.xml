@@ -209,4 +209,13 @@
     <string name="exit_launch">内核启动失败</string>
     <string name="exit_status">客体运行 %1$d 秒后退出（状态码 %2$d）\n最后的日志类别（可能无关）— %3$s</string>
     <string-array name="exit_categories"><item>未知</item><item>客体断点</item><item>内核错误</item><item>异常中止</item><item>进程退出</item></string-array>
+    <string name="tray_home">主屏幕</string>
+    <string name="tray_back">返回</string>
+    <string name="tray_switcher">多任务</string>
+    <string name="tray_control_center">控制中心</string>
+    <string name="tray_open">打开快捷操作</string>
+    <string name="tray_close">收起快捷操作</string>
+    <string name="settings_quick_tray">快捷工具栏</string>
+    <string name="settings_quick_tray_on">开：屏幕边缘显示把手，可快速回到主屏幕、返回、打开多任务和控制中心</string>
+    <string name="settings_quick_tray_off">关：屏幕边缘留给 iOS 和系统手势</string>
 </resources>
