@@ -57,6 +57,10 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
 - **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
   iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
   encrypted and will not run.)
+- **Draft a text message on Android.** Install iDroid Clip from **Settings → Clipboard**,
+  copy text in iOS, then choose **Draft SMS from iOS clipboard** in the same menu.
+  Review the text before opening your default Android SMS app to choose a recipient
+  and send it. iDroid does not read your messages or change the Android clipboard.
 
 ## How it works
 

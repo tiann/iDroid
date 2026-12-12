@@ -2,12 +2,16 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Telephony;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -50,15 +54,47 @@ final class GuestClipboard {
         }
     }
 
+    private enum Destination { IOS, ANDROID, MESSAGE }
+
     static void menu(Activity a) {
         String[] items = hasHelper(a)
                 ? new String[]{a.getString(R.string.clip_send), a.getString(R.string.clip_get),
-                        a.getString(R.string.clip_install)}
-                : new String[]{a.getString(R.string.clip_send), a.getString(R.string.clip_get)};
-        new android.app.AlertDialog.Builder(a).setTitle(R.string.clip_title)
+                        a.getString(R.string.clip_message), a.getString(R.string.clip_install)}
+                : new String[]{a.getString(R.string.clip_send), a.getString(R.string.clip_get),
+                        a.getString(R.string.clip_message)};
+        new AlertDialog.Builder(a).setTitle(R.string.clip_title)
                 .setItems(items, (dialog, i) -> {
-                    if (i == 2) Installer.installClip(a);
-                    else copy(a, i == 0);
+                    switch (i) {
+                        case 0: copy(a, Destination.IOS); break;
+                        case 1: copy(a, Destination.ANDROID); break;
+                        case 2: copy(a, Destination.MESSAGE); break;
+                        case 3: Installer.installClip(a); break;
+                    }
+                }).show();
+    }
+
+    // The user reviews the text here before it leaves iDroid. Only the default SMS app
+    // gets the body, and it owns recipient selection and sending.
+    static Intent messageDraft(String app, String body) {
+        if (app == null || app.isEmpty()) return null;
+        return new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
+                .setPackage(app).putExtra("sms_body", body);
+    }
+
+    private static void previewMessage(Activity a, String body) {
+        new AlertDialog.Builder(a).setTitle(R.string.clip_message_preview).setMessage(body)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.clip_message_open, (dialog, which) -> {
+                    try {
+                        Intent draft = messageDraft(Telephony.Sms.getDefaultSmsPackage(a), body);
+                        if (draft != null) {
+                            a.startActivity(draft);
+                            return;
+                        }
+                    } catch (ActivityNotFoundException | SecurityException ignored) {
+                        // The default app may have been removed or disabled.
+                    }
+                    Toast.makeText(a, R.string.clip_message_unavailable, Toast.LENGTH_SHORT).show();
                 }).show();
     }
 
@@ -81,15 +117,15 @@ final class GuestClipboard {
         action.accept(panel);
     }
 
-    static void copy(Activity a, boolean toGuest) {
+    private static void copy(Activity a, Destination destination) {
         if (busy) return;
         busy = true;
-        if (toGuest) {
-            transfer(a, true);
+        if (destination == Destination.IOS) {
+            transfer(a, destination);
             return;
         }
         // 设置快捷方式使用独立任务。先展示客体，让用户确认 iOS 粘贴提示。
-        whenFocused(panel -> transfer(panel, false));
+        whenFocused(panel -> transfer(panel, destination));
         if (a instanceof MainActivity) {
             if (a.hasWindowFocus()) onPanelFocus((MainActivity) a);
         } else {
@@ -99,7 +135,8 @@ final class GuestClipboard {
         }
     }
 
-    private static void transfer(Activity a, boolean toGuest) {
+    private static void transfer(Activity a, Destination destination) {
+        boolean toGuest = destination == Destination.IOS;
         ClipboardManager manager = a.getSystemService(ClipboardManager.class);
         CharSequence content = null;
         if (toGuest) {
@@ -121,10 +158,14 @@ final class GuestClipboard {
             ui.post(() -> {
                 if (!toGuest && count > HEADER) {
                     whenFocused(panel -> {
-                        panel.getSystemService(ClipboardManager.class).setPrimaryClip(
-                                ClipData.newPlainText("iOS", new String(reply, HEADER,
-                                        count - HEADER, StandardCharsets.UTF_8)));
                         busy = false;
+                        String body = new String(reply, HEADER, count - HEADER, StandardCharsets.UTF_8);
+                        if (destination == Destination.MESSAGE) {
+                            previewMessage(panel, body);
+                            return;
+                        }
+                        panel.getSystemService(ClipboardManager.class).setPrimaryClip(
+                                ClipData.newPlainText("iOS", body));
                         Toast.makeText(panel, R.string.clip_ok, Toast.LENGTH_SHORT).show();
                     });
                     if (a.hasWindowFocus()) onPanelFocus((MainActivity) a);
