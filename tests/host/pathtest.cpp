@@ -153,8 +153,9 @@ int main() {
   // are the same call with and without the prefix: only one of them follows the link.
   at("/dir/file", want);
   expect("/.nofollow/dir/file", 0, want, true, 1);
-  at("/link", want);
+  at("/dir", want);  // a link followed is the file it names
   expect("/link", 0, want, true, 0);
+  at("/link", want);  // and one left alone is the link itself
   expect("/.nofollow/link", 0, want, true, 1);
   at("/dir", want);
   expect("/.nofollow/link/../dir", 0, want, true, 1);  // ".." is the link's target's

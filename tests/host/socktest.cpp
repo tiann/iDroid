@@ -45,7 +45,7 @@ namespace path {
 const char* root() { return "/"; }
 const char* shm_dir() { return "/unused"; }
 size_t root_len() { return 1; }
-int resolve(const char* guest, bool, char* host_out, char*, const char*) {
+int resolve(const char* guest, bool, char* host_out, char*, const char*, bool*) {
   snprintf(host_out, kMax, "%s", guest);
   return 0;
 }

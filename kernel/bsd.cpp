@@ -1345,8 +1345,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+      bool nofollow = false;
+      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp, nullptr, nullptr, &nofollow)
+                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp, &nofollow);
       if (e) return Sys::fail(e);
       bool raw;
       uint32_t rdev;
@@ -1356,7 +1357,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
-      return host(access(hp, amode));
+      // "/.nofollow/" asks about the link itself: access(2) would answer for its target.
+      return host(nofollow ? faccessat(AT_FDCWD, hp, amode, AT_SYMLINK_NOFOLLOW) : access(hp, amode));
     }
     case B_access_extended: {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -1376,12 +1378,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (off) name = reinterpret_cast<const char*>(base + off);
         int32_t res = d::EINVAL_;
         char hp[path::kMax];
-        if (name && !(res = path::resolve(name, true, hp))) {
+        bool nofollow = false;
+        if (name && !(res = path::resolve(name, true, hp, nullptr, nullptr, &nofollow))) {
           int mode = 0;
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
           if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
+          else if (nofollow) res = faccessat(AT_FDCWD, hp, mode, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : d::err(errno);
           else res = access(hp, mode) == 0 ? 0 : d::err(errno);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
