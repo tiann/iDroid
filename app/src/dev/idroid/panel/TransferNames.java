@@ -36,8 +36,13 @@ final class TransferNames {
      * own choosing only if it must.
      */
     static File reserve(File dir, String name) throws IOException {
-        for (String candidate : candidates(safe(name)))
-            if (new File(dir, candidate).createNewFile()) return new File(dir, candidate);
+        String clean = safe(name);
+        for (int i = 1; i < kTries; ++i) {
+            File candidate = new File(dir, candidate(clean, i));
+            if (candidate.createNewFile()) return candidate;
+        }
+        File last = new File(dir, stamped(clean));
+        if (last.createNewFile()) return last;
         throw new IOException("cannot make a file in " + dir);
     }
 
@@ -48,20 +53,48 @@ final class TransferNames {
      * files landing in the first's.
      */
     static File mkdir(File dir, String name) throws IOException {
-        for (String candidate : candidates(safe(name, "folder")))
-            if (new File(dir, candidate).mkdir()) return new File(dir, candidate);
+        String clean = safe(name, "folder");
+        for (int i = 1; i < kTries; ++i) {
+            File candidate = new File(dir, candidate(clean, i));
+            if (candidate.mkdir()) return candidate;
+        }
+        File last = new File(dir, stamped(clean));
+        if (last.mkdir()) return last;
         throw new IOException("cannot make a directory in " + dir);
     }
 
-    /** `name`, then `base 2.ext`, `base 3.ext`, ... - the names a new entry is tried under. */
-    private static java.util.List<String> candidates(String clean) {
-        java.util.List<String> out = new java.util.ArrayList<>();
+    /** How many numbered names are tried before one stamped with the clock is tried instead. */
+    private static final int kTries = 1000;
+
+    /**
+     * The i-th name a new entry is tried under: `name`, then `base 2.ext`, `base 3.ext`, ...
+     * Made when it is tried, so an import of a thousand files that never collides builds
+     * none of the names it never reaches.
+     */
+    private static String candidate(String clean, int i) {
+        if (i == 1) return clean;  // the name itself, which is the one that usually wins
         int dot = clean.lastIndexOf('.');
         String base = dot > 0 ? clean.substring(0, dot) : clean;
-        String ext = dot > 0 ? clean.substring(dot) : "";
-        for (int i = 1; i < 1000; ++i) out.add(i == 1 ? clean : base + " " + i + ext);
-        out.add(base + " " + System.currentTimeMillis() + ext);
-        return out;
+        return base + " " + i + (dot > 0 ? clean.substring(dot) : "");
+    }
+
+    /** A name of its own once every numbered one is taken: the clock is the part that differs. */
+    private static String stamped(String clean) {
+        int dot = clean.lastIndexOf('.');
+        String base = dot > 0 ? clean.substring(0, dot) : clean;
+        return base + " " + System.currentTimeMillis() + (dot > 0 ? clean.substring(dot) : "");
+    }
+
+    /**
+     * Whether an entry the list shows is something an export can read: a folder, or a file
+     * with bytes in it. A named pipe or a socket has none, and a read of one never returns
+     * - the guest installer's FIFO is such an entry - so a folder's copy leaves it out
+     * rather than stopping there. The bits are stat(2)'s own (0170000 the file type,
+     * 0040000 a folder, 0100000 a regular file), so this stays free of Android's types.
+     */
+    static boolean mayCopy(int mode) {
+        int kind = mode & 0170000;
+        return kind == 0100000 || kind == 0040000;
     }
 
     /**

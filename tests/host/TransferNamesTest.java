@@ -56,6 +56,15 @@ public final class TransferNamesTest {
         check(part1.isFile() && part2.isFile());
         check(part1.getName().startsWith(".") && part1.getName().endsWith(".part"));
 
+        // A folder's copy reads regular files and folders: a pipe, a socket or a device has
+        // no bytes in it, and reading one (the installer's FIFO) would never return.
+        check(TransferNames.mayCopy(0100000));   // a regular file
+        check(TransferNames.mayCopy(0040000));   // a folder
+        check(!TransferNames.mayCopy(0010000));  // a FIFO
+        check(!TransferNames.mayCopy(0140000));  // a socket
+        check(!TransferNames.mayCopy(0020000));  // a character device
+        check(!TransferNames.mayCopy(0));        // could not be asked at all
+
         // The picker's answer names the tree itself; the folders below it name documents.
         check(TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents")));
         check(!TransferNames.treeRoot(Arrays.asList("tree", "primary:Documents", "document", "primary:Documents/a")));

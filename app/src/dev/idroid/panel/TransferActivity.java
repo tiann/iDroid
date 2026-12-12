@@ -127,6 +127,9 @@ public final class TransferActivity extends Activity {
             if (again != null && again.isDirectory()) dir = again;
             dirName = saved.getString("dirName");
             target = saved.getString("target");  // a picker that is still open answers here
+            // The firmware root named in the menu is a place the user asked for: that it was
+            // asked for has to survive the same replay as the folder it was asked in.
+            choseTop = saved.getBoolean("choseTop", false);
         }
 
         LinearLayout page = new LinearLayout(this);
@@ -168,6 +171,7 @@ public final class TransferActivity extends Activity {
         out.putString("dir", IosFiles.guestPath(this, dir));
         out.putString("dirName", dirName);
         out.putString("target", target);
+        out.putBoolean("choseTop", choseTop);
     }
 
     // ---- the frame -------------------------------------------------------------------
@@ -847,7 +851,12 @@ public final class TransferActivity extends Activity {
     private void copyOne(final File f) {
         new Thread(() -> {
             try {
-                final int n = pull(f, true);  // one file, which the user asked for itself
+                // A file asked for itself is copied even when it is hidden - it is the one
+                // the user named. A folder is walked by the list's own rule, as the export
+                // and "Copy all" walk it, so that a hidden entry is left out where it is
+                // not being shown.
+                final boolean withHidden = !f.isDirectory() || hidden;
+                final int n = pull(f, withHidden);
                 runOnUiThread(() -> {
                     toast(getString(R.string.transfer_received, n));
                     reload();
@@ -901,6 +910,7 @@ public final class TransferActivity extends Activity {
      * are being shown, and a copy still arriving is left out always.
      */
     private int pull(File f, boolean withHidden) throws IOException {
+        if (!TransferNames.mayCopy(kind(f))) return 0;  // a pipe or a socket: no bytes in it
         if (f.isDirectory()) {
             int n = 0;
             File[] files = f.listFiles();
@@ -914,6 +924,15 @@ public final class TransferActivity extends Activity {
         }
         IosFiles.pull(this, f);
         return 1;
+    }
+
+    /** An entry's kind as the host has it (st_mode's file-type bits); 0 if it cannot be asked. */
+    private static int kind(File f) {
+        try {
+            return android.system.Os.lstat(f.getPath()).st_mode;
+        } catch (android.system.ErrnoException e) {
+            return 0;
+        }
     }
 
     private void delete(final File f) {
