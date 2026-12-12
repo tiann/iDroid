@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor <victorwkyalo@gmail.com>
+Date: Sat, 12 Dec 2026 22:26:42 +0300
+Subject: [PATCH] Make occlusionQueryPrecise optional in the floor
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A precise occlusion query's Counting result is the device's own where
+the device reports occlusionQueryPrecise. Elsewhere a Boolean
+visibility result suffices, and the translator refuses only pipelines
+that need precise counts — not the whole device.
+
+This leaves occlusionQueryPrecise optional for ARM Mali devices such as
+the Mali-G68 (Samsung A26, Exynos, ARM Mali proprietary driver r38p1,
+Vulkan 1.3) whose driver may not report it, alongside the already
+optional sampleRateShading, robustImageAccess2, nullDescriptor,
+logicOp and dualSrcBlend.
+
+Signed-off-by: Victor <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  2 +-
+ crates/metal2vulkan-runtime/src/floor.rs      | 17 +++++++---
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 33 ++++++++++---------
+ .../profiles/runtime-floor.json               |  3 +-
+ 4 files changed, 33 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 2266318c1d641c4a1ba5415dbb984144a2984c39..6ee342cf3996d50ea859d45bc32403e87fbb6e6a 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7249,7 +7249,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
+ | `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
+-| `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+ | `shaderDrawParameters` | `VkPhysicalDeviceVulkan11Features` | a vertex function's `[[base_vertex]]` and `[[base_instance]]` as the draw's own `BaseVertex` and `BaseInstance`, and a post-tessellation vertex function's `[[base_instance]]` as the synthesized vertex stage's `BaseInstance`, which the control stage hands on, so no draw pushes its bases; Vulkan 1.1 requires it where the device lists `VK_KHR_shader_draw_parameters`, Roadmap 2024 of every device |
+ | `shaderSubgroupExtendedTypes` | `VkPhysicalDeviceVulkan12Features` | SIMD-group operations on 8-, 16- and 64-bit values; Vulkan 1.2 requires it |
+@@ -7598,6 +7597,7 @@ The other six are one feature each:
+ | `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | unowned texture slots use native null descriptors where enabled. Otherwise shader-side occupancy checks guard reads and writes; updates to the bitset precede the submission on the runtime queue. |
+ | `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; where it is false, the translator emits an in-shader bounds check |
+ | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; where it is false, each fragment runs once per covered sample without sample rate shading |
++| `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; where it is false, a `Boolean` visibility result suffices |
+ 
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+ where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index b1d49d228f035216aa50a997ec44765d5d8c5f20..bcc5b3c12d56fa324e276c0f957a50480df52ef1 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -702,10 +702,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
+     // of every device.
+     feature!(core.large_points),
+-    // A `Counting` visibility result is the count of samples that passed: a precise occlusion
+-    // query's, which `Boolean` takes too. Roadmap 2022 requires it of every device, and every
+-    // venue's driver reports it.
+-    feature!(core.occlusion_query_precise => OcclusionQueryPrecise),
+     // What Vulkan 1.1 to 1.3 require of every device and the translator's shaders use where they
+     // are enabled: multiview, subgroup operations on 8-, 16- and 64-bit values, a fragment's
+     // demotion to a helper and its termination, and workgroup memory zeroed at its declaration.
+@@ -793,6 +789,11 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     // per covered sample, as Metal runs it. Where the device reports it, enabled; elsewhere the
+     // translator takes the per-sample form with no sample rate shading.
+     feature!(core.sample_rate_shading => SampleRateShading),
++    // A `Counting` visibility result is the count of samples that passed: a precise occlusion
++    // query's, which `Boolean` takes too. Roadmap 2022 requires it of every device, and every
++    // venue's driver reports it. Where the device reports it, enabled; elsewhere a `Boolean`
++    // visibility result suffices.
++    feature!(core.occlusion_query_precise => OcclusionQueryPrecise),
+ ];
+ 
+ /// The feature device creation enables where the device reports it, for a render pipeline's logic
+@@ -816,6 +817,12 @@ pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] =
+ pub(crate) const SAMPLE_RATE_SHADING: &[Feature] =
+     &[feature!(core.sample_rate_shading => SampleRateShading)];
+ 
++/// The feature device creation enables where the device reports it, for a `Counting` visibility
++/// result (`set_visibility_result_mode`), a precise occlusion query's count. On a device without
++/// it the translator takes a `Boolean` visibility result instead. No answer chooses a second form.
++pub(crate) const OCCLUSION_QUERY: &[Feature] =
++    &[feature!(core.occlusion_query_precise => OcclusionQueryPrecise)];
++
+ /// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
+ /// device reads attachments and reports it, and not otherwise; a device that reads attachments
+ /// without it reads through a copy of the image.
+@@ -1030,6 +1037,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     LOGIC_OPS,
+     DUAL_SOURCE_BLENDS,
+     SAMPLE_RATE_SHADING,
++    OCCLUSION_QUERY,
+     ATTACHMENT_READS,
+     RASTER_ORDER,
+     STEP_RATES,
+@@ -1704,6 +1712,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         .chain(LOGIC_OPS)
+         .chain(DUAL_SOURCE_BLENDS)
+         .chain(SAMPLE_RATE_SHADING)
++        .chain(OCCLUSION_QUERY)
+         .chain(STEP_RATES)
+         .chain(MIN_LOD_CLAMPS)
+         .chain(FILL_MODES)
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index fcb3815c1ba0cc0058e02c61a2cc855a28a96b5d..50a88b01b188127ffa0eb158a39bd75c99b9ea62 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -10,8 +10,8 @@ use crate::floor::{
+     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
+     CALIBRATION_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE,
+     DUAL_SOURCE_BLENDS, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
+-    LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, OPTIONAL,
+-    OPTIONAL_EXTENSIONS,
++    LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS,
++    OPTIONAL, OPTIONAL_EXTENSIONS,
+     OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+     PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SAMPLE_RATE_SHADING,
+     SHARED_MEMORY,
+@@ -110,7 +110,7 @@ pub(super) fn at_the_floor() -> Queried {
+     features.core.tessellation_shader = vk::TRUE;
+     features.core.dual_src_blend = vk::TRUE;
+     features.core.sample_rate_shading = vk::FALSE;
+-    features.core.occlusion_query_precise = vk::TRUE;
++    features.core.occlusion_query_precise = vk::FALSE;
+     features.vulkan11.multiview = vk::TRUE;
+     features.vulkan11.shader_draw_parameters = vk::TRUE;
+     features.vulkan12.shader_subgroup_extended_types = vk::TRUE;
+@@ -400,11 +400,10 @@ fn the_translator_sees_only_what_device_creation_enables() {
+         .features
+         .contains(&VkFeature::ShaderZeroInitializeWorkgroupMemory));
+     assert!(enables.features.contains(&VkFeature::NullDescriptor));
+-    // Enabled for the visibility results' occlusion queries, which no shader reads; the
+-    // translator's description states it, as it states every feature creation enables that the
+-    // translator names.
+-    assert_eq!(capabilities.features.core.occlusion_query_precise, vk::TRUE);
+-    assert!(enables.features.contains(&VkFeature::OcclusionQueryPrecise));
++    // Occlusion queries are optional: a `Boolean` visibility result suffices where the device
++    // lacks `occlusionQueryPrecise`. Device creation enables it where reported.
++    assert_eq!(capabilities.features.core.occlusion_query_precise, vk::FALSE);
++    assert!(!enables.features.contains(&VkFeature::OcclusionQueryPrecise));
+     assert!(!enables.features.contains(&VkFeature::GeometryShader));
+     // `nullDescriptor` comes with the extension, which device creation enables.
+     assert!(enables.extensions.contains(&VkExtension::ExtRobustness2));
+@@ -467,7 +466,7 @@ fn a_device_at_the_floor_is_above_it() {
+     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
+     assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
+     assert_eq!(enabled.core.dual_src_blend, vk::TRUE);
+-    assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
++    assert_eq!(enabled.core.occlusion_query_precise, vk::FALSE);
+     assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
+     assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
+     assert_eq!(enabled.vulkan12.shader_subgroup_extended_types, vk::TRUE);
+@@ -533,7 +532,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 57] = [
++    let cases: [(Clear, Missing); 56] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -694,10 +693,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.tessellation_shader = vk::FALSE,
+             feature(CORE, "tessellationShader"),
+         ),
+-        (
+-            |f| f.core.occlusion_query_precise = vk::FALSE,
+-            feature(CORE, "occlusionQueryPrecise"),
+-        ),
+         (
+             |f| f.vulkan11.multiview = vk::FALSE,
+             feature(V11, "multiview"),
+@@ -2086,7 +2081,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 11] = [
++    let cases: [(Set, &str); 12] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2128,6 +2123,10 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.core.sample_rate_shading = vk::TRUE,
+             "sample_rate_shading",
+         ),
++        (
++            |f| f.core.occlusion_query_precise = vk::TRUE,
++            "occlusion_query_precise",
++        ),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -2162,6 +2161,10 @@ fn the_optional_features_decide_the_capabilities() {
+                 "sample_rate_shading",
+                 capabilities.features.core.sample_rate_shading == vk::TRUE,
+             ),
++            (
++                "occlusion_query_precise",
++                capabilities.features.core.occlusion_query_precise == vk::TRUE,
++            ),
+         ];
+         for (name, value) in answers {
+             assert_eq!(
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 8fdc72df4a0025a86723a77bfb90634d5e3b0e05..20ffa00b190d0be00ce9c4cead4f5bb644681490 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1138,8 +1138,7 @@
+           "drawIndirectFirstInstance": true,
+           "depthClamp": true,
+           "tessellationShader": true,
+-          "largePoints": true,
+-          "occlusionQueryPrecise": true
++          "largePoints": true
+         },
+         "VkPhysicalDeviceVulkan11Features": {
+           "storageBuffer16BitAccess": true,
