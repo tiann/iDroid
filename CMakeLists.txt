@@ -26,6 +26,7 @@ add_executable(ikernel
   kernel/bsd.cpp
   kernel/bsd_lock.cpp
   kernel/bsd_fd.cpp
+  kernel/bsd_io.cpp
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp

@@ -27,6 +27,7 @@
 
 #include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "bsd_io.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
@@ -1175,17 +1176,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_writev_np:
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
-    case B_readv: case B_readv_nocancel: {
+    case B_readv: case B_readv_nocancel:
+    case B_preadv: case B_preadv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
-      int cnt = static_cast<int>(a[2]);
-      ssize_t r = readv(static_cast<int>(a[0]), iov, cnt);
-      if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
-        bool hit = false;
-        for (int i = 0; i < cnt; ++i)
-          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-        if (hit) r = readv(static_cast<int>(a[0]), iov, cnt);
-      }
-      return host(r);
+      bool positioned = n == B_preadv || n == B_preadv_nocancel;
+      int io_err = 0;
+      ssize_t r = positioned
+                      ? bsd_io::preadv(static_cast<int>(a[0]), iov, static_cast<int>(a[2]),
+                                       static_cast<off_t>(a[3]), memobj::prepare_write, &io_err)
+                      : bsd_io::readv(static_cast<int>(a[0]), iov, static_cast<int>(a[2]),
+                                      memobj::prepare_write, &io_err);
+      return r < 0 ? Sys::fail(io_err) : Sys::ok(static_cast<uint64_t>(r));
     }
     case B_writev: case B_writev_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
