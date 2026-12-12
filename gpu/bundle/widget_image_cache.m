@@ -35,13 +35,17 @@ static SEL imageSelector;
 static id (*decodeProxy)(id, SEL, NSCoder *);
 static id (*getImage)(id, SEL);
 
-// Restrict reuse to ordinary 8-bit RGB/RGBA PNGs. The entire encoded file is
-// the key, including metadata. An edited image of the same size is a miss.
+// The complete static PNG is the key, including the palette, transparency and
+// color profile. Home Screen layers also archive grayscale and indexed images.
 static BOOL eligible(NSData *data, CGImageRef image) {
     static const uint8_t prefix[] = {137,80,78,71,13,10,26,10,0,0,0,13,'I','H','D','R'};
     if (data.length < 33 || data.length > MaxEncodedBytes) return NO;
     const uint8_t *p = data.bytes;
-    if (memcmp(p, prefix, sizeof prefix) || p[24] != 8 || (p[25] != 2 && p[25] != 6)) return NO;
+    if (memcmp(p, prefix, sizeof prefix) || p[24] != 8) return NO;
+    switch (p[25]) {
+        case 0: case 2: case 3: case 4: case 6: break; // PNG color types
+        default: return NO;
+    }
     // An APNG can select different frames from the same input. Its animation
     // control chunk precedes the first IDAT in a conforming image.
     NSUInteger pos = 8;
