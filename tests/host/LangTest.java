@@ -28,6 +28,14 @@ public final class LangTest {
         check("Follow the phone".equals(Lang.label(Lang.SYSTEM, "Follow the phone")));
         check("Follow the phone".equals(Lang.label("fr", "Follow the phone")));
 
+        // Which half of a release's notes is shown: the choice when there is one, the
+        // phone's language otherwise - not the phone's language over the choice.
+        check(Lang.isChinese("zh", "en"));
+        check(!Lang.isChinese("en", "zh"));
+        check(Lang.isChinese(Lang.SYSTEM, "zh"));
+        check(!Lang.isChinese(Lang.SYSTEM, "en"));
+        check(!Lang.isChinese(null, "en"));
+
         System.out.println("LangTest: all ok");
     }
 }

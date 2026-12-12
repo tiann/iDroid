@@ -39,6 +39,16 @@ final class Lang {
     }
 
     /**
+     * Whether the app's text is Chinese: the choice when there is one, the phone's language
+     * otherwise. A release's notes are written in both, and which half is shown is this - not
+     * the phone's language, which is what it was before there was a choice.
+     */
+    static boolean isChinese(String stored, String phoneLanguage) {
+        String tag = tagOf(stored);
+        return tag != null ? tag.equals("zh") : "zh".equals(phoneLanguage);
+    }
+
+    /**
      * The label of the language a stored value names, and the one the settings put first: a
      * language is named in itself, so that it is found by someone who cannot read the screen
      * it is on. A value the app has no strings for is the phone's own.

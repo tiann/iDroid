@@ -437,7 +437,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        final android.content.Context app = getApplicationContext();
+        final android.content.Context app = LangSwitch.app(this);  // reports are read by the user
         final PanelLink startLink = link;
         final AudioLink startSound = new AudioLink();
         sound = startSound;

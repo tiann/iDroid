@@ -26,4 +26,14 @@ final class LangSwitch {
         config.setLocales(new LocaleList(locale));
         return base.createConfigurationContext(config);
     }
+
+    /**
+     * The application context, in the language chosen now. For a string made outside a screen -
+     * an installer's status, a report - where the choice may have been made after the process
+     * started, so the context the process was made with is not the one to ask.
+     */
+    static Context app(Context c) {
+        Context app = c.getApplicationContext();
+        return wrap(app != null ? app : c);
+    }
 }
