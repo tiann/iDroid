@@ -3,6 +3,7 @@
 """Measure SurfaceFlinger presents throughout one framebench gesture, or replay its JSON."""
 
 import argparse
+from bisect import bisect_right
 import json
 import os
 from pathlib import Path
@@ -143,6 +144,52 @@ def touch_delivery(record, path):
                 max_ms=float(m[10]) / 1000 if timed else None)
 
 
+def framebuffer_clock(record, path):
+    """Measure guest submission gaps inside the ready windows of actual display stalls."""
+    pattern = re.compile(r"^swap clock: id (\d+) host_ns (\d+) (\d+) mach (\d+) tags "
+                         r"(\d+) \d+ \d+ \d+ \d+\s*$")
+    start, end = record["start_ns"], record["end_ns"]
+    rows = []
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            m = pattern.match(line)
+            if m:
+                row = tuple(map(int, m.groups()))
+                if start <= row[1] <= end:
+                    rows.append(row)
+    if not rows or record.get("capture_gaps"):
+        raise ValueError("missing framebuffer clocks or incomplete panel history in this gesture")
+    if any(a > b for _, a, b, _, _ in rows) or any(
+            (a[0] + 1) % (1 << 32) != b[0] or b[1] < a[2] for a, b in zip(rows, rows[1:])):
+        raise ValueError("framebuffer samples overlap or swap IDs are discontinuous")
+    arrivals = [a for _, a, _, _, _ in rows]
+    result = dict(swaps=len(rows), max_clock_bracket_us=round(max(b - a for _, a, b, _, _ in rows) / 1000, 3))
+    # ikernel's guest clock is 24 MHz (kernel/commpage.h).
+    lead = [(tag - guest) / 24_000 for _, _, _, guest, tag in rows if tag]
+    if lead:
+        result["tag_1_at_submit"] = dict(samples=len(lead), future=sum(x > 0 for x in lead),
+                                         median_ms=round(statistics.median(lead), 3))
+    frames, ready = record["timestamps_ns"], record.get("ready_ns")
+    if ready is None:
+        return result
+    for ms in (45, 100):
+        stalls = [i for i in range(1, len(frames)) if frames[i] - frames[i-1] > ms * 1_000_000]
+        gaps = []
+        for i in stalls:
+            a, b = ready[i-1], ready[i]
+            if a is None or b is None or not (arrivals[0] <= a < b <= arrivals[-1]):
+                continue
+            inside = arrivals[bisect_right(arrivals, a):bisect_right(arrivals, b)]
+            gaps.append(max(y - x for x, y in zip([a, *inside], [*inside, b])) / 1e6)
+        group = dict(stalls=len(stalls), covered_ready_windows=len(gaps))
+        if gaps:
+            group["longest_time_without_swap_ms"] = dict(minimum=round(min(gaps), 3),
+                                                         median=round(statistics.median(gaps), 3),
+                                                         maximum=round(max(gaps), 3))
+        result[f"over_{ms}ms"] = group
+    return result
+
+
 def capture(args):
     adb = [args.adb] + (["-s", args.serial] if args.serial else [])
 
@@ -247,6 +294,7 @@ def main():
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--swap-log", type=Path, help="correlate this run's ikernel --log frames output")
+    parser.add_argument("--swap-clock-log", type=Path, help="correlate the same gesture's --log swapclock output")
     args = parser.parse_args()
     if args.seconds < 1 or args.hz < 1:
         parser.error("duration and target refresh must be positive")
@@ -256,6 +304,8 @@ def main():
     if args.output:
         args.output.write_text(json.dumps(record))
     result = summary(record, args.hz)
+    if args.swap_clock_log:
+        result["framebuffer_clock"] = framebuffer_clock(record, args.swap_clock_log)
     if args.swap_log:
         result["ikernel_swap_intervals"] = swap_intervals(record, args.swap_log)
         delivery = touch_delivery(record, args.swap_log)

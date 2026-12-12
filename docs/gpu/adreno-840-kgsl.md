@@ -538,6 +538,72 @@ this localizes the recurring long stalls to synchronous Home Screen work
 during page transitions. Rendering and display still missed refreshes
 between these transitions.
 
+To reproduce the scheduler attribution, pass the panel capture from the same
+trace to the window pipeline tool. It intersects the main thread's scheduler
+states with actual display intervals over 45 and 100 ms. Uncovered time is
+reported separately. The input needs overlapping SurfaceFlinger history and
+the trace must contain a single live main thread with the supplied name.
+
+```sh
+python3 gpu/perf/window-pipeline.py home.pftrace home.json --main-thread SpringBoard
+```
+
+### Widget controller and snapshot controls
+
+A diagnostic SpringBoard run observed 197 requests to keep a recent widget
+controller. Its delegate accepted all 197 and the requests named six distinct
+controller objects. Another 18-second drag spent 423 ms across 1,387 scene
+settings modifications and 139 ms in 49 snapshot-view decodes.
+
+In three 36-second drags, wrapping eligible presentation changes in the
+framework's batch-update API produced 100.27 / 100.84 / 99.56 FPS (off / on /
+off). The enabled run performed 251 such changes synchronously and read back
+the requested mode each time.
+
+A second experiment prepared an independent Core Animation package for the
+next request with the same archive bytes. The caller took each prepared
+package at most once. In an isolated guest, four real widget archives decoded
+on the main and worker threads produced separate layer trees. Each pair
+rendered identical, non-uniform 512 × 256 RGBA pixels. Three two-minute
+first-page runs in one SpringBoard process measured the following results.
+
+| Preparation | Prepared hits / requests | Foreground factory time | Actual FPS | P99 interval | Max interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| On | 236 / 239 | 7.38 ms | 74.10 | 41.57 ms | 94.24 ms |
+| Off | 0 / 332 | 1,041.20 ms | 99.74 | 41.58 ms | 108.11 ms |
+| On again | 211 / 214 | 10.32 ms | 98.42 | 24.95 ms | 133.08 ms |
+
+Factory time is cumulative across the measurement. The final enabled run
+had 41 intervals above 100 ms. The tested package retains synchronous package
+construction and the original scene batch behavior.
+
+### Guest framebuffer timing during page transitions
+
+On this guest, backboardd called `IOMobileFramebufferSwapSetTimestamps`.
+Matching the call arguments with 70 subsequent SwapEnd messages located the
+five Mach-tick fields at the start of the swap state. Tag 3 was optional.
+In a separate 45-second first-page drag, ikernel recorded 4,754 consecutive
+swaps with Android monotonic reads bracketing the guest clock. The median
+bracket width was 0.156 µs and the largest was 33.073 µs. Tag 1 lay in the
+future at 4,639 submissions, with a median lead of 3.61 ms across all
+submissions. Tags 2, 4 and 5 were already in the past at every submission.
+
+The panel recorded 4,528 actual presents (100.61 FPS). All 32 displayed
+intervals over 45 ms had a continuous gap of at least 61.60 ms without a
+SwapEnd between the two buffers becoming ready. For the 15 intervals over
+100 ms, the longest such gap per interval ranged from 67.33 to 81.29 ms.
+The largest interval between consecutive SwapEnd calls anywhere in the drag
+was 90.41 ms. The longest displayed interval was 119.18 ms. This comparison
+uses clock windows across the two stages and does not require matching a
+swap ID to a particular SurfaceFlinger buffer.
+
+Record the same gesture with `--log swapclock --only backboardd` and replay
+the saved panel history against the kernel log:
+
+```sh
+python3 gpu/perf/sustained.py --replay home.json --swap-clock-log ikernel.log
+```
+
 ## Repeating the display measurement
 
 Build the input fixture with a JDK and Android SDK, then install it on the test phone.

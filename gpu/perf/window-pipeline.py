@@ -57,17 +57,13 @@ def measure(rows, start, end):
     return frames, unpaired + int(pending is not None)
 
 
-def long_gap_states(frames, rows):
-    # thread_state is a disjoint timeline for one thread. Attribute only the part
-    # before acquire, and leave gaps in the schedule explicitly unaccounted.
+def interval_states(windows, rows):
+    # thread_state is a disjoint timeline for one thread. Leave gaps in its
+    # schedule explicitly unaccounted, including time before or after the trace.
     spans = [(int(r["ts"]), int(r["ts"]) + int(r["dur"]), r["state"]) for r in rows]
     ends = [finish for _, finish, _ in spans]
     times = Counter()
-    for finish, interval, before, *_ in frames:
-        if interval <= 12_500_000:
-            continue
-        begin = finish - interval
-        end = begin + before
+    for begin, end in windows:
         covered = 0
         i = bisect_right(ends, begin)
         while i < len(spans) and spans[i][0] < end:
@@ -76,9 +72,29 @@ def long_gap_states(frames, rows):
             times[state] += duration
             covered += duration
             i += 1
-        if before > covered:
-            times["unaccounted"] += before - covered
+        if end - begin > covered:
+            times["unaccounted"] += end - begin - covered
     return {state: round(duration / 1e6, 3) for state, duration in times.most_common()}
+
+
+def display_stall_states(path, offset, rows):
+    source = path.read_text(encoding="utf-8-sig")
+    if not source.lstrip().startswith("{"):
+        raise ValueError("--main-thread requires a sustained.py JSON capture with actual present timestamps")
+    record = json.loads(source)
+    if record.get("capture_gaps"):
+        raise ValueError("display history lost overlap within this gesture")
+    times = [t + offset for t in record["timestamps_ns"]]
+    if (len(times) < 2 or any(b <= a for a, b in zip(times, times[1:]))
+            or times[0] < record["start_ns"] + offset or times[-1] > record["end_ns"] + offset):
+        raise ValueError("invalid actual present timestamps")
+    result = {}
+    for threshold in (45, 100):
+        windows = [(a, b) for a, b in zip(times, times[1:]) if b - a > threshold * 1_000_000]
+        result[f"over_{threshold}ms"] = dict(intervals=len(windows),
+                                             total_ms=round(sum(b - a for a, b in windows) / 1e6, 3),
+                                             thread_state_ms=interval_states(windows, rows))
+    return result
 
 
 def waking_edge(timeline, at, begin, expected_run):
@@ -188,6 +204,8 @@ def main():
     parser.add_argument("--trace-processor", default="trace_processor_shell")
     parser.add_argument("--wake-chain", action="store_true",
                         help="follow scheduler wakeups leading to window acquire in intervals over 12.5 ms")
+    parser.add_argument("--main-thread", metavar="NAME",
+                        help="attribute slow displayed intervals in a sustained.py JSON to a guest main thread")
     parser.add_argument("--csv", type=Path, help="write the end timestamp and stage durations of each interval in nanoseconds")
     args = parser.parse_args()
 
@@ -248,7 +266,18 @@ def main():
     utid = int(rows[0]["utid"])
     states = query(f"SELECT ts, dur, state FROM thread_state WHERE utid={utid} AND dur>0 "
                    f"AND ts<{end} AND ts+dur>{start} ORDER BY ts")
-    result["pre_acquire_thread_state_over_12.5ms_ms"] = long_gap_states(frames, states)
+    pre_acquire = [(finish - interval, finish - interval + before)
+                   for finish, interval, before, *_ in frames if interval > 12_500_000]
+    result["pre_acquire_thread_state_over_12.5ms_ms"] = interval_states(pre_acquire, states)
+    if args.main_thread:
+        name = args.main_thread.replace("'", "''")
+        main = query("SELECT s.utid, s.ts, s.dur, s.state FROM thread_state s "
+                     "JOIN thread t ON t.utid=s.utid WHERE t.is_main_thread AND "
+                     f"t.name='{name}' AND s.dur>0 AND s.ts<{end} AND s.ts+s.dur>{start} "
+                     "ORDER BY s.ts")
+        if len({r["utid"] for r in main}) != 1:
+            raise ValueError(f"expected one live main thread named {args.main_thread}")
+        result["display_stalls"] = {args.main_thread: display_stall_states(args.gesture, offset, main)}
     if args.wake_chain:
         result["pre_acquire_wake_chains"] = trace_wakes(query, frames, utid, start, end)
     for col, name in enumerate(("interval", *STAGES), start=1):

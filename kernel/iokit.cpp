@@ -2945,6 +2945,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
+          if (log_on(Log::kSwapClock)) {
+            // Layout observed by matching SwapSetTimestamps tags 1..5 with the
+            // corresponding SwapEnd on iPhone14,7. The fields are Mach ticks.
+            uint64_t tags[5];
+            uint32_t id;
+            memcpy(tags, inband.data(), sizeof tags);
+            memcpy(&id, inband.data() + 0x98, sizeof id);
+            const uint64_t before = frames_now_ns();
+            const uint64_t guest = commpage::absolute_time();
+            const uint64_t after = frames_now_ns();
+            logf("swap clock: id %u host_ns %llu %llu mach %llu tags %llu %llu %llu %llu %llu",
+                 id, (unsigned long long)before, (unsigned long long)after, (unsigned long long)guest,
+                 (unsigned long long)tags[0], (unsigned long long)tags[1], (unsigned long long)tags[2],
+                 (unsigned long long)tags[3], (unsigned long long)tags[4]);
+          }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
             char line[1024];
