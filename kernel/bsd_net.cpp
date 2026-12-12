@@ -1179,7 +1179,9 @@ Sys resolve4(const uint64_t* a) {
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
   char status[4];
+  bool used_android_dns = false;
   if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
+    used_android_dns = true;
     if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
         !memcmp(status, "222", 4)) {
       // Presence, flags, family, type, protocol and address length are big-endian.
@@ -1197,7 +1199,10 @@ Sys resolve4(const uint64_t* a) {
     }
   }
   close(fd);
-  if (!*len) {
+  // Only an unreachable resolver socket falls back: a connected dnsproxyd that
+  // answers nothing (a negative answer, or strict Private DNS refusing plain
+  // queries) is Android's answer to respect, not a cue to retry over UDP.
+  if (!used_android_dns) {
     resolve4_linux_dns(name, a[5], gp<uint8_t>(a[2]), cap, len);
   }
   return Sys::ok();
