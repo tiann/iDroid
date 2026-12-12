@@ -55,7 +55,8 @@ final class LogShare {
         long max = LogOptions.tailBytes(mb);
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n"
-                    + "This archive keeps: " + LogOptions.describe(mb, words, errors) + "\n\n"
+                    + "This archive keeps: " + LogOptions.describe(mb, words, errors)
+                    + " of ikernel.log (the other logs and the settings are kept whole)\n\n"
                     + SettingsActivity.device(c) + "\n" + listing(home));
             // The word rule is for ikernel's log, the one that grows without bound. The others
             // are small enough to keep whole, and its words cut them to nonsense: with the rule
@@ -67,7 +68,7 @@ final class LogShare {
             // The settings files are a handful of lines each and are what says how the boot
             // was made: they are kept whole, not filtered - "errors only" would keep none.
             for (String name : SETTINGS) tail(out, name, new File(home, name), max);
-            logcat(out, words, errors);
+            logcat(out);  // four megabytes at most, and not ikernel's lines: kept whole
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         }
         return zip;
@@ -177,7 +178,7 @@ final class LogShare {
     }
 
     /** This app's own log lines (an app reads no one else's), the last LOGCAT_TAIL bytes of them. */
-    private static void logcat(ZipOutputStream out, String[] words, boolean errorsOnly) throws IOException {
+    private static void logcat(ZipOutputStream out) throws IOException {
         Process p;
         try {
             p = new ProcessBuilder("logcat", "-d", "-v", "threadtime").redirectErrorStream(true).start();
@@ -201,33 +202,12 @@ final class LogShare {
         }
         // The ring is the last LOGCAT_TAIL bytes, read back in order; the settings' rule is
         // applied to it line by line, as it is to a kernel log.
-        byte[] all;
-        if (total <= ring.length) {
-            all = java.util.Arrays.copyOf(ring, (int) total);
-        } else {
-            int at = (int) (total % ring.length);
-            all = new byte[ring.length];
-            System.arraycopy(ring, at, all, 0, ring.length - at);
-            System.arraycopy(ring, 0, all, ring.length - at, at);
-        }
         out.putNextEntry(new ZipEntry("logcat.txt"));
-        if (words.length == 0 && !errorsOnly) {
-            out.write(all);
-        } else {
-            long kept = 0, seen = 0;
-            StringBuilder line = new StringBuilder();
-            for (byte b : all) {
-                if (b != '\n') { line.append((char) (b & 0xff)); continue; }
-                ++seen;
-                if (LogOptions.keep(line.toString(), words, errorsOnly)) {
-                    line.append('\n');
-                    out.write(line.toString().getBytes("UTF-8"));
-                    ++kept;
-                }
-                line.setLength(0);
-            }
-            out.write(("[kept " + kept + " of " + seen + " lines: " + LogOptions.rule(words, errorsOnly) + "]\n")
-                    .getBytes("UTF-8"));
+        if (total <= ring.length) out.write(ring, 0, (int) total);
+        else {
+            int at = (int) (total % ring.length);
+            out.write(ring, at, ring.length - at);
+            out.write(ring, 0, at);
         }
         out.closeEntry();
     }

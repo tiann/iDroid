@@ -6,11 +6,11 @@ package dev.idroid.panel;
  * What a shared archive of the logs keeps: how much of each log, and which of its lines.
  *
  * The default was "the last 16 MB", which sounds generous and is not. Measured on a vivo
- * X300 Pro with the trap log on, ikernel writes about 7.8 MB a second while iOS starts, so
- * 16 MB is the last two seconds of a boot; and of those lines, 49.5% are `kevent`/`workq`
- * continuations and 19.1% other kernel events, while the file calls a report is about are
- * 1.0% of them. A user who reproduced a fault and shared the logs got two seconds of a
- * boot and no file call at all - which is why the fault was never in the archive.
+ * X300 Pro with the trap log on, ikernel writes six to eight MB a second - a boot filled
+ * 335 MB in 54 seconds - so 16 MB is seconds of a boot; and of those lines, 49.5% are
+ * `kevent`/`workq` continuations and 19.1% other kernel events, while the file calls a report
+ * is about are 1.0% of them. A user who reproduced a fault and shared the logs got seconds of
+ * a boot and no file call at all - which is why the fault was never in the archive.
  *
  * So the size is a choice, and so is what a line has to be to be kept. Nothing of Android's
  * is here, so it is tested on a host (tests/host/LogOptionsTest.java).
@@ -23,8 +23,12 @@ final class LogOptions {
     /** The sizes the settings offer, in megabytes; 0 is the whole log. */
     static final int[] TAILS = {16, 64, 256, 0};
 
-    /** What an archive kept before there was a choice. */
-    static final int DEFAULT_TAIL = 16;
+    /**
+     * The default: 64 MB of a log written only with the file calls, which on a phone is about
+     * twenty minutes of using the system - long enough to reproduce a fault and open the
+     * settings. (Of the trap log it would be ten seconds; the two defaults belong together.)
+     */
+    static final int DEFAULT_TAIL = 64;
 
     /** A stored size made a size the settings offer: an unknown one is the default. */
     static int tailMb(String stored) {

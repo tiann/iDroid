@@ -32,8 +32,9 @@ public final class KernelLogTest {
         // value from another version cannot make a boot log nothing.
         String[] files = KernelLog.forBoot(true, none, KernelLog.SCOPE_FILES);
         check(files.length == 2 && "fs".equals(files[1]), "the file scope is --log fs");
-        check("fs".equals(KernelLog.scope("fs")) && "trap".equals(KernelLog.scope(null))
-                && "trap".equals(KernelLog.scope("everything")), "an unknown scope is every call");
+        check("fs".equals(KernelLog.scope("fs")) && "fs".equals(KernelLog.scope(null))
+                && "fs".equals(KernelLog.scope("everything")), "the default and an unknown scope are the file calls");
+        check("trap".equals(KernelLog.scope("trap")), "every call, when asked for");
 
         // The option chosen by hand in ikernel.args is not overridden by the switch.
         check(!KernelLog.givenByHand(none), "nothing given by hand");

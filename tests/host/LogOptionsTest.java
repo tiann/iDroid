@@ -9,15 +9,15 @@ public final class LogOptionsTest {
     public static void main(String[] args) {
         // A size is one the settings offer, or the default: a stored value from another
         // version cannot make an archive of 4 GB.
-        check(LogOptions.tailMb(null) == 16);
-        check(LogOptions.tailMb("") == 16);
+        check(LogOptions.tailMb(null) == 64);
+        check(LogOptions.tailMb("") == 64);
         check(LogOptions.tailMb("64") == 64);
         check(LogOptions.tailMb(" 256 ") == 256);
         check(LogOptions.tailMb("0") == 0);            // the whole log
-        check(LogOptions.tailMb("7") == 16);           // not offered: the default
-        check(LogOptions.tailMb("999999") == 16);
-        check(LogOptions.tailMb("many") == 16);
-        check(LogOptions.tailMb("-1") == 16);
+        check(LogOptions.tailMb("7") == 64);           // not offered: the default
+        check(LogOptions.tailMb("999999") == 64);
+        check(LogOptions.tailMb("many") == 64);
+        check(LogOptions.tailMb("-1") == 64);
         check(LogOptions.tailBytes(16) == 16L << 20);
         check(LogOptions.tailBytes(0) == Long.MAX_VALUE);
 
@@ -46,6 +46,7 @@ public final class LogOptionsTest {
 
         // What the settings say the archive keeps.
         check("16 MB".equals(LogOptions.describe(16, none, false)));
+        check("64 MB".equals(LogOptions.describe(64, none, false)));
         check("the whole log".equals(LogOptions.describe(0, none, false)));
         check("64 MB, errors only".equals(LogOptions.describe(64, none, true)));
         check("64 MB, lines with open".equals(LogOptions.describe(64, LogOptions.words("open"), false)));

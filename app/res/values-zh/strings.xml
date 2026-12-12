@@ -172,7 +172,7 @@
     <string name="logs_scope">记录范围</string>
     <string name="logs_scope_all">全部调用</string>
     <string name="logs_scope_files">仅文件调用（含文件名）</string>
-    <string name="logs_scope_detail">iOS 启动时"全部调用"每秒写六到八 MB——16 MB 只够两秒；"仅文件调用"只有它的百分之一，一整个使用过程都装得下。故障要花一会儿才能复现时选它。</string>
+    <string name="logs_scope_detail">iOS 启动时"全部调用"每秒写六到八 MB——一分钟就能写出 335 MB；"仅文件调用"只有它的百分之一，一整个使用过程都装得下，正好够复现需要一会儿的故障。所以默认就是它。</string>
     <string name="logs_size">日志大小</string>
     <string name="logs_size_all">完整日志</string>
     <string name="logs_size_detail">打包时每份日志保留末尾多少。开启内核调试日志后，iOS 启动时每秒会写几 MB：16 MB 大约只有两秒，256 MB 才有几分钟。</string>

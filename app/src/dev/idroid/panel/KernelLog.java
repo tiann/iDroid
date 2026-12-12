@@ -38,9 +38,14 @@ final class KernelLog {
 
     static final String SCOPE_FILES = "fs";
 
-    /** A stored scope, or the detailed one: a value from another version cannot break a boot. */
+    /**
+     * A stored scope, or the one the switch means by itself: the file calls. That is the
+     * default because it is the one that is still being written when the user reaches the
+     * fault - the detailed mask has ten seconds of a boot in it. A value from another version
+     * reads as the default rather than as nothing.
+     */
     static String scope(String stored) {
-        return SCOPE_FILES.equals(stored) ? SCOPE_FILES : SCOPE_ALL;
+        return SCOPE_ALL.equals(stored) ? SCOPE_ALL : SCOPE_FILES;
     }
 
     /**
