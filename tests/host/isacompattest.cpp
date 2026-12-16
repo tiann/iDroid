@@ -97,6 +97,9 @@ void logf(const char* fmt, ...) {
 
 namespace vm {
 bool write_code(uint64_t, const void*, size_t, bool) { return false; }
+// The islands an iPhone Duo's CSSC rewrites take (isa_compat's island_room): none here.
+uint64_t allocate(uint64_t, uint64_t, uint64_t, bool) { return 0; }
+void mark(uint64_t, uint64_t, bool) {}
 }  // namespace vm
 
 namespace loader {
