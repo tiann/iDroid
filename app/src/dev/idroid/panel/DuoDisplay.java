@@ -18,23 +18,9 @@ import android.view.Display;
  */
 final class DuoDisplay {
     static final int[] OUTER = {1398, 2034}, INNER = {2007, 2853};
-    /**
-     * The panels' widths in inches (460 pixels an inch) and in points, the measures the screen in
-     * use's shorter side is held against.
-     */
-    private static final float OUTER_INCHES = 1398 / 460f, INNER_INCHES = 2007 / 460f;
-    private static final int OUTER_POINTS = 466, INNER_POINTS = 669;
-
     private DuoDisplay() {}
 
-    /**
-     * Whether the screen in use is the unfolded one: nearer in width to the inner panel than to
-     * the outer. Its width is taken in inches, its pixels over its pixels an inch; where those
-     * are not known, in points at the device's own density (DENSITY_DEVICE_STABLE). Neither
-     * moves with Android's display size, which lays the screen out at another density (a Xiaomi
-     * 18 Fold's unfolded screen, 1672 pixels across, is 608 points at its own 440 dpi, 557 at
-     * 480).
-     */
+    /** Whether the screen in use is the unfolded one (DuoTurns.unfoldedScreen). */
     static boolean onUnfoldedScreen(Context c) {
         DisplayManager dm = c.getSystemService(DisplayManager.class);
         Display shown = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
@@ -42,13 +28,10 @@ final class DuoDisplay {
         if (shown != null) shown.getRealMetrics(m);
         else m = c.getResources().getDisplayMetrics();
         Display.Mode mode = shown != null ? shown.getMode() : null;
-        float dpi = (m.xdpi + m.ydpi) / 2f;
-        if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0 && dpi > 0f)
-            return Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight()) / dpi * 2 > OUTER_INCHES + INNER_INCHES;
+        int shorter = mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0
+                ? Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight()) : Math.min(m.widthPixels, m.heightPixels);
         int density = DisplayMetrics.DENSITY_DEVICE_STABLE > 0 ? DisplayMetrics.DENSITY_DEVICE_STABLE : m.densityDpi;
-        if (density <= 0) return false;
-        float smallest = Math.min(m.widthPixels, m.heightPixels) * 160f / density;
-        return smallest * 2 > OUTER_POINTS + INNER_POINTS;
+        return DuoTurns.unfoldedScreen(shorter, (m.xdpi + m.ydpi) / 2f, density);
     }
 
     /** The panel iOS shows now: the inner one on the unfolded screen, the outer one on the folded. */
@@ -57,13 +40,50 @@ final class DuoDisplay {
     }
 
     /**
-     * The device's quarter turns (as MotionSensors takes them) for the Android screen's, with
-     * the inner panel shown. The Duo's inner panel is mounted a quarter turn from the device (the
-     * device tree's display1 has display-rotation 270): held upright and open like a book, the
-     * device is upright and the panel lies on its side, wide. An unfolded Android screen held
-     * the same way is a quarter turn from its own natural (portrait) way up.
+     * The quarter turns the picture is shown at for the Android screen's own (DuoTurns), as
+     * PanelView takes them. Notes the size of the screen in use, its own way up, as it goes: the
+     * unfolded one's turns held like a book are found from both (the folded one's not seen yet,
+     * from the unfolded one's shape).
      */
-    static int deviceTurns(Context c, int screenTurns) {
-        return onUnfoldedScreen(c) ? (screenTurns + 1) & 3 : screenTurns;
+    static int pictureTurns(Context c, int screenTurns) {
+        boolean unfolded = onUnfoldedScreen(c);
+        float[] in = naturalInches(c);
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (in != null) {  // written where it changed only: this runs at every layout
+            if (unfolded && (prefs.getFloat(UNFOLDED_WIDTH, 0f) != in[0]
+                    || prefs.getFloat(UNFOLDED_HEIGHT, 0f) != in[1]))
+                prefs.edit().putFloat(UNFOLDED_WIDTH, in[0]).putFloat(UNFOLDED_HEIGHT, in[1]).apply();
+            else if (!unfolded && prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1]))
+                prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1])).apply();
+        }
+        int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
+                prefs.getFloat(FOLDED_LONG, 0f));
+        return DuoTurns.pictureTurns(screenTurns, unfolded, book);
+    }
+
+    /** Where the screens' sizes are noted (pictureTurns). */
+    private static final String PREFS = "duo-display", UNFOLDED_WIDTH = "unfolded-width",
+            UNFOLDED_HEIGHT = "unfolded-height", FOLDED_LONG = "folded-long";
+
+    /** The screen in use's sides its own way up, in inches; null where not known. */
+    private static float[] naturalInches(Context c) {
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        Display.Mode mode = d != null ? d.getMode() : null;
+        if (mode == null || mode.getPhysicalWidth() <= 0 || mode.getPhysicalHeight() <= 0) return null;
+        DisplayMetrics m = new DisplayMetrics();
+        d.getRealMetrics(m);
+        float dpi = (m.xdpi + m.ydpi) / 2f;
+        if (!(dpi > 0f)) dpi = m.densityDpi;
+        if (!(dpi > 0f)) return null;
+        return new float[] {mode.getPhysicalWidth() / dpi, mode.getPhysicalHeight() / dpi};
+    }
+
+    /**
+     * The device's quarter turns (as MotionSensors takes them) for the picture's (pictureTurns):
+     * a quarter turn more with the inner panel shown, which is mounted so from the device.
+     */
+    static int deviceTurns(Context c, int pictureTurns) {
+        return onUnfoldedScreen(c) ? (pictureTurns + 1) & 3 : pictureTurns;
     }
 }
