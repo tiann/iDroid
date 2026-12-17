@@ -3048,6 +3048,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         if (int64_t sec, nsec; d::get_guest_crtime(hp, fd, true, &sec, &nsec))
           gp<d::stat64_>(a[1])->birthtime = {sec, nsec};
+      }
+      // A symbolic link opened with O_SYMLINK is on its volume too: lstat says so, and
+      // copyfile refuses a link whose fstat and lstat differ ("changed behind our feet").
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
         if (hp) stat_volume(hp, gp<d::stat64_>(a[1]));
         else if (int32_t dev = volume_dev(fd); dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
       }
@@ -3144,7 +3148,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           int mode = 0;
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
-          if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
+          // Only the rights that change something are writes: _WRITE_OK, _DELETE_OK,
+          // _APPEND_OK, _RMFILE_OK, _WATTR_OK, _WEXT_OK and _WPERM_OK (and W_OK).
+          // _RATTR_OK, _REXT_OK and _RPERM_OK read, and a read-only volume grants them.
+          constexpr int32_t kWrites = (1 << 10) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 16) |
+                                      (1 << 18) | (1 << 20) | 2;
+          if (flags & kWrites) mode |= W_OK;
           if (sandbox::host_path_denied(hp, (mode & W_OK) != 0)) res = d::EPERM_;
           else if ((mode & W_OK) && d::is_read_only_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
