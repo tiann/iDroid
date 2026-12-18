@@ -291,10 +291,10 @@ int dial() {
   return fd;
 }
 
-// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
-// carries in *passed.
+// One request and its reply. The reply's bytes past its header land in `bytes` (when non-null),
+// a file it carries in *passed.
 bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
-              std::vector<uint8_t>& bytes, int* passed = nullptr) {
+              mig::SmallBytes* bytes, int* passed = nullptr) {
   iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
                   {const_cast<void*>(struct_in), rq.struct_in_size}};
   msghdr msg{};
@@ -333,9 +333,9 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
   }
-  if (ok) {
-    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
-    else bytes.clear();
+  if (ok && bytes) {
+    if (rp.struct_out_size) bytes->assign(recv_buf + sizeof rp, recv_buf + n);
+    else bytes->clear();
   }
   if (ok && passed) *passed = got;
   else if (got >= 0) ::close(got);
@@ -391,9 +391,8 @@ int take_connection(uint32_t* generation, bool require_open = false) {
   rq.client = client;
   rq.key = key;
   gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
   int region = -1;
-  const bool answered = exchange(fd, rq, nullptr, rp, bytes, &region);
+  const bool answered = exchange(fd, rq, nullptr, rp, nullptr, &region);
   std::lock_guard<std::mutex> hold(g_lock);
   auto it = std::find(g_connecting.begin(), g_connecting.end(), fd);
   if (it != g_connecting.end()) g_connecting.erase(it);
@@ -467,8 +466,7 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
   rq.op = op;
   for (uint64_t v : in) rq.in[rq.scalars_in++] = v;
   gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
-  if (!exchange(fd, rq, nullptr, rp, bytes)) return kIOReturnNotReady;
+  if (!exchange(fd, rq, nullptr, rp, nullptr)) return kIOReturnNotReady;
   if (out0) *out0 = rp.out[0];
   return rp.result;
 }
@@ -536,20 +534,28 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* o
 
 // Tells the host of the ports that went since the last call.
 void tell_gone_ports() {
-  if (!g_gone) return;
-  std::vector<uint64_t> names;
+  if (!g_gone || __atomic_load_n(&g_gone->count, __ATOMIC_RELAXED) == 0) return;
+  uint64_t stack_names[64];
+  uint32_t n = 0;
+  std::vector<uint64_t> extra;
   {
     shm::Hold hold(g_gone->lock);
     if (!g_gone->count) return;
-    names.assign(g_gone->names, g_gone->names + g_gone->count);
-    g_gone->count = 0;
+    n = g_gone->count;
+    if (n <= 64) {
+      memcpy(stack_names, g_gone->names, n * sizeof(uint64_t));
+    } else {
+      extra.assign(g_gone->names, g_gone->names + n);
+    }
+    __atomic_store_n(&g_gone->count, 0u, __ATOMIC_RELAXED);
   }
+  const uint64_t* ptr = n <= 64 ? stack_names : extra.data();
   // Keep one connection for the batch. On a broken link, resume with the next name.
   int fd = -1;
-  for (uint64_t name : names) {
+  for (uint32_t i = 0; i < n; ++i) {
     if (fd < 0) fd = take_plain();
     if (fd < 0) return;
-    if (plain_call(fd, gpulink::kEventUnname, {name}) == kIOReturnNotReady) {
+    if (plain_call(fd, gpulink::kEventUnname, {ptr[i]}) == kIOReturnNotReady) {
       give_plain(fd, false);
       fd = -1;
     }
@@ -557,9 +563,9 @@ void tell_gone_ports() {
   if (fd >= 0) give_plain(fd, true);
 }
 
-int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::string& struct_in,
+int32_t host_method(uint32_t selector, std::span<const uint64_t> in, std::string_view struct_in,
                     uint64_t struct_out_max, std::span<uint64_t> out,
-                    std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod,
+                    mig::SmallBytes* struct_out, gpulink::Op op = gpulink::kMethod,
                     bool require_open = false) {
   const bool bad_args = in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
                         struct_in.size() > gpulink::kStructMax;
@@ -586,9 +592,11 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     auto it = g_blocks.find(in[0]);
     if (it != g_blocks.end()) {
       if (g_window) {
-        mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
+        const uint64_t lo = g_window + it->first;
+        const uint64_t sz = it->second;
+        mmap(reinterpret_cast<void*>(lo), sz, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-        memobj::bump_maps_gen();
+        memobj::bump_maps_gen(lo, lo + sz);
       }
       g_blocks.erase(it);
     }
@@ -611,11 +619,11 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   give_connection(fd, generation, answered);
   if (!answered) {
     // The client ended under the call (its close here, or the host's end).
-    struct_out.clear();
+    if (struct_out) struct_out->clear();
     return selector == kRgfxSelWaitCompletions ? kIOReturnNotOpen : kIOReturnAborted;
   }
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
-  if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
+  if (struct_out && struct_out->size() > struct_out_max) struct_out->resize(struct_out_max);
   if (rp.result != 0) return rp.result;
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
@@ -638,8 +646,10 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;
     }
+    // Children reset their GPU window immediately after fork(); skip copying GPU PTEs.
+    madvise(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, MADV_DONTFORK);
     g_blocks[rp.map_offset] = rp.map_size;
-    memobj::bump_maps_gen();
+    memobj::bump_maps_gen(g_window + rp.map_offset, g_window + rp.map_offset + rp.map_size);
   }
   return 0;
 }
@@ -678,8 +688,9 @@ bool use_host(const char* socket_path) {
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kHello;
   gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
-  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  mig::SmallBytes bytes;
+  const bool ok = exchange(fd, rq, nullptr, rp, &bytes) && rp.result == 0 &&
+                  adopt(socket_path, std::vector<uint8_t>(bytes.data(), bytes.data() + bytes.size()));
   ucred peer{};
   socklen_t len = sizeof peer;
   if (ok && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
@@ -872,8 +883,8 @@ void reset_after_fork() {
 }
 
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
-               const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
-               std::vector<uint8_t>& struct_out) {
+               std::string_view struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
+               mig::SmallBytes& struct_out) {
   struct_out.clear();
   if (!g_present) return kIOReturnUnsupported;
 
@@ -882,12 +893,12 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
     if (!in.empty() || !out.empty() || !struct_in.empty()) return kIOReturnUnsupported;
     if (selector == kIOGPUSelDeviceInfo && struct_out_max == kIOGPUDeviceInfoSize) {
       // All zero: its u32 at 0x14 counts a table the base reads, and this device has none.
-      struct_out.assign(kIOGPUDeviceInfoSize, 0);
+      struct_out.resize(kIOGPUDeviceInfoSize);
       return 0;
     }
     if (selector == kIOGPUSelConfig && struct_out_max == kIOGPUConfigSize) {
       // No memory of the GPU's own (0x10); the shared memory is the region's.
-      struct_out.assign(kIOGPUConfigSize, 0);
+      struct_out.resize(kIOGPUConfigSize);
       memcpy(struct_out.data() + kIOGPUConfigSharedMemory, &g_record.region_size, 8);
       return 0;
     }
@@ -896,12 +907,12 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
 
   if (!g_host.empty()) {
     if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions)
-      return host_method(selector, in, struct_in, struct_out_max, out, struct_out, gpulink::kMethod,
+      return host_method(selector, in, struct_in, struct_out_max, out, &struct_out, gpulink::kMethod,
                          true);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     const int32_t r =
-        host_method(selector, in, struct_in, struct_out_max, out, struct_out, gpulink::kMethod, true);
+        host_method(selector, in, struct_in, struct_out_max, out, &struct_out, gpulink::kMethod, true);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const uint64_t us = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
     const uint64_t now_us = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
@@ -923,7 +934,7 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
       if (!in.empty() || !struct_in.empty()) return kIOReturnBadArgument;
       if (struct_out_max != g_record.device_info_size && struct_out_max != g_info.size())
         return kIOReturnBadArgument;
-      struct_out.assign(g_info.begin(), g_info.begin() + static_cast<ptrdiff_t>(struct_out_max));
+      struct_out.assign(g_info.data(), g_info.data() + static_cast<ptrdiff_t>(struct_out_max));
       return 0;
     case kRgfxSelOpenContext: {
       // The context's number, its object-id and GPU-address bases, and its window: the
@@ -1001,16 +1012,27 @@ int32_t event_method(uint64_t name, uint32_t selector, std::span<const uint64_t>
     if (g_opens == 0) return kIOReturnBadArgument;
   }
   tell_gone_ports();
-  std::vector<uint8_t> none;
   const uint64_t args[] = {name, in[0], in[1], in[2]};
-  return host_method(0, args, std::string(), 0, out, none,
+  return host_method(0, args, {}, 0, out, nullptr,
                      exporting ? gpulink::kEventExport : gpulink::kEventImport);
+}
+
+int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
+               const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
+               std::vector<uint8_t>& struct_out) {
+  mig::SmallBytes tmp;
+  const int32_t r = method(type, selector, in, std::string_view(struct_in), struct_out_max, out, tmp);
+  struct_out.assign(tmp.data(), tmp.data() + tmp.size());
+  return r;
 }
 
 void event_port_gone(uint64_t name) {
   if (!g_gone) return;
   shm::Hold hold(g_gone->lock);
-  if (g_gone->count < sizeof g_gone->names / sizeof g_gone->names[0]) g_gone->names[g_gone->count++] = name;
+  if (g_gone->count < sizeof g_gone->names / sizeof g_gone->names[0]) {
+    g_gone->names[g_gone->count] = name;
+    __atomic_store_n(&g_gone->count, g_gone->count + 1, __ATOMIC_RELEASE);
+  }
 }
 
 namespace {
@@ -1100,8 +1122,7 @@ int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback
   rq.in[rq.scalars_in++] = timeout_ms;
   if (feedback) rq.in[rq.scalars_in++] = feedback;
   gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
-  if (!exchange(*link, rq, nullptr, rp, bytes)) return -1;
+  if (!exchange(*link, rq, nullptr, rp, nullptr)) return -1;
   if (rp.result != 0) return -2;
   return gpulink::read_shown(rp, out, max);
 }
@@ -1121,9 +1142,8 @@ bool surface_ram(int* fd, uint64_t* size) {
       rq.magic = gpulink::kMagic;
       rq.op = gpulink::kSurfaceRam;
       gpulink::Reply rp{};
-      std::vector<uint8_t> bytes;
       int file = -1;
-      if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+      if (exchange(link, rq, nullptr, rp, nullptr, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
         int backing = prefer_private(file);
         if (backing < fileport::kPrivate) {
           struct stat st;

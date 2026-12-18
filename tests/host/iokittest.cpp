@@ -158,14 +158,17 @@ int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 // Echo the first and last scalar and a short, unaligned structure. Deliberately
 // leave the middle words untouched to check zero initialization in the reply.
-int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, const std::string&, uint64_t room,
-               std::span<uint64_t> out, std::vector<uint8_t>& bytes) {
+int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, std::string_view, uint64_t room,
+               std::span<uint64_t> out, mig::SmallBytes& bytes) {
   if (in.size() > gpulink::kScalars) return -1;
   if (!in.empty() && !out.empty()) {
     out.front() = in.front();
     out.back() = in.back();
   }
-  if (room >= 3) bytes = {1, 2, 3};
+  if (room >= 3) {
+    const uint8_t three[3] = {1, 2, 3};
+    bytes.assign(three, three + 3);
+  }
   return 0;
 }
 uint64_t event_port_open() { return 0; }

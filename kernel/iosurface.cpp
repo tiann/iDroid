@@ -61,8 +61,18 @@ struct Surface {
   // again until the GPU's host uses it no more.
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
+  uint8_t has_kv;  // non-zero once a KV attachment file may exist for this surface
+  uint16_t hash_next;  // 1-based chain in Table::id_hash (0 = null)
+  uint16_t free_next;  // 1-based chain in Table::free_head when !used (0 = null)
   uint64_t ram_at, ram_len;
 };
+
+struct RamSpan {
+  uint64_t at, len;
+};
+
+constexpr size_t kIdHash = 8192;
+static_assert((kIdHash & (kIdHash - 1)) == 0);
 
 constexpr size_t kKvLockStripes = 64;
 static_assert((kKvLockStripes & (kKvLockStripes - 1)) == 0);
@@ -78,6 +88,12 @@ static_assert(sizeof(KvStripe) == 64);
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  uint16_t alloc_hi;   // highest never-used slot index (0..kMaxSurfaces)
+  uint16_t free_head;  // 1-based free list of recycled slots (0 = empty)
+  uint16_t n_ram_spans;
+  uint8_t ram_spans_dirty;  // set during span index mutations so dead-owner recovery rebuilds safely
+  uint16_t id_hash[kIdHash];  // 1-based bucket heads for O(1) find(id)
+  RamSpan ram_spans[kMaxSurfaces];  // sorted by `at` under g->lock
   Surface s[kMaxSurfaces];
   KvStripe kv_locks[kKvLockStripes];
 };
@@ -458,28 +474,138 @@ bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
   return write_file_atomic(f, buf.data(), buf.size());
 }
 
+inline uint32_t id_bucket(uint32_t id) {
+  id ^= id >> 16;
+  id *= 0x7feb352du;
+  id ^= id >> 15;
+  return id & (kIdHash - 1);
+}
+
+void hash_insert_locked(int slot, uint32_t id) {
+  uint32_t b = id_bucket(id);
+  g->s[slot].hash_next = g->id_hash[b];
+  g->id_hash[b] = static_cast<uint16_t>(slot + 1);
+}
+
+void hash_remove_locked(int slot, uint32_t id) {
+  uint32_t b = id_bucket(id);
+  uint16_t target = static_cast<uint16_t>(slot + 1);
+  uint16_t* link = &g->id_hash[b];
+  while (*link) {
+    if (*link == target) {
+      *link = g->s[slot].hash_next;
+      g->s[slot].hash_next = 0;
+      return;
+    }
+    link = &g->s[*link - 1].hash_next;
+  }
+}
+
+int alloc_slot_locked() {
+  if (g->free_head) {
+    int slot = g->free_head - 1;
+    g->free_head = g->s[slot].free_next;
+    g->s[slot].free_next = 0;
+    return slot;
+  }
+  if (g->alloc_hi < kMaxSurfaces) return g->alloc_hi++;
+  return -1;
+}
+
+void free_slot_locked(int slot) {
+  Surface& s = g->s[slot];
+  s.used = false;
+  s.dying = false;
+  s.free_next = g->free_head;
+  g->free_head = static_cast<uint16_t>(slot + 1);
+}
+
+void ram_spans_rebuild_locked() {
+  uint16_t n = 0;
+  for (uint16_t i = 0; i < g->alloc_hi && i < kMaxSurfaces; ++i) {
+    const Surface& s = g->s[i];
+    if (s.used && s.in_ram && s.ram_len) g->ram_spans[n++] = {s.ram_at, s.ram_len};
+  }
+  std::sort(g->ram_spans, g->ram_spans + n,
+            [](const RamSpan& a, const RamSpan& b) { return a.at < b.at; });
+  g->n_ram_spans = n;
+  std::atomic_signal_fence(std::memory_order_release);
+  g->ram_spans_dirty = 0;
+}
+
+inline void ram_spans_ensure_clean_locked() {
+  if (__builtin_expect(g->ram_spans_dirty != 0, 0)) ram_spans_rebuild_locked();
+}
+
+void ram_span_insert_locked(uint16_t pos, uint64_t at, uint64_t len) {
+  if (__builtin_expect(g->ram_spans_dirty != 0, 0)) {
+    ram_spans_rebuild_locked();
+    // Re-locate insertion point after rebuild.
+    uint16_t lo = 0, hi = g->n_ram_spans;
+    while (lo < hi) {
+      uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1));
+      if (g->ram_spans[mid].at < at) lo = static_cast<uint16_t>(mid + 1);
+      else hi = mid;
+    }
+    if (lo < g->n_ram_spans && g->ram_spans[lo].at == at) return;
+    pos = lo;
+  }
+  if (g->n_ram_spans >= kMaxSurfaces) return;
+  g->ram_spans_dirty = 1;
+  std::atomic_signal_fence(std::memory_order_release);
+  if (pos < g->n_ram_spans) {
+    memmove(&g->ram_spans[pos + 1], &g->ram_spans[pos],
+            static_cast<size_t>(g->n_ram_spans - pos) * sizeof(RamSpan));
+  }
+  g->ram_spans[pos] = {at, len};
+  ++g->n_ram_spans;
+  std::atomic_signal_fence(std::memory_order_release);
+  g->ram_spans_dirty = 0;
+}
+
+void ram_span_remove_locked(uint64_t at) {
+  ram_spans_ensure_clean_locked();
+  uint16_t lo = 0, hi = g->n_ram_spans;
+  while (lo < hi) {
+    uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1));
+    if (g->ram_spans[mid].at < at) lo = static_cast<uint16_t>(mid + 1);
+    else hi = mid;
+  }
+  if (lo < g->n_ram_spans && g->ram_spans[lo].at == at) {
+    g->ram_spans_dirty = 1;
+    std::atomic_signal_fence(std::memory_order_release);
+    --g->n_ram_spans;
+    if (lo < g->n_ram_spans) {
+      memmove(&g->ram_spans[lo], &g->ram_spans[lo + 1],
+              static_cast<size_t>(g->n_ram_spans - lo) * sizeof(RamSpan));
+    }
+    std::atomic_signal_fence(std::memory_order_release);
+    g->ram_spans_dirty = 0;
+  }
+}
+
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
+  for (uint16_t cur = g->id_hash[id_bucket(id)]; cur; cur = g->s[cur - 1].hash_next) {
+    Surface& s = g->s[cur - 1];
     if (s.used && !s.dying && s.id == id) return &s;
+  }
   return nullptr;
 }
 
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
 // held): the lowest that fits, whole pages. False where none does.
-bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-  static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
-  taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
-  std::sort(taken.begin(), taken.end());
+bool ram_room(uint64_t len, uint64_t size, uint64_t* at, uint16_t* insert_pos = nullptr) {
+  ram_spans_ensure_clean_locked();
   uint64_t from = 0;
-  for (const auto& [start, bytes] : taken) {
-    if (start >= from && start - from >= len) break;
-    if (start + bytes > from) from = start + bytes;
+  uint16_t pos = 0;
+  for (; pos < g->n_ram_spans; ++pos) {
+    const RamSpan& sp = g->ram_spans[pos];
+    if (sp.at >= from && sp.at - from >= len) break;
+    if (sp.at + sp.len > from) from = sp.at + sp.len;
   }
   if (from > size || len > size - from) return false;
   *at = from;
+  if (insert_pos) *insert_pos = pos;
   return true;
 }
 
@@ -682,7 +808,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
-  memobj::bump_maps_gen();
+  memobj::bump_maps_gen(addr, addr + len);
   g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
   *out = g_local.back();
   return true;
@@ -724,20 +850,24 @@ void unpin_local(uint32_t id) {
 }
 
 void drop_global(uint32_t id) {
-  bool gone = false, in_ram = false, on_gpu = false;
+  bool gone = false, in_ram = false, on_gpu = false, has_kv = false;
   uint64_t ram_at = 0, ram_len = 0;
+  int slot = -1;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
+      slot = static_cast<int>(s - g->s);
       gone = true;
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
+      has_kv = __atomic_load_n(&s->has_kv, __ATOMIC_ACQUIRE) != 0;
+      hash_remove_locked(slot, id);
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+      else free_slot_locked(slot);
     }
   }
   if (!gone) return;
-  {
+  if (has_kv) {
     char aux[path::kMax + 64];
     kv_file_of(id, aux, sizeof aux);
     unlink(aux);
@@ -761,8 +891,10 @@ void drop_global(uint32_t id) {
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  if (slot >= 0 && g->s[slot].used && g->s[slot].dying && g->s[slot].id == id) {
+    ram_span_remove_locked(ram_at);
+    free_slot_locked(slot);
+  }
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -854,19 +986,21 @@ void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
 struct SurfacePin {
   shm::QuiesceGuard quiesce;
   uint32_t id;
+  int slot;
   bool pinned;
   bool local_pinned;
   uint64_t state_addr;
   void* temp_state;
 
   explicit SurfacePin(uint32_t id_)
-      : id(id_), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
+      : id(id_), slot(-1), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
     bool in_ram = false;
     uint64_t ram_at = 0;
     {
       shm::Hold h(g->lock);
       Surface* s = find(id);
       if (s) {
+        slot = static_cast<int>(s - g->s);
         s->refs++;
         pinned = true;
         in_ram = s->in_ram;
@@ -1239,14 +1373,16 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
-        for (auto& s : g->s)
-          if (!s.used) {
-            id = g->next_id++;
-            if (!id) id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
-            break;
-          }
+        uint16_t insert_pos = 0;
+        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at, &insert_pos);
+        int slot = alloc_slot_locked();
+        if (slot >= 0) {
+          id = g->next_id++;
+          if (!id) id = g->next_id++;
+          g->s[slot] = {true, id, 1, p, in_ram, false, false, 0, 0, 0, ram_at, ram_len};
+          hash_insert_locked(slot, id);
+          if (in_ram) ram_span_insert_locked(insert_pos, ram_at, ram_len);
+        }
       }
       if (!id) {
         create_failed("surface table full", p, kIOReturnNoMemory);
@@ -1335,7 +1471,9 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         }
         std::vector<uint8_t> dict_blob;
         oss_build_dict(entries, dict_blob);
+        if (!entries.empty()) __atomic_store_n(&g->s[pin.slot].has_kv, 1, __ATOMIC_RELEASE);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        if (entries.empty()) __atomic_store_n(&g->s[pin.slot].has_kv, 0, __ATOMIC_RELEASE);
         seed = pin.bump_attach_state(static_cast<uint32_t>(dict_blob.size()));
       }
       struct_out.resize(4);
@@ -1403,7 +1541,9 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           oss_build_dict(entries, dict_blob);
           dict_size = static_cast<uint32_t>(dict_blob.size());
         }
+        if (!entries.empty()) __atomic_store_n(&g->s[pin.slot].has_kv, 1, __ATOMIC_RELEASE);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        if (entries.empty()) __atomic_store_n(&g->s[pin.slot].has_kv, 0, __ATOMIC_RELEASE);
         seed = pin.bump_attach_state(dict_size);
       }
       struct_out.resize(4);
@@ -1422,12 +1562,8 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data() + 0x98, 4);
       return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
     }
-    // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
-    // timestamps, accelerator binding, notifications.
-    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
-      return 0;
     default:
+      if (is_noop_selector(selector)) return 0;
       ILOG(kMissing, "IOSurface: unsupported selector %u (in=%zu struct_in=%zu)", selector, in.size(), struct_in.size());
       return kIOReturnUnsupported;
   }

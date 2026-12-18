@@ -61,6 +61,15 @@ void port_gone(uint32_t id);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
+inline bool is_noop_selector(uint32_t selector) {
+  switch (selector) {
+    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
+    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+      return true;
+    default:
+      return false;
+  }
+}
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out);
 

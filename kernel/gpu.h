@@ -15,9 +15,11 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gpu_link.h"
+#include "mig.h"
 
 namespace idroid::gpu {
 
@@ -65,6 +67,9 @@ void reset_after_fork();
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,
 // struct_out is resized to the bytes produced.
+int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
+               std::string_view struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
+               mig::SmallBytes& struct_out);
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out);
