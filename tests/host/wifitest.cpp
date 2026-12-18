@@ -501,7 +501,9 @@ void test_events_and_handover() {
   // en0 gets another address that Android has not reported yet: it is report()'s to
   // publish, and the guest's switch neither announces it nor takes it for the old one.
   const uint32_t reported_en0 = g_mock_en0_addr.load(std::memory_order_acquire);
-  g_mock_en0_addr.store(htonl(0x0a000002u), std::memory_order_release);
+  const uint32_t unreported_en0 = htonl(0x0a000003u);
+  check(unreported_en0 != reported_en0, "the unreported address differs from the reported one");
+  g_mock_en0_addr.store(unreported_en0, std::memory_order_release);
 
   // On shows Android's latest state at once.
   power[2] = 1;
