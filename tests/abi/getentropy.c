@@ -23,6 +23,8 @@ int main(void) {
   CALL("256 bytes", buf, 256);
   // 256 bytes that are all still zero were not written (one chance in 2^2048 otherwise).
   REC("256 bytes filled", "%s", memcmp(buf, zero, 256) ? "yes" : "no");
+  // The last 32 of them on their own, which a call that filled only the start leaves zero.
+  REC("to the last of them", "%s", memcmp(buf + 224, zero, 32) ? "yes" : "no");
   REC("and no further", "%s", memcmp(buf + 256, zero, 256) ? "no" : "yes");
   CALL("257 bytes", buf, 257);
   CALL("a buffer that is nobody's", bad, 16);
