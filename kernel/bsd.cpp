@@ -1457,6 +1457,8 @@ Sys do_fcntl(const uint64_t* a) {
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd))) return Sys::fail(d::EBADF_);
+      // The two that name a range to read ahead are EINVAL of a directory, which has none.
+      if ((cmd == 44 || cmd == 101) && S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
       return Sys::ok();
     }
     case 68: { // F_SETSTATICCONTENT: advisory storage hint used by CoreMedia's FigFile cache

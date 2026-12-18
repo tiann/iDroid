@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // fcntl(2)'s hints about a file's reading and writing (F_NOCACHE, F_RDAHEAD, F_FULLFSYNC,
-// F_BARRIERFSYNC) are of a file: not of a pipe, a socket or a descriptor that is not open.
+// F_BARRIERFSYNC, F_RDADVISE, F_SPECULATIVE_READ) are of a file: not of a pipe, a socket or
+// a descriptor that is not open.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,9 +14,13 @@
 #include "abi.h"
 
 static void all(const char* what, int fd) {
-  static const struct { const char* name; int cmd; int arg; } hints[] = {
-    {"F_NOCACHE", F_NOCACHE, 1}, {"F_RDAHEAD", F_RDAHEAD, 1},
-    {"F_FULLFSYNC", F_FULLFSYNC, 0}, {"F_BARRIERFSYNC", F_BARRIERFSYNC, 0},
+  // F_RDADVISE and F_SPECULATIVE_READ name a range of the file, here its first 8 bytes.
+  struct radvisory advice = {.ra_offset = 0, .ra_count = 8};
+  struct fspecread ahead = {.fsr_offset = 0, .fsr_length = 8};
+  const struct { const char* name; int cmd; void* arg; } hints[] = {
+    {"F_NOCACHE", F_NOCACHE, (void*)1}, {"F_RDAHEAD", F_RDAHEAD, (void*)1},
+    {"F_FULLFSYNC", F_FULLFSYNC, NULL}, {"F_BARRIERFSYNC", F_BARRIERFSYNC, NULL},
+    {"F_RDADVISE", F_RDADVISE, &advice}, {"F_SPECULATIVE_READ", F_SPECULATIVE_READ, &ahead},
   };
   for (unsigned i = 0; i < sizeof hints / sizeof *hints; i++) {
     char key[64];
@@ -30,7 +35,7 @@ int main(void) {
   if (!mkdtemp(dir) || chdir(dir)) return 1;
   int file = open("file", O_CREAT | O_RDWR, 0644);
   int pair[2], socks[2];
-  if (file < 0 || pipe(pair) || socketpair(AF_UNIX, SOCK_STREAM, 0, socks) || mkfifo("fifo", 0644)) return 1;
+  if (file < 0 || write(file, "0123456789abcdef", 16) != 16 || pipe(pair) || socketpair(AF_UNIX, SOCK_STREAM, 0, socks) || mkfifo("fifo", 0644)) return 1;
   int fifo = open("fifo", O_RDWR);
   int folder = open(".", O_RDONLY);
   int closed = dup(file);
