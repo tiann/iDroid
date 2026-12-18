@@ -3076,8 +3076,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
+      // faccessat's flags: AT_EACCESS, and AT_SYMLINK_NOFOLLOW (0x20), which asks about a
+      // link itself and not what it names (a link that names nothing is there). XNU takes
+      // AT_SYMLINK_NOFOLLOW_ANY (0x800), AT_RESOLVE_BENEATH (0x2000) and AT_UNIQUE (0x8000)
+      // as well; any other bit is EINVAL before the path is looked at.
+      const uint32_t aflags = n == B_faccessat ? static_cast<uint32_t>(a[3]) : 0;
+      if (aflags & ~(d::AT_EACCESS_ | 0x20u | 0x800u | 0x2000u | 0x8000u)) return Sys::fail(d::EINVAL_);
       int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+                            : at_path(static_cast<int64_t>(a[0]), a[1], !(aflags & 0x20u), hp);
       if (e) return Sys::fail(e);
       bool raw;
       uint32_t rdev;
@@ -3089,6 +3095,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if ((amode & W_OK) && d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
       if (sandbox::host_path_denied(hp, (amode & W_OK) != 0)) return Sys::fail(d::EPERM_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
+      // The link itself was asked about: it is there, and a link's own mode refuses nobody.
+      struct stat lst;
+      if ((aflags & 0x20u) && lstat(hp, &lst) == 0 && S_ISLNK(lst.st_mode)) return Sys::ok();
       int r = access_guest(hp, amode, use_eff);
       return r ? Sys::fail(r) : Sys::ok();
     }
