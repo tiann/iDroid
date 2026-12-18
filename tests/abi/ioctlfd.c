@@ -32,11 +32,16 @@ int main(void) {
   int pair[2];
   if (file < 0 || unlink(path) || pipe(pair)) return 1;
   int master = posix_openpt(O_RDWR | O_NOCTTY);
+  char dir[] = "/tmp/ioctlfd.XXXXXX";
+  if (!mkdtemp(dir)) return 1;
+  int folder = open(dir, O_RDONLY | O_SYMLINK);  // open, and not for reading through
+  if (folder < 0 || rmdir(dir)) return 1;
   int closed = dup(file);  // closed last: nothing opened after it takes its number
   if (master < 0 || closed < 0 || close(closed)) return 1;
   all("a pty's master", master);
   all("a file", file);
   all("a pipe", pair[0]);
+  all("a directory opened with O_SYMLINK", folder);
   all("a closed descriptor", closed);
   all("no descriptor", -1);
   ABI_END();
