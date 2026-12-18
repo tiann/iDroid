@@ -1258,6 +1258,7 @@ func TestHealthdOnDemand(t *testing.T) {
 			"Label":        label,
 			"RunAtLoad":    true,
 			"KeepAlive":    true,
+			"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
 			"MachServices": map[string]any{"com.apple.healthd.server": true},
 		},
 	}}
@@ -1269,8 +1270,37 @@ func TestHealthdOnDemand(t *testing.T) {
 	if _, ok := job["MachServices"]; !ok {
 		t.Errorf("%s lost its MachServices", label)
 	}
-	if job["RunAtLoad"] == true || job["KeepAlive"] == true {
-		t.Errorf("%s still starts at boot: RunAtLoad=%v KeepAlive=%v", label, job["RunAtLoad"], job["KeepAlive"])
+	for _, eager := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, present := job[eager]; present {
+			t.Errorf("%s kept %s: it would start without being asked", label, eager)
+		}
+	}
+
+	// A root pruned before has it in disabled.plist: it comes off.
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{label: true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var off map[string]any
+	if _, err := plist.Unmarshal(raw, &off); err != nil {
+		t.Fatal(err)
+	}
+	if _, still := off[label]; still {
+		t.Errorf("%s is still disabled on a root that had it so", label)
 	}
 }
 
