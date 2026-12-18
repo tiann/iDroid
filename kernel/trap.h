@@ -32,7 +32,7 @@ struct Sys {
   static Sys fail(int e) { return {e, 0, 0}; }
 };
 
-void dispatch(ucontext_t* uc);
+void dispatch(ucontext_t* uc, ThreadHost* th = nullptr);
 [[noreturn]] void guest_crashed(int sig);
 
 // The guest's memory as XNU's copyin/copyout reach it (bsd_sysctl.cpp): false where the

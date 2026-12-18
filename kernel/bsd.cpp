@@ -65,6 +65,7 @@
 #include "lock.h"
 #include "memobj.h"
 #include "path.h"
+#include "private_fd.h"
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
@@ -78,6 +79,9 @@
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
+extern "C" int idroid_guest_load32(const uint32_t* addr, uint32_t* out);
+extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_dev_synth = 0;
+extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_ulock_waiters = 0;
 namespace idroid::trap {
 
 Sys sysctl(Ctx& c, const uint64_t* a);
@@ -383,6 +387,44 @@ std::vector<int> g_pending_opens;
 bool g_execing;
 unsigned g_opening;
 
+int private_acquire_path(const char* path, int flags, bool* need_sync) {
+  *need_sync = false;
+  Hold hold(g_open_lock);
+  int raw = open(path, flags);
+  if (raw < 0) return -1;
+  int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(raw);
+  if (hi >= 0) g_pending_opens.push_back(hi);
+  return hi;
+}
+
+void private_release(int fd, bool) {
+  if (fd < 0) return;
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, fd);
+  close(fd);
+}
+
+int private_publish_persistent(const char* path, int flags, std::atomic<int>& target) {
+  int cur = target.load(std::memory_order_acquire);
+  if (cur >= 0) return cur;
+  Hold hold(g_open_lock);
+  cur = target.load(std::memory_order_acquire);
+  if (cur >= 0) return cur;
+  int raw = open(path, flags);
+  if (raw < 0) return -1;
+  int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(raw);
+  if (hi >= 0) target.store(hi, std::memory_order_release);
+  return hi;
+}
+
+const private_fd::Hooks kPrivateFdHooks{
+    private_acquire_path,
+    private_release,
+    private_publish_persistent,
+};
+
 struct LockedOpen {
   bool active;
   explicit LockedOpen(bool requested) : active(requested) {
@@ -403,11 +445,15 @@ struct LockedOpen {
 // replaces it). Never hold the open guard across its SO_LINGER wait.
 // For an empty slot, serialize the replacement with descriptor delivery.
 template<class F>
-int change_fd(int fd, F change) {
+int change_fd(int fd, F change, int src_fd = -1) {
   {
     Hold hold(g_open_lock);
+    if (memobj::is_internal_fd(fd) || (src_fd >= 0 && memobj::is_internal_fd(src_fd))) {
+      errno = EBADF;
+      return -1;
+    }
     for (int pending : g_pending_opens) {
-      if (pending == fd) {
+      if (pending == fd || (src_fd >= 0 && pending == src_fd)) {
         errno = EBADF;
         return -1;
       }
@@ -1182,6 +1228,7 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
+  if (!anon && memobj::is_internal_fd(fd)) return Sys::fail(d::EBADF_);
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
@@ -1666,6 +1713,12 @@ struct DevSynthState {
 uint64_t g_dev_synth_next_group = 1;
 Lock g_dev_synth_lock;
 std::vector<DevSynthState> g_dev_synth;
+std::atomic<size_t> g_dev_synth_count{0};
+
+inline void set_dev_synth_count(size_t n) {
+  g_dev_synth_count.store(n, std::memory_order_release);
+  __atomic_store_n(&g_fast_dev_synth, static_cast<uint32_t>(n), __ATOMIC_RELEASE);
+}
 
 DevSynthState* dev_synth_find(int fd) {
   for (auto& st : g_dev_synth)
@@ -1674,8 +1727,10 @@ DevSynthState* dev_synth_find(int fd) {
 }
 
 void dev_synth_drop(int fd) {
+  if (g_dev_synth_count.load(std::memory_order_acquire) == 0) return;
   Hold hold(g_dev_synth_lock);
   std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
+  set_dev_synth_count(g_dev_synth.size());
 }
 
 // The cursor belongs to the open file description, so a dup alias shares
@@ -1724,6 +1779,7 @@ void dev_synth_duplicated(int from, int to) {
   }
   std::erase_if(g_dev_synth, [to](const DevSynthState& st) { return st.fd == to; });
   if (have) g_dev_synth.push_back(copy);
+  set_dev_synth_count(g_dev_synth.size());
 }
 
 // Serves synthetic entries starting at *index, advancing it past the ones
@@ -1828,6 +1884,7 @@ Sys do_getdirentries64(const uint64_t* a) {
     DevSynthState* st = dev_synth_find(fd);
     if (st && (!have_stat || st->dev != fst.st_dev || st->ino != fst.st_ino)) {
       std::erase_if(g_dev_synth, [fd](const DevSynthState& x) { return x.fd == fd; });
+      set_dev_synth_count(g_dev_synth.size());
       st = nullptr;
     }
     if (st && st->active && st->host_eof >= 0 &&
@@ -1879,6 +1936,7 @@ Sys do_getdirentries64(const uint64_t* a) {
           fresh.ino = fst.st_ino;
           fresh.group = g_dev_synth_next_group++;
           g_dev_synth.push_back(fresh);
+          set_dev_synth_count(g_dev_synth.size());
           st = &g_dev_synth.back();
         }
         st->host_eof = lseek(fd, 0, SEEK_CUR);
@@ -2496,6 +2554,7 @@ bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  private_fd::set_hooks(&kPrivateFdHooks);
 }
 
 void reset_sync_after_fork() {
@@ -2503,6 +2562,7 @@ void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
+  __atomic_store_n(&g_fast_ulock_waiters, 0, __ATOMIC_RELEASE);
   new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
@@ -2517,15 +2577,19 @@ void reset_fd_slots_after_fork() {
 }
 
 int close_guest_slot(int fd) {
-  if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
+  if (gpu::is_host_pidfd(fd) || memobj::is_internal_fd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   return change_fd(fd, [&] { return close(fd); });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
-  if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
+  if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to) ||
+      memobj::is_internal_fd(from) || memobj::is_internal_fd(to)) {
+    errno = EBADF;
+    return -1;
+  }
   Hold guard(fd_slot(to));
-  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); }, from);
 }
 
 namespace {
@@ -2558,11 +2622,15 @@ void ulock_waiter_enter(uint64_t addr) {
   for (int i = 0; i < kUlockSlots; ++i) {
     if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
       ++g_ulock_waiters[i].n;
+      __atomic_fetch_add(&g_fast_ulock_waiters, 1, __ATOMIC_RELEASE);
       return;
     }
     if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
   }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
+  if (free_slot >= 0) {
+    g_ulock_waiters[free_slot] = {addr, 1};
+    __atomic_fetch_add(&g_fast_ulock_waiters, 1, __ATOMIC_RELEASE);
+  }
 }
 
 // Leaves and returns the waiters that remain.
@@ -2572,12 +2640,27 @@ int ulock_waiter_leave(uint64_t addr) {
   for (auto& w : g_ulock_waiters)
     if (w.n > 0 && w.addr == addr) {
       left = --w.n;
+      __atomic_fetch_sub(&g_fast_ulock_waiters, 1, __ATOMIC_RELEASE);
       break;
     }
   return left;
 }
 
+int ulock_waiter_count(uint64_t addr) {
+  if (__atomic_load_n(&g_fast_ulock_waiters, __ATOMIC_ACQUIRE) == 0) return 0;
+  Hold h(g_ulock_waiters_lock);
+  for (const auto& w : g_ulock_waiters)
+    if (w.n > 0 && w.addr == addr) return w.n;
+  return 0;
+}
+
 Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
+  struct UlockSpin {
+    uint32_t budget_us = 0;
+    uint32_t cooldown = 0;
+    uint64_t last_wake = 0;
+  };
+  static thread_local UlockSpin t_spin;
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
@@ -2585,6 +2668,63 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
     uint64_t cur;
     memcpy(&cur, gp<uint8_t>(addr), 8);
     if (cur != value) return ulock_result(op, 0);
+  } else if ((addr & 3) == 0 && (type == 1 || type == 2 || type == 3)) {
+    // Adaptive exponential-backoff spin on recently active 32-bit ulocks: starts at 4 us,
+    // grows to 20 us on hits, and immediately backs off to 0 us on misses so idle waits
+    // spend zero cycles spinning.
+    uint64_t now;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+    const uint64_t freq = commpage::host_frequency();
+    uint32_t us = 0;
+    if (t_spin.budget_us > 0) {
+      if (now - t_spin.last_wake < freq / 1000) us = t_spin.budget_us;
+      else t_spin.budget_us = 0;
+    } else if (t_spin.cooldown > 0) {
+      --t_spin.cooldown;
+    } else if (t_spin.last_wake != 0 && now - t_spin.last_wake < freq / 2000) {
+      us = 4;
+    }
+    if (us > 0) {
+      uint64_t limit = (freq * us) / 1000000ull;
+      if (timeout_ns > 0) {
+        const uint64_t cap =
+            static_cast<uint64_t>((static_cast<unsigned __int128>(timeout_ns) * freq) / 1000000000ull);
+        if (cap < limit) limit = cap;
+      }
+      const uint32_t want = static_cast<uint32_t>(value);
+      const auto* ptr = reinterpret_cast<const uint32_t*>(addr);
+      uint32_t cur = want;
+      uint64_t t = now;
+      while (t - now < limit) {
+        if (idroid_guest_load32(ptr, &cur) != 0) return ulock_result(op, d::EFAULT_);
+        if (cur != want) {
+          t_spin.last_wake = t;
+          t_spin.cooldown = 0;
+          t_spin.budget_us = t_spin.budget_us < 4 ? 4 : (t_spin.budget_us * 2 < 20 ? t_spin.budget_us * 2 : 20);
+          if (type == 2) return Sys::ok(static_cast<uint64_t>(ulock_waiter_count(addr)));
+          return ulock_result(op, 0);
+        }
+        asm volatile("yield");
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+      }
+      t_spin.budget_us = 0;
+      t_spin.cooldown = 3;
+      if (timeout_ns > 0) {
+        const uint64_t elapsed_ticks = t - now;
+        const uint64_t elapsed_ns =
+            freq ? static_cast<uint64_t>((static_cast<unsigned __int128>(elapsed_ticks) * 1000000000ull) / freq)
+                 : timeout_ns;
+        if (elapsed_ns >= timeout_ns) {
+          if (idroid_guest_load32(ptr, &cur) != 0) return ulock_result(op, d::EFAULT_);
+          if (cur != want) {
+            if (type == 2) return Sys::ok(static_cast<uint64_t>(ulock_waiter_count(addr)));
+            return ulock_result(op, 0);
+          }
+          return ulock_result(op, d::ETIMEDOUT_);
+        }
+        timeout_ns -= elapsed_ns;
+      }
+    }
   }
   struct timespec ts, *tp = nullptr;
   if (timeout_ns) {
@@ -2607,6 +2747,7 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
   if (err == EINTR) return ulock_result(op, d::EINTR_);
   if (err && err != EAGAIN) return ulock_result(op, d::err(err));
+  asm volatile("mrs %0, cntvct_el0" : "=r"(t_spin.last_wake));
   return unfair ? Sys::ok(left) : ulock_result(op, 0);  // EAGAIN: the value changed
 }
 
@@ -2743,7 +2884,8 @@ static bool takes_fd(int n) {
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
-      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
+      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0])) ||
+       memobj::is_internal_fd(static_cast<int>(a[0]))))
     return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -2871,7 +3013,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
+          memobj::is_internal_fd(fd))
+        return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -2978,7 +3122,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          gpu::is_host_pidfd(to) || memobj::is_internal_fd(to) || memobj::is_internal_fd(from))
+        return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -2994,7 +3140,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
+          gpu::is_host_pidfd(to) || memobj::is_internal_fd(to) || memobj::is_internal_fd(from))
+        return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {

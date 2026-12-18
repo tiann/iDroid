@@ -20,6 +20,8 @@
 
 using namespace idroid;
 
+extern "C" uint8_t g_fast_cred_assumed;
+
 namespace idroid {
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
@@ -200,7 +202,10 @@ int main() {
         "assume_identity waits for the credential update before authorizing");
 
   proc::cred() = root;
+  g_fast_cred_assumed = 0;
   check(proc::assume_identity(0, 20) == 0, "assume a thread-local identity");
+  check(proc::assumed_identity() && g_fast_cred_assumed == 1,
+        "assume_identity disables assembly credential fast path");
   check(proc::set_ids(false, cred::kSet, 700, 0, &snapshot) && snapshot.euid == 700 &&
             snapshot.egid == 20 && snapshot.sugid,
         "ID commit selects the assumed credential and keeps its other fields");
@@ -208,8 +213,16 @@ int main() {
         "an assumed-identity update leaves the process credential unchanged");
   check(!proc::set_ids(false, cred::kSetEffective, 701, 0, &snapshot) && proc::cred().euid == 700,
         "a denied ID update leaves the selected credential unchanged");
+  // Same-PID exec calls proc::sync_fast_cred_on_exec(), keeping the assembly fast-path flag off
+  // while an assumed identity is active and re-enabling it only after returning to process creds.
+  g_fast_cred_assumed = 0;  // force wrong value to prove sync_fast_cred_on_exec() restores 1
+  proc::sync_fast_cred_on_exec();
+  check(g_fast_cred_assumed == 1, "sync_fast_cred_on_exec keeps fast path disabled while assumed");
   check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 && same(proc::cred(), root),
         "return from the assumed identity to the process credential");
+  proc::sync_fast_cred_on_exec();
+  check(!proc::assumed_identity() && g_fast_cred_assumed == 0,
+        "sync_fast_cred_on_exec re-enables fast path once assumed identity is dropped");
 
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;

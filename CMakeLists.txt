@@ -7,7 +7,7 @@ project(idroid LANGUAGES CXX ASM)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
+add_compile_options(-march=armv8-a+lse -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
 # Guest callbacks execute host text with the guest's TLS and reserved x18.

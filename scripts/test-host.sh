@@ -100,6 +100,7 @@ HOST_TESTS="
   akstest
   acmtest
   commpagetest
+  fastanswertest
   aiotest
   shareabletest
   threadinfotest
@@ -261,6 +262,8 @@ if [ -x "$CXX" ]; then
   link_test akstest        tests/host/akstest.cpp
   link_test acmtest        tests/host/acmtest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/fastanswertest.c tests/host/fastanswer_call.S kernel/entry.S -o build/host/fastanswertest
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test vmforktest     tests/host/vmforktest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -503,6 +506,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/commpagetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/commpagetest.cpp kernel/commpage.cpp kernel/counter.cpp -o build/host/commpagetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fastanswertest ]; then
+  "${CC_HOST:-cc}" -std=gnu11 -O2 \
+    tests/host/fastanswertest.c tests/host/fastanswer_call.S kernel/entry.S -o build/host/fastanswertest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/aiotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

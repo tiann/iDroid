@@ -154,6 +154,7 @@ Child reserve_child(bool pending, int parent_slot = 0) {
     memset(static_cast<void*>(&proc), 0, sizeof proc);
     proc.used = true;
     proc.pid = c.pid;
+    p::pid_hash_insert(c.slot, c.pid);
     proc.ppid = p::g->procs[parent_slot].pid;
     proc.parent_slot = parent_slot;
     proc.pgid = p::g->procs[parent_slot].pgid;

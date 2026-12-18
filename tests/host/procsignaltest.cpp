@@ -31,6 +31,7 @@ int main() {
   auto& child = table.procs[1];
   child.used = true;
   child.pid = 2;
+  p::pid_hash_insert(1, child.pid);
   child.suspend_count = 1;
 
   auto send = [&](int sig) {

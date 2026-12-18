@@ -25,6 +25,9 @@
 #include "memobj.h"
 #include "shm.h"
 
+extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_guest_hi =
+    idroid::vm::kGuestHiDefault;
+
 namespace idroid::vm {
 namespace {
 
@@ -178,6 +181,7 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 void reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
+  __atomic_store_n(&g_fast_guest_hi, g_guest_hi, __ATOMIC_RELEASE);
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
   if (r != reinterpret_cast<void*>(kGuestLo))
@@ -410,7 +414,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     if (flags & 1) mark(addr, len, false);
     return 3;
   }
-  mark(addr, len, true);
+  if (!(flags & 1)) mark(addr, len, true);
   memobj::bump_maps_gen(addr, addr + len);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
@@ -454,8 +458,9 @@ int protect(uint64_t a, uint64_t size, int prot) {
                            addr + len <= cur_reg.hi && !cur_reg.shared && (cur_reg.prot & PROT_EXEC);
   memobj::on_protect(addr, len, prot);
   struct BumpOnExit {
-    ~BumpOnExit() { memobj::bump_maps_gen(); }
-  } bump;
+    uint64_t lo, hi;
+    ~BumpOnExit() { memobj::bump_maps_gen(lo, hi); }
+  } bump{addr, addr + len};
   void* at = reinterpret_cast<void*>(addr);
   if (was_exec_ro) {
     // Keep PROT_EXEC intact while a live private dyld_shared_cache code page is made writable
@@ -508,7 +513,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
     }
   }
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
-  memobj::bump_maps_gen();
+  memobj::bump_maps_gen(page, page + len);
   return true;
 }
 
@@ -666,7 +671,7 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   }
   const bool ok = mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
   if (!ok) mprotect(at, len, prot);
-  memobj::bump_maps_gen();
+  memobj::bump_maps_gen(addr, addr + len);
   close(fd);
   g_released_ns = monotonic_ns();
   g_holding = 0;
@@ -680,7 +685,7 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
   // An old size of 0 maps a shared mapping's pages again and leaves the mapping where it is.
   bool ok = mremap(reinterpret_cast<void*>(src), 0, len, MREMAP_MAYMOVE | MREMAP_FIXED,
                    reinterpret_cast<void*>(dst)) != MAP_FAILED;
-  memobj::bump_maps_gen();
+  memobj::bump_maps_gen(dst, dst + len);
   return ok;
 }
 

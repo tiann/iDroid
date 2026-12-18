@@ -141,6 +141,12 @@ inline void bump_maps_gen(uint64_t lo, uint64_t hi) {
   if (MapsChange* c = claim_maps_change(g)) publish_maps_change(c, g, lo, hi);
 }
 inline void bump_maps_gen() { bump_maps_gen(0, UINT64_MAX); }
+// Persistent /proc/self/maps fd kept above fileport::kPrivate for stateless PROCMAP_QUERY ioctls.
+// Hidden from guest fd inspection and protected from guest close/dup2/posix_spawn replacement.
+inline std::atomic<int> g_maps_fd{-1};
+inline bool is_internal_fd(int fd) {
+  return fd >= 0 && fd == g_maps_fd.load(std::memory_order_acquire);
+}
 void reset_local();
 void reset_lock_after_fork();
 

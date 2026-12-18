@@ -22,12 +22,14 @@
 #include <vector>
 
 #include "entry_maps.h"
+#include "fileport.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "lock.h"
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
+#include "private_fd.h"
 #include "proc.h"
 #include "region_notes.h"
 #include "shm.h"
@@ -84,6 +86,7 @@ struct Table {
   uint64_t remote_cursor;
   int32_t remote_hint;
   Entry entries[kEntries];
+  std::atomic<uint32_t> remote_active;
   RemoteMap remote[kRemoteMaps];
 };
 
@@ -423,6 +426,7 @@ void reclaim_dead_remote() {
       if (rm.target_task.load(std::memory_order_relaxed) == target) {
         int32_t eid = rm.entry_id;
         rm.state.store(0, std::memory_order_release);
+        g->remote_active.fetch_sub(1, std::memory_order_acq_rel);
         if (eid > 0 && eid < kEntries)
           __atomic_sub_fetch(&g->entries[eid].ports, 1, __ATOMIC_ACQ_REL);
       } else {
@@ -530,6 +534,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
       nrm.offset = offset;
       nrm.copy = copy;
       nrm.immutable = imm;
+      g->remote_active.fetch_add(1, std::memory_order_acq_rel);
       nrm.state.store(1, std::memory_order_release);
       return true;
     }
@@ -1173,6 +1178,13 @@ void init() { ensure_table(); }
 
 namespace {
 
+// Cached host PID to avoid getpid() on every host_region() probe. Reset in reset_lock_after_fork().
+std::atomic<pid_t> g_maps_pid{0};
+
+int procmap_query_fd() {
+  return private_fd::publish_persistent("/proc/self/maps", O_RDONLY | O_CLOEXEC, g_maps_fd);
+}
+
 // Point-queries an open `/proc/*/maps` fd via PROCMAP_QUERY for the first non-PROT_NONE VMA in
 // [glo, ghi) ending above `start`. Sets `*need_snapshot = true` if the VMA has sub-page boundaries
 // or immediately follows a sub-page-split VMA of the same file (so the caller falls through to
@@ -1318,14 +1330,16 @@ bool host_region(uint64_t at, Region* out) {
   const uint64_t glo = vm::kGuestLo;
   const uint64_t ghi = vm::guest_hi();
   const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
-  const pid_t pid = getpid();
+  pid_t pid = g_maps_pid.load(std::memory_order_relaxed);
+  if (__builtin_expect(pid == 0, 0)) {
+    pid = getpid();
+    g_maps_pid.store(pid, std::memory_order_relaxed);
+  }
 
   if (snap.gen != 0 && snap.gen != gen && snap.pid == pid && snap.ghi == ghi && !catch_up(snap, gen))
     snap.gen = 0;
   if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
     snap.changed.clear();
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
     if (procmap_query_enabled().load(std::memory_order_relaxed)) {
       if (snap.single_gen == gen && snap.pid == pid && snap.ghi == ghi) {
         ++snap.single_probes;
@@ -1336,16 +1350,20 @@ bool host_region(uint64_t at, Region* out) {
         snap.ghi = ghi;
         snap.single_probes = 1;
       }
-      if (snap.single_probes <= 4) {
-        bool found = false, need_snapshot = false;
-        const uint64_t start = at > glo ? at : glo;
-        if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
-          close(fd);
-          if (found) out->prot = logical_prot(out->lo, out->prot);
-          return found;
+      if (snap.single_probes <= 16) {
+        const int qfd = procmap_query_fd();
+        if (qfd >= 0) {
+          bool found = false, need_snapshot = false;
+          const uint64_t start = at > glo ? at : glo;
+          if (try_procmap_point(qfd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
+            if (found) out->prot = logical_prot(out->lo, out->prot);
+            return found;
+          }
         }
       }
     }
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
     const bool ok = read_maps_snapshot(fd, glo, ghi, &snap.regs);
     close(fd);
     if (!ok) {
@@ -1557,7 +1575,8 @@ void on_unmap(uint64_t addr, uint64_t len) {
   g_regions.forget(addr, addr + len);
   isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
-  if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
+  if (g && u0 < kRemoteHi && u1 > kRemoteLo &&
+      g->remote_active.load(std::memory_order_acquire) > 0) {
     int self_task = ipc::current_task();
     int waited_slot = -1;
     for (int i = 0; i < kRemoteMaps; ++i) {
@@ -1597,6 +1616,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
       if (u0 <= m0 && u1 >= m1) {
         // Unmap covers the entire pending range.
         rm.state.store(0, std::memory_order_release);
+        g->remote_active.fetch_sub(1, std::memory_order_acq_rel);
         port_gone(static_cast<uint64_t>(eid));
       } else if (u0 <= m0) {
         // Prefix unmap: trim leading pages and advance backing offset (end stays constant).
@@ -1618,6 +1638,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
           if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy, imm))
             record_completed_mapping(m0, m1, PROT_READ);
           rm.state.store(0, std::memory_order_release);
+          g->remote_active.fetch_sub(1, std::memory_order_acq_rel);
           port_gone(static_cast<uint64_t>(eid));
         }
       }
@@ -1631,7 +1652,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
-  bump_maps_gen();
+  bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   // write_code restores RX. Stop rewriting as soon as a mapping requests
   // any other protection, even if there are no CoW mappings to update.
@@ -1701,6 +1722,8 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+  if (int old = g_maps_fd.exchange(-1, std::memory_order_acq_rel); old >= 0) close(old);
+  g_maps_pid.store(0, std::memory_order_relaxed);
   isa_compat::reset_after_fork();
   g_regions.reset(true);
   g_copy_busy.clear(std::memory_order_relaxed);
@@ -2352,7 +2375,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
 }
 
 void task_gone(int task) {
-  if (!g || task < 0) return;
+  if (!g || task < 0 || g->remote_active.load(std::memory_order_acquire) == 0) return;
   for (int i = 0; i < kRemoteMaps; ++i) {
     RemoteMap& rm = g->remote[i];
     if (rm.state.load(std::memory_order_acquire) != 1 ||
@@ -2362,6 +2385,7 @@ void task_gone(int task) {
       if (rm.target_task.load(std::memory_order_relaxed) == task) {
         int32_t eid = rm.entry_id;
         rm.state.store(0, std::memory_order_release);
+        g->remote_active.fetch_sub(1, std::memory_order_acq_rel);
         port_gone(static_cast<uint64_t>(eid));
       } else {
         rm.state.store(1, std::memory_order_release);
@@ -2458,6 +2482,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     rm.offset = file_off;
     rm.copy = copy;
     rm.immutable = imm;
+    g->remote_active.fetch_add(1, std::memory_order_acq_rel);
     rm.state.store(1, std::memory_order_release);
   }
   if (slot < 0) {
@@ -2513,6 +2538,8 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
 
 bool on_remote_fault(uint64_t fault_addr) {
   if (!g || fault_addr < kRemoteLo || fault_addr >= kRemoteHi) return false;
+  if (g->remote_active.load(std::memory_order_acquire) == 0)
+    return retry_completed_mapping(fault_addr, PROT_READ);
   int self_task = ipc::current_task();
   for (int pass = 0; pass < 2; ++pass) {
     bool waited = false;
@@ -2555,6 +2582,7 @@ bool on_remote_fault(uint64_t fault_addr) {
       if (ok) record_completed_mapping(m0, m1, PROT_READ);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
+      g->remote_active.fetch_sub(1, std::memory_order_acq_rel);
       port_gone(static_cast<uint64_t>(eid));
       return ok;
     }

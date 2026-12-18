@@ -37,27 +37,27 @@ struct Block {  // header in front of every allocation
   Block* next;    // free list link
 };
 
-struct alignas(64) SizeClass {
+struct alignas(128) SizeClass {
   Lock lock;
   Block* head;
 };
 
 struct Header {
-  Lock lock;
+  alignas(128) Lock lock;
   uint64_t bump;  // offset of the first unused byte
-  SizeClass classes[kClasses];
   Block* free_large;
+  uint64_t unpunched_large_bytes;
+  SizeClass classes[kClasses];
 };
 
 Header* g_hdr;
 uint8_t* g_base;
 size_t g_page;
 
-int class_of(size_t n) {
-  size_t c = 32;
-  for (int i = 0; i < kClasses; ++i, c <<= 1)
-    if (n <= c) return i;
-  return -1;
+inline int class_of(size_t n) {
+  if (n <= 32) return 0;
+  const int b = 64 - __builtin_clzl(n - 1) - 5;
+  return b < kClasses ? b : -1;
 }
 
 }  // namespace
@@ -80,24 +80,40 @@ constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections witho
 constexpr uint32_t kStopping = 1u << 31;
 constexpr uint32_t kActiveMask = kStopping - 1;
 constexpr int64_t kQuiesceTimeoutNs = 50ll * 1000 * 1000;
+constexpr uint32_t kQuiesceStripes = 32;
+
+struct alignas(64) QuiesceStripe {
+  std::atomic<uint32_t> state{0};
+};
 
 struct alignas(64) QuiesceState {
-  std::atomic<uint32_t> quiesce{0};
-  std::atomic<int> stopper_tid{0};
+  // Striped per-thread quiesce counters prevent intra-process cache-line bouncing when
+  // sibling threads acquire shm::Lock concurrently. Fits inside the single 4 KiB
+  // MADV_WIPEONFORK page so fork() zeroes every stripe automatically.
+  QuiesceStripe stripes[kQuiesceStripes];
+  alignas(64) std::atomic<int> stopper_tid{0};
   // Non-zero once initialized in this process; MADV_WIPEONFORK zeroes it across any
   // fork() or non-CLONE_VM clone(), automatically invalidating thread-local TID caches
   // even when callers do not invoke reset_after_fork().
   std::atomic<int> owner_pid{0};
 };
+static_assert(sizeof(QuiesceState) <= 4096);
 
 QuiesceState g_quiesce_fallback;
 QuiesceState* g_q = &g_quiesce_fallback;
 thread_local uint32_t t_lock_depth = 0;
 thread_local int t_tid = 0;
 thread_local int t_pid = 0;
+thread_local uint32_t t_stripe = 0;
+
+inline uint32_t stripe_of(int tid) {
+  const uint32_t u = static_cast<uint32_t>(tid);
+  return (u ^ (u >> 5)) & (kQuiesceStripes - 1);
+}
 
 int refresh_tid() {
   const int tid = static_cast<int>(gettid());
+  t_stripe = stripe_of(tid);
   if (g_q == &g_quiesce_fallback) return tid;
   int qpid = g_q->owner_pid.load(std::memory_order_relaxed);
   if (qpid == 0) {
@@ -126,9 +142,9 @@ inline int cached_tid() {
   while (true) pause();
 }
 
-void wake_quiescer_if_low(uint32_t prev) {
+void wake_quiescer_if_low(std::atomic<uint32_t>& word, uint32_t prev) {
   if ((prev & kActiveMask) <= 2) {
-    syscall(SYS_futex, &g_q->quiesce, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
   }
 }
 
@@ -137,14 +153,15 @@ bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
     ++t_lock_depth;
     return true;
   }
-  uint32_t prev = g_q->quiesce.fetch_add(1, std::memory_order_acq_rel);
+  auto& word = g_q->stripes[t_stripe].state;
+  uint32_t prev = word.fetch_add(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
     if (tid != g_q->stopper_tid.load(std::memory_order_acquire)) {
-      // Relay a consumed FUTEX_WAKE while still counted in g_q->quiesce so quiesce_others()
+      // Relay a consumed FUTEX_WAKE while still counted in our stripe so quiesce_others()
       // cannot return and let _exit() terminate this thread before the wake is delivered.
       if (relay_word) syscall(SYS_futex, relay_word, FUTEX_WAKE, 1, nullptr, nullptr, 0);
-      uint32_t before = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
-      wake_quiescer_if_low(before);
+      uint32_t before = word.fetch_sub(1, std::memory_order_acq_rel);
+      wake_quiescer_if_low(word, before);
       return false;
     }
   }
@@ -154,10 +171,11 @@ bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
 
 bool leave_outer_lock() {
   t_lock_depth = 0;
-  uint32_t prev = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
+  auto& word = g_q->stripes[t_stripe].state;
+  uint32_t prev = word.fetch_sub(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
     if (cached_tid() != g_q->stopper_tid.load(std::memory_order_acquire)) {
-      wake_quiescer_if_low(prev);
+      wake_quiescer_if_low(word, prev);
       return true;
     }
   }
@@ -192,6 +210,11 @@ void Lock::lock() {
   const int tid_i = cached_tid();
   const uint32_t tid = static_cast<uint32_t>(tid_i);
   if (!try_enter_lock(tid_i)) park_forever();
+  uint32_t zero = 0;
+  if (__builtin_expect(s_.compare_exchange_strong(zero, tid, std::memory_order_acquire,
+                                                  std::memory_order_relaxed), 1)) {
+    return;
+  }
   bool waited = false, looked = false;
   while (true) {
     uint32_t v = s_.load(std::memory_order_relaxed);
@@ -211,8 +234,11 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
-        asm volatile("yield");
-        v = s_.load(std::memory_order_relaxed);
+        for (int k = 0; k < 8; ++k) {
+          asm volatile("yield");
+          v = s_.load(std::memory_order_relaxed);
+          if ((v & kTid) == 0) break;
+        }
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
     }
@@ -272,6 +298,7 @@ QuiesceGuard::~QuiesceGuard() {
 
 void quiesce_others() {
   const int tid = cached_tid();
+  const uint32_t my_stripe = t_stripe;
   int none = 0;
   if (!g_q->stopper_tid.compare_exchange_strong(none, tid, std::memory_order_acq_rel)) {
     if (none != tid) {
@@ -279,9 +306,15 @@ void quiesce_others() {
       return;
     }
   }
-  uint32_t v = g_q->quiesce.fetch_or(kStopping, std::memory_order_acq_rel) | kStopping;
-  const uint32_t self_active = t_lock_depth > 0 ? 1u : 0u;
-  if ((v & kActiveMask) <= self_active) return;
+  uint32_t active[kQuiesceStripes];
+  bool any_busy = false;
+  for (uint32_t i = 0; i < kQuiesceStripes; ++i) {
+    uint32_t v = g_q->stripes[i].state.fetch_or(kStopping, std::memory_order_acq_rel) | kStopping;
+    active[i] = v;
+    const uint32_t self_active = (t_lock_depth > 0 && i == my_stripe) ? 1u : 0u;
+    if ((v & kActiveMask) > self_active) any_busy = true;
+  }
+  if (!any_busy) return;
 
   struct timespec deadline{};
   clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -291,29 +324,35 @@ void quiesce_others() {
     deadline.tv_nsec %= 1000000000L;
   }
 
-  while ((v & kActiveMask) > self_active) {
-    struct timespec now{};
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t rem_ns = (static_cast<int64_t>(deadline.tv_sec) - now.tv_sec) * 1000000000LL +
-                     (deadline.tv_nsec - now.tv_nsec);
-    if (rem_ns <= 0) break;
-    struct timespec ts{static_cast<time_t>(rem_ns / 1000000000LL),
-                       static_cast<long>(rem_ns % 1000000000LL)};
-    long r = syscall(SYS_futex, &g_q->quiesce, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
-    if (r < 0 && errno == ETIMEDOUT) break;
-    v = g_q->quiesce.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < kQuiesceStripes; ++i) {
+    const uint32_t self_active = (t_lock_depth > 0 && i == my_stripe) ? 1u : 0u;
+    uint32_t v = active[i];
+    while ((v & kActiveMask) > self_active) {
+      struct timespec now{};
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      int64_t rem_ns = (static_cast<int64_t>(deadline.tv_sec) - now.tv_sec) * 1000000000LL +
+                       (deadline.tv_nsec - now.tv_nsec);
+      if (rem_ns <= 0) return;
+      struct timespec ts{static_cast<time_t>(rem_ns / 1000000000LL),
+                         static_cast<long>(rem_ns % 1000000000LL)};
+      long r = syscall(SYS_futex, &g_q->stripes[i].state, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
+      if (r < 0 && errno == ETIMEDOUT) return;
+      v = g_q->stripes[i].state.load(std::memory_order_acquire);
+    }
   }
 }
 
 void clear_tid_cache() { t_tid = 0; }
 
 void reset_after_fork() {
-  g_q->quiesce.store(0, std::memory_order_relaxed);
+  for (uint32_t i = 0; i < kQuiesceStripes; ++i)
+    g_q->stripes[i].state.store(0, std::memory_order_relaxed);
   g_q->stopper_tid.store(0, std::memory_order_relaxed);
   g_q->owner_pid.store(0, std::memory_order_relaxed);
   t_lock_depth = 0;
   t_tid = 0;
   t_pid = 0;
+  t_stripe = 0;
 }
 
 void futex_wake_one(std::atomic<uint32_t>* w) {
@@ -364,6 +403,10 @@ void init() {
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0) fatal("shared arena: memfd");
   void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
   if (p == MAP_FAILED) fatal("shared arena: mmap");
+#ifdef MADV_HUGEPAGE
+  // Best-effort THP hint to cut dTLB misses across the shared kernel arena.
+  madvise(p, kArenaSize, MADV_HUGEPAGE);
+#endif
   close(fd);
   g_base = static_cast<uint8_t*>(p);
   g_hdr = reinterpret_cast<Header*>(g_base);
@@ -432,6 +475,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
       if ((b->size & ~kPunchedBit) == size) {
         *prev = b->next;
         punched = (b->size & kPunchedBit) != 0;
+        if (!punched && g_hdr->unpunched_large_bytes >= size) g_hdr->unpunched_large_bytes -= size;
         break;
       }
     }
@@ -479,24 +523,38 @@ void zero(void* p, size_t len) {
 void free(void* p) {
   if (!p) return;
   Block* b = static_cast<Block*>(p) - 1;
-  int c = class_of(b->size);
-  const bool small = c >= 0 && (32ull << c) == b->size;
-  // Give a large block's pages back to the memfd (before the lock: it is still the
-  // caller's alone); the block stays reusable without re-faulting zeroed pages.
-  bool punched = false;
-  if (!small && b->size > g_page) {
-    punched = madvise(reinterpret_cast<uint8_t*>(b) + g_page, b->size - g_page, MADV_REMOVE) == 0;
-  }
+  const uint64_t bsize = b->size & ~kPunchedBit;
+  int c = class_of(bsize);
+  const bool small = c >= 0 && (32ull << c) == bsize;
   if (small) {
     Hold h(g_hdr->classes[c].lock);
     b->next = g_hdr->classes[c].head;
     g_hdr->classes[c].head = b;
-  } else {
-    Hold h(g_hdr->lock);
-    if (punched) b->size |= kPunchedBit;
-    b->next = g_hdr->free_large;
-    g_hdr->free_large = b;
+    return;
   }
+  // Retain up to 8 MiB of freed large blocks unpunched so repeated large Mach OOL/shared
+  // allocations reuse hot pages without triggering broadcast MADV_REMOVE TLB shootdowns.
+  constexpr uint64_t kMaxUnpunchedLarge = 8ull << 20;
+  bool keep_hot = false;
+  if (bsize <= (2ull << 20)) {
+    Hold h(g_hdr->lock);
+    if (g_hdr->unpunched_large_bytes + bsize <= kMaxUnpunchedLarge) {
+      b->size = bsize;
+      b->next = g_hdr->free_large;
+      g_hdr->free_large = b;
+      g_hdr->unpunched_large_bytes += bsize;
+      keep_hot = true;
+    }
+  }
+  if (keep_hot) return;
+  // Give a large block's pages back to the memfd (before the lock: it is still the
+  // caller's alone); the block stays reusable without re-faulting zeroed pages.
+  const bool punched =
+      bsize > g_page && madvise(reinterpret_cast<uint8_t*>(b) + g_page, bsize - g_page, MADV_REMOVE) == 0;
+  b->size = bsize | (punched ? kPunchedBit : 0);
+  Hold h(g_hdr->lock);
+  b->next = g_hdr->free_large;
+  g_hdr->free_large = b;
 }
 
 }  // namespace idroid::shm

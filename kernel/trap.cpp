@@ -51,10 +51,10 @@ const char* mach_name(int n) {
   return "?";
 }
 
-static void call(ucontext_t* uc) {
+static void call(ucontext_t* uc, ThreadHost* th) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
-  Ctx c{uc, current_thread()};
+  Ctx c{uc, th ? th : current_thread()};
   // Looking at the clock costs a third of the shortest traps: each thread does it at its first
   // one and then at every 16th.
   if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
@@ -84,16 +84,21 @@ static void call(ucontext_t* uc) {
   }
   if (static_cast<int64_t>(num) < 0) {
     int n = static_cast<int>(-static_cast<int64_t>(num));
-    uint64_t a[9];
-    for (int i = 0; i < 9; ++i) a[i] = x[i];
+    const bool log_trap = __builtin_expect(log_on(Log::kTrap), 0);
+    uint64_t log_a[4];
+    if (log_trap) {
+      log_a[0] = x[0]; log_a[1] = x[1]; log_a[2] = x[2]; log_a[3] = x[3];
+    }
     ILOG(kEnter, "[%d] > mach %s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, mach_name(n),
          (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
-    if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
-    uint64_t kr = mach(c, n, a);
-    ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
-         mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
-         (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
+    if (log_trap && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+    uint64_t kr = mach(c, n, x);
+    if (log_trap) {
+      logf("[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
+           mach_name(n), (unsigned long long)log_a[0], (unsigned long long)log_a[1],
+           (unsigned long long)log_a[2], (unsigned long long)log_a[3], (unsigned long long)kr);
+    }
     x[0] = kr;
     return;
   }
@@ -101,23 +106,30 @@ static void call(ucontext_t* uc) {
   const uint64_t orig_x0 = x[0];
   const uint64_t orig_x16 = x[16];
   const uint64_t orig_pstate = uc->uc_mcontext.pstate;
-  uint64_t a[9];
-  if (n == 0) {
+  uint64_t indirect[9];
+  const uint64_t* a = x;
+  if (__builtin_expect(n == 0, 0)) {
     n = static_cast<int>(x[0]);
-    for (int i = 0; i < 8; ++i) a[i] = x[i + 1];
-    a[8] = 0;
-  } else {
-    for (int i = 0; i < 9; ++i) a[i] = x[i];
+    for (int i = 0; i < 8; ++i) indirect[i] = x[i + 1];
+    indirect[8] = 0;
+    a = indirect;
+  }
+  const bool log_trap = __builtin_expect(log_on(Log::kTrap), 0);
+  uint64_t log_a[4];
+  if (log_trap) {
+    log_a[0] = a[0]; log_a[1] = a[1]; log_a[2] = a[2]; log_a[3] = a[3];
   }
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
-  if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+  if (log_trap && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
   if (__builtin_expect(n == gen::B_sigreturn, 0)) {
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
-      ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
-           (unsigned long long)a[0], (unsigned long long)a[1],
-           (unsigned long long)uc->uc_mcontext.pc);
+      if (log_trap) {
+        logf("[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
+             (unsigned long long)log_a[0], (unsigned long long)log_a[1],
+             (unsigned long long)uc->uc_mcontext.pc);
+      }
       return;
     }
     constexpr uint64_t kCarry = 1ull << 29;
@@ -132,10 +144,12 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
-  ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
-       bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
-       (unsigned long long)a[3], r.err ? "errno " : "",
-       (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+  if (log_trap) {
+    logf("[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
+         bsd_name(n), (unsigned long long)log_a[0], (unsigned long long)log_a[1],
+         (unsigned long long)log_a[2], (unsigned long long)log_a[3], r.err ? "errno " : "",
+         (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+  }
   constexpr uint64_t kCarry = 1ull << 29;
   if (__builtin_expect(r.err != 0, 0)) {
     if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {
@@ -174,9 +188,9 @@ static void call(ucontext_t* uc) {
 
 // Every system call of the guest. A thread of a process that ends, by another one's doing, neither
 // begins one nor gets back from it.
-void dispatch(ucontext_t* uc) {
+void dispatch(ucontext_t* uc, ThreadHost* th) {
   proc::stay_if_ending();
-  call(uc);
+  call(uc, th);
   proc::stay_if_ending();
 }
 

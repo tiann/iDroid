@@ -148,7 +148,8 @@ int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 
 namespace proc {
 int32_t self_pid() { return getpid(); }
-void stay_if_ending() {}
+std::atomic<int> g_ending{0};
+void stay_if_ending_slow() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
 bool cred_of_pid(int32_t, Cred*) { return false; }
 bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
