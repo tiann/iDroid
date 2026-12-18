@@ -33,6 +33,7 @@
 #include "macho.h"
 #include "pacga.h"
 #include "path.h"
+#include "shm.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -155,8 +156,13 @@ void map_cache_file(const char* host_path, bool first) {
     void* r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
+#ifdef MADV_HUGEPAGE
+    // Best-effort THP hint on large read-only/executable shared cache regions (inherited across fork/exec).
+    if (cm.size >= (2u << 20) && !(cm.max_prot & 2) && !(cm.init_prot & 2))
+      madvise(r, cm.size, MADV_HUGEPAGE);
+#endif
     vm::mark(cm.addr, cm.size, true);
-    memobj::bump_maps_gen();
+    memobj::bump_maps_gen(cm.addr, cm.addr + cm.size);
     if ((cm.init_prot & 4) && g_nexec_maps < kMaxExecMaps)
       g_exec_maps[g_nexec_maps++] = {cm.addr, cm.addr + cm.size};
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
@@ -963,12 +969,94 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+namespace {
+
+struct CleanCodeSlot {
+  std::atomic_flag busy = ATOMIC_FLAG_INIT;
+  bool valid = false;
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  uint64_t file_off = 0;
+  uint64_t len = 0;
+};
+
+constexpr uint32_t kCleanCodeSlots = 2048;  // power of 2, ~112 KiB in SHM
+CleanCodeSlot* g_clean_code = nullptr;
+
+inline uint32_t clean_code_hash(uint64_t dev, uint64_t ino, uint64_t off, uint64_t len) {
+  uint64_t h = (dev * 0x9e3779b97f4a7c15ull) ^ (ino * 0xbf58476d1ce4e5b9ull) ^
+               (off * 0x94d049bb133111ebull) ^ len;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return static_cast<uint32_t>(h) & (kCleanCodeSlots - 1);
+}
+
+}  // namespace
+
+void init_tpidrro_cache() {
+  if (g_clean_code) return;
+  auto* mem = static_cast<CleanCodeSlot*>(shm::alloc(sizeof(CleanCodeSlot) * kCleanCodeSlots));
+  for (uint32_t i = 0; i < kCleanCodeSlots; ++i) new (&mem[i]) CleanCodeSlot();
+  g_clean_code = mem;
+}
+
+bool is_immutable_code_path(const char* p) {
+  if (!p || p[0] != '/') return false;
+  return strncmp(p, "/System/", 8) == 0 || strncmp(p, "/usr/lib/", 9) == 0 ||
+         strncmp(p, "/usr/libexec/", 13) == 0 || strncmp(p, "/usr/bin/", 9) == 0 ||
+         strncmp(p, "/usr/sbin/", 10) == 0 || strncmp(p, "/bin/", 5) == 0 ||
+         strncmp(p, "/sbin/", 6) == 0 || strncmp(p, "/Applications/", 14) == 0 ||
+         strncmp(p, "/private/preboot/Cryptexes/OS/", 30) == 0;
+}
+
+bool tpidrro_known_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,
+                         uint64_t file_off, uint64_t len) {
+  if (!g_clean_code || len < 16384 || ino == 0) return false;
+  const uint32_t h = clean_code_hash(dev, ino, file_off, len);
+  for (uint32_t p = 0; p < 2; ++p) {
+    CleanCodeSlot& s = g_clean_code[(h + p) & (kCleanCodeSlots - 1)];
+    if (s.busy.test_and_set(std::memory_order_acquire)) continue;
+    const bool match = s.valid && s.dev == dev && s.ino == ino && s.mtime_sec == mtime_sec &&
+                       s.mtime_nsec == mtime_nsec && s.file_off == file_off && s.len == len;
+    s.busy.clear(std::memory_order_release);
+    if (match) return true;
+  }
+  return false;
+}
+
+void tpidrro_mark_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,
+                        uint64_t file_off, uint64_t len) {
+  if (!g_clean_code || len < 16384 || ino == 0) return;
+  const uint32_t h = clean_code_hash(dev, ino, file_off, len);
+  for (uint32_t p = 0; p < 2; ++p) {
+    CleanCodeSlot& s = g_clean_code[(h + p) & (kCleanCodeSlots - 1)];
+    if (s.busy.test_and_set(std::memory_order_acquire)) continue;
+    if (p == 0 && s.valid && !(s.dev == dev && s.ino == ino && s.file_off == file_off && s.len == len)) {
+      s.busy.clear(std::memory_order_release);
+      continue;
+    }
+    s.dev = dev;
+    s.ino = ino;
+    s.mtime_sec = mtime_sec;
+    s.mtime_nsec = mtime_nsec;
+    s.file_off = file_off;
+    s.len = len;
+    s.valid = true;
+    s.busy.clear(std::memory_order_release);
+    return;
+  }
+}
+
+uint64_t rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   // Both opcodes share the top 26 bits: (w & 0xFFFFFFC0) == 0xD53BD040.
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0, i = 0;
+  uint64_t first_hit = n, last_hit = 0;
 #if defined(__aarch64__)
   const uint32x4_t mask = vdupq_n_u32(0xFFFFFFC0u);
   const uint32x4_t target = vdupq_n_u32(0xD53BD040u);
@@ -982,9 +1070,13 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
       for (uint64_t j = i; j < i + 16; ++j) {
         if ((w[j] & 0xFFFFFFE0u) == 0xD53BD060u) {
           w[j] = 0xAA1203E0u | (w[j] & 31);
+          if (j < first_hit) first_hit = j;
+          last_hit = j;
           ++hits;
         } else if ((w[j] & kMrsTpidrMask) == kMrsTpidrEl0) {
           w[j] = kMovFromXzr | (w[j] & 31);
+          if (j < first_hit) first_hit = j;
+          last_hit = j;
           ++hits;
         }
       }
@@ -994,16 +1086,22 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   for (; i < n; ++i) {
     if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
       w[i] = 0xAA1203E0u | (w[i] & 31);
+      if (i < first_hit) first_hit = i;
+      last_hit = i;
       ++hits;
     } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
       w[i] = kMovFromXzr | (w[i] & 31);
+      if (i < first_hit) first_hit = i;
+      last_hit = i;
       ++hits;
     }
   }
   if (hits) {
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    __builtin___clear_cache(reinterpret_cast<char*>(addr + first_hit * 4),
+                            reinterpret_cast<char*>(addr + (last_hit + 1) * 4));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
+  return hits;
 }
 
 // Look only in mapped dyld data segments. An absent or inconsistent section
@@ -1186,12 +1284,25 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
-          void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
+          const uint64_t scan_bytes = (initprot & 4) ? (filesize & ~3ull) : 0;
+          const bool immutable_bin = is_immutable_code_path(canonical);
+          const bool known_clean =
+              (initprot & 4) && immutable_bin &&
+              tpidrro_known_clean(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                                  st.st_mtim.tv_sec, st.st_mtim.tv_nsec, base + fileoff, scan_bytes);
+          const bool need_write =
+              (mapped > filesize) || ((initprot & 4) && (!known_clean || (filetype == 7 && dyld_tramp)));
+          void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, need_write ? (prot | PROT_WRITE) : prot,
                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            if (!known_clean) {
+              if (rewrite_tpidrro(vmaddr, filesize) == 0 && immutable_bin) {
+                tpidrro_mark_clean(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                                   st.st_mtim.tv_sec, st.st_mtim.tv_nsec, base + fileoff, scan_bytes);
+              }
+            }
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
@@ -1221,7 +1332,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
               }
             }
           }
-          mprotect(r, mapped, prot);
+          if (need_write && !(prot & PROT_WRITE)) mprotect(r, mapped, prot);
           if (fileoff == 0) mh = vmaddr;
         }
         if (vmsize > mapped) {
@@ -1230,7 +1341,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
-        memobj::bump_maps_gen();
+        memobj::bump_maps_gen(vmaddr, vmaddr + vmsize);
         if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);

@@ -8,6 +8,7 @@
 //   0               indirect BSD syscall, number in x0, arguments from x1
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <ucontext.h>
@@ -75,6 +76,9 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+// Shared-memory code-signature cache (codesign.cpp): call once before the first fork.
+size_t codesign_cache_bytes();
+void init_codesign_cache(void* mem);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 
@@ -83,10 +87,23 @@ void init_status_lock();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
+bool is_internal_fd(int fd);
 bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();
 void open_after_fork(bool child);
+// Shared across all guest processes via shm::alloc in init_status_lock() so a socket with
+// positive SO_LINGER transferred via SCM_RIGHTS or inherited across fork disables fast close.
+inline std::atomic<bool> g_has_so_linger_local{false};
+inline std::atomic<bool>* g_has_so_linger_shm = nullptr;
+inline bool has_so_linger() {
+  const auto* p = g_has_so_linger_shm ? g_has_so_linger_shm : &g_has_so_linger_local;
+  return p->load(std::memory_order_acquire);
+}
+inline void note_so_linger() {
+  auto* p = g_has_so_linger_shm ? g_has_so_linger_shm : &g_has_so_linger_local;
+  p->store(true, std::memory_order_release);
+}
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();

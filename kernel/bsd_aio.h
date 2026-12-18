@@ -71,6 +71,7 @@ struct Ops {
   bool (*prepare_write)(uint64_t addr, size_t n);
   void (*deliver_signal)(int darwin_sig);
   int log_fd = 1000;
+  bool (*is_internal_fd)(int fd) = nullptr;
 };
 
 // Dispatches Darwin BSD syscalls 313..320 and 421. Returns true when handled.

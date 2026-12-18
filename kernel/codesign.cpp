@@ -22,6 +22,7 @@
 #include "path.h"
 #include "pidfd.h"
 #include "proc.h"
+#include "shm.h"
 #include "trap.h"
 
 #ifndef MADV_WIPEONFORK
@@ -63,12 +64,15 @@ struct Sig {
 };
 
 constexpr int kCache = 512;
+constexpr uint32_t kHashBuckets = 2048;  // power of 2, >= 4 * kCache
 constexpr size_t kCacheMapBytes = 4u << 20;
 
 struct CacheState {
+  shm::Lock mu;
   int next;
   int count;
   uint32_t pool_used;  // 0 when freshly zeroed; bumped to >= 8 before first allocation
+  uint16_t hash_table[kHashBuckets];  // 0 = empty, else slot index + 1
   Sig slots[kCache];
   uint8_t pool[1];     // extends through end of kCacheMapBytes
 };
@@ -77,32 +81,55 @@ constexpr size_t kPoolCap = kCacheMapBytes - offsetof(CacheState, pool);
 static_assert(kPoolCap >= (3u << 20), "codesign pool too small");
 
 Lock g_sig_mu;
-CacheState* g_state;
+CacheState* g_sys_state;    // shared across all processes for immutable system binaries
+CacheState* g_local_state;  // per-process MADV_WIPEONFORK for mutable / non-system paths
 bool g_cache_mmap;
 bool g_cache_wipe_on_fork;
 
-CacheState* ensure_cache() {
-  if (g_state) return g_state;
+CacheState* ensure_local_cache() {
+  if (g_local_state) return g_local_state;
   void* p = mmap(nullptr, kCacheMapBytes, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (p != MAP_FAILED) {
     g_cache_mmap = true;
     g_cache_wipe_on_fork = (madvise(p, kCacheMapBytes, MADV_WIPEONFORK) == 0);
-    g_state = static_cast<CacheState*>(p);
-    return g_state;
+    g_local_state = static_cast<CacheState*>(p);
+    return g_local_state;
   }
   g_cache_mmap = false;
   g_cache_wipe_on_fork = false;
-  g_state = static_cast<CacheState*>(calloc(1, kCacheMapBytes));
-  return g_state;
+  g_local_state = static_cast<CacheState*>(calloc(1, kCacheMapBytes));
+  return g_local_state;
 }
 
-void reset_cache_locked(CacheState* st) {
+struct SigHold {
+  bool shared;
+  CacheState* st;
+  explicit SigHold(const char* guest_path)
+      : shared(g_sys_state != nullptr && codesign_parse::is_system_binary_path(guest_path)),
+        st(shared ? g_sys_state : nullptr) {
+    if (shared) {
+      g_sys_state->mu.lock();
+    } else {
+      g_sig_mu.lock();
+      st = ensure_local_cache();
+    }
+  }
+  ~SigHold() {
+    if (shared) g_sys_state->mu.unlock();
+    else g_sig_mu.unlock();
+  }
+  SigHold(const SigHold&) = delete;
+  SigHold& operator=(const SigHold&) = delete;
+};
+
+void reset_cache_locked(CacheState* st, bool shared) {
   if (!st) return;
-  if (g_cache_mmap && madvise(st, kCacheMapBytes, MADV_DONTNEED) == 0) return;
+  if (!shared && g_cache_mmap && madvise(st, kCacheMapBytes, MADV_DONTNEED) == 0) return;
   st->next = 0;
   st->count = 0;
   st->pool_used = 0;
+  memset(st->hash_table, 0, sizeof st->hash_table);
 }
 
 size_t align8(size_t n) { return (n + 7u) & ~size_t{7}; }
@@ -198,12 +225,27 @@ SigFd open_image(const proc::ExecImage& img, const FileId& want) {
 }
 
 Sig* find(CacheState* st, uint32_t h, const char* guest_path, const FileId& file) {
-  for (int i = 0; i < st->count; ++i) {
-    Sig& c = st->slots[i];
+  uint32_t b = h & (kHashBuckets - 1);
+  for (uint32_t probe = 0; probe < kHashBuckets; ++probe) {
+    const uint16_t entry = st->hash_table[b];
+    if (entry == 0) return nullptr;
+    Sig& c = st->slots[entry - 1];
     const char* p = sig_path(st, c);
     if (c.hash == h && c.file == file && p && strcmp(p, guest_path) == 0) return &c;
+    b = (b + 1) & (kHashBuckets - 1);
   }
   return nullptr;
+}
+
+void hash_insert(CacheState* st, uint32_t h, int slot_idx) {
+  uint32_t b = h & (kHashBuckets - 1);
+  for (uint32_t probe = 0; probe < kHashBuckets; ++probe) {
+    if (st->hash_table[b] == 0) {
+      st->hash_table[b] = static_cast<uint16_t>(slot_idx + 1);
+      return;
+    }
+    b = (b + 1) & (kHashBuckets - 1);
+  }
 }
 
 // Acquires a validated fd for reading `want`. For self queries, borrows img->fd directly
@@ -237,9 +279,9 @@ SigFd acquire_sig_fd(const char* guest_path, const proc::ExecImage* img, const F
 // started from it runs (which may since have been replaced at that path). Returns nullptr
 // (and sets *err_out to a Linux errno) when the executable cannot be opened, without caching
 // the failure so transient errors like EMFILE do not poison subsequent lookups.
-Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* err_out = nullptr) {
+Sig* sig_of(CacheState* cache, bool shared, const char* guest_path,
+            const proc::ExecImage* img = nullptr, int* err_out = nullptr) {
   if (err_out) *err_out = 0;
-  CacheState* cache = ensure_cache();
   const uint32_t h = path_hash(guest_path);
   const FileId ran = img ? FileId{img->dev, img->ino, img->size, img->mtime_ns} : FileId{};
   if (ran.ino)
@@ -284,8 +326,8 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* e
   const size_t path_len = strlen(guest_path) + 1;
   const size_t need = align8(path_len) + align8(tmp.ents_len) + align8(tmp.der_len);
   const size_t used = cache->pool_used ? align8(cache->pool_used) : 8u;
-  if (need <= kPoolCap && used > kPoolCap - need) {
-    reset_cache_locked(cache);
+  if (cache->count >= kCache || (need <= kPoolCap && used > kPoolCap - need)) {
+    reset_cache_locked(cache, shared);
   }
   const int idx = cache->next++ % kCache;
   if (cache->count < kCache) ++cache->count;
@@ -306,6 +348,7 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* e
     s.der_off = alloc_in_pool(cache, tmp.der, tmp.der_len);
     if (!s.der_off) s.parsed.der_len = 0;
   }
+  hash_insert(cache, h, idx);
   codesign_parse::free_parsed_sig(&tmp);
   return &s;
 }
@@ -325,6 +368,19 @@ int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uadd
 
 }  // namespace
 
+size_t codesign_cache_bytes() { return kCacheMapBytes; }
+
+void init_codesign_cache(void* mem) {
+  if (!mem) return;
+  auto* st = static_cast<CacheState*>(mem);
+  new (&st->mu) shm::Lock();
+  st->next = 0;
+  st->count = 0;
+  st->pool_used = 0;
+  memset(st->hash_table, 0, sizeof st->hash_table);
+  g_sys_state = st;
+}
+
 void codesign_before_fork() { g_sig_mu.lock(); }
 
 void codesign_after_fork(bool child) {
@@ -333,7 +389,7 @@ void codesign_after_fork(bool child) {
     return;
   }
   new (&g_sig_mu) Lock();
-  if (g_state && !g_cache_wipe_on_fork) reset_cache_locked(g_state);
+  if (g_local_state && !g_cache_wipe_on_fork) reset_cache_locked(g_local_state, false);
 }
 
 // The value of an entitlement in a program's signature, read from the XML form
@@ -345,10 +401,10 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   proc::ExecImage img;
   char own[path::kMax];
   const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
-  Hold lock(g_sig_mu);
-  const Sig* s = sig_of(guest_path, self ? &img : nullptr);
+  SigHold lock(guest_path);
+  const Sig* s = sig_of(lock.st, lock.shared, guest_path, self ? &img : nullptr);
   if (!s) return false;
-  const uint8_t* ents = sig_ents(g_state, *s);
+  const uint8_t* ents = sig_ents(lock.st, *s);
   if (!ents || s->parsed.ents_len <= 8) return false;
   char want[200];
   int n = snprintf(want, sizeof want, "<key>%s</key>", key);
@@ -401,9 +457,9 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
                // granting Apple platform-binary privileges.
       uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
       if (!codesign_parse::is_system_binary_path(gpath)) {
-        Hold lock(g_sig_mu);
+        SigHold lock(gpath);
         int open_err = 0;
-        const Sig* s = sig_of(gpath, &img, &open_err);
+        const Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
         if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
         flags = codesign_parse::status_flags_for(gpath, s->parsed);
       }
@@ -416,9 +472,9 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
       if (usize < 20) return Sys::fail(d::ERANGE_);
       uint8_t cdhash[20] = {};
       {
-        Hold lock(g_sig_mu);
+        SigHold lock(gpath);
         int open_err = 0;
-        Sig* s = sig_of(gpath, &img, &open_err);
+        Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
         if (!s && open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
         if (s && !s->parsed.has_cdhash && s->parsed.cd_pending) {
           SigFd sfd = acquire_sig_fd(gpath, &img, s->file);
@@ -437,9 +493,9 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
       if (usize < 8) return Sys::fail(d::ERANGE_);
       uint64_t off = 0;
       {
-        Hold lock(g_sig_mu);
+        SigHold lock(gpath);
         int open_err = 0;
-        const Sig* s = sig_of(gpath, &img, &open_err);
+        const Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
         if (!s && open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
         if (s) off = s->parsed.slice_offset;
       }
@@ -447,9 +503,9 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
       return Sys::ok();
     }
     case 10: {  // BLOB: embedded CS_SuperBlob (0xfade0cc0)
-      Hold lock(g_sig_mu);
+      SigHold lock(gpath);
       int open_err = 0;
-      const Sig* s = sig_of(gpath, &img, &open_err);
+      const Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
       if (!s) return Sys::fail(d::err(open_err ? open_err : ENOENT));
       if (s->parsed.superblob_len == 0) return Sys::fail(d::ENOENT_);
       if (usize < 8) return Sys::fail(d::ERANGE_);
@@ -473,22 +529,22 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB
-      Hold lock(g_sig_mu);
+      SigHold lock(gpath);
       int open_err = 0;
-      const Sig* s = sig_of(gpath, &img, &open_err);
+      const Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
       if (!s) {
         if (open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
         int e = copy_token(nullptr, 0, usize, uaddr);
         return e ? Sys::fail(e) : Sys::ok();
       }
-      int e = ops == 7 ? copy_token(sig_ents(g_state, *s), s->parsed.ents_len, usize, uaddr)
-                       : copy_token(sig_der(g_state, *s), s->parsed.der_len, usize, uaddr);
+      int e = ops == 7 ? copy_token(sig_ents(lock.st, *s), s->parsed.ents_len, usize, uaddr)
+                       : copy_token(sig_der(lock.st, *s), s->parsed.der_len, usize, uaddr);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 11: case 14: {  // IDENTITY, TEAMID
-      Hold lock(g_sig_mu);
+      SigHold lock(gpath);
       int open_err = 0;
-      const Sig* s = sig_of(gpath, &img, &open_err);
+      const Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
       if (!s) return Sys::fail(d::err(open_err ? open_err : ENOENT));
       const char* id = ops == 11 ? s->parsed.ident : s->parsed.team;
       if (!id[0]) return Sys::fail(d::ENOENT_);
@@ -507,9 +563,9 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
                 // immutable system paths.
       uint32_t cat = codesign_parse::kValidationCategoryPlatform;
       if (!codesign_parse::is_system_binary_path(gpath)) {
-        Hold lock(g_sig_mu);
+        SigHold lock(gpath);
         int open_err = 0;
-        const Sig* s = sig_of(gpath, &img, &open_err);
+        const Sig* s = sig_of(lock.st, lock.shared, gpath, &img, &open_err);
         if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
         cat = codesign_parse::validation_category_for(gpath, s->parsed);
       }

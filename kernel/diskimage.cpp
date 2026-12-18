@@ -521,6 +521,7 @@ const char* g_fwprep = nullptr;
     }
     if (rename(staging, target_host) == 0) {
       trap::publish_volume(fsid);
+      path::invalidate_cache();
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
       placed = true;
     } else {
@@ -599,6 +600,7 @@ const char* g_fwprep = nullptr;
     // Its folder is gone already: an eject killed after moving it, before the mount table
     // was told. What is left of it is read-only (in_hidden_folder) until a boot removes it.
     trap::remove_volume(on);
+    path::invalidate_cache();
     update_list(list, nullptr, host, true);
     unlock_list(list);
     logf("ikernel: disk image volume %s detached (its folder was gone)", on);
@@ -609,6 +611,7 @@ const char* g_fwprep = nullptr;
     logf("ikernel: disk image volume %s: cannot move it away (%s): not detached", on, strerror(e));
     return d::EIO_;
   }
+  path::invalidate_cache();
   trap::remove_volume(on);
   // A record left (the list could not be written) is harmless: a boot removes only a folder
   // that still carries the record's token (kMarkAttr), and this one is gone.

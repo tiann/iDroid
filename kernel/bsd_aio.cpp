@@ -86,7 +86,7 @@ int validate_sigevent(const DarwinSigevent& ev) {
 }
 
 int validate_fd(int fd, Kind kind, const Ops& ops, FdMeta* meta_out) {
-  if (fd < 0 || fd == ops.log_fd) return d::EBADF_;
+  if (fd < 0 || fd == ops.log_fd || (ops.is_internal_fd && ops.is_internal_fd(fd))) return d::EBADF_;
   int fl = fcntl(fd, F_GETFL);
   if (fl < 0) return d::EBADF_;
   int acc = fl & O_ACCMODE;

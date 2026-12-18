@@ -149,7 +149,9 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 
 namespace idroid::trap {
 static int pending_receiver = -1;
+static int hidden_internal = -1;
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
+bool is_internal_fd(int fd) { return is_open_receiver(fd) || (fd >= 0 && fd == hidden_internal); }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
@@ -1360,6 +1362,11 @@ int main() {
       auto denied = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
       check("SCM_RIGHTS rejects a pending open receiver", denied.err == 9 && !readable(sp[1], 0));
       idroid::trap::pending_receiver = -1;
+      idroid::trap::hidden_internal = ru;
+      auto denied_internal = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
+      check("SCM_RIGHTS rejects an internal descriptor (e.g. cached maps fd)",
+            denied_internal.err == 9 && !readable(sp[1], 0));
+      idroid::trap::hidden_internal = -1;
       auto rs = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
       if (rs.err == 0 && readable(sp[1], 1000)) {
         gmem[4400] = 0;

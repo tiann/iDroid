@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
@@ -20,9 +21,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
+#include "../../kernel/private_fd.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -311,6 +314,197 @@ int main() {
   check(darwin::get_guest_crtime(early, -1, true, &sec, &nsec) && sec == 1500000000 && nsec == 5,
         "an earlier modification time of a file with no creation time recorded");
   unlink(early);
+
+  // Cross-thread metadata mutation within the same filesystem ctime tick must invalidate the
+  // reader thread's xattr cache immediately.
+  {
+    char mt[512];
+    snprintf(mt, sizeof mt, "%s/mt_xattr", dir);
+    int fd = open(mt, O_CREAT | O_RDWR, 0644);
+    check(fd >= 0, "cross-thread xattr cache: create file");
+    if (fd >= 0) {
+      close(fd);
+      struct stat st0{};
+      check(stat(mt, &st0) == 0, "cross-thread xattr cache: initial stat");
+      struct stat s_before = st0;
+      uint32_t fl0 = 0;
+      darwin::timespec_ cr0{};
+      bool has_cr0 = false;
+      darwin::apply_guest_mode(s_before, mt, -1, true, true, true, &fl0, &cr0, &has_cr0);
+
+      // Mutate mode, owner, flags, and crtime from a second thread immediately.
+      std::thread writer([&] {
+        (void)darwin::set_guest_mode(mt, -1, 0440);
+        (void)darwin::set_owner(mt, -1, 501, 501);
+        (void)darwin::set_guest_flags(mt, -1, 0x20);
+        (void)darwin::set_guest_crtime(mt, -1, 1700001234, 567);
+      });
+      writer.join();
+
+      // Re-query with the exact pre-mutation st_ctim to simulate a same-tick Linux update.
+      struct stat s_after = st0;
+      uint32_t fl1 = 0;
+      darwin::timespec_ cr1{};
+      bool has_cr1 = false;
+      darwin::apply_guest_mode(s_after, mt, -1, true, true, true, &fl1, &cr1, &has_cr1);
+      check((s_after.st_mode & 07777) == 0440 && s_after.st_uid == 501 && s_after.st_gid == 501 &&
+                fl1 == 0x20 && has_cr1 && cr1.sec == 1700001234 && cr1.nsec == 567,
+            "cross-thread same-tick xattr mutation invalidates reader cache");
+      unlink(mt);
+    }
+  }
+
+  // Path-based cache fill must not cache another inode's metadata when a directory rename/swap
+  // changes the inode behind host_path between the caller's stat() and apply_guest_mode().
+  {
+    char dA[512], dB[512], fA[512], fB[512];
+    snprintf(dA, sizeof dA, "%s/swapA", dir);
+    snprintf(dB, sizeof dB, "%s/swapB", dir);
+    snprintf(fA, sizeof fA, "%s/file", dA);
+    snprintf(fB, sizeof fB, "%s/file", dB);
+    mkdir(dA, 0755);
+    mkdir(dB, 0755);
+    int fdA = open(fA, O_CREAT | O_RDWR, 0644);
+    int fdB = open(fB, O_CREAT | O_RDWR, 0644);
+    if (fdA >= 0) close(fdA);
+    if (fdB >= 0) close(fdB);
+    (void)darwin::set_owner(fA, -1, 0, 0);
+    (void)darwin::set_guest_mode(fA, -1, 0644);
+    (void)darwin::set_owner(fB, -1, 501, 501);
+    (void)darwin::set_guest_mode(fB, -1, 0400);
+
+    // Stat fA (captures inode A), then swap directories A <-> B before calling apply_guest_mode
+    // with the old stat(fA) and path fA (which now resolves to inode B).
+    struct stat stA{};
+    check(stat(fA, &stA) == 0, "dir-swap cache test: stat fA");
+    char dTmp[512];
+    snprintf(dTmp, sizeof dTmp, "%s/swapTmp", dir);
+    check(rename(dA, dTmp) == 0 && rename(dB, dA) == 0 && rename(dTmp, dB) == 0,
+          "dir-swap cache test: swap directories A and B");
+    struct stat stale_call = stA;
+    darwin::apply_guest_mode(stale_call, fA, -1);
+
+    // Now look up the original inode A (now at fB) and verify it was NOT poisoned with B's
+    // owner/mode (501 / 0400) in the xattr cache.
+    struct stat checkA{};
+    check(stat(fB, &checkA) == 0, "dir-swap cache test: stat original inode A at fB");
+    darwin::apply_guest_mode(checkA, fB, -1);
+    check(checkA.st_uid == 0 && checkA.st_gid == 0 && (checkA.st_mode & 07777) == 0644,
+          "concurrent dir swap does not poison original inode's xattr cache");
+
+    unlink(fA);
+    unlink(fB);
+    rmdir(dA);
+    rmdir(dB);
+  }
+
+  // Descriptor-based cache fills must not store another inode's metadata when dup2 replaces
+  // `fd` between the caller's fstat() and apply_guest_mode(), and temporary metadata pins must
+  // coordinate via private_fd::Hooks above fileport::kPrivate instead of grabbing low guest fds.
+  {
+    char fa[512], fb[512];
+    snprintf(fa, sizeof fa, "%s/fdswapA", dir);
+    snprintf(fb, sizeof fb, "%s/fdswapB", dir);
+    int fda = open(fa, O_CREAT | O_RDWR, 0644);
+    int fdb = open(fb, O_CREAT | O_RDWR, 0644);
+    check(fda >= 0 && fdb >= 0, "fd-swap cache test: open A and B");
+    (void)darwin::set_owner(nullptr, fda, 0, 0);
+    (void)darwin::set_guest_mode(nullptr, fda, 0644);
+    (void)darwin::set_owner(nullptr, fdb, 501, 501);
+    (void)darwin::set_guest_mode(nullptr, fdb, 0400);
+
+    static int hook_path_calls = 0;
+    static int hook_release_calls = 0;
+    static bool all_high_fds = true;
+    static bool all_opath = true;
+    static const private_fd::Hooks kTestHooks{
+        [](const char* p, int fl, bool* ns) -> int {
+          ++hook_path_calls;
+          *ns = true;
+          if ((fl & O_PATH) == 0) all_opath = false;
+          int raw = open(p, fl);
+          if (raw < 0) return -1;
+          int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+          close(raw);
+          if (hi >= 0 && hi < fileport::kPrivate) all_high_fds = false;
+          return hi;
+        },
+        [](int fd, bool) {
+          ++hook_release_calls;
+          close(fd);
+        },
+        nullptr,
+    };
+    private_fd::set_hooks(&kTestHooks);
+
+    // fstat(fda), then replace fda with fdb via dup2 before apply_guest_mode(stA, nullptr, fda).
+    int workfd = dup(fda);
+    struct stat stA{};
+    check(workfd >= 0 && fstat(workfd, &stA) == 0, "fd-swap cache test: fstat A");
+    check(dup2(fdb, workfd) == workfd, "fd-swap cache test: dup2 B over workfd");
+    struct stat stale_fd = stA;
+    darwin::apply_guest_mode(stale_fd, nullptr, workfd);
+
+    // Subsequent lookup of original inode A must still see owner 0 / mode 0644, not B's 501 / 0400.
+    struct stat verifyA{};
+    check(fstat(fda, &verifyA) == 0, "fd-swap cache test: fstat original A");
+    darwin::apply_guest_mode(verifyA, nullptr, fda);
+    check(verifyA.st_uid == 0 && verifyA.st_gid == 0 && (verifyA.st_mode & 07777) == 0644,
+          "concurrent dup2 does not poison original inode's xattr cache");
+
+    // Path-based miss must also go through the synchronized high-fd O_PATH hook.
+    char fp[512];
+    snprintf(fp, sizeof fp, "%s/pinhook", dir);
+    int fdp = open(fp, O_CREAT | O_RDWR, 0644);
+    if (fdp >= 0) close(fdp);
+    struct stat stp{};
+    check(stat(fp, &stp) == 0, "pin-hook test: stat");
+    darwin::apply_guest_mode(stp, fp, -1);
+    check(hook_path_calls >= 3 && hook_release_calls == hook_path_calls && all_high_fds && all_opath,
+          "apply_guest_mode coordinates O_PATH pins above fileport::kPrivate via private_fd::Hooks");
+
+    // Uncached descriptor-based metadata lookup must never release a POSIX F_SETLK record lock.
+    char flpath[512];
+    snprintf(flpath, sizeof flpath, "%s/posixlock", dir);
+    int lfd = open(flpath, O_CREAT | O_RDWR, 0644);
+    check(lfd >= 0, "posix-lock test: open");
+    if (lfd >= 0) {
+      struct flock lk{};
+      lk.l_type = F_WRLCK;
+      lk.l_whence = SEEK_SET;
+      lk.l_start = 0;
+      lk.l_len = 0;
+      check(fcntl(lfd, F_SETLK, &lk) == 0, "posix-lock test: acquire F_WRLCK");
+      struct stat lst{};
+      check(fstat(lfd, &lst) == 0, "posix-lock test: fstat");
+      darwin::apply_guest_mode(lst, nullptr, lfd);
+      pid_t ch = fork();
+      if (ch == 0) {
+        int cfd = open(flpath, O_RDWR);
+        struct flock probe{};
+        probe.l_type = F_WRLCK;
+        probe.l_whence = SEEK_SET;
+        probe.l_start = 0;
+        probe.l_len = 0;
+        int ok = (cfd >= 0 && fcntl(cfd, F_GETLK, &probe) == 0 && probe.l_type == F_WRLCK);
+        if (cfd >= 0) close(cfd);
+        _exit(ok ? 0 : 1);
+      }
+      int status = 0;
+      check(ch > 0 && waitpid(ch, &status, 0) == ch && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "uncached fd apply_guest_mode preserves POSIX F_SETLK record lock");
+      close(lfd);
+      unlink(flpath);
+    }
+    private_fd::set_hooks(nullptr);
+
+    if (workfd >= 0) close(workfd);
+    if (fda >= 0) close(fda);
+    if (fdb >= 0) close(fdb);
+    unlink(fa);
+    unlink(fb);
+    unlink(fp);
+  }
 
   unlink(app);
   unlink(datafile);

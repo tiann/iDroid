@@ -114,12 +114,16 @@ static void reset_signals() {
   memset(g_signals, 0, sizeof g_signals);
 }
 
+static int g_internal_fd = -1;
+static bool test_is_internal_fd(int fd) { return g_internal_fd >= 0 && fd == g_internal_fd; }
+
 static const Ops kOps{
     test_copy_in,
     test_range_in_guest,
     test_prepare_write,
     test_deliver_signal,
     1000,
+    test_is_internal_fd,
 };
 
 static trap::Sys run(int num, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0) {
@@ -570,6 +574,15 @@ int main() {
 
   DarwinAiocb bad = make_cb(1000, 0, wbuf, 4);
   check(run(B_aio_write, ptr(&bad)).err == d::EBADF_, "kLogFd rejected with EBADF");
+  g_internal_fd = fd;
+  DarwinAiocb intcb = make_cb(fd, 0, rbuf, 4);
+  intcb.lio_opcode = kLioRead;
+  check(run(B_aio_read, ptr(&intcb)).err == d::EBADF_, "internal fd rejected by aio_read with EBADF");
+  uint64_t intlist[1] = {ptr(&intcb)};
+  check(run(B_lio_listio, kLioWait, ptr(intlist), 1, 0).err == d::EBADF_ &&
+            run(B_aio_error, ptr(&intcb)).err == d::EINVAL_,
+        "internal fd rejected by lio_listio with EBADF without queuing");
+  g_internal_fd = -1;
   bad = make_cb(fd, -1, wbuf, 4);
   check(run(B_aio_write, ptr(&bad)).err == d::EINVAL_, "negative offset returns EINVAL");
   bad = make_cb(fd, 0, nullptr, 4);

@@ -329,7 +329,15 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  loader::init_tpidrro_cache();
+  path::init_sys_cache(shm::alloc_raw(path::sys_cache_bytes()));
+  trap::init_codesign_cache(shm::alloc_raw(trap::codesign_cache_bytes()));
   sandbox::init();
+  {
+    std::atomic<uint64_t>* xattr_gen = nullptr;
+    path::init_root_cache(&xattr_gen);
+    darwin::init_xattr_cache(xattr_gen);
+  }
   if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel

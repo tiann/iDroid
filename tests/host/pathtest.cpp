@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -445,6 +446,122 @@ int main() {
       ++failures;
     } else {
       printf("ok path::strip_root root-boundary check\n");
+    }
+  }
+
+  // Cached parent resolution must preserve the parent's symlink traversal count across the
+  // 32-link ELOOP limit on both cold and warm lookups.
+  {
+    std::atomic<uint64_t> gen{1};
+    path::init_cache(&gen);
+    char d[path::kMax], s[path::kMax], t[path::kMax];
+    at("/eloop", d); mkdir(d, 0755);
+    at("/eloop/real", d); mkdir(d, 0755);
+    at("/eloop/real/target", d); if (FILE* f = fopen(d, "w")) fclose(f);
+    // 20-hop parent chain: /eloop/p20 -> p19 -> ... -> p1 -> real.
+    at("/eloop/p1", s); symlink("real", s);
+    for (int i = 2; i <= 20; ++i) {
+      snprintf(s, sizeof s, "%s/eloop/p%d", root, i);
+      snprintf(t, sizeof t, "p%d", i - 1);
+      symlink(t, s);
+    }
+    // Leaf chain inside real: l1 -> target, l2 -> l1, ..., l13 -> l12.
+    at("/eloop/real/l1", s); symlink("target", s);
+    for (int i = 2; i <= 13; ++i) {
+      snprintf(s, sizeof s, "%s/eloop/real/l%d", root, i);
+      snprintf(t, sizeof t, "l%d", i - 1);
+      symlink(t, s);
+    }
+    // Cold lookup at 32 total hops (20 parent + 12 leaf) succeeds and caches parent /eloop/p20.
+    at("/eloop/real/target", want);
+    expect("/eloop/p20/l12", 0, want);
+    // Warm lookup at 32 hops still succeeds, and 33 hops (20 + 13) still fails with ELOOP.
+    expect("/eloop/p20/l12", 0, want);
+    expect("/eloop/p20/l13", darwin::ELOOP_);
+    // Clean up.
+    for (int i = 1; i <= 13; ++i) { snprintf(s, sizeof s, "%s/eloop/real/l%d", root, i); unlink(s); }
+    for (int i = 1; i <= 20; ++i) { snprintf(s, sizeof s, "%s/eloop/p%d", root, i); unlink(s); }
+    at("/eloop/real/target", d); unlink(d);
+    at("/eloop/real", d); rmdir(d);
+    at("/eloop", d); rmdir(d);
+    path::init_cache(nullptr);
+  }
+
+  // Separate runs sharing the same root (e.g. --scratch beside a booted system) must observe
+  // directory symlink replacements via the root-scoped generation page, and disable mutable
+  // caching when that page cannot be mapped. Keep root and .ikernel-fsgen inside a private
+  // temporary parent so cleanup never touches anything in TMPDIR outside our test directory.
+  {
+    char priv_parent[path::kMax], priv_root[path::kMax], d[path::kMax], swap_link[path::kMax],
+        fsgen_file[path::kMax];
+    snprintf(priv_parent, sizeof priv_parent, "%s/pathtest-rootcache.XXXXXX", tmp);
+    if (!mkdtemp(priv_parent)) {
+      fprintf(stderr, "FAIL mkdtemp private parent\n");
+      ++failures;
+    } else {
+      snprintf(priv_root, sizeof priv_root, "%s/root", priv_parent);
+      mkdir(priv_root, 0755);
+      snprintf(d, sizeof d, "%s/swapA", priv_root); mkdir(d, 0755);
+      snprintf(d, sizeof d, "%s/swapA/item", priv_root); if (FILE* f = fopen(d, "w")) fclose(f);
+      snprintf(d, sizeof d, "%s/swapB", priv_root); mkdir(d, 0755);
+      snprintf(d, sizeof d, "%s/swapB/item", priv_root); if (FILE* f = fopen(d, "w")) fclose(f);
+      snprintf(swap_link, sizeof swap_link, "%s/swapdir", priv_root);
+      symlink("swapA", swap_link);
+
+      path::set_root(priv_root);
+      std::atomic<uint64_t>* xgen = nullptr;
+      path::init_root_cache(&xgen);
+      if (!xgen) {
+        fprintf(stderr, "FAIL init_root_cache did not map root generation page\n");
+        ++failures;
+      }
+
+      snprintf(want, sizeof want, "%s/swapA/item", priv_root);
+      expect("/swapdir/item", 0, want);
+
+      pid_t pid = fork();
+      if (pid == 0) {
+        path::init_root_cache(nullptr);
+        unlink(swap_link);
+        symlink("swapB", swap_link);
+        path::invalidate_cache();
+        _exit(0);
+      }
+      int status = 0;
+      waitpid(pid, &status, 0);
+      snprintf(want, sizeof want, "%s/swapB/item", priv_root);
+      expect("/swapdir/item", 0, want);
+
+      // Mapping-failure path: replace .ikernel-fsgen with a symlink (rejected by O_NOFOLLOW)
+      // and verify init_root_cache disables mutable caching so a separate process's swap
+      // without shared invalidation is still observed immediately.
+      snprintf(fsgen_file, sizeof fsgen_file, "%s/.ikernel-fsgen", priv_parent);
+      unlink(fsgen_file);
+      symlink("nowhere", fsgen_file);
+      xgen = reinterpret_cast<std::atomic<uint64_t>*>(1);
+      path::init_root_cache(&xgen);
+      if (xgen != nullptr) {
+        fprintf(stderr, "FAIL init_root_cache did not disable caching on mapping failure\n");
+        ++failures;
+      } else {
+        printf("ok init_root_cache disables mutable caching on mapping failure\n");
+      }
+      expect("/swapdir/item", 0, want);
+      unlink(swap_link);
+      symlink("swapA", swap_link);
+      snprintf(want, sizeof want, "%s/swapA/item", priv_root);
+      expect("/swapdir/item", 0, want);
+
+      path::set_root(root);
+      path::init_cache(nullptr);
+      unlink(fsgen_file);
+      unlink(swap_link);
+      snprintf(d, sizeof d, "%s/swapA/item", priv_root); unlink(d);
+      snprintf(d, sizeof d, "%s/swapA", priv_root); rmdir(d);
+      snprintf(d, sizeof d, "%s/swapB/item", priv_root); unlink(d);
+      snprintf(d, sizeof d, "%s/swapB", priv_root); rmdir(d);
+      rmdir(priv_root);
+      rmdir(priv_parent);
     }
   }
 
