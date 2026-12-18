@@ -2725,9 +2725,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_flock: {
-      const int op = static_cast<int>(a[1]);
-      threads::BlockingGuard bg(!(op & LOCK_NB));
-      *out = host(flock(static_cast<int>(a[0]), op));
+      // XNU reads the operation a bit at a time where Linux wants exactly one of them:
+      // LOCK_UN wins over the locks, LOCK_EX over LOCK_SH, other bits are ignored, and an
+      // operation that names none of the three is EBADF. Only a file can be locked: a pipe
+      // or a socket is ENOTSUP. (A named pipe is left to the host, which locks it: open's
+      // O_SHLOCK and O_EXLOCK take the same lock of one here.) The bits themselves are the
+      // same on both.
+      const int fd = static_cast<int>(a[0]), op = static_cast<int>(a[1]);
+      const int lock = (op & LOCK_UN) ? LOCK_UN : (op & LOCK_EX) ? LOCK_EX : (op & LOCK_SH) ? LOCK_SH : 0;
+      struct stat st;
+      if (fstat(fd, &st)) { *out = Sys::fail(d::EBADF_); return true; }
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (!lock) { *out = Sys::fail(d::EBADF_); return true; }
+      threads::BlockingGuard bg(lock != LOCK_UN && !(op & LOCK_NB));
+      *out = host(flock(fd, lock | (op & LOCK_NB)));
       return true;
     }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
