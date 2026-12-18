@@ -1237,6 +1237,43 @@ func TestBookassetdReenabled(t *testing.T) {
 	}
 }
 
+// healthd answers Settings > Emergency SOS for the Medical ID's emergency contacts: it stays
+// in launchd.plist, on demand, and an existing root's disabled.plist loses it (issue #2229).
+func TestHealthdOnDemand(t *testing.T) {
+	const label = "com.apple.healthd"
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+	}
+	reenabled := false
+	for _, l := range launchdReenabledLabels {
+		reenabled = reenabled || l == label
+	}
+	if !reenabled {
+		t.Errorf("%s is missing from launchdReenabledLabels", label)
+	}
+	doc := map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.healthd.plist": map[string]any{
+			"Label":        label,
+			"RunAtLoad":    true,
+			"KeepAlive":    true,
+			"MachServices": map[string]any{"com.apple.healthd.server": true},
+		},
+	}}
+	pruneLaunchdDoc(doc)
+	job, ok := doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchDaemons/com.apple.healthd.plist"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s was removed from LaunchDaemons", label)
+	}
+	if _, ok := job["MachServices"]; !ok {
+		t.Errorf("%s lost its MachServices", label)
+	}
+	if job["RunAtLoad"] == true || job["KeepAlive"] == true {
+		t.Errorf("%s still starts at boot: RunAtLoad=%v KeepAlive=%v", label, job["RunAtLoad"], job["KeepAlive"])
+	}
+}
+
 // searchd serves com.apple.spotlight.IndexAgent (looked up by assetsd) and rapportd serves
 // com.apple.CompanionLink (looked up by homed): both are removed from disabled.plist on
 // existing iOS roots and kept strictly on demand in launchd.plist.
