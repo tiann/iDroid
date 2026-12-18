@@ -203,6 +203,9 @@ public final class CellStatusStateTest {
         check("5G".equals(CellStatusState.mapNetworkType(
                 CellStatusState.NETWORK_TYPE_LTE, CellStatusState.OVERRIDE_NR_NSA, 30)),
                 "API 30 NR_NSA should map to 5G");
+        check("5G+".equals(CellStatusState.mapNetworkType(
+                CellStatusState.NETWORK_TYPE_LTE, CellStatusState.OVERRIDE_NR_NSA_MMWAVE, 30)),
+                "API 30 NR_NSA_MMWAVE should map to 5G+");
         check("4G".equals(CellStatusState.mapNetworkType(
                 CellStatusState.NETWORK_TYPE_HSPAP, CellStatusState.OVERRIDE_NONE, 26)),
                 "HSPAP should map to 4G");
@@ -253,6 +256,11 @@ public final class CellStatusStateTest {
                 "data connection callback must not clobber live displayInfo override");
         check("5G".equals(st.buildSnapshot(api30Poll).networkType),
                 "5G override must stay preserved after data-connection callback");
+
+        // Android 11 reports a mmWave connection as LTE + NR_NSA_MMWAVE (4) -> 5G+.
+        check(st.onDisplayInfo(1, gen, CellStatusState.NETWORK_TYPE_LTE, CellStatusState.OVERRIDE_NR_NSA_MMWAVE),
+                "API 30 mmWave displayInfo should be accepted");
+        check("5G+".equals(st.buildSnapshot(api30Poll).networkType), "API 30 NR_NSA_MMWAVE must map to 5G+");
     }
 
     public static void main(String[] args) {

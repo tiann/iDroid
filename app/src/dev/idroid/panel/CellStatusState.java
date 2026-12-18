@@ -51,6 +51,8 @@ final class CellStatusState {
     static final int OVERRIDE_LTE_CA = 1;
     static final int OVERRIDE_LTE_ADVANCED_PRO = 2;
     static final int OVERRIDE_NR_NSA = 3;
+    // Android 11 alone: a 5G mmWave connection. Android 12 deprecated it for NR_ADVANCED.
+    static final int OVERRIDE_NR_NSA_MMWAVE = 4;
     static final int OVERRIDE_NR_ADVANCED = 5;
 
     /** Raw synchronous TelephonyManager / Settings readings for the active subscription. */
@@ -358,7 +360,7 @@ final class CellStatusState {
 
     static String mapNetworkType(int netType, int overrideType, int sdkInt) {
         if (sdkInt >= 30) {
-            if (overrideType == OVERRIDE_NR_ADVANCED) return "5G+";
+            if (overrideType == OVERRIDE_NR_ADVANCED || overrideType == OVERRIDE_NR_NSA_MMWAVE) return "5G+";
             if (overrideType == OVERRIDE_NR_NSA) return "5G";
             if (overrideType == OVERRIDE_LTE_ADVANCED_PRO || overrideType == OVERRIDE_LTE_CA) {
                 return "LTE";
