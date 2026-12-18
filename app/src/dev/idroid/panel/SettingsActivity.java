@@ -1113,6 +1113,11 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_audio_effects,
                         "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
+                if (CellStatusMonitor.isSupported(this)) {
+                    indexSetting(R.string.settings_cellular_status,
+                            "cellular signal carrier mobile data 5G phone permission 蜂窝 信号 运营商 移动数据 权限",
+                            Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
+                }
             }
             if (ios) {
                 indexSetting(R.string.settings_privilege,

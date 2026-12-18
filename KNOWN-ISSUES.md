@@ -39,7 +39,10 @@ Still open in v0.5 and on `main`:
 
 - **iOS shows Wi-Fi off and no cellular service.** iOS reaches the Internet through Android's
   connection whatever these show (#96): try a page in Safari. iOS has no cellular modem; showing
-  Android's Wi-Fi in iOS is #235.
+  Android's Wi-Fi in iOS is #235. Android's cellular signal bars, carrier, network type and mobile
+  data state show in iOS's status bar and Control Center once iDroid has Android's Phone
+  permission (**Settings → Hardware and permissions → Cellular status**); without it, iOS shows no
+  service. They only mirror Android: turning Cellular Data off in iOS changes nothing on Android.
 - **No network in some apps, or in all of iOS**: #210.
 - **Photos draws a photo black at full size** (its thumbnail draws): #193.
 - **A large Unity game (星布谷地, `PetitPlanet`) opens, shows its notice and logs in, then cannot
