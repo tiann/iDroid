@@ -900,18 +900,19 @@ Sys handle_set_a80211(const A80211Req& req) {
       // guest alone (Shared::guest_off): Settings' switch stays where it was put, and the
       // guest sees no network of Wi-Fi's until it is turned on again. On is whatever
       // Android reports, so it cannot claim a radio that is off.
-      // The state is the first of the payload's per-radio states; a request without a
-      // payload carries it in req_val.
+      // The state is the first of the payload's per-radio states, {version, radio count,
+      // state[4]}. Only a request with no payload at all carries it in req_val: a payload
+      // too short to hold a state is refused, as its req_val says nothing.
       bool on = req.req_val != 0;
-      if (req.req_data && req.req_len >= 12) {
-        if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
+      if (req.req_data || req.req_len) {
+        if (req.req_len < 12) return Sys::fail(d::EINVAL_);
         uint32_t state0 = 0;
-        memcpy(&state0, gp<uint8_t>(req.req_data) + 8, 4);
+        if (!trap::copy_in(&state0, req.req_data + 8, sizeof state0)) return Sys::fail(d::EFAULT_);
         on = state0 != 0;
       }
       if (!g_shared) return Sys::ok();
-      uint32_t addr = 0, mask = 0;
-      trap::net_en0_ipv4(&addr, &mask);
+      uint32_t en0_addr = 0, en0_mask = 0;
+      trap::net_en0_ipv4(&en0_addr, &en0_mask);
       bool changed = false, notify = false;
       {
         shm::Hold hold(g_shared->lock);
@@ -924,10 +925,12 @@ Sys handle_set_a80211(const A80211Req& req) {
         changed = prev.powered != now.powered;
         if (changed) {
           g_shared->generation.fetch_add(1, std::memory_order_release);
-          notify = push_transition_locked(prev, now, g_shared->effective_ipv4_addr,
-                                          g_shared->effective_ipv4_mask, addr, mask);
-          g_shared->effective_ipv4_addr = addr;
-          g_shared->effective_ipv4_mask = mask;
+          // en0's address is report()'s to publish: both sides of this transition have the
+          // one it published last, so a newer one is neither announced nor lost here.
+          // Before the first report there is none, and en0 as it is now stands in.
+          const uint32_t addr = g_shared->has_report ? g_shared->effective_ipv4_addr : en0_addr;
+          const uint32_t mask = g_shared->has_report ? g_shared->effective_ipv4_mask : en0_mask;
+          notify = push_transition_locked(prev, now, addr, mask, addr, mask);
         }
       }
       if (changed) {
@@ -1057,7 +1060,9 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
       for (uint32_t i = 0; i < g_shared->active_scan_count; ++i) {
         g_shared->active_scans[i] = g_shared->latest_scans[i];
       }
-      if (n > 0) {
+      // The results are kept for when the guest turns Wi-Fi on; while it has it off it asked
+      // for no scan, and is told of none.
+      if (n > 0 && !g_shared->guest_off) {
         push_80211_event_locked(kEvtScanDone);
         wake_evt = true;
       }
