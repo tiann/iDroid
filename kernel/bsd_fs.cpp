@@ -2377,6 +2377,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
+      if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
