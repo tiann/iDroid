@@ -190,11 +190,52 @@ public final class CameraGlTransformTest {
         checkEq(110, CameraGlTransform.rgbToVideoV(0f, 0f, 1f), "blue V");
     }
 
+    private static void testGlOutputSizeAnd16x9Framing() {
+        int[] sz43 = CameraGlTransform.computeGlOutputSize(1920, 1440, 0);
+        checkEq(1280, sz43[0], "4:3 outW");
+        checkEq(960, sz43[1], "4:3 outH");
+
+        // 16:9 source preserves 16:9 so the guest's 1280x720 video preset does not crop twice.
+        int[] sz169 = CameraGlTransform.computeGlOutputSize(1920, 1080, 0);
+        checkEq(1280, sz169[0], "16:9 outW");
+        checkEq(720, sz169[1], "16:9 outH");
+        float[] st0 = makeStMatrix(0, false, false);
+        float[] noCrop = CameraGlTransform.computeOesAspectScale(1920, 1080, sz169[0], sz169[1], 0, st0);
+        checkNear(1.0f, noCrop[0], "16:9->1280x720 no crop X");
+        checkNear(1.0f, noCrop[1], "16:9->1280x720 no crop Y");
+
+        // Verify guest fill_nv12 framing math for 1280x720 video output matches 100% of the GL frame.
+        int dstW = 1280, dstH = 720;
+        int cropW = sz169[0], cropH = sz169[1];
+        if (sz169[0] * dstH > sz169[1] * dstW) cropW = (sz169[1] * dstW / dstH) & ~1;
+        else if (sz169[0] * dstH < sz169[1] * dstW) cropH = (sz169[0] * dstH / dstW) & ~1;
+        checkEq(1280, cropW, "guest 16:9 video cropW");
+        checkEq(720, cropH, "guest 16:9 video cropH");
+
+        // Rotated 16:9 (1080x1920 rotated 90 deg -> 16:9 landscape) also yields 1280x720.
+        int[] szRot169 = CameraGlTransform.computeGlOutputSize(1080, 1920, 90);
+        checkEq(1280, szRot169[0], "rot90 16:9 outW");
+        checkEq(720, szRot169[1], "rot90 16:9 outH");
+
+        // Portrait 9:16 fits within 960 height and stays aligned (W % 4 == 0, H % 2 == 0).
+        int[] sz916 = CameraGlTransform.computeGlOutputSize(1080, 1920, 0);
+        checkEq(540, sz916[0], "9:16 outW");
+        checkEq(960, sz916[1], "9:16 outH");
+        checkEq(0, sz916[0] & 3, "9:16 outW aligned to 4");
+        checkEq(0, sz916[1] & 1, "9:16 outH aligned to 2");
+
+        // Invalid dimensions fall back safely to UNIFIED_WIDTH x UNIFIED_HEIGHT.
+        int[] szBad = CameraGlTransform.computeGlOutputSize(0, 1080, 0);
+        checkEq(CameraGlTransform.UNIFIED_WIDTH, szBad[0], "invalid outW");
+        checkEq(CameraGlTransform.UNIFIED_HEIGHT, szBad[1], "invalid outH");
+    }
+
     public static void main(String[] args) {
         testNormalizeRotation();
         testDetectStMatrixRotationAndMirror();
         testAsymmetricDihedralCompensation();
         testAspectAndRotationCompensation();
+        testGlOutputSizeAnd16x9Framing();
         testBt601VideoRange420v();
         if (failures != 0) {
             System.err.println(failures + " CameraGlTransformTest failure(s)");

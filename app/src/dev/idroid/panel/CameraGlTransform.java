@@ -99,6 +99,39 @@ final class CameraGlTransform {
     }
 
     /**
+     * Computes even, 4-pixel-width-aligned NV12 output dimensions fitting within
+     * {@code UNIFIED_WIDTH x UNIFIED_HEIGHT} while preserving the rotated source aspect ratio so
+     * 16:9 streams are not cropped twice (once in GL to 4:3 and again in the guest for 16:9 video).
+     */
+    static int[] computeGlOutputSize(int rawSrcW, int rawSrcH, int desiredRawRotDeg) {
+        if (rawSrcW <= 0 || rawSrcH <= 0) {
+            return new int[]{UNIFIED_WIDTH, UNIFIED_HEIGHT};
+        }
+        int rot = normalizeRotation(desiredRawRotDeg);
+        float effW = (rot == 90 || rot == 270) ? rawSrcH : rawSrcW;
+        float effH = (rot == 90 || rot == 270) ? rawSrcW : rawSrcH;
+        float srcAspect = effW / effH;
+        float boxAspect = (float) UNIFIED_WIDTH / (float) UNIFIED_HEIGHT;
+        if (Math.abs(srcAspect - boxAspect) < 1e-4f) {
+            return new int[]{UNIFIED_WIDTH, UNIFIED_HEIGHT};
+        }
+        int outW;
+        int outH;
+        if (srcAspect > boxAspect) {
+            outW = UNIFIED_WIDTH;
+            outH = Math.round(UNIFIED_WIDTH / srcAspect);
+        } else {
+            outH = UNIFIED_HEIGHT;
+            outW = Math.round(UNIFIED_HEIGHT * srcAspect);
+        }
+        outW = Math.max(4, (outW + 2) & ~3);
+        outH = Math.max(2, (outH + 1) & ~1);
+        if (outW > UNIFIED_WIDTH) outW = UNIFIED_WIDTH;
+        if (outH > UNIFIED_HEIGHT) outH = UNIFIED_HEIGHT;
+        return new int[]{outW, outH};
+    }
+
+    /**
      * Computes center-crop UV scale factors {@code (scaleX, scaleY)} applied in output normalized
      * space before {@link #computeOesSampleMatrix} so the raw stream {@code (rawSrcW x rawSrcH)} maps
      * onto {@code (outW x outH)} without aspect-ratio distortion.
