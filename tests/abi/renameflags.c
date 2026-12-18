@@ -26,7 +26,8 @@ static void call(const char* key, unsigned flags) {
   unlink("b");
   make("a");
   int r = renameatx_np(AT_FDCWD, "a", AT_FDCWD, "b", flags);
-  REC(key, "r=%d errno=%d a=%s b=%s", r, r < 0 ? errno : 0, there("a"), there("b"));
+  int e = r < 0 ? errno : 0;  // before there() looks for a name and sets errno itself
+  REC(key, "r=%d errno=%d a=%s b=%s", r, e, there("a"), there("b"));
 }
 
 int main(void) {
