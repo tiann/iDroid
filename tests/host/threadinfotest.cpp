@@ -144,6 +144,8 @@ bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 
 namespace threads {
 int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
+void qos_nice_apply(uint32_t) {}
+void qos_nice_set_delta_for(int32_t, int, int32_t*) {}
 }  // namespace threads
 
 namespace proc {
@@ -170,7 +172,12 @@ bool set_task_role_of_pid(int32_t, int32_t) { return false; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
+bool is_early_shed_appex(const char*) { return false; }
 }  // namespace proc
+
+namespace gpu {
+void frame_thread(bool) {}
+}  // namespace gpu
 
 namespace memobj {
 int make_entry(uint64_t*, uint64_t, uint32_t, uint32_t, uint32_t*) { return 4; }

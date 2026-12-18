@@ -61,8 +61,23 @@ void qos_nice_init();
 // The calling thread's niceness for XNU thread QoS `qos` (1 maintenance .. 6 user
 // interactive; 0: none, the process's own).
 void qos_nice_apply(uint32_t qos);
+// Maps an XNU QoS tier (0..6) to the host niceness delta used by qos_nice_apply().
+inline int qos_nice_delta_for_tier(uint32_t qos) {
+  if (qos == 1 || qos == 2) return 6;
+  if (qos == 3) return 2;
+  if (qos == 5) return -2;
+  if (qos >= 6) return -4;
+  return 0;
+}
+// Sets niceness delta for `host_tid`, honoring --no-qos-nice and RLIMIT_NICE bounds, and
+// keeps `*cached_delta` (typically ThreadHost::nice_delta) coherent across callers.
+void qos_nice_set_delta_for(int32_t host_tid, int delta, int32_t* cached_delta = nullptr);
 // The calling thread is background (setpriority PRIO_DARWIN_THREAD, PRIO_DARWIN_BG) or not.
 void qos_nice_background(bool background);
+// Installed by qos_nice_init(): temporarily resets the calling thread to base niceness around
+// pthread_create so helper threads never inherit a background worker's niceness.
+inline int (*g_qos_nice_for_creation)() = nullptr;
+inline void (*g_qos_nice_restore)(int) = nullptr;
 
 // The workqueue kqueue has deliverable events: make sure a worker will collect them.
 void kevent_request(bool manager);

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "log.h"
@@ -35,13 +36,48 @@ int g_max_active_constrained_override = 0;
 int g_fail_worker_create_count = 0;
 
 namespace {
-int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
-bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
-thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+int g_base_nice = 0;            // the process's niceness at its start (inherited by forks)
+int g_min_nice = 0;             // lowest nice value permitted by RLIMIT_NICE
+bool g_nice_usable = false;     // qos_nice_init found it may go back to g_base_nice
+Lock g_nice_lock;               // serializes cross-thread setpriority + cached delta updates
+thread_local int32_t t_nice = INT32_MIN;  // fallback cache when current_thread_tls() is null
+
+int32_t* self_nice_slot() {
+  ThreadHost* th = current_thread_tls();
+  return th ? &th->nice_delta : &t_nice;
+}
 
 void set_nice_delta(int delta) {
-  if (!g_nice_usable || delta == t_nice) return;
-  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0) t_nice = delta;
+  qos_nice_set_delta_for(static_cast<int32_t>(syscall(SYS_gettid)), delta, self_nice_slot());
+}
+}  // namespace
+
+void qos_nice_set_delta_for(int32_t host_tid, int delta, int32_t* cached_delta) {
+  if (!g_nice_usable || host_tid <= 0) return;
+  int target = g_base_nice + delta;
+  if (target < g_min_nice) target = g_min_nice;
+  if (target > 19) target = 19;
+  const int32_t eff_delta = static_cast<int32_t>(target - g_base_nice);
+  int32_t* slot = cached_delta ? cached_delta : self_nice_slot();
+  if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == eff_delta) return;
+  Hold hold(g_nice_lock);
+  if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == eff_delta) return;
+  const int saved_errno = errno;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid), target) == 0)
+    __atomic_store_n(slot, eff_delta, __ATOMIC_RELEASE);
+  errno = saved_errno;
+}
+
+namespace {
+int qos_nice_for_creation_impl() {
+  int32_t* slot = self_nice_slot();
+  const int32_t saved = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (saved != 0 && saved != INT32_MIN) set_nice_delta(0);
+  return saved;
+}
+
+void qos_nice_restore_impl(int saved) {
+  if (saved != 0 && saved != INT32_MIN) set_nice_delta(saved);
 }
 }  // namespace
 
@@ -52,9 +88,13 @@ void qos_nice_init() {
   // Going back up to the base takes RLIMIT_NICE (Android's init gives every process 40).
   struct rlimit rl = {};
   if (getrlimit(RLIMIT_NICE, &rl) != 0) return;
-  const bool back = rl.rlim_cur == RLIM_INFINITY || 20 - static_cast<long>(rl.rlim_cur) <= base;
+  const long min_allowed = rl.rlim_cur == RLIM_INFINITY ? -20L : (20L - static_cast<long>(rl.rlim_cur));
+  const bool back = min_allowed <= base;
   g_base_nice = base;
+  g_min_nice = static_cast<int>(min_allowed < -20L ? -20L : min_allowed);
   g_nice_usable = g_qos_nice && back;
+  g_qos_nice_for_creation = qos_nice_for_creation_impl;
+  g_qos_nice_restore = qos_nice_restore_impl;
   if (g_qos_nice && !back)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
@@ -62,12 +102,12 @@ void qos_nice_init() {
 
 // Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
 // on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth.
-constexpr int kNiceBackground = 6, kNiceUtility = 2;
+// done at a third of a processor's share under full load, not a tenth. Interactive and
+// user-initiated threads get a modest priority boost (within RLIMIT_NICE) so UI and
+// compositor work preempts background daemons cleanly.
+constexpr int kNiceBackground = 6;
 
-void qos_nice_apply(uint32_t qos) {
-  set_nice_delta(qos == 1 || qos == 2 ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
-}
+void qos_nice_apply(uint32_t qos) { set_nice_delta(qos_nice_delta_for_tier(qos)); }
 
 void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 
@@ -151,12 +191,13 @@ constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 10
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 
-struct Worker {
+struct alignas(128) Worker {
   uint64_t stack_base;  // guard page at stack_base
   uint64_t map_size = 0;
   uint32_t port;
   uint64_t port_key = 0;
   std::atomic<int> wake{0};
+  std::atomic<uint32_t> sleeping{0};
   Request req{};
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
@@ -171,8 +212,8 @@ struct WakeBatch {
   int count = 0;
 
   static void wake_one(Worker* w) {
-    w->wake.store(1, std::memory_order_release);
-    futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
+    w->wake.store(1, std::memory_order_seq_cst);
+    if (w->sleeping.load(std::memory_order_seq_cst) != 0) futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
   }
 
   void push(Worker* w) {
@@ -472,11 +513,59 @@ void park_until_request(Worker* w) {
       return;
     }
     w->wake.store(0, std::memory_order_release);
+    w->sleeping.store(0, std::memory_order_relaxed);
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (!w->wake.load(std::memory_order_acquire))
-    futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  // Adaptive exponential-backoff spin: probes 4 us only when recently active, grows up
+  // to 24 us on back-to-back spin hits (hot libdispatch bursts), and drops immediately
+  // to 0 us for several waits after a miss so idle/one-shot workers never waste CPU.
+  struct WorkSpin {
+    uint32_t budget_us = 0;
+    uint32_t cooldown = 0;
+    uint64_t last_wake = 0;
+  };
+  static thread_local WorkSpin t_spin;
+  if (!w->wake.load(std::memory_order_acquire)) {
+    uint64_t now;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+    const uint64_t freq = commpage::host_frequency();
+    uint32_t us = 0;
+    if (t_spin.budget_us > 0) {
+      if (now - t_spin.last_wake < freq / 1000) us = t_spin.budget_us;
+      else t_spin.budget_us = 0;
+    } else if (t_spin.cooldown > 0) {
+      --t_spin.cooldown;
+    } else if (t_spin.last_wake != 0 && now - t_spin.last_wake < freq / 2000) {
+      us = 2;
+    }
+    if (us > 0) {
+      const uint64_t limit = (freq * us) / 1000000ull;
+      uint64_t t = now;
+      bool hit = false;
+      while (t - now < limit) {
+        for (int k = 0; k < 8; ++k) {
+          if (w->wake.load(std::memory_order_acquire)) { hit = true; break; }
+          asm volatile("yield");
+        }
+        if (hit) break;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+      }
+      if (hit || w->wake.load(std::memory_order_acquire)) {
+        t_spin.cooldown = 0;
+        t_spin.budget_us = t_spin.budget_us < 2 ? 2 : (t_spin.budget_us * 2 < 6 ? t_spin.budget_us * 2 : 6);
+      } else {
+        t_spin.budget_us = 0;
+        t_spin.cooldown = 8;
+      }
+    }
+  }
+  while (!w->wake.load(std::memory_order_acquire)) {
+    w->sleeping.store(1, std::memory_order_seq_cst);
+    if (!w->wake.load(std::memory_order_seq_cst)) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    w->sleeping.store(0, std::memory_order_relaxed);
+  }
+  asm volatile("mrs %0, cntvct_el0" : "=r"(t_spin.last_wake));
   t_constrained_worker = w->constrained;
 }
 
@@ -608,9 +697,15 @@ int worker_count() {
 void reset_after_fork() {
   t_worker = nullptr;
   t_constrained_worker = false;
-  // The child's one thread may be a background worker's copy: the process's own niceness.
-  t_nice = INT_MIN;
-  qos_nice_apply(0);
+  // The child's one thread may be a background/boosted thread's copy: return to the process's own niceness.
+  new (&g_nice_lock) Lock();
+  int32_t* slot = self_nice_slot();
+  const int32_t prev_nice = __atomic_load_n(slot, __ATOMIC_RELAXED);
+  __atomic_store_n(slot, 0, __ATOMIC_RELAXED);
+  if (prev_nice != 0 && prev_nice != INT32_MIN) {
+    __atomic_store_n(slot, INT32_MIN, __ATOMIC_RELAXED);
+    qos_nice_apply(0);
+  }
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;

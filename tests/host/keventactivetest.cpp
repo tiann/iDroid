@@ -866,13 +866,15 @@ void test_workq_and_workloop() {
   check_active_invariants(wkq, 1, "wl: active before delete");
   // Exercise wl_watchdog_locked() detecting a stalled active workloop (requested=false).
   {
-    KevHold h;
-    g_kqs[wkq].requested = false;
-    g_wl_stall[wkq] = 0;
     int before = threads::g_wl_reqs.load();
-    check(wl_watchdog_locked(), "wl-watchdog: sees active workloop pass 1");
-    check(threads::g_wl_reqs.load() == before, "wl-watchdog: waits for 2nd pass");
-    check(wl_watchdog_locked(), "wl-watchdog: triggers recovery pass 2");
+    {
+      KevHold h;
+      g_kqs[wkq].requested = false;
+      g_wl_stall[wkq] = 0;
+      check(wl_watchdog_locked(), "wl-watchdog: sees active workloop pass 1");
+      check(threads::g_wl_reqs.load() == before, "wl-watchdog: waits for 2nd pass");
+      check(wl_watchdog_locked(), "wl-watchdog: triggers recovery pass 2");
+    }
     check(threads::g_wl_reqs.load() == before + 1 && g_kqs[wkq].requested,
           "wl-watchdog: requested recovery thread");
   }

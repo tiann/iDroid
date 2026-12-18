@@ -320,6 +320,11 @@ void futex_wake_one(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
+void futex_wake_n(std::atomic<uint32_t>* w, int count) {
+  if (count <= 0) return;
+  syscall(SYS_futex, w, FUTEX_WAKE, count, nullptr, nullptr, 0);
+}
+
 void futex_wake_all(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }

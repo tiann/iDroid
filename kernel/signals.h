@@ -68,6 +68,8 @@ struct ThreadHost {
   int32_t pthread_made;
   // Published only while waiting for a location; signal wakes do not publish fixes.
   std::atomic<uint32_t>* location_wait;
+  // Cached niceness delta applied via threads::qos_nice_* / thread_policy_set (INT32_MIN: unset).
+  int32_t nice_delta;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -105,7 +107,8 @@ uint32_t live_threads(LiveThread* out, uint32_t max);
 // it is gone.
 void thread_retire();
 void threads_retired_reset();  // in a forked child
-ThreadHost* current_thread();  // valid inside the signal handler
+ThreadHost* current_thread();      // valid inside the signal handler / altstack
+ThreadHost* current_thread_tls();  // safe on any stack (returns g_tls_th or nullptr)
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
@@ -145,6 +148,11 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
+// Resolves the live thread named by `port` via its stable kobject key under RetiredHold and
+// invokes `fn(host_tid, &th->nice_delta, is_self, ctx)` while the block cannot be retired/reused.
+bool thread_with_host(uint32_t port,
+                      void (*fn)(int32_t host_tid, int32_t* nice_delta, bool is_self, void* ctx),
+                      void* ctx);
 void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.

@@ -3796,8 +3796,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
         memcpy(data + 48, &policy, 4);
         // An app's main thread draws its frames: the GPU's host gives it the frame's
-        // performance hint (gpu.h).
-        if (app) gpu::frame_thread();
+        // performance hint (gpu.h). Pin SpringBoard/WindowServer at compositor priority so
+        // it can never be evicted from the 32-thread ADPF session, and skip background
+        // widget/poster .appex extensions so they do not crowd out real foreground apps.
+        const char* exe_base = strrchr(g_exe_path, '/');
+        const char* prog = exe_base ? exe_base + 1 : g_exe_path;
+        const bool ui_shell = strcmp(prog, "SpringBoard") == 0 || strcmp(prog, "WindowServer") == 0;
+        const bool early_appex = proc::is_early_shed_appex(g_exe_path);
+        if (ui_shell) {
+          threads::qos_nice_apply(6);
+          gpu::frame_thread(true);
+        } else if (app && !early_appex) {
+          threads::qos_nice_apply(6);
+          gpu::frame_thread();
+        }
       }
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
@@ -3823,6 +3835,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         int n = cpu_topo::qos_max_parallelism(cpu_topo::info(), a[1], a[2]);
         if (n == -2) return Sys::fail(d::ENOTSUP_);
         return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
+      }
+      // BSDTHREAD_CTL_SET_QOS (0x10) / BSDTHREAD_CTL_SET_SELF (0x100): apply host nice for
+      // non-workqueue pthreads (e.g. CoreAnimation/RenderBox UI threads) when a QoS class is given.
+      if (a[0] == 0x10 || a[0] == 0x100) {
+        const uint32_t qos_bits = static_cast<uint32_t>((a[1] >> 8) & 0x3fff);
+        if (qos_bits) threads::qos_nice_apply(static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1);
       }
       return Sys::ok();
     }
