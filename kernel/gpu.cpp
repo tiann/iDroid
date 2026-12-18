@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1070,6 +1071,16 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return gpulink::swap_reply(result == 0, out);
 }
 
+void frame_thread(bool compositor) {
+  if (g_host.empty()) return;
+  // A connection of its own: the display's is the swap thread's alone, and this is asked once
+  // a thread.
+  const int fd = dial();
+  if (fd < 0) return;
+  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), compositor ? 1ull : 0ull});
+  ::close(fd);
+}
+
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
                      uint64_t not_before_ns) {
   uint64_t out = 0;
@@ -1079,7 +1090,7 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
   return shown;
 }
 
-int shown(int* link, Shown* out, int max, uint32_t timeout_ms) {
+int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback) {
   if (g_host.empty()) return -1;
   if (*link < 0) *link = dial();
   if (*link < 0) return -1;
@@ -1087,14 +1098,12 @@ int shown(int* link, Shown* out, int max, uint32_t timeout_ms) {
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kShown;
   rq.in[rq.scalars_in++] = timeout_ms;
+  if (feedback) rq.in[rq.scalars_in++] = feedback;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   if (!exchange(*link, rq, nullptr, rp, bytes)) return -1;
   if (rp.result != 0) return -2;
-  int n = 0;
-  for (; n < max && static_cast<uint64_t>(n) < rp.out[0] && 3 * n + 3 < static_cast<int>(gpulink::kScalars); ++n)
-    out[n] = {static_cast<uint32_t>(rp.out[1 + 3 * n]), rp.out[2 + 3 * n], rp.out[3 + 3 * n]};
-  return n;
+  return gpulink::read_shown(rp, out, max);
 }
 
 bool surface_ram(int* fd, uint64_t* size) {

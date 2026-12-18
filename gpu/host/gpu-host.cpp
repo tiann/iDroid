@@ -733,14 +733,18 @@ class Host {
             break;
           }
           DisplayOut::Shown shown[gpulink::kShownMax];
-          const int n = display_out_->take_shown(shown, gpulink::kShownMax,
-                                                 std::min<uint64_t>(rq.scalars_in ? rq.in[0] : 0, 5000));
-          rp.scalars_out = static_cast<uint32_t>(1 + 3 * n);
+          const unsigned feedback = rq.scalars_in >= 2 ? static_cast<unsigned>(rq.in[1]) : 0;
+          const unsigned stride = gpulink::shown_stride(feedback);
+          const int n = display_out_->take_shown(shown, (gpulink::kScalars - 1) / stride,
+                                                 std::min<uint64_t>(rq.scalars_in ? rq.in[0] : 0, 5000), feedback);
+          rp.scalars_out = static_cast<uint32_t>(1 + stride * n);
           rp.out[0] = static_cast<uint64_t>(n);
           for (int k = 0; k < n; ++k) {
-            rp.out[1 + 3 * k] = shown[k].swap;
-            rp.out[2 + 3 * k] = shown[k].glass_ns;
-            rp.out[3 + 3 * k] = shown[k].lead_ns;
+            rp.out[1 + stride * k] = shown[k].swap;
+            rp.out[2 + stride * k] = shown[k].glass_ns;
+            rp.out[3 + stride * k] = shown[k].lead_ns;
+            if (stride >= 4) rp.out[4 + stride * k] = shown[k].budget;
+            if (stride == 5) rp.out[5 + stride * k] = shown[k].delivery;
           }
           break;
         }
@@ -758,6 +762,10 @@ class Host {
           break;
         case gpulink::kSurfaceGone:
           rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
+          break;
+        case gpulink::kFrameThread:
+          rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
+                                   rq.scalars_in > 1 && rq.in[1] == 1);
           break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
@@ -1470,6 +1478,19 @@ class Host {
     if (reply.size() < sizeof complete) return RGFX_STATUS_INVALID_ARGUMENT;
     memcpy(&complete, reply.data(), sizeof complete);
     return complete.status;
+  }
+
+  // A thread of iOS's that carries the frame (kFrameThread), the caller's own, `compositor`
+  // where it gives the compositor's swaps: it joins the frame hint (frame_hint.hpp).
+  int32_t frame_thread(int fd, int32_t tid, bool compositor) {
+    ucred cred = {};
+    socklen_t len = sizeof cred;
+    char task[64];
+    if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
+    snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
+    if (access(task, F_OK) != 0) return kIOReturnBadArgument;
+    if (g_frame_hint) frame_hint_.add_guest(tid, compositor);
+    return kIOReturnSuccess;
   }
 
   // ---- clients -----------------------------------------------------------------------------

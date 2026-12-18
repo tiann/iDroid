@@ -244,7 +244,7 @@ index 112a04aae9bb84274d24cb676fbd3b3ed9c25914..a380ab8d4275dd824d7e1dba2a8fbb4b
      /// the copy and of the buffer it copied, each as runs of one value, `(value, count)`.
      type WaitSplit = (bool, Vec<(u8, usize)>, Vec<(u8, usize)>);
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index d1fe2954430b00147ea15a90d750447b58d29eca..8e84353424edb3b7bd743f2ea565431beecf6c7f 100644
+index 712b0af34765655b87b4463e647c086b1908a56a..26c57163571475daa2da9078a88cb220c55f0849 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -204,6 +204,7 @@ labels! {

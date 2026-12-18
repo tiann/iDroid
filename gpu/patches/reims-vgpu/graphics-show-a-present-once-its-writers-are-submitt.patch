@@ -68,6 +68,7 @@ Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Everett <everettjf@live.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/reims-vgpu-graphics/cbindgen.toml      |   1 +
  .../include/reims_graphics_wire.h             |  28 ++
@@ -82,13 +83,13 @@ Signed-off-by: Everett <everettjf@live.com>
  .../src/core/platform/command.rs              |  10 +
  .../src/core/testkit/impls/command.rs         |  15 +
  .../src/rt_platform/command.rs                | 133 +++++++-
- crates/reims-vgpu/src/graphics.rs             |  81 ++++-
+ crates/reims-vgpu/src/graphics.rs             |  80 ++++-
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  11 +
  crates/reims-vgpu/src/graphics/decode/mod.rs  |  51 ++++
  .../reims-vgpu/src/graphics/decode/shares.rs  |  42 ++-
  crates/reims-vgpu/src/graphics/present.rs     | 288 +++++++++++++++++-
  crates/reims-vgpu/src/graphics/tests.rs       | 172 +++++++++--
- 19 files changed, 870 insertions(+), 41 deletions(-)
+ 19 files changed, 869 insertions(+), 41 deletions(-)
 
 diff --git a/crates/reims-vgpu-graphics/cbindgen.toml b/crates/reims-vgpu-graphics/cbindgen.toml
 index 74dfbf8e2027dccc69a5b50305ec385f14704fb6..2b0d5e078aef6fd5857430c9bab0e51c0bd029fa 100644
@@ -608,20 +609,18 @@ index 37bfab434ecee67fb3a30901102ea4e0a955cf84..7b8993caa6cd23fc666902a1108ffa27
 +    }
  }
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e2517532a49e94 100644
+index 634acac3ea8d7fa0804bb2ddbb2ba536d7070ed7..56cda1d1360742cad94f1854b7f517c72789569d 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -61,6 +61,9 @@ use std::collections::HashMap;
- use std::marker::PhantomData;
- use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+@@ -63,12 +63,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
  use std::sync::{Arc, OnceLock, Weak};
-+use std::time::Duration;
-+
-+use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
+ use std::time::{Duration, Instant};
  
++use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
++
  use metal2vulkan_runtime::host_time;
  use parking_lot::lock_api::ArcRwLockReadGuard;
-@@ -68,6 +71,7 @@ use parking_lot::{RawRwLock, RwLock};
+ use parking_lot::{RawRwLock, RwLock};
  use reims_vgpu_graphics::clock::runtime;
  use reims_vgpu_graphics::ops::RgfxCommandBuffer;
  use reims_vgpu_graphics::region::Region;
@@ -629,7 +628,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
  use reims_vgpu_graphics::wire::{
      RGFX_CMD_ARGUMENT_LAYOUT, RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_COMMAND_BUFFER,
      RGFX_CMD_COMPUTE_PIPELINE_CREATE, RGFX_CMD_DYNAMIC_LIBRARY_CREATE,
-@@ -4970,6 +4974,19 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -4996,6 +4999,19 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  };
                  // Its walk makes, at its first dispatch, the shapes no compile thread took.
                  decoder.make_at_first_dispatch(prepass.as_ref().map(Prepass::untaken));
@@ -649,7 +648,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
                  let outcome = match begun {
                      Ok(Ok(begun)) => {
                          refusing(|| decoder.finish_command_buffer(&control.device, &message, begun))
-@@ -5963,12 +5980,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6164,12 +6180,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
      /// ([`ColorStaging::take`]), answering once its window shows it; answered invalid at once,
      /// with nothing changed and the colour still staged, where the decoder holds no texture over
      /// it, counted ([`PRESENT_SURFACE_NO_TEXTURE`]), or the device has no such display (which the
@@ -666,7 +665,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
          answer: PresentAnswer,
      ) {
          let (Some(presented), Some(staging)) =
-@@ -5980,7 +6000,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6181,7 +6200,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          if iosurface_id == 0 {
              let color = staging.lock().take();
              self.presents
@@ -675,7 +674,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
              return;
          }
          let decoder = self.decoder();
-@@ -5999,6 +6019,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6200,6 +6219,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              })
          });
          let found = decoder.surface_present(iosurface_id);
@@ -683,7 +682,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
          drop(decoder);
          match found {
              Some(SurfacePresent {
-@@ -6023,6 +6044,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6224,6 +6244,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                      shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
                  }
                  let color = staging.lock().take();
@@ -691,7 +690,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
                  self.presents.present(
                      display,
                      iosurface_id,
-@@ -6031,7 +6053,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6232,7 +6253,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                      answer,
                      writers,
                      fill,
@@ -705,7 +704,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
              }
              None => {
                  present_without_texture(display, iosurface_id);
-@@ -6040,6 +6068,52 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6241,6 +6268,52 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          }
      }
  
@@ -758,7 +757,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..fa5014c25fcd2c63df28220f95e25175
      /// A present that keeps what display `display` shows (`RGFX_PRESENT_KEEP`), with the colour
      /// stages staged for it since its last present, after its presents before it, answered once
      /// its window shows it; at once where the device has no such display (which the device never
-@@ -6229,11 +6303,12 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
+@@ -6430,11 +6503,12 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
          display: u32,
          iosurface_id: u32,
          generation: Option<u64>,
@@ -809,7 +808,7 @@ index 54d9324e3b5992dfb76ca6ea9ad8c66a63754c99..063597ca7c84a39e2ed2d80158a2cc57
          let signals = events.signals.signals(self.sinks.signal.as_ref(), &fan_out);
          let at = signals.push(op.event_obj_id, op.value);
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..f002b9b5c91db1dc4467ecc18251e14ee35fa69c 100644
+index 358c530ddb0d013ede214bd67e4c08e8c2bf49ec..8dfb6b082954efd2918ae4f3bac1c302230fe6e1 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
 @@ -105,6 +105,7 @@ use std::ptr::NonNull;
@@ -820,7 +819,7 @@ index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..f002b9b5c91db1dc4467ecc18251e14e
  use crate::pool::{BlockId, PoolLedger, PrivateBlocks};
  use reims_vgpu_graphics::region::Region;
  use reims_vgpu_graphics::wire::{
-@@ -1661,6 +1662,13 @@ pub struct GraphicsDecoder<P: Platform> {
+@@ -1664,6 +1665,13 @@ pub struct GraphicsDecoder<P: Platform> {
      /// Whether the command buffer being begun or walked holds a video op, from its begin's parse;
      /// false between messages: what its queue's prepared mark takes ([`Self::note_prepared`]).
      walks_video: Cell<bool>,
@@ -834,7 +833,7 @@ index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..f002b9b5c91db1dc4467ecc18251e14e
      /// The uses of device caches counted when the command buffer being walked was begun
      /// ([`surface_cache::Begin::counted`]), from its walk's start; `u64::MAX` between messages:
      /// the host's video's waits on the CPU wait for no copy of a cache asked after it
-@@ -2016,6 +2024,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2019,6 +2027,8 @@ impl<P: Platform> GraphicsDecoder<P> {
              posted_at_doorbell: Cell::new(false),
              walk_queue: Cell::new(0),
              walks_video: Cell::new(false),
@@ -843,7 +842,7 @@ index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..f002b9b5c91db1dc4467ecc18251e14e
              walk_counted: Cell::new(u64::MAX),
              scheduled_at_doorbell: Cell::new(false),
              drain: RefCell::new(None),
-@@ -2066,6 +2076,45 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2069,6 +2079,45 @@ impl<P: Platform> GraphicsDecoder<P> {
          Decoders(Arc::clone(&self.shared))
      }
  
@@ -889,7 +888,7 @@ index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..f002b9b5c91db1dc4467ecc18251e14e
      /// Ends the message carried out on this handle: what it named is let go of, and its place in
      /// the commit order given back.
      pub(crate) fn end_message(&mut self) {
-@@ -2083,6 +2132,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2086,6 +2135,8 @@ impl<P: Platform> GraphicsDecoder<P> {
          self.posted_at_doorbell.set(false);
          self.walk_queue.set(0);
          self.walks_video.set(false);
