@@ -3291,8 +3291,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
 
     case B_mmap: return do_mmap(a);
     case B_munmap: {
+      // A length of nothing is EINVAL, as an address off a page is: XNU unmaps no empty range.
       uint64_t addr = a[0], len = vm::round_up(a[1]);
-      if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+      if (!a[1] || (addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
       vm::release(addr, len);
       return Sys::ok();
     }
