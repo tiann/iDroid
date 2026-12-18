@@ -3086,6 +3086,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // followed whatever the flags say, and what is found has to be a directory. The
       // resolver drops the slash, so it is looked for here.
       const char* asked = gstr(n == B_access ? a[0] : a[1]);
+      if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
       const size_t asked_len = strlen(asked);
       const bool as_dir = asked_len > 1 && asked[asked_len - 1] == '/';
       const bool link_itself = (aflags & d::AT_SYMLINK_NOFOLLOW_) && !as_dir;
