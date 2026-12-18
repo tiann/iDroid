@@ -20,8 +20,9 @@ final class AmbientLight implements SensorEventListener {
     private static final String TAG = "iDroidLight";
     private static final int FASTEST_US = 50_000;
     private static final float DAYLIGHT_K = 6504;
-    // Colour sensors by their vendor's type names, the first the phone has.
-    private static final String[] CCT_TYPES = {"xiaomi.sensor.front_cct"};
+    // Colour sensors by their vendor's type names, the first the phone has. Xiaomi's stream
+    // reports every 100 ms; its on-change twin can stay silent for minutes while the light moves.
+    private static final String[] CCT_TYPES = {"xiaomi.sensor.front_cct_strm", "xiaomi.sensor.front_cct"};
 
     private final SensorManager manager;
     private final PanelLink link;

@@ -289,7 +289,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 - **Ambient light (`AmbientLight.java`).** The registry's `als` service (Apple's page 0xFF00,
   usage 4, `ALSSensorType` 9) is a colour light sensor to CoreBrightness. While iOS wants its
   samples, Android's light sensor gives the lux and, where the phone has one Android names
-  (Xiaomi's `xiaomi.sensor.front_cct`), its colour sensor the temperature; the light's xy
+  (Xiaomi's `xiaomi.sensor.front_cct_strm`, else `xiaomi.sensor.front_cct`), its colour sensor
+  the temperature; the light's xy
   (the black body's line below 4000 K, the daylight locus above) and lux go over the panel link
   as XYZ, and `ikernel` reports them as ambient light events in colour space 1. True Tone
   follows them; without a colour sensor the light is taken for daylight and True Tone leaves
