@@ -22,6 +22,7 @@ int main(void) {
   if (!mkdtemp(dir) || chdir(dir)) return 1;
   int fd = open("file", O_CREAT | O_WRONLY, 0644);
   if (fd < 0 || close(fd) || symlink("file", "link") || symlink("nothing", "dangling")) return 1;
+  if (mkdir("dir", 0755) || symlink("dir", "dirlink")) return 1;
 
   CALL("a link to nothing", "dangling", F_OK, 0);
   CALL("a link to nothing, itself", "dangling", F_OK, AT_SYMLINK_NOFOLLOW);
@@ -34,6 +35,16 @@ int main(void) {
   CALL("a file, itself", "file", F_OK, AT_SYMLINK_NOFOLLOW);
   CALL("no name, itself", "absent", F_OK, AT_SYMLINK_NOFOLLOW);
 
+  // A name that ends in a slash names a directory: the link is followed for it, whatever
+  // AT_SYMLINK_NOFOLLOW says of a last link.
+  CALL("a link to nothing and a slash, itself", "dangling/", F_OK, AT_SYMLINK_NOFOLLOW);
+  CALL("a link to a file and a slash, itself", "link/", F_OK, AT_SYMLINK_NOFOLLOW);
+  CALL("a link to a directory and a slash, itself", "dirlink/", F_OK, AT_SYMLINK_NOFOLLOW);
+  CALL("a link to a directory, itself", "dirlink", F_OK, AT_SYMLINK_NOFOLLOW);
+  CALL("a link to a file and a slash", "link/", F_OK, 0);
+  CALL("a file and a slash", "file/", F_OK, 0);
+  CALL("a directory and a slash", "dir/", F_OK, 0);
+
   static const int flags[] = {AT_SYMLINK_FOLLOW, AT_REMOVEDIR, 0x100, AT_REALDEV, AT_FDONLY, 0x1000, 0x4000, 0x10000};
   for (unsigned i = 0; i < sizeof flags / sizeof *flags; i++) {
     char key[64];
@@ -42,6 +53,8 @@ int main(void) {
     snprintf(key, sizeof key, "flag %#x of no name", flags[i]);
     CALL(key, "absent", F_OK, flags[i]);
   }
+  unlink("dirlink");
+  rmdir("dir");
   unlink("dangling");
   unlink("link");
   unlink("file");
