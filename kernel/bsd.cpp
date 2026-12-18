@@ -3402,7 +3402,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getegid: return Sys::ok(proc::cred().egid);
     case B_issetugid: return Sys::ok(proc::cred().sugid ? 1 : 0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
-    case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
+    case B_getentropy: {
+      // getentropy(2) gives at most 256 bytes a call: more is EINVAL, before the buffer is
+      // looked at. The bytes go through copy_out, so a buffer that is not the guest's is
+      // EFAULT, and none at all is asked of nothing.
+      const size_t len = a[1];
+      if (len > 256) return Sys::fail(d::EINVAL_);
+      if (!len) return Sys::ok();
+      uint8_t bytes[256];
+      if (getrandom(bytes, len, 0) != static_cast<ssize_t>(len)) return Sys::fail(d::EIO_);
+      return copy_out(a[0], bytes, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     case B_getitimer:
     case B_setitimer: {
       // Darwin arm64 timeval has 32-bit microseconds followed by padding.
