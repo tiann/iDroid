@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v31\n"
+const launchdPruneVersion = "p1-2-v32\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -214,7 +214,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
-	"com.apple.deviceaccessd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
@@ -356,9 +355,13 @@ var accountServiceLabels = []string{
 //	com.apple.accessoryd: CoreAccessories uses its transport server even for virtual
 //	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
 //	starting any of the hardware transports at boot.
+//	com.apple.deviceaccessd: Settings keeps a DeviceAccess session open on every page. With
+//	no such service the session is invalidated at once and Settings opens it again without
+//	a pause, some 60 times a second on its main thread, in the background too.
 var launchdReenabledLabels = append([]string{
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
+	"com.apple.deviceaccessd",
 	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
