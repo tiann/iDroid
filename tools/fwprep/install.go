@@ -267,7 +267,10 @@ func install(args []string) error {
 			if *device == macDevice {
 				appCryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/App")
 			}
-			err = extract(im, "", appCryptexRoot, extractOptions{}, progressBytes)
+			// No progress of its own: it is in the cryptex step, whose count the OS cryptex
+			// has just brought to its end, and a second count from zero would take the
+			// app's bar back. The image is small beside it.
+			err = extract(im, "", appCryptexRoot, extractOptions{}, nil)
 			im.Close()
 			if err != nil {
 				return fmt.Errorf("App cryptex: %w", err)
