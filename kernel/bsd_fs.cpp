@@ -2386,6 +2386,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
       // the first link in the middle of either path.
       const bool no_links = (fl & 0x10) != 0;
+      // A flag renameatx_np does not have is EINVAL before either path is looked at:
+      // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
+      // RENAME_RESOLVE_BENEATH 0x20 are all there are (0x8 is reserved, and refused).
+      if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
