@@ -58,4 +58,9 @@ fchownat flag 0x10000: r=-1 errno=22
 fchownat flag 0x10000 of no name: r=-1 errno=22
 fchownat flag 0x40000000: r=-1 errno=22
 fchownat flag 0x40000000 of no name: r=-1 errno=22
+fstatat AT_REALDEV: r=0 errno=0
+fchmodat AT_REALDEV: r=-1 errno=22
+fchmodat AT_FDONLY: r=-1 errno=22
+fchownat AT_REALDEV: r=-1 errno=22
+fchownat AT_FDONLY: r=-1 errno=22
 end: reached

@@ -39,6 +39,19 @@ int main(void) {
       REC(key, "r=%d errno=%d", r, r < 0 ? errno : 0);
     }
   }
+  // What tells the two sets of flags apart: AT_REALDEV is fstatat's alone, and so is
+  // AT_FDONLY, which is recorded of the other two only (with it fstatat reads the
+  // descriptor, and AT_FDCWD is none).
+  for (int which = 0; which < 3; which++) {
+    char key[64];
+    snprintf(key, sizeof key, "%s AT_REALDEV", calls[which]);
+    int r = call(which, "file", AT_REALDEV);
+    REC(key, "r=%d errno=%d", r, r < 0 ? errno : 0);
+    if (!which) continue;
+    snprintf(key, sizeof key, "%s AT_FDONLY", calls[which]);
+    r = call(which, "file", AT_FDONLY);
+    REC(key, "r=%d errno=%d", r, r < 0 ? errno : 0);
+  }
   unlink("file");
   chdir("/");
   rmdir(dir);
