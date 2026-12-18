@@ -3065,6 +3065,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_fstatat64: {
       char hp[path::kMax];
+      if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
       struct stat st;
       bool have_st = false;
