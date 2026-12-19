@@ -1160,6 +1160,9 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.diag_title,
                 "diagnostics boot stats 诊断 启动 统计", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
+        indexSetting(R.string.settings_trace_frames,
+                "frame timing trace stutter fps 帧 时间 跟踪 卡顿", Page.SUPPORT,
+                R.drawable.ic_ui_home_diagnostics, cyan);
         indexSetting(R.string.exit_title,
                 "exit report crash 退出 崩溃 报告", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
@@ -1679,6 +1682,9 @@ public final class SettingsActivity extends Activity {
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
+        ui.switchRow(g, getString(R.string.settings_trace_frames),
+                getString(R.string.settings_trace_frames_detail), Gpu.traceFrames(this),
+                (button, checked) -> Gpu.setTraceFrames(this, checked));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
             row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());

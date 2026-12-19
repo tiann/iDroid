@@ -345,6 +345,8 @@
     <string name="update_failed">Could not check: %1$s</string>
 
     <string name="diag_title">Boot and display diagnostics</string>
+    <string name="settings_trace_frames">Frame timing trace</string>
+    <string name="settings_trace_frames_detail">Records when each iOS frame is drawn and shown, for Share logs. Takes effect the next time iOS starts. Uses a little more power: turn it off once the logs are shared.</string>
     <string name="boot_preparing">Preparing iOS · %1$d s</string>
     <string name="boot_panel">Waiting for the panel · %1$d s</string>
     <string name="boot_frame">Waiting for a picture · %1$d s</string>

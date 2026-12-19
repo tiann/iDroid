@@ -214,7 +214,9 @@ at the final store can turn both the Back arrow and its background white.
 ## Display timing
 
 Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
-request, including timeouts and refused pictures. It is independent of `-v` and
+request, including timeouts and refused pictures. In the app, Settings → Feedback and
+diagnostics → Frame timing trace does the same from the next boot of iOS, without adb or
+`files/gpu-host.args`: Share logs then carries the `frame:` lines in `gpu-host.log`. It is independent of `-v` and
 `--trace`: it adds no command-buffer scan. With the switch off there are no extra
 clock reads, trace allocations or log writes. Use short diagnostic windows and
 measure animation performance again with the switch off.

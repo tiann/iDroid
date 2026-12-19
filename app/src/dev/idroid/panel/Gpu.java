@@ -540,7 +540,31 @@ final class Gpu {
     }
 
     static List<String> hostFlags(File home) {
-        return Kernel.lines(new File(home, "gpu-host.args"));
+        List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
+        if (new File(home, TRACE_FRAMES).exists() && !flags.contains(TRACE_FRAMES_FLAG))
+            flags.add(TRACE_FRAMES_FLAG);  // Kernel.lines gives a list of its own
+        return flags;
+    }
+
+    /**
+     * The marker of Settings' frame timing trace, beside the root: while it is there, each
+     * host starts with --trace-frames, a `frame:` line in gpu-host.log for each display
+     * request (gpu/README.md, "Display timing"), without adb or gpu-host.args.
+     */
+    private static final String TRACE_FRAMES = "trace-frames";
+    private static final String TRACE_FRAMES_FLAG = "--trace-frames";
+
+    static boolean traceFrames(Context c) {
+        return new File(Kernel.home(c), TRACE_FRAMES).exists();
+    }
+
+    static void setTraceFrames(Context c, boolean on) {
+        File marker = new File(Kernel.home(c), TRACE_FRAMES);
+        try {
+            if (on) marker.createNewFile(); else marker.delete();
+        } catch (IOException e) {
+            android.util.Log.w("iDroid", "cannot keep the frame timing trace setting", e);
+        }
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {

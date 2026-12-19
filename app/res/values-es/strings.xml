@@ -342,6 +342,8 @@
     <string name="update_failed">No se pudo comprobar: %1$s</string>
 
     <string name="diag_title">Diagnóstico de arranque y pantalla</string>
+    <string name="settings_trace_frames">Traza de tiempos de frames</string>
+    <string name="settings_trace_frames_detail">Registra cuándo se dibuja y se muestra cada frame de iOS, para Compartir registros. Se aplica la próxima vez que se inicie iOS. Gasta algo más de energía: desactívala cuando hayas compartido los registros.</string>
     <string name="boot_preparing">Preparando iOS · %1$d s</string>
     <string name="boot_panel">Esperando el panel · %1$d s</string>
     <string name="boot_frame">Esperando una imagen · %1$d s</string>
