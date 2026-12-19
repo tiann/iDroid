@@ -85,19 +85,25 @@ final class GuestClipboard {
     static void copy(Activity a, boolean toGuest) {
         if (busy) return;
         busy = true;
+        if (a instanceof MainActivity) {
+            MainActivity owner = (MainActivity) a;
+            // A shortcut dialog may still own focus when its item is clicked.
+            whenFocused(panel -> {
+                if (panel != owner || Device.current(panel) != Device.PHONE) busy = false;
+                else transfer(panel, toGuest, Device.PHONE);
+            });
+            if (owner.hasWindowFocus()) onPanelFocus(owner);
+            return;
+        }
         if (toGuest) {
             transfer(a, true, Device.PHONE);
             return;
         }
         // 设置快捷方式使用独立任务。先展示客体，让用户确认 iOS 粘贴提示。
         whenFocused(panel -> transfer(panel, false, Device.PHONE));
-        if (a instanceof MainActivity) {
-            if (a.hasWindowFocus()) onPanelFocus((MainActivity) a);
-        } else {
-            a.startActivity(new Intent(a, MainActivity.class).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP |
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP));
-        }
+        a.startActivity(new Intent(a, MainActivity.class).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                Intent.FLAG_ACTIVITY_SINGLE_TOP));
     }
 
     private static void transfer(Activity a, boolean toGuest, Device device) {
