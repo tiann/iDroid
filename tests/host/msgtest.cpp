@@ -789,8 +789,11 @@ static void bootstrap_slot_lifecycle() {
 static void sender_test(uint32_t port) {
   const auto saved = proc::g_cred;
   proc::g_cred = {41, 42, 0, 51, 52, 0};
-  const int32_t kernel_token[8] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+  // XNU's KERNEL_AUDIT_TOKEN and KERNEL_SECURITY_TOKEN for the kernel's; the task's
+  // security token is its euid and egid.
+  const int32_t kernel_token[8] = {};
   const int32_t task_token[8] = {71, 42, 52, 41, 51, getpid(), 100011, 1};
+  const int32_t kernel_security[2] = {0, 1}, task_security[2] = {42, 52};
   for (int n = 0; n < 4; ++n) {
     const bool task = n & 1;
     const uint32_t size = n < 2 ? 24 : 32;
@@ -817,9 +820,21 @@ static void sender_test(uint32_t port) {
     check(!result && got == size && out[1] == size && out[3] == port && out[5] == msg[5] &&
           !memcmp(out + 6, msg + 6, size - 24), "sender: header and body");
     check(out[size / 4 + 1] == 52 &&
+          !memcmp(out + size / 4 + 3, task ? task_security : kernel_security, sizeof kernel_security) &&
           !memcmp(out + size / 4 + 5, task ? task_token : kernel_token, sizeof kernel_token),
           task ? "task audit trailer" : "kernel audit trailer");
   }
+  // A notification (no-senders, on a port that has none) is the kernel's too.
+  uint32_t lone = ipc::port_allocate(1), prev = 0;
+  check(ipc::port_request_notification(lone, 70 /*NO_SENDERS*/, 0, port, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+            prev == 0,
+        "sender: no-senders request");
+  uint32_t out[32] = {}, got = 0;
+  uint64_t result = ipc::receive_into(port, 3ull << 24, reinterpret_cast<uint64_t>(out), sizeof out, &got);
+  check(!result && got == 36 && out[5] == 70 && !memcmp(out + got / 4 + 3, kernel_security, sizeof kernel_security) &&
+            !memcmp(out + got / 4 + 5, kernel_token, sizeof kernel_token),
+        "sender: notification audit trailer");
+  ipc::port_destruct(lone, 0, 0);
   proc::g_cred = saved;
 }
 

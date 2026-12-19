@@ -66,6 +66,7 @@ struct Msg {
   uint32_t ndesc;
   uint8_t dest_right, reply_right;
   bool starts_io_interest;  // the first descriptor owns the registration right
+  bool from_kernel;         // the kernel sent it: XNU's kernel security and audit tokens
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
@@ -860,6 +861,7 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
   if (!notify_alive(r)) return;
   Msg* m = shm::make<Msg>();
   m->id = msgid;
+  m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
   m->init_body(12);
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
@@ -999,6 +1001,7 @@ void notify_send_once(uint32_t id) {
   if (!id || id == kDead || !g->ports[id].used || !g->ports[id].alive) return;
   Msg* m = shm::make<Msg>();
   m->id = 71;
+  m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
   m->body_len = 0;
   m->body = nullptr;
@@ -1134,6 +1137,7 @@ void kill_port(uint32_t id, bool wake_self) {
       p.hook_task = -1;
       Msg* m = shm::make<Msg>();
       m->id = 69;
+      m->from_kernel = true;
       m->bits = 0x80000000u;
       m->dest_right = R_SEND_ONCE;
       m->ndesc = 1;
@@ -1496,14 +1500,10 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   Msg* m = shm::make<Msg>();
   m->bits = bits & 0x80000000u;
   m->id = id;
-  // Kernel replies and notifications have a fixed audit token. Avoid taking the
-  // audit session lock under the IPC lock for a sender we would discard.
+  // Kernel replies and notifications carry the kernel's fixed tokens (fill_trailer). Avoid
+  // taking the audit session lock under the IPC lock for a sender we would discard.
   if (sender == Sender::kKernel) {
-    m->sender_pid = 0;
-    m->sender_uid = m->sender_gid = 0;
-    m->sender_ruid = m->sender_rgid = 0;
-    m->sender_auid = -1;
-    m->sender_asid = 100000;
+    m->from_kernel = true;
   } else {
     m->sender_pid = g->tasks[g_task].pid;
     m->sender_uid = proc::cred().euid;
@@ -1707,17 +1707,26 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
 
 // A message's mach_msg_max_trailer_t (format 0): its size field says `tsize`, then the
 // sequence number, the sender's security token (euid, egid) and audit token, and `context`.
+// A message the kernel sent (a notification, a MIG reply, a timer's expiry, an IOKit
+// callback) has XNU's KERNEL_SECURITY_TOKEN {0, 1} and KERNEL_AUDIT_TOKEN (all zero): a
+// receiver tells the kernel's notifications from a task's messages by them (Chromium's mojo
+// drops a dead-name or no-senders notification with any other audit token).
 void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, uint64_t context) {
   memset(tr, 0, 68);
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &seqno, 4);
+  memcpy(tr + 52, &context, 8);
+  if (m->from_kernel) {
+    const int32_t security[2] = {0, 1};
+    memcpy(tr + 12, security, 8);
+    return;
+  }
   int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
   int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
   int32_t asid = m->sender_asid ? m->sender_asid : 100000;
   int32_t audit[8] = {m->sender_auid, euid, egid, ruid, rgid, m->sender_pid, asid, 1};
   memcpy(tr + 12, audit + 1, 8);  // msgh_sender: the security token
   memcpy(tr + 20, audit, 32);
-  memcpy(tr + 52, &context, 8);
 }
 
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
@@ -1988,6 +1997,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   if (p.deadline <= now) {
     p.armed = false;
     Msg* m = shm::make<Msg>();
+    m->from_kernel = true;
     // mk_timer_expire_msg_t: header + 3 x uint64, zeroed by shm::make above.
     static_assert(sizeof(Msg::small_body) >= 24);
     m->init_body(24);
@@ -3928,6 +3938,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   if (notifier.interest_queued) return true;
   Msg* m = shm::make<Msg>();
   m->id = msg_id;
+  m->from_kernel = true;
   m->dest_right = R_SEND;
   m->io_notifier = key;
   if (const uint32_t service = notifier.interest_service) {
