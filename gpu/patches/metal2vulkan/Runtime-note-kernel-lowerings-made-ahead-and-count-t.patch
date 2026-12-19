@@ -1,0 +1,408 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gru <109289031+sillygru@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:10:25 +0000
+Subject: [PATCH] Runtime: note kernel lowerings made ahead and count their
+ first uses
+
+A host may lower kernels before any guest asks for them. Without a
+record of which lowerings it made, nobody can tell whether that work
+ever saved a guest anything.
+
+Add precompiling(), which marks the lowerings made inside it on the
+calling thread. Each one is appended, with the translator's time, to
+a small text file, precompiled, in the cache directory beside the
+lowerings. The first read of a noted lowering outside precompiling()
+counts as a first use: its time is added to the time saved, and it is
+marked used in the same file, so a later process doesn't count it
+again. The totals are logged at the first use and then at most every
+10 s. The file goes with the cache directory and stops growing at
+4 MiB.
+
+Lowering output is unchanged, so SEMANTICS_VERSION stays.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      |   3 +
+ crates/metal2vulkan-runtime/src/lib.rs        |   2 +
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  18 +-
+ .../metal2vulkan-runtime/src/precompiled.rs   | 259 ++++++++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 5 files changed, 282 insertions(+), 1 deletion(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/precompiled.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index b00803714a86329d3620793e49a5f681a34da25a..f592796ce502a65394ab4cc99018c0148387a519 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1101,6 +1101,8 @@ pub(crate) struct Caches {
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+     pending: Mutex<Pending>,
++    /// The kernels' lowerings made ahead of their first use (`crate::precompiled`).
++    pub(crate) precompiled: crate::precompiled::Precompiled,
+     /// Whether the reaper's writes wait, for a test.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     writes_stalled: AtomicBool,
+@@ -1476,6 +1478,7 @@ impl Caches {
+             retry_at: AtomicU64::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
++            precompiled: crate::precompiled::Precompiled::new(dir),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             writes_stalled: AtomicBool::new(false),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc9a53aab9 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -55,6 +55,7 @@ mod own;
+ mod pass;
+ mod pass_trace;
+ mod pipeline;
++mod precompiled;
+ mod pixel_format_info;
+ mod places;
+ mod positions;
+@@ -173,6 +174,7 @@ pub use pass::{
+     MAX_COLOR_ATTACHMENTS,
+ };
+ pub use pipeline::{ComputePipelineState, DispatchVariant};
++pub use precompiled::precompiling;
+ pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
+ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 13239a96132576cfa54564882b834f1997646b78..477192d8612aebf39192922087273311b956d9a5 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -59,6 +59,7 @@
+ 
+ use crate::arrays::BINDINGS;
+ use crate::cache;
++use crate::precompiled;
+ use crate::counters::{FirstUse, Gauge, Metric, TranslatorCall, VariantMake, VariantStart};
+ use crate::device::{lock, Core};
+ use crate::encoder::{
+@@ -1263,7 +1264,14 @@ impl crate::Device {
+                     descriptor,
+                     (&Aliases::default(), 0, Chroma::default()),
+                 )?);
+-                core.kernels.keep(key.clone(), compiled, &core.counters)
++                // A content made ahead stays out of the map: it would push out what guests use,
++                // and a guest's later state of it then reads its lowering from the cache
++                // directory, where its first use is counted (`crate::precompiled`).
++                if precompiled::is_precompiling() {
++                    compiled
++                } else {
++                    core.kernels.keep(key.clone(), compiled, &core.counters)
++                }
+             }
+         };
+         let numbered = number(core, &compiled.whole.interface, sampler_ids)?;
+@@ -1654,6 +1662,9 @@ fn kept(
+     let kept = loaded(core, key.digest());
+     if kept.is_some() {
+         core.counters.count(Metric::TranslationsLoaded);
++        if !precompiled::is_precompiling() {
++            core.caches.precompiled.read(key.digest());
++        }
+     }
+     kept
+ }
+@@ -1800,12 +1811,17 @@ pub(crate) fn lower(
+     let translator = &core.translator;
+     let key = translator.function_compile_key(function, inputs);
+     core.counters.count(Metric::Translations);
++    let began = host_time();
+     let lowered = translating(core, of, || {
+         translator.compile_function_from_entries(function, inputs, budget, entries)
+     });
++    let nanos = host_time().saturating_sub(began);
+     core.note_entries();
+     let lowered = lowered?;
+     cache::keep_translation(core, key.digest(), lowered.to_bytes());
++    if precompiled::is_precompiling() {
++        core.caches.precompiled.made(key.digest(), nanos);
++    }
+     Ok(lowered)
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/precompiled.rs b/crates/metal2vulkan-runtime/src/precompiled.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e327c46036
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/precompiled.rs
+@@ -0,0 +1,259 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Kernels lowered ahead of their first use, and that use.
++//!
++//! A host may lower kernels before any guest asks for them ([`precompiling`]): each lowering made
++//! inside it is noted, with the translator's time, in the file [`FILE`] of the cache directory
++//! beside the lowerings. A later read of a noted lowering outside [`precompiling`] is its first
++//! use: what the guest would have waited for without it. It is counted once, its time added to
++//! the time saved, and noted as used in the same file, so a later process counts it no more. The
++//! totals reach the log at the first use and then at most every [`LOG_EVERY_NANOS`].
++//!
++//! The file is lines of text, appended to and never rewritten: `p <key> <nanoseconds>` for a
++//! lowering made ahead, `u <key>` for its first use, the key the lowering's `FunctionCompileKey`
++//! digest in hex. It goes with the cache directory, as the lowerings it names do. It never grows
++//! past [`FILE_BOUND`]: a lowering made ahead is noted only where the file has room for its line
++//! and for the `u` line of every lowering not used yet, its own included.
++
++use std::cell::Cell;
++use std::collections::HashMap;
++use std::fs::OpenOptions;
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++use metal2vulkan::cache::Hash256;
++
++use crate::times::host_time;
++
++/// The file's name in the cache directory.
++const FILE: &str = "precompiled";
++
++/// The bytes past which the file takes no more lowerings made ahead.
++const FILE_BOUND: u64 = 4 << 20;
++
++/// The bytes of a `u` line: `u`, a space, 64 hex digits and the line's end.
++const USED_LINE: u64 = 67;
++
++/// The least time between two logs of the totals.
++const LOG_EVERY_NANOS: u64 = 10_000_000_000;
++
++thread_local! {
++    /// Whether this thread is inside [`precompiling`].
++    static PRECOMPILING: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Runs `call` with every lowering it makes on this thread noted as made ahead of its first use,
++/// and its reads of lowerings not counted as uses.
++pub fn precompiling<T>(call: impl FnOnce() -> T) -> T {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            PRECOMPILING.with(|p| p.set(self.0));
++        }
++    }
++    let _restore = Restore(PRECOMPILING.with(|p| p.replace(true)));
++    call()
++}
++
++/// Whether this thread is inside [`precompiling`].
++pub(crate) fn is_precompiling() -> bool {
++    PRECOMPILING.with(Cell::get)
++}
++
++/// A device's lowerings made ahead and not yet used, and its totals.
++pub(crate) struct Precompiled {
++    /// The file, where the device has a cache directory.
++    path: Option<PathBuf>,
++    /// The bytes it holds at most: [`FILE_BOUND`], less in a test.
++    bound: u64,
++    /// The lowerings made ahead and not yet used, with the translator's nanoseconds, read from
++    /// the file at the first look.
++    unused: OnceLock<Mutex<HashMap<Hash256, u64>>>,
++    /// First uses since the process began.
++    hits: AtomicU64,
++    /// Their translator nanoseconds.
++    saved: AtomicU64,
++    /// When the totals were last logged, in nanoseconds of [`host_time`]; 0 for never.
++    logged: AtomicU64,
++}
++
++impl Precompiled {
++    /// A device's, its file in `dir` where there is one.
++    pub(crate) fn new(dir: Option<&Path>) -> Precompiled {
++        Precompiled {
++            path: dir.map(|dir| dir.join(FILE)),
++            bound: FILE_BOUND,
++            unused: OnceLock::new(),
++            hits: AtomicU64::new(0),
++            saved: AtomicU64::new(0),
++            logged: AtomicU64::new(0),
++        }
++    }
++
++    /// The lowerings made ahead and not used, read at the first call.
++    fn unused(&self) -> &Mutex<HashMap<Hash256, u64>> {
++        self.unused.get_or_init(|| {
++            let text = (self.path.as_deref())
++                .and_then(|path| std::fs::read(path).ok())
++                .unwrap_or_default();
++            Mutex::new(parse(&String::from_utf8_lossy(&text)))
++        })
++    }
++
++    /// Notes the lowering of digest `key`, made inside [`precompiling`] in `nanos`.
++    pub(crate) fn made(&self, key: &[u8], nanos: u64) {
++        let (Some(path), Ok(key)) = (&self.path, Hash256::try_from(key)) else {
++            return;
++        };
++        let mut unused = lock(self.unused());
++        if unused.contains_key(&key) {
++            return;
++        }
++        let line = format!("p {} {nanos}\n", hex(&key));
++        let held = std::fs::metadata(path).map_or(0, |m| m.len());
++        let owed = USED_LINE * (unused.len() as u64 + 1);
++        if held + line.len() as u64 + owed > self.bound {
++            return;
++        }
++        if append(path, &line) {
++            unused.insert(key, nanos);
++        }
++    }
++
++    /// Counts the read of the lowering of digest `key` outside [`precompiling`] as its first use,
++    /// where it was made ahead and not used.
++    pub(crate) fn read(&self, key: &[u8]) {
++        let (Some(path), Ok(key)) = (&self.path, Hash256::try_from(key)) else {
++            return;
++        };
++        let Some(nanos) = lock(self.unused()).remove(&key) else {
++            return;
++        };
++        append(path, &format!("u {}\n", hex(&key)));
++        let hits = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
++        let saved = self.saved.fetch_add(nanos, Ordering::Relaxed) + nanos;
++        let now = host_time().max(1);
++        let last = self.logged.load(Ordering::Relaxed);
++        let due = last == 0 || now.saturating_sub(last) >= LOG_EVERY_NANOS;
++        if due
++            && self
++                .logged
++                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
++                .is_ok()
++        {
++            let left = lock(self.unused()).len();
++            eprintln!(
++                "metal2vulkan: precompiled kernels: {hits} first uses found ready, {:.1} ms of translation saved, {left} not used yet",
++                saved as f64 / 1e6
++            );
++        }
++    }
++}
++
++/// The lowerings made ahead and not used that the file's `text` names.
++fn parse(text: &str) -> HashMap<Hash256, u64> {
++    let mut unused = HashMap::new();
++    for line in text.lines() {
++        let mut words = line.split(' ');
++        match (words.next(), words.next().and_then(unhex)) {
++            (Some("p"), Some(key)) => {
++                let nanos = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
++                unused.insert(key, nanos);
++            }
++            (Some("u"), Some(key)) => {
++                unused.remove(&key);
++            }
++            _ => {}
++        }
++    }
++    unused
++}
++
++/// Appends `line` to the file at `path`: whether it was written.
++fn append(path: &Path, line: &str) -> bool {
++    OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(path)
++        .and_then(|mut file| file.write_all(line.as_bytes()))
++        .is_ok()
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn unhex(text: &str) -> Option<Hash256> {
++    if text.len() != 64 {
++        return None;
++    }
++    let mut key = [0u8; 32];
++    for (i, byte) in key.iter_mut().enumerate() {
++        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
++    }
++    Some(key)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_used_lowering_is_not_counted_again() {
++        let dir = std::env::temp_dir().join(format!("m2v-precompiled-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let key = [7u8; 32];
++        let first = Precompiled::new(Some(&dir));
++        first.made(&key, 3_000_000);
++        first.read(&key);
++        first.read(&key);
++        assert_eq!(first.hits.load(Ordering::Relaxed), 1);
++        assert_eq!(first.saved.load(Ordering::Relaxed), 3_000_000);
++        let later = Precompiled::new(Some(&dir));
++        later.read(&key);
++        assert_eq!(later.hits.load(Ordering::Relaxed), 0);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn the_file_stays_under_its_bound_once_every_lowering_is_used() {
++        let dir = std::env::temp_dir().join(format!("m2v-precompiled-bound-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let mut first = Precompiled::new(Some(&dir));
++        first.bound = 2_000;
++        let keys: Vec<[u8; 32]> = (0..64u8).map(|i| [i; 32]).collect();
++        for key in &keys {
++            first.made(key, 1_000_000);
++        }
++        let noted = lock(first.unused()).len();
++        assert!(noted > 0 && noted < keys.len());
++        for key in &keys {
++            first.read(key);
++        }
++        let held = std::fs::metadata(dir.join(FILE)).unwrap().len();
++        assert!(held <= 2_000, "{held} bytes");
++        let later = Precompiled::new(Some(&dir));
++        assert!(lock(later.unused()).is_empty());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn an_unused_lowering_is_counted_by_a_later_process() {
++        let dir = std::env::temp_dir().join(format!("m2v-precompiled-later-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let key = [9u8; 32];
++        Precompiled::new(Some(&dir)).made(&key, 5);
++        let later = Precompiled::new(Some(&dir));
++        later.read(&key);
++        assert_eq!(later.hits.load(Ordering::Relaxed), 1);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 8dd6f7428c02a921a879e8b5463b91cc02de0f11..d5327bfafe5f81867a974a7ff66799a6e86fc903 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -3159,6 +3159,7 @@ fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r:
+ fn	metal2vulkan-air::specialize_linked	pub fn specialize_linked(d: Decoded, r: &SpecRequest, linked: &[LinkedModule], m: &mut Meter) -> Result<Entry, Error>
+ fn	metal2vulkan-runtime::floor::enable_set	pub fn enable_set() -> EnableSet
+ fn	metal2vulkan-runtime::host_time	pub fn host_time() -> u64
++fn	metal2vulkan-runtime::precompiling	pub fn precompiling<T>(call: impl FnOnce() -> T) -> T
+ fn	metal2vulkan-runtime::serve_stage	pub fn serve_stage(instance: &Instance, mut options: DeviceOptions, mut from_parent: impl Read, mut to_parent: impl Write) -> io::Result<()>
+ fn	metal2vulkan::ash_interop::sampler_create_info	pub fn sampler_create_info<'a>(desc: &vk::SamplerDesc, reduction: &'a mut ash::vk::SamplerReductionModeCreateInfo<'static>, border: &'a mut ash::vk::SamplerBorderColorComponentMappingCreateInfoEXT<'static>) -> ash::vk::SamplerCreateInfo<'a>
+ fn	metal2vulkan::bind::alpha_test_code	pub fn alpha_test_code(reference: f32) -> u32

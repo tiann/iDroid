@@ -149,6 +149,33 @@ encode, so it is no warm pipeline.
   protocol, as a patch under `gpu/patches/reims-vgpu/`.
 - **Tests use the project's own bytes.** The unit tests build entries from made-up bytes.
 
+## Kernels no guest has asked for yet
+
+After the kept creates, `GraphicsControl::precompile_kernels` makes every kernel that declares
+no function constants (`Library::plain_kernel_names`) of the libraries those creates name, and
+that no kept create made. Each create (`decode::kernel_create`) is the kernel's name plus the
+flags of a kept create from the same library. A guest create that sets nothing more keys the
+same lowering and reads it from the store. One with stage inputs, linked functions or a
+threadgroup limit misses and lowers as before. Only the translation is saved: Android defers
+the compute `VkPipeline` to the first dispatch. Render pipelines can't be done this way.
+
+- Throttled like the replay: stop and busy-pool checks before each batch and each kernel,
+  batches of 32. Its contents stay out of the runtime's 1,024-entry kernel map.
+- Crash safety: each kernel's `precompile::kernel_hash` goes in `current` while it's made, so
+  a crash quarantines it. A crashing kept compute create quarantines its kernel's hash too.
+- Log at the end: `precompile: kernels of L libraries in S s: T tried, M made, R refused`.
+  Refusals (mostly tile functions) add to the degradation counts.
+
+**Hits.** Lowerings made inside `metal2vulkan_runtime::precompiling` are recorded in
+`precompiled` in the store directory. A guest's first read of one counts once, ever, and logs
+at most every 10 s:
+
+```
+metal2vulkan: precompiled kernels: N first uses found ready, X ms of translation saved, M not used yet
+```
+
+The file goes with the store when it's wiped and stays under 4 MiB.
+
 ## What replay cannot cover
 
 - creates the guest has never made on this phone;
@@ -217,6 +244,8 @@ arm C and its baseline once, then note across the next few updates whether
 | app | `GpuCacheKey` hashes only GPU libraries. |
 | `gpu/patches/reims-vgpu` | `Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch`: `graphics/precompile.rs`, the hooks in `start_pipeline` and `make`, the replay in `GraphicsControl::precompile`, `CompilePool::busy`, `decode::precompile_form` / `precompile_message`, `MadeLibrary::key`, `os::lower_this_thread`. |
 | app | `REIMS_VGPU_PRECOMPILE` in `Gpu.launch` and `force` after a wipe (`ShaderPrecompile`). |
+| `gpu/patches/reims-vgpu` | `Kernels-without-function-constants-are-made-ahead-of.patch`: `GraphicsControl::precompile_kernels`, `decode::kernel_create` / `kept_kernel`, `MadeLibrary::plain_kernels`, `Library::plain_kernel_names`. |
+| `gpu/patches/metal2vulkan` | `Runtime-note-kernel-lowerings-made-ahead-and-count-t.patch`: `precompiled.rs` (`precompiling`, the `precompiled` file), its hooks in `kept` and `lower`. |
 
 Possible follow-ups, if measurements call for them: a first-open script (`gpu/perf/first-open.sh`)
 for the arms above, more replay threads while the guest is idle, and recording the attachment

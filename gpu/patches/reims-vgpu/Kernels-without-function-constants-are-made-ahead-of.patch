@@ -1,0 +1,424 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gru <109289031+sillygru@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:12:22 +0000
+Subject: [PATCH] Kernels without function constants are made ahead of their
+ first use
+
+The precompile replay makes again only the creates a guest has sent
+before. A kernel of a loaded library that no guest has dispatched yet
+is still translated at its first create, while the guest waits.
+
+A kernel that declares no function constants is the one case whose
+create can be known ahead: its lowering's key holds the function, the
+device profile and the lowering inputs, and a compute create of it adds
+nothing but its name and flags. After the kept creates, the replay
+thread now goes on to the libraries they name. It makes each library
+again from its kept bytes, lists its plain kernels
+(Library::plain_kernel_names), and makes each one no kept create made,
+through prepare_pipeline and compile_refusing. The create
+(decode::kernel_create) takes the flags of a kept create of another
+kernel of the same library, so the lowering kept in the store is the
+one the guest's create later reads.
+
+The pass works like the replay: one thread, waiting while the compile
+pool is busy, batches of 32 with the context dropped after each, and
+it stops on a stop request. Its lowerings are made inside
+metal2vulkan_runtime::precompiling, so the runtime logs how many first
+uses they spared and the translation time saved. It logs one summary
+line at its end.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
+---
+ .../src/core/platform/resource.rs             |   6 +
+ .../src/rt_platform/library.rs                |  10 +-
+ crates/reims-vgpu/src/graphics.rs             | 144 +++++++++++++++++-
+ .../reims-vgpu/src/graphics/decode/library.rs |   7 +
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   2 +-
+ .../src/graphics/decode/pipeline_key.rs       |  63 ++++++++
+ crates/reims-vgpu/src/graphics/precompile.rs  |  24 +++
+ 7 files changed, 253 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 32306481e02a874e5085f5e0e9d78982c3954d21..81709a3b29921fd8ee926566bb9ade3784be0f25 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -806,6 +806,12 @@ impl ConstantLane {
+ pub trait Library<P: Platform>: Handle {
+     /// sel: functionNames
+     fn function_names(&self) -> Vec<String>;
++    /// The kernels that declare no function constants, by name: those a create of nothing but
++    /// the name makes as a guest's does, which the host may lower before any guest asks
++    /// (`graphics::precompile`). None on a platform that cannot tell.
++    fn plain_kernel_names(&self) -> Vec<String> {
++        Vec::new()
++    }
+     /// sel: newFunctionWithName:
+     /// Reached both under a handler and with none: `on` says which this call is.
+     fn new_function(&self, on: OnFault, function_name: &str) -> RaiseResult<Option<P::Function>>;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/library.rs b/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
+index 49a858d125185a43129f21c3249d8e163799b3db..ebf47cc08e991407d4cbbce683f1fb1d50d6f320 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
+@@ -22,7 +22,7 @@
+ use std::sync::OnceLock;
+ 
+ use metal2vulkan::error::{DescriptorError, Error as TranslatorError};
+-use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
++use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage};
+ use metal2vulkan::metal::{DataType, FunctionOptions};
+ use metal2vulkan::pipeline::LinkedFunction;
+ use metal2vulkan_runtime as rt;
+@@ -139,6 +139,14 @@ impl Library<RtPlatform> for RtObj<RtLibrary> {
+             .collect()
+     }
+ 
++    /// The table's kernels that declare no function constants, in its order.
++    fn plain_kernel_names(&self) -> Vec<String> {
++        (self.rt.functions())
++            .filter(|info| info.stage == FunctionStage::Kernel && info.constants.is_empty())
++            .map(|info| info.name.to_owned())
++            .collect()
++    }
++
+     /// The function unspecialized, as `newFunctionWithName:` makes it.
+     fn new_function(
+         &self,
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 56cda1d1360742cad94f1854b7f517c72789569d..7469b520db4f9ea3c3bd8fa807a83e7f8fdb2c37 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -57,7 +57,7 @@
+ //! Every public method runs as an entry ([`crate::entry`]).
+ 
+ use std::borrow::Cow;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::marker::PhantomData;
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+@@ -5298,6 +5298,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         if let Some(me) = weak.upgrade() {
+             me.precompile_let_go();
+         }
++        if !stopped {
++            stopped = Self::precompile_kernels(weak, &entries);
++        }
+         precompile::progress(
+             if stopped { "stopped" } else { "done" },
+             done,
+@@ -5313,6 +5316,145 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         precompile::prune_now();
+     }
+ 
++    /// After the kept creates, lowers each kernel no guest has asked for yet of the libraries
++    /// they name: those the guests loaded. Only a kernel that declares no function constants is
++    /// made, by a create of nothing but its name (`decode::kernel_create`), with the flags of a
++    /// kept create of another kernel of its library: a guest's create of it is the same, so its
++    /// lowering, kept in the cache directory, is the one that create reads. Its driver work is
++    /// left to its first dispatch, as every compute pipeline's is where the platform defers it.
++    /// The lowerings are noted as made ahead (`metal2vulkan_runtime::precompiling`), so the log
++    /// counts the first uses they spared. Whether a stop was asked for.
++    fn precompile_kernels(weak: &Weak<Self>, entries: &[precompile::Entry]) -> bool {
++        const BATCH: usize = 32;
++        let started = Instant::now();
++        let mut keys: Vec<decode::LibraryKey> = Vec::new();
++        for entry in entries {
++            for (_, key) in &entry.libraries {
++                if !keys.contains(key) {
++                    keys.push(*key);
++                }
++            }
++        }
++        let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
++        let mut next_id: u64 = 1 << 39;
++        let (mut libraries, mut kernels, mut made, mut refused) = (0, 0, 0, 0);
++        let mut last = Instant::now();
++        for key in &keys {
++            // The kernels the kept creates already made, and the flags they were made with.
++            let mut kept: HashSet<Vec<u8>> = HashSet::new();
++            let mut flags = None;
++            for entry in entries {
++                match decode::kept_kernel(&entry.form, &entry.libraries) {
++                    Some((name, f, of)) if of == *key => {
++                        kept.insert(name);
++                        flags.get_or_insert(f);
++                    }
++                    _ => {}
++                }
++            }
++            let Some(bytes) = precompile::blob(key) else {
++                continue;
++            };
++            let mut names: Option<Vec<String>> = None;
++            let mut at = 0;
++            loop {
++                let Some(me) = weak.upgrade() else {
++                    return true;
++                };
++                // As before each kept create: a stop ends the pass, and a guest's compile goes
++                // first, the library's make and listing included.
++                if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
++                    return true;
++                }
++                while me.pool.busy() {
++                    std::thread::sleep(Duration::from_millis(50));
++                }
++                // The library, made again for each batch: the batch's end lets go of every object
++                // of the context.
++                next_id += 1;
++                let library = base | (next_id & ((1 << RGFX_CONTEXT_OBJ_ID_SHIFT) - 1));
++                let listed = entry::run(|_| {
++                    let decoder = me
++                        .decoders
++                        .sender(Some(precompile::CONTEXT), Sinks::default());
++                    let job = decoder.prepare_library_bytes(library, bytes.clone(), Some(*key));
++                    let made = refusing(|| make_library::<P>(&me.device, &job)).ok()?;
++                    let listed = made.plain_kernels();
++                    let _carried = me.reset_gate.read();
++                    (decoder.finish_library(made) == RGFX_STATUS_OK).then_some(listed)
++                });
++                let Some(listed) = listed else {
++                    break;
++                };
++                let names = names.get_or_insert_with(|| {
++                    libraries += 1;
++                    listed.into_iter().filter(|n| !kept.contains(n.as_bytes())).collect()
++                });
++                let batch = &names[at.min(names.len())..(at + BATCH).min(names.len())];
++                for name in batch {
++                    if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
++                        me.precompile_let_go();
++                        return true;
++                    }
++                    while me.pool.busy() {
++                        std::thread::sleep(Duration::from_millis(50));
++                    }
++                    // A kernel whose make ended the host once is never made again.
++                    let hash = precompile::kernel_hash(key, name.as_bytes());
++                    if precompile::quarantined(&hash) {
++                        continue;
++                    }
++                    next_id += 1;
++                    let id = base | (next_id & ((1 << RGFX_CONTEXT_OBJ_ID_SHIFT) - 1));
++                    let Some(message) =
++                        decode::kernel_create(name.as_bytes(), flags.unwrap_or(0), id, library)
++                    else {
++                        continue;
++                    };
++                    kernels += 1;
++                    let outcome = entry::run(|_| {
++                        let decoder = me
++                            .decoders
++                            .sender(Some(precompile::CONTEXT), Sinks::default());
++                        // Marked inside the admitted entry, as a kept create is: only a make
++                        // that ended the host leaves the mark, and the next host quarantines it.
++                        precompile::making(Some(&hash));
++                        let made = decoder.prepare_pipeline(&message).ok().map(|job| {
++                            let (compiled, _) = metal2vulkan_runtime::precompiling(|| {
++                                stage::making(|| compile_refusing::<P>(&me.device, job))
++                            });
++                            let is_made = compiled.is_made();
++                            let _carried = me.reset_gate.read();
++                            decoder.finish_pipeline_if(compiled, None, || true);
++                            is_made
++                        });
++                        precompile::making(None);
++                        made
++                    });
++                    match outcome {
++                        Some(true) => made += 1,
++                        _ => refused += 1,
++                    }
++                    if last.elapsed() >= Duration::from_secs(1) {
++                        precompile::progress("kernels", kernels, 0, refused);
++                        last = Instant::now();
++                    }
++                }
++                me.precompile_let_go();
++                at += BATCH;
++                if at >= names.len() {
++                    break;
++                }
++            }
++        }
++        log::warn!(
++            target: "reims_vgpu::graphics",
++            "precompile: kernels of {libraries} libraries in {:.1} s: {kernels} tried, {made} made, {refused} refused",
++            started.elapsed().as_secs_f64()
++        );
++        false
++    }
++
+     /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
+     fn precompile_let_go(&self) {
+         entry::run(|_| {
+diff --git a/crates/reims-vgpu/src/graphics/decode/library.rs b/crates/reims-vgpu/src/graphics/decode/library.rs
+index c15e12afecc4cb2cf423686f55cb4c260cf71f23..86e5f89e15727b3edd56c572cfaa6355c45d98bb 100644
+--- a/crates/reims-vgpu/src/graphics/decode/library.rs
++++ b/crates/reims-vgpu/src/graphics/decode/library.rs
+@@ -43,6 +43,7 @@ use reims_vgpu_graphics::wire::{
+ };
+ use reims_vgpu_vulkan::core::platform::device::GpuDevice;
+ use reims_vgpu_vulkan::core::platform::{Handle, Platform};
++use reims_vgpu_vulkan::core::platform::resource::Library;
+ use reims_vgpu_vulkan::core::raise::RaiseResult;
+ use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+ use sha2::{Digest, Sha256};
+@@ -471,6 +472,12 @@ impl<P: Platform> MadeLibrary<P> {
+         self.key.map(|(key, _)| key)
+     }
+ 
++    /// The made library's kernels that declare no function constants ([`Library::plain_kernel_names`]);
++    /// none where no library was made.
++    pub(crate) fn plain_kernels(&self) -> Vec<String> {
++        (self.library.as_ref()).map_or_else(Vec::new, |library| library.plain_kernel_names())
++    }
++
+     /// A make that raised or was refused, for `reason`: no library.
+     pub(crate) fn refused(job: LibraryJob<P>, reason: impl Into<String>) -> Self {
+         MadeLibrary {
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 8dfb6b082954efd2918ae4f3bac1c302230fe6e1..3327b26a4e23a1c4d1e182e4b1359c7e133a64e6 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -280,7 +280,7 @@ pub(crate) use library::{
+ use library::{Libraries, LibraryRef};
+ use managed::{STORAGE_MODE_MANAGED, storage_mode};
+ pub(crate) use pipeline_key::PipelineKey;
+-pub(crate) use pipeline_key::{precompile_form, precompile_message};
++pub(crate) use pipeline_key::{kernel_create, kept_kernel, precompile_form, precompile_message};
+ use sequencer::Sequencer;
+ pub(crate) use sequencer::Ticket;
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs b/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs
+index f3837193e7be4e0ad72bcf005e7ed80f909d58b0..a917b3212b0e6ddb821a17c066b117570984582d 100644
+--- a/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs
++++ b/crates/reims-vgpu/src/graphics/decode/pipeline_key.rs
+@@ -19,6 +19,7 @@ use reims_vgpu_graphics::wire::{
+     RgfxLinkedFunction, RgfxMsgHeader, RgfxRenderPipelineCreate,
+ };
+ use sha2::{Digest, Sha256};
++use zerocopy::IntoBytes;
+ 
+ use super::library::LibraryKey;
+ use super::read;
+@@ -110,6 +111,53 @@ pub(crate) fn precompile_message(
+     Some(message)
+ }
+ 
++/// The kernel a kept compute create's `form` ([`precompile_form`]) makes, its flags, and the
++/// key `libraries` names the library it takes the kernel from by: `None` for any other form.
++pub(crate) fn kept_kernel<K: Copy>(form: &[u8], libraries: &[(u32, K)]) -> Option<(Vec<u8>, u32, K)> {
++    let header = read::<RgfxMsgHeader>(form)?;
++    if header.r#type != RGFX_CMD_COMPUTE_PIPELINE_CREATE {
++        return None;
++    }
++    let m = read::<RgfxComputePipelineCreate>(form)?;
++    let at = u32::try_from(offset_of!(RgfxComputePipelineCreate, function_library_obj_id)).ok()?;
++    let (_, key) = libraries.iter().find(|(o, _)| *o == at)?;
++    let start = usize::try_from(m.name_offset).ok()?;
++    let name = form.get(start..start.checked_add(usize::try_from(m.name_len).ok()?)?)?;
++    Some((name.to_vec(), m.flags, *key))
++}
++
++/// A compute create of kernel `name` of library `library`, as object `obj_id`, with `flags`
++/// (`RGFX_COMPUTE_PIPELINE_*`) and nothing else: no function constants, linked functions,
++/// stage-input layout or limit, as a guest's create of a kernel that declares no constants
++/// carries.
++pub(crate) fn kernel_create(name: &[u8], flags: u32, obj_id: u64, library: u64) -> Option<Vec<u8>> {
++    let head = size_of::<RgfxComputePipelineCreate>();
++    let end = u32::try_from(head.checked_add(name.len())?).ok()?;
++    let m = RgfxComputePipelineCreate {
++        header: RgfxMsgHeader {
++            r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
++            size: 0,
++            seqno: 0,
++        },
++        obj_id,
++        function_library_obj_id: library,
++        name_offset: u32::try_from(head).ok()?,
++        name_len: u32::try_from(name.len()).ok()?,
++        constants_offset: end,
++        stage_input_layouts_offset: end,
++        stage_input_attributes_offset: end,
++        linked_offset: end,
++        flags,
++        ..RgfxComputePipelineCreate::default()
++    };
++    let mut bytes = m.as_bytes().to_vec();
++    bytes.extend_from_slice(name);
++    bytes.resize(bytes.len().next_multiple_of(8), 0);
++    let size = u32::try_from(bytes.len()).ok()?;
++    bytes[offset_of!(RgfxMsgHeader, size)..][..4].copy_from_slice(&size.to_le_bytes());
++    Some(bytes)
++}
++
+ /// The byte offsets of the library ids a keyed create names, in the key's order: a compute
+ /// create's function library, then each linked function's; a render create's vertex and
+ /// fragment libraries, then each vertex linked function's and each fragment linked function's.
+@@ -180,6 +228,21 @@ mod tests {
+     use reims_vgpu_graphics::wire::{RGFX_COMPUTE_PIPELINE_SUPPORT_ICB, RGFX_LINKED_FUNCTIONS};
+     use zerocopy::IntoBytes;
+ 
++    #[test]
++    fn a_kernel_create_reads_back_as_its_kernel() {
++        let key = [3u8; 32];
++        let made = kernel_create(b"blur", 7, 0, 0).unwrap();
++        let (form, libraries) = precompile_form(&made, |_| Some(key)).unwrap();
++        assert!(libraries.is_empty());
++        let at = offset_of!(RgfxComputePipelineCreate, function_library_obj_id) as u32;
++        let made = kernel_create(b"blur", 7, 9, 5).unwrap();
++        let (form, libraries) = precompile_form(&made, |id| (id == 5).then_some(key)).unwrap();
++        assert_eq!(libraries, vec![(at, key)]);
++        assert_eq!(kept_kernel(&form, &libraries), Some((b"blur".to_vec(), 7, key)));
++        assert_eq!(kept_kernel(&form, &[] as &[(u32, [u8; 32])]), None);
++        assert_eq!(read::<RgfxMsgHeader>(&made).unwrap().size as usize, made.len());
++    }
++
+     /// The shared vector's compute create (`guest/bundle/tests/known_pipeline_tests.mm` builds
+     /// the same bytes): kernel `k` of library `lib`, asking for a key, as object `obj` at `seqno`.
+     fn compute_create(obj: u64, lib: u64, seqno: u64, flags: u32) -> Vec<u8> {
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..80285c12ae830569b95c378d50edf9bcb06f611d 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -148,6 +148,15 @@ fn open(dir: PathBuf) -> Option<Store> {
+         .and_then(unhex)
+     {
+         quarantined.insert(hash);
++        // A kept compute create that ended the host takes its kernel's speculative make with it
++        // (`kernel_hash`), which would otherwise be tried next.
++        if let Some((name, _, key)) = fs::read(entry_path(&dir, &hash))
++            .ok()
++            .and_then(|bytes| parse(hash, &bytes))
++            .and_then(|entry| super::decode::kept_kernel(&entry.form, &entry.libraries))
++        {
++            quarantined.insert(kernel_hash(&key, &name));
++        }
+         let _ = fs::remove_file(entry_path(&dir, &hash));
+         let list: String = quarantined.iter().map(|h| hex(h) + "\n").collect();
+         let _ = write_whole(&dir.join("quarantine"), list.as_bytes());
+@@ -301,6 +310,21 @@ pub(crate) fn blob(key: &LibraryKey) -> Option<Vec<u8>> {
+     fs::read(store()?.dir.join("blobs").join(hex(key))).ok()
+ }
+ 
++/// The name the kernel pass makes kernel `name` of library `key` under, in place of an entry's:
++/// what `current` holds while it is made and `quarantine` holds once it ended the host.
++pub(crate) fn kernel_hash(key: &LibraryKey, name: &[u8]) -> Hash {
++    let mut hasher = Sha256::new();
++    hasher.update(b"rgfx-kernel-v1");
++    hasher.update(key);
++    hasher.update(name);
++    hasher.finalize().into()
++}
++
++/// Whether `hash` ended the host once and is never made again.
++pub(crate) fn quarantined(hash: &Hash) -> bool {
++    store().is_some_and(|store| store.quarantined.contains(hash))
++}
++
+ /// Marks `hash` as being made, or nothing (`None`) as being made.
+ pub(crate) fn making(hash: Option<&Hash>) {
+     let Some(store) = store() else { return };
