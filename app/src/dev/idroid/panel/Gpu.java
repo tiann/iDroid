@@ -562,6 +562,7 @@ final class Gpu {
                     "--env", "IDROID_VULKAN_DRIVER_NAME=" + PANVK,
                     "--env", "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1",
                     "--env", "MESA_VK_ENABLE_SUBMIT_THREAD=1",
+                    "--env", "PANVK_DEBUG=noafbc",
                     "--driver", libs);
         } else {
             Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
