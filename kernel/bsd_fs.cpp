@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -82,6 +83,10 @@ const Mount kMounts[] = {
 // registry does not have. The OS cryptex is a directory of the Preboot volume, so its mount
 // names that volume's device, which fwprep publishes as disk0s1s3.
 constexpr char kMacPreboot[] = "/System/Volumes/Preboot";
+// Some Mac clients cache case sensitivity by fsid. An explicitly selected
+// casefold subtree gets its own filesystem identity, backed by Data's disk.
+char g_fold_mount[1024];
+size_t g_fold_len;
 constexpr Mount kMacData = {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2",
                             0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002};
 const Mount kMacMounts[] = {
@@ -92,6 +97,8 @@ const Mount kMacMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk0s1s3", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
     // fwprep's iSC container publishes this as a separate, writable APFS volume.
     {"/System/Volumes/Hardware", "apfs", "/dev/disk0s2s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
+    // Last, omitted unless configured before the first guest process.
+    {g_fold_mount, "apfs", kMacData.from, kMacData.flags, 0x1000006},
 };
 
 // Volumes attached at run time (disk images, kernel/diskimage.cpp): shared by every
@@ -151,7 +158,7 @@ void settle_stale_locked();  // below, with the volume table's other functions
 
 const Mount* active_mounts(int* count) {
   const Mount* fixed = d::g_macos_ssv ? kMacMounts : kMounts;
-  int nfixed = d::g_macos_ssv ? static_cast<int>(sizeof kMacMounts / sizeof kMacMounts[0])
+  int nfixed = d::g_macos_ssv ? static_cast<int>(std::size(kMacMounts)) - (g_fold_len == 0)
                               : static_cast<int>(sizeof kMounts / sizeof kMounts[0]);
   if (!g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0) {
     t_nvolumes = 0;
@@ -604,6 +611,42 @@ int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, b
   return *id ? 0 : d::EIO_;
 }
 
+// Linux casefold is per directory, even on a single Mac Data volume. Report
+// the lookup rules of the queried directory, or the parent for a file. Keep
+// the case-sensitive default on filesystems without FS_IOC_GETFLAGS.
+bool folds_names(const char* host_path, int fd, const struct stat& st, bool* known = nullptr) {
+  if (known) *known = false;
+  if (!d::g_macos_ssv || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) return false;
+  constexpr int mode = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  int dir;
+  if (S_ISDIR(st.st_mode)) {
+    dir = fd >= 0 ? openat(fd, ".", mode) : open(host_path, mode);
+  } else {
+    char parent[path::kMax];
+    if (fd >= 0) {
+      char file[32];
+      path::format_proc_self_fd(file, sizeof file, fd);
+      ssize_t n = readlink(file, parent, sizeof parent);
+      if (n <= 0 || static_cast<size_t>(n) >= sizeof parent) return false;
+      parent[n] = 0;
+    } else {
+      if (!host_path || strlen(host_path) >= sizeof parent) return false;
+      strcpy(parent, host_path);
+    }
+    char* slash = strrchr(parent, '/');
+    const size_t root = path::root_len();
+    if (!slash || !root || strncmp(parent, path::root(), root) || parent[root] != '/') return false;
+    *slash = 0;
+    dir = open(parent, mode);
+  }
+  if (dir < 0) return false;
+  int flags = 0;
+  const bool ok = ioctl(dir, FS_IOC_GETFLAGS, &flags) == 0;
+  close(dir);
+  if (known) *known = ok;
+  return ok && (flags & FS_CASEFOLD_FL);
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, bool listed = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -807,6 +850,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x2000: {
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
           if (strcmp(mnt.on, "/System/Volumes/Hardware") == 0) vn = "Hardware";
+          if (mnt.on == g_fold_mount) vn = strrchr(g_fold_mount, '/') + 1;
           if (const VolumeCopy* v = attached_volume(mnt)) vn = v->name;  // an image's volume: its own name
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
           break;
@@ -822,7 +866,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // FileIDTree can lose track of the App cryptex's nested bundle paths.
           // Leave the firmlinked Mac system/data tree on path-based bookmarks.
           const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
-          const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
+          // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
+          const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
+          const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (path_from_id ? 0x4000u : 0u) | 0x10000 | 0x20000 |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
           uint32_t caps[8] = {fmt_caps,
@@ -1028,10 +1074,31 @@ Sys unlink_file(const char* name) {
   return host(path::unlink_file(name));
 }
 
+// The configured mount is tied to its pathname. Keep that name and its
+// parents stable until shutdown, including both sides of an exchange.
+bool holds_fold_mount(const char* host) {
+  if (!g_fold_len) return false;
+  const size_t root = path::root_len();
+  if (strncmp(host, path::root(), root)) return false;
+  const char* guest = host + root;
+  size_t n = strlen(guest);
+  while (n && guest[n - 1] == '/') --n;
+  return n <= g_fold_len && !strncmp(guest, g_fold_mount, n) &&
+         (n == g_fold_len || g_fold_mount[n] == '/');
+}
+
+bool crosses_fold_mount(const char* from, const char* to) {
+  if (!g_fold_len) return false;
+  const int32_t dev = kMacMounts[std::size(kMacMounts) - 1].fsid;
+  return (volume_dev(from) == dev) != (volume_dev(to) == dev);
+}
+
 // A document ID follows an ordinary move. A safe save instead replaces
 // the contents behind an existing name: NSData uses rename, NSFileVersion
 // swaps a temporary file with the document. Keep the ID at that name.
 Sys rename_files(const char* from, const char* to, unsigned flags) {
+  if (holds_fold_mount(from) || holds_fold_mount(to)) return Sys::fail(d::EBUSY_);
+  if (crosses_fold_mount(from, to)) return Sys::fail(d::EXDEV_);
   auto perform = [&] {
     return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
   };
@@ -1357,6 +1424,28 @@ Sys quarantine_file(uint32_t call, uint64_t arg) {
   Sys r = quarantine_attr(held, write, args);
   close(held);
   return r;
+}
+
+bool set_casefold_volume(const char* guest) {
+  // Require a canonical directory on the Mac user's writable tree. Don't
+  // change host flags, follow links or create directories on a failed boot.
+  constexpr char home[] = "/Users/darwin/";
+  if (!d::g_macos_ssv || g_fold_len || strncmp(guest, home, sizeof home - 1) ||
+      !guest[sizeof home - 1] || strlen(guest) >= sizeof g_fold_mount) return false;
+  char hp[path::kMax], canonical[path::kMax];
+  struct stat st;
+  if (path::resolve(guest, false, hp, canonical, nullptr, true) || strcmp(guest, canonical) ||
+      lstat(hp, &st) || !S_ISDIR(st.st_mode) || !folds_names(hp, -1, st)) return false;
+  // A casefold ancestor would let a different spelling of this prefix
+  // name the same mount without matching its bytewise mount-table entry.
+  for (char* slash = strrchr(hp, '/'); slash && slash >= hp + path::root_len(); slash = strrchr(hp, '/')) {
+    *slash = 0;
+    bool known;
+    if (lstat(hp, &st) || !S_ISDIR(st.st_mode) || folds_names(hp, -1, st, &known) || !known) return false;
+  }
+  strcpy(g_fold_mount, guest);
+  g_fold_len = strlen(guest);
+  return true;
 }
 
 void init_ino_cache() {
@@ -2059,6 +2148,10 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
 
   if (d::g_macos_ssv) {
     if (!strcmp(mount, kMacPreboot)) return preboot_path(fsid, ino, out, cap);
+    if (mount == g_fold_mount) {
+      int budget = 4096;
+      return try_root(mount, 0, &budget, nullptr, 0);
+    }
     // fwprep provisions this home on the Mac. Do not walk ~/Library or
     // /System recursively just to recover a bookmark after a restart.
     for (const char* r : {"/Users/darwin/Downloads", "/Users/darwin/Documents", "/Users/darwin/Desktop"}) {
@@ -2131,6 +2224,8 @@ const char* firmlink_mount(const char* guest) {
   // tools/fwprep/macos.go represents these firmlinks with links pointing
   // from Data to the visible names. Match only a complete first component.
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
+  if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
+      (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;
   for (const char* root : {"/Users", "/private", "/Applications", "/Library", "/opt"}) {
     if (guest[1] != root[1]) continue;
     size_t len = strlen(root);
@@ -2395,7 +2490,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmdir(hp));
+      *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
@@ -2405,6 +2500,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
+      if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
@@ -2457,6 +2553,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp2);
       if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
+      if (crosses_fold_mount(hp, hp2)) { *out = Sys::fail(d::EXDEV_); return true; }
       if (link(hp, hp2) == 0) *out = Sys::ok();
       else {
         e = path::link_fallback(hp, hp2, errno);
@@ -2800,7 +2897,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_pathconf: case B_fpathconf: {
-      struct stat st;
+      struct stat st{};
       if (n == B_pathconf) {
         if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) {
           *out = Sys::fail(e);
@@ -2819,7 +2916,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       // Darwin unistd.h selector order. APFS values observed with pathconf
-      // on macOS, except that the guest filesystem is case-sensitive.
+      // on macOS. _PC_CASE_SENSITIVE (11) depends on the host directory.
       static constexpr int limits[] = {
           -1, 32767, -1, -1, 255, 1024, 512, 200112, 200112, -1,  // through _PC_VDISABLE
           255, 1, 1, 1, 0, 1, 1, 1, 56, 0,  // _PC_NAME_CHARS_MAX through _PC_PRIO_IO
@@ -2831,6 +2928,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           (n == B_fpathconf && name != 6 &&
            (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0]))))))
         *out = Sys::fail(d::EINVAL_);
+      else if (name == 11 && folds_names(n == B_pathconf ? hp : nullptr,
+                                          n == B_fpathconf ? static_cast<int>(a[0]) : -1, st))
+        *out = Sys::ok(0);
       else
         *out = Sys::ok(static_cast<uint64_t>(limits[name]));
       return true;
