@@ -25,7 +25,7 @@ import (
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
-func prepareData(root, ikernel string, lockscreen, islandFill bool) error {
+func prepareData(root, ikernel string, lockscreen bool, islandFill string) error {
 	v := filepath.Join(root, "private/var")
 	devID, err := ensureDeviceIdentity(root)
 	if err != nil {
@@ -102,7 +102,15 @@ func prepareData(root, ikernel string, lockscreen, islandFill bool) error {
 	}
 	// The glass clock can disappear when Notification Centre settles, even with
 	// software rendering. Use SpringBoard's plain time style on both surfaces.
-	if err := syncSpringBoardManagedPrefs(root, true, lockscreen, islandFill && !isWatch(root)); err != nil {
+	if islandFill == "keep" {
+		if _, err := os.Lstat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot stat SpringBoard managed preferences: %v\n", err)
+			}
+		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
+		}
+	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, islandFill == "yes" && !isWatch(root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -620,41 +628,6 @@ func readGuestMetaXattrs(fd int) map[string][]byte {
 	return saved
 }
 
-func writeFileAtomicWithXattrs(path string, data []byte, mode os.FileMode, xattrs map[string][]byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	for name, val := range xattrs {
-		if err := unix.Fsetxattr(int(tmp.Fd()), name, val, 0); err != nil &&
-			err != unix.ENOTSUP && err != unix.EOPNOTSUPP && err != unix.ENOSYS {
-			tmp.Close()
-			return err
-		}
-	}
-	_, writeErr := tmp.Write(data)
-	var syncErr error
-	if writeErr == nil {
-		syncErr = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if syncErr != nil {
-		return syncErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(tmp.Name(), path)
-}
-
 // syncSpringBoardIslandFill updates SBAlwaysRenderSystemApertureFillOnGPU for `fwprep job`
 // without overriding -lockscreen roots.
 func syncSpringBoardIslandFill(root string, fill bool) error {
@@ -775,9 +748,12 @@ func dataCmd(args []string) error {
 	root := fl.String("root", "", "the root")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
-	islandFill := fl.Bool("island-fill", false, "draw the idle Dynamic Island pill in SpringBoard")
+	islandFill := fl.String("island-fill", "no", "yes, no, or keep: draw the idle Dynamic Island pill in SpringBoard")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if *islandFill != "yes" && *islandFill != "no" && *islandFill != "keep" {
 		usage()
 	}
 	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&

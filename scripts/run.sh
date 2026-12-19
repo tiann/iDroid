@@ -67,9 +67,9 @@ if [ "${IDROID_TARGET:-shell}" = local ]; then
       [ -f "$f" ] && cp "$f" "$D/root/usr/local/bin/"
     done
     resolve_island_fill "$@"
-    if [ -z "$IDROID_ISLAND_SCRATCH" ]; then
-      IDROID_ISLAND_FILL="$IDROID_ISLAND_FILL" scripts/prepare-data.sh >/dev/null
-    fi
+    island_fill="$IDROID_ISLAND_FILL"
+    [ -n "$IDROID_ISLAND_SCRATCH" ] && island_fill=keep
+    IDROID_ISLAND_FILL="$island_fill" scripts/prepare-data.sh >/dev/null
     if [ "${IDROID_PREPARE:-}" = only ]; then exit 0; fi
   else
     dkill
@@ -85,9 +85,9 @@ if [ "${IDROID_PREPARE:-}" != skip ]; then
     adb push -q "$f" $D/root/usr/local/bin/ >/dev/null
   done
   resolve_island_fill "$@"
-  if [ -z "$IDROID_ISLAND_SCRATCH" ]; then
-    IDROID_ISLAND_FILL="$IDROID_ISLAND_FILL" scripts/prepare-data.sh >/dev/null
-  fi
+  island_fill="$IDROID_ISLAND_FILL"
+  [ -n "$IDROID_ISLAND_SCRATCH" ] && island_fill=keep
+  IDROID_ISLAND_FILL="$island_fill" scripts/prepare-data.sh >/dev/null
   if [ "${IDROID_PREPARE:-}" = only ]; then exit 0; fi
 else
   adb shell "sh $D/kill-guests.sh" || true

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/blacktop/lzfse-cgo"
+	"golang.org/x/sys/unix"
 )
 
 // The IOKit registry ikernel serves (System/Library/Caches/idroid/registry.bin): the
@@ -987,6 +988,10 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomicWithXattrs(path, data, mode, nil)
+}
+
+func writeFileAtomicWithXattrs(path string, data []byte, mode os.FileMode, xattrs map[string][]byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -995,6 +1000,13 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
+	}
+	for name, val := range xattrs {
+		if err := unix.Fsetxattr(int(tmp.Fd()), name, val, 0); err != nil &&
+			err != unix.ENOTSUP && err != unix.EOPNOTSUPP && err != unix.ENOSYS {
+			tmp.Close()
+			return err
+		}
 	}
 	_, writeErr := tmp.Write(data)
 	var syncErr error

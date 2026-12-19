@@ -873,17 +873,34 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// dataCmd -island-fill keeps XML format, Custom key, and 0600 mode while setting defaults + fill.
-	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill"}); err != nil {
-		t.Fatalf("dataCmd -island-fill: %v", err)
+	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting defaults + fill.
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "yes"}); err != nil {
+		t.Fatalf("dataCmd -island-fill yes: %v", err)
 	}
 	doc, format := readSpringBoardPlist(t, path)
 	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDontLockEver"] != true ||
 		doc["SBDisallowGlassTime"] != true || doc[islandFillKey] != true {
-		t.Fatalf("dataCmd -island-fill mismatch: format=%d doc=%#v", format, doc)
+		t.Fatalf("dataCmd -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("dataCmd mode changed: err=%v mode=%o", err, info.Mode().Perm())
+	}
+
+	// dataCmd -island-fill keep leaves an existing plist untouched while still preparing Data files.
+	beforeKeep, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	purple := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist")
+	os.Remove(purple)
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "keep"}); err != nil {
+		t.Fatalf("dataCmd -island-fill keep: %v", err)
+	}
+	if afterKeep, _ := os.ReadFile(path); !bytes.Equal(afterKeep, beforeKeep) {
+		t.Fatalf("dataCmd -island-fill keep modified existing SpringBoard plist")
+	}
+	if _, err := os.Stat(purple); err != nil {
+		t.Fatalf("dataCmd -island-fill keep skipped Data volume preparation: %v", err)
 	}
 
 	// dataCmd -lockscreen keeps XML + Custom, clears SBDontLockEver and island fill.
@@ -901,6 +918,19 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatalf("dataCmd -lockscreen kept %s: %#v", islandFillKey, doc)
 	}
 
+	// dataCmd -island-fill keep on a fresh root still initializes default managed preferences.
+	os.Remove(path)
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "keep"}); err != nil {
+		t.Fatalf("dataCmd -island-fill keep (missing): %v", err)
+	}
+	doc, format = readSpringBoardPlist(t, path)
+	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc["SBDisallowGlassTime"] != true {
+		t.Fatalf("dataCmd -island-fill keep (missing) mismatch: format=%d doc=%#v", format, doc)
+	}
+	if _, ok := doc[islandFillKey]; ok {
+		t.Fatalf("dataCmd -island-fill keep (missing) unexpectedly set %s", islandFillKey)
+	}
+
 	// Symlink at com.apple.springboard.plist is rejected without touching its target or failing boot.
 	outside := filepath.Join(t.TempDir(), "outside.plist")
 	outsideRaw, err := plist.Marshal(map[string]any{"Keep": "outside"}, plist.XMLFormat)
@@ -914,7 +944,7 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	if err := os.Symlink(outside, path); err != nil {
 		t.Fatal(err)
 	}
-	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill"}); err != nil {
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "yes"}); err != nil {
 		t.Fatalf("dataCmd symlink should warn and succeed, got: %v", err)
 	}
 	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
