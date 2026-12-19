@@ -86,6 +86,10 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
     if (CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)attributes, &pool)) return NULL;
     if (_pool) CVPixelBufferPoolRelease(_pool);
     _pool = pool;
+    // A live preset switch can resize the output without replacing this converter.
+    // The cached BGRA description belongs to the previous pool geometry.
+    if (_format) CFRelease(_format);
+    _format = NULL;
     _width = width;
     _height = height;
   }
