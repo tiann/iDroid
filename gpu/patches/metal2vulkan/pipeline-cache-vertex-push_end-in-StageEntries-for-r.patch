@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 08:59:04 +0700
+Subject: [PATCH] pipeline: cache vertex push_end in StageEntries for
+ render_variant_key
+
+Device::render_variant_key called vertex_push_end uncached on every render state key lookup, running full vertex AIR ordering, memory analysis, and instruction selection only to extract the u32 push-constant end offset.
+
+Cache vertex_push_end results (with recorded Meter spend replay and Budget error skipping) in a 128-entry LRU inside StageEntries::push_end so render_variant_key avoids redundant vertex compilation once a vertex shader's push_end is known.
+
+Upstream-Status: Pending
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan/src/pipeline/compile.rs   | 173 +++++++++++++++++-
+ .../metal2vulkan/src/pipeline/compile/api.rs  |   4 +-
+ .../src/pipeline/compile/tests.rs             |   5 +
+ 3 files changed, 178 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index b3ef6fc7b4bf190dde2842a8a87045b8b5d41ea5..cba78a70fba7f42cfbffc0b6ad339f1579b6e552 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -953,9 +953,14 @@ pub(crate) const KEPT_DECODES: usize = 4;
+ /// translation attempt's 500 MiB.
+ pub(crate) const KEPT_DECODE_BYTES: u64 = 32 << 20;
+ 
+-/// What a [`StageEntries`] holds: its specialized entries, its plain answers and its module
+-/// decodes, each least recently used first, the bytes the entries and the decodes hold, and the
+-/// totals its counts report.
++/// The most vertex push-end results one [`StageEntries`] keeps: each entry is only a key digest,
++/// `u32` push base, and `Spent` (~64 bytes), so keeping more than [`KEPT_ENTRIES`] preserves
++/// floor push-base reuse across larger pipeline sweeps even after specialized AIR entries rotate.
++pub(crate) const KEPT_PUSH_ENDS: usize = 128;
++
++/// What a [`StageEntries`] holds: its specialized entries, its plain answers, its module decodes,
++/// and its vertex push-end placements, each least recently used first, the bytes the entries and
++/// the decodes hold, and the totals its counts report.
+ #[derive(Default)]
+ struct Kept {
+     entries: Vec<StageEntry>,
+@@ -963,6 +968,8 @@ struct Kept {
+     answers: Vec<StageAnswer>,
+     /// The module decodes every ask over the same bitcode copies instead of reading again.
+     decodes: Vec<KeptDecode>,
++    /// Cached `vertex_push_end` results keyed by vertex [`FunctionCompileKey`].
++    push_ends: Vec<KeptPushEnd>,
+     bytes: u64,
+     made: u64,
+     found: u64,
+@@ -974,6 +981,19 @@ struct Kept {
+     /// before.
+     orders_made: u64,
+     orders_found: u64,
++    /// The vertex push-end placements computed vs reused from [`Self::push_ends`] (tests only).
++    #[cfg(test)]
++    push_ends_made: u64,
++    #[cfg(test)]
++    push_ends_found: u64,
++}
++
++/// One cached vertex push-end placement of [`StageEntries`], keyed by the vertex stage's
++/// [`FunctionCompileKey`], with what computing it charged.
++struct KeptPushEnd {
++    vertex_key: FunctionCompileKey,
++    push_end: u32,
++    spent: Spent,
+ }
+ 
+ /// One module decode of [`StageEntries`], with what tells it apart: the bitcode's own AIR hash,
+@@ -1256,9 +1276,65 @@ impl StageEntries {
+         kept.as_ref()
+             .map_or((0, 0), |k| (k.orders_made, k.orders_found))
+     }
++
++    /// The vertex stage's fragment push base under `vertex_key`: the one computed before, charged
++    /// to `m` what computing it charged, else computed now under `m` and kept. A refusal is not
++    /// kept: the next ask computes it again.
++    pub(crate) fn push_end(
++        &self,
++        vertex_key: FunctionCompileKey,
++        m: &mut Meter,
++        compute: impl FnOnce(&mut Meter) -> Result<u32, Error>,
++    ) -> Result<u32, Error> {
++        let lock = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((end, spent)) = lock().take_push_end(&vertex_key) {
++            m.spend(spent)?;
++            return Ok(end);
++        }
++        let (end, spent) = m.measured(compute)?;
++        let mut kept = lock();
++        if let Some((theirs, _)) = kept.take_push_end(&vertex_key) {
++            return Ok(theirs);
++        }
++        #[cfg(test)]
++        {
++            kept.push_ends_made += 1;
++        }
++        kept.push_ends.push(KeptPushEnd {
++            vertex_key,
++            push_end: end,
++            spent,
++        });
++        kept.evict();
++        Ok(end)
++    }
++
++    /// How many vertex push-end placements it has computed vs reused, over its whole life.
++    #[cfg(test)]
++    pub(crate) fn push_ends(&self) -> (u64, u64) {
++        let kept = self.kept.lock();
++        kept.as_ref()
++            .map_or((0, 0), |k| (k.push_ends_made, k.push_ends_found))
++    }
+ }
+ 
+ impl Kept {
++    /// The vertex push-end placement for `vertex_key`, made the most recently used, with what
++    /// computing it charged: `None` where none is held.
++    fn take_push_end(&mut self, vertex_key: &FunctionCompileKey) -> Option<(u32, Spent)> {
++        let at = self
++            .push_ends
++            .iter()
++            .position(|entry| entry.vertex_key == *vertex_key)?;
++        let entry = self.push_ends.remove(at);
++        let found = (entry.push_end, entry.spent);
++        self.push_ends.push(entry);
++        #[cfg(test)]
++        {
++            self.push_ends_found += 1;
++        }
++        Some(found)
++    }
+     /// The entry of `fd` at `depth` whose function's AIR hash is `air_hash`, made the most
+     /// recently used, with what making it charged: `None` where none is held. The hash is
+     /// compared first, so a scan reads a function descriptor only where the hashes agree.
+@@ -1385,6 +1461,9 @@ impl Kept {
+             let gone = self.decodes.remove(0);
+             self.decode_bytes = self.decode_bytes.saturating_sub(gone.spent.held());
+         }
++        while self.push_ends.len() > KEPT_PUSH_ENDS.max(1) {
++            self.push_ends.remove(0);
++        }
+     }
+ }
+ 
+@@ -3441,3 +3520,91 @@ fn stage_interface(
+         handle_image_writes: unbound.image_writes,
+     }
+ }
++
++#[cfg(test)]
++mod push_end_tests {
++    use super::*;
++    use crate::error::Limit;
++    use crate::Budget;
++
++    fn key(tag: usize) -> FunctionCompileKey {
++        let mut bytes = [0u8; 32];
++        bytes[..std::mem::size_of::<usize>()].copy_from_slice(&tag.to_le_bytes());
++        FunctionCompileKey::new(bytes)
++    }
++
++    #[test]
++    fn push_end_cache_replays_charges_skips_errors_and_evicts_lru() {
++        let entries = StageEntries::new();
++        let budget = Budget::standard();
++        let mut m1 = Meter::new(&budget);
++        let got = entries
++            .push_end(key(1), &mut m1, |m| {
++                m.tick(10)?;
++                m.charge(2048)?;
++                m.release(1024);
++                Ok(32)
++            })
++            .expect("first compute");
++        assert_eq!(got, 32);
++        assert_eq!(entries.push_ends(), (1, 0));
++
++        // Cache hit must not rerun the closure and must charge identical work and ledger peak.
++        let mut m2 = Meter::new(&budget);
++        let hit = entries
++            .push_end(key(1), &mut m2, |_| unreachable!("cached push_end recomputed"))
++            .expect("cached hit");
++        assert_eq!(hit, 32);
++        assert_eq!(entries.push_ends(), (1, 1));
++        assert_eq!(m2.work(), m1.work());
++        assert_eq!(m2.ledger_peak(), m1.ledger_peak());
++        assert_eq!(m2.ledger(), m1.ledger());
++
++        // Tighter work or ledger bounds must fail identically on cached replay.
++        let mut low_work = Meter::with_caps(&budget, 5, 4096);
++        assert!(matches!(
++            entries.push_end(key(1), &mut low_work, |_| unreachable!()),
++            Err(Error::LimitExceeded(Limit::WorkUnits))
++        ));
++        let mut low_bytes = Meter::with_caps(&budget, 100, 1024);
++        assert!(matches!(
++            entries.push_end(key(1), &mut low_bytes, |_| unreachable!()),
++            Err(Error::LimitExceeded(Limit::LedgerBytes))
++        ));
++
++        // Refusals are not cached.
++        let mut m_err = Meter::new(&budget);
++        assert!(entries
++            .push_end(key(2), &mut m_err, |_| {
++                Err(Error::LimitExceeded(Limit::WorkUnits))
++            })
++            .is_err());
++        let retry = entries
++            .push_end(key(2), &mut Meter::new(&budget), |_| Ok(48))
++            .expect("retry after refusal");
++        assert_eq!(retry, 48);
++
++        // Filling past KEPT_PUSH_ENDS evicts the least-recently-used key (2, after key(1) was touched).
++        let _ = entries.push_end(key(1), &mut Meter::new(&budget), |_| unreachable!());
++        for i in 0..KEPT_PUSH_ENDS {
++            let k = key(10 + i);
++            let val = u32::try_from(i).expect("small test bound") * 4;
++            assert_eq!(
++                entries
++                    .push_end(k, &mut Meter::new(&budget), |_| Ok(val))
++                    .expect("fill"),
++                val
++            );
++        }
++        // key(1) had to be evicted since KEPT_PUSH_ENDS unique keys were inserted after it.
++        let mut recomputed = false;
++        let after_evict = entries
++            .push_end(key(1), &mut Meter::new(&budget), |_| {
++                recomputed = true;
++                Ok(32)
++            })
++            .expect("recompute after eviction");
++        assert!(recomputed);
++        assert_eq!(after_evict, 32);
++    }
++}
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index 6f37c6db7dabb83921487cc8e90b662019165e8c..89c682ff29d9cde5ebc456ef9f1c641d2b9a05f6 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -381,7 +381,9 @@ impl Device {
+                     let key = self.function_compile_key(f, &s.inputs);
+                     // The fragment function's push fields follow the vertex function's on the
+                     // floor, as `render_pipeline` compiles them.
+-                    let end = vertex_push_end(f, p, from(), entries, &mut Meter::new(b))?;
++                    let end = entries.push_end(key, &mut Meter::new(b), |m| {
++                        vertex_push_end(f, p, from(), entries, m)
++                    })?;
+                     (key, Some(s.inputs), s.writes, s.varyings, s.uniform, end)
+                 }
+                 StageSource::Compiled(c) => (
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 1b55d4043b10bf8a4ed3f876bfc6a2b7a489554e..12a76ff30ee1eced4027127f5cb336ee2fab1ab1 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -1214,6 +1214,11 @@ fn one_entry_set_specializes_a_sweeps_stages_once() {
+         "the vertex and the fragment stage, once each over the eight states"
+     );
+     assert!(shared >= 14, "every later ask read an entry: {shared}");
++    assert_eq!(
++        entries.push_ends(),
++        (1, 7),
++        "the vertex stage's floor push base computed once and reused across the seven sibling states"
++    );
+     // A set of its own for every state specializes both stages for every state, which is the
+     // work the shared set spares.
+     let apart = (0..8)
