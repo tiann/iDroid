@@ -47,7 +47,7 @@ final class Kernel {
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
-    /** The last boot did not start because the GPU cannot draw for iOS (Gpu.cpuAllowed). */
+    /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
 
     static boolean gpuRequired() {
@@ -82,8 +82,12 @@ final class Kernel {
             throw new IOException(c.getString(Installer.busyMessage()));
         // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
         // to run iOS where the GPU cannot draw for it.
-        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
-            throw new IOException(c.getString(R.string.gpu_required));
+        if (!Gpu.cpuAllowed(c, home(c))) {
+            Gpu.Probe probe = Gpu.probe(c);
+            if (probe.cpuRendering())
+                throw new IOException(c.getString(!Gpu.supportsHost() ? R.string.gpu_required_android
+                        : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
+        }
         offline(c);
         return boot(c, true);
     }
@@ -239,7 +243,7 @@ final class Kernel {
             // exit to report: nothing was started.
             synchronized (boot) { boot.failed = true; }
             gpuRequired = true;
-            Log.e(TAG, "the GPU cannot draw for " + device.system + " (files/gpu-host.log): not started");
+            Log.e(TAG, "GPU host unavailable for " + device.system + " (see " + new File(home, "gpu-host.log") + ")");
             return State.FAILED;
         }
         cmd.addAll(gpu);

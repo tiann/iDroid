@@ -333,8 +333,42 @@ public class GpuDriverTest {
             throw new AssertionError("vibrancy clamp for " + device + "/" + attempt.probe);
     }
 
+    private static void checkHostIsolation(File log) throws Exception {
+        java.util.Set<String> sockets = new java.util.HashSet<>();
+        for (boolean probe : new boolean[]{false, true, false, true}) {
+            String socket = Gpu.newSocket(probe);
+            if (!socket.startsWith("@") || socket.getBytes("UTF-8").length >= 108
+                    || !sockets.add(socket) || socket.equals("@dev.idroid.panel.gpu")
+                    || socket.equals("@dev.idroid.panel.gpu-probe"))
+                throw new AssertionError("host socket " + socket);
+        }
+        Files.write(log.toPath(), Arrays.asList("the device is below the runtime's floor: it lacks VK_KHR_swapchain"));
+        if (!Gpu.missingCapabilities(log, 0)) throw new AssertionError("explicit capability refusal");
+        long from = log.length();
+        Files.write(log.toPath(), Arrays.asList("gpu-host: cannot listen on @dev.idroid.panel.gpu: Address already in use"),
+                java.nio.file.StandardOpenOption.APPEND);
+        if (Gpu.missingCapabilities(log, from)) throw new AssertionError("stale refusal after socket error");
+        Files.delete(log.toPath());
+        if (Gpu.missingCapabilities(log, 0)) throw new AssertionError("missing log");
+    }
+
+    private static void checkProbeMessages() {
+        for (Device device : Device.values()) {
+            if (Gpu.Probe.YES.message(device, false) != R.string.gpu_ok
+                    || Gpu.Probe.APPS.message(device, false) == R.string.gpu_unsupported
+                    || Gpu.Probe.EXPERIMENTAL.message(device, false) == R.string.gpu_unsupported)
+                throw new AssertionError("successful probe marked unsupported on " + device);
+            if (Gpu.Probe.FAILED.message(device, false) != R.string.gpu_check_failed
+                    || Gpu.Probe.NO_HOST.message(device, false) != R.string.gpu_required_build
+                    || Gpu.Probe.REFUSED.message(device, false) != R.string.gpu_unsupported
+                    || Gpu.Probe.REFUSED.message(device, true) != R.string.gpu_refused)
+                throw new AssertionError("inconclusive check, missing host or refusal on " + device);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         checkDriverPolicy();
+        checkProbeMessages();
         checkAttempts();
         checkDriverOrder();
         checkRenderBoxGpu();
@@ -346,7 +380,7 @@ public class GpuDriverTest {
         checkVibrancy(Device.WATCH, system, false);
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
-                || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
+                || !Gpu.Probe.REFUSED.cpuRendering() || !Gpu.Probe.FAILED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
                 || Gpu.Probe.EXPERIMENTAL.cpuRendering()
                 || Gpu.Probe.APPS.cpuRendering()) throw new AssertionError("CPU performance notice");
         File home = Files.createTempDirectory("gpu-driver").toFile();
@@ -355,21 +389,23 @@ public class GpuDriverTest {
         try {
             checkCacheReset(home);
             checkAdapterCompositor(home, log);
+            checkHostIsolation(log);
+            String socket = Gpu.newSocket(false);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
-                    "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
+                    "--gpu", socket, "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
-            if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("no ISP");
-            List<String> noCapture = Arrays.asList("--gpu", "@dev.idroid.panel.gpu",
+            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("no ISP");
+            List<String> noCapture = Arrays.asList("--gpu", socket,
                     "--gpu-not", "cameracaptured");
-            if (!Gpu.serviceOptions(home, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
+            if (!Gpu.serviceOptions(home, socket, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
             Files.createDirectories(isp.getParentFile().toPath());
             Files.createFile(isp.toPath());
-            if (!Gpu.serviceOptions(home, true, false).equals(expected)) throw new AssertionError("off, restricted");
-            if (!Gpu.serviceOptions(home, false, false).equals(noCapture)) throw new AssertionError("off, full");
-            if (!Gpu.serviceOptions(home, false, true).equals(Arrays.asList("--gpu", "@dev.idroid.panel.gpu")))
+            if (!Gpu.serviceOptions(home, socket, true, false).equals(expected)) throw new AssertionError("off, restricted");
+            if (!Gpu.serviceOptions(home, socket, false, false).equals(noCapture)) throw new AssertionError("off, full");
+            if (!Gpu.serviceOptions(home, socket, false, true).equals(Arrays.asList("--gpu", socket)))
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
-            if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("ISP preview");
             if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
             if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
             Files.write(driver.toPath(), Arrays.asList("system", "old"));
