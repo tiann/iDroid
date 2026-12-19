@@ -34,6 +34,7 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "ipc.h"
+#include "home_cores.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
@@ -101,6 +102,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
     if (lsig > 0) sigaddset(&set, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &set, &old);
+  auto placement = home_cores::before_clone();
   int r = pthread_create(t, attr, main, arg);
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   return r;

@@ -42,6 +42,7 @@
 #include "frame_phase.h"
 #include "gen/island_phones.inc"
 #include "gpu.h"
+#include "home_cores.h"
 #include "hostlink.h"
 #include "iokit_package.h"
 #include "iosurface.h"
@@ -3175,6 +3176,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  if (!finger && phase == 0) home_cores::begin();
+  if (!finger && phase >= 2) home_cores::end();
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
@@ -5600,6 +5603,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
+          home_cores::end();
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
