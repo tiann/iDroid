@@ -7,6 +7,10 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.util.Range;
+import android.util.Rational;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
@@ -57,6 +61,9 @@ final class CameraLink implements Closeable {
         final boolean wide;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
+        int point, bias;
+        CameraCharacteristics info;
+        int rotation;
         boolean asked; // UI thread only, once per guest connection
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
@@ -168,8 +175,12 @@ final class CameraLink implements Closeable {
             }
             Client active = client;
             activity.runOnUiThread(() -> startWhenAllowed(active));
-            while (socket.getInputStream().read() == 1)
-                handler.post(() -> captureStill(active));
+            for (;;) {
+                int command = socket.getInputStream().read();
+                if (command == 1) handler.post(() -> captureStill(active));
+                else if (command >= 64) handler.post(() -> meter(active, command));
+                else break;
+            }
         } catch (IOException e) {
             if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
         } finally {
@@ -240,6 +251,8 @@ final class CameraLink implements Closeable {
                             return;
                         }
                         camera = device;
+                        client.info = info;
+                        client.rotation = degrees;
                         cameraRotation = rotation;
                         zoomRatio = source.zoom;
                         copyRotation = softwareRotation;
@@ -516,15 +529,92 @@ final class CameraLink implements Closeable {
         return CaptureRequest.SCALER_ROTATE_AND_CROP_NONE;
     }
 
+    private void meter(Client client, int command) {
+        if (current != client) return;
+        if (command >= 128) client.point = command;
+        else client.bias = command;
+        if (activeClient != client || session == null) return;
+        try {
+            repeatPreview(client, command >= 128);
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w("iDroidCamera", "Cannot update metering", e);
+        }
+    }
+
+    // An AF start locks continuous focus until cancelled. A new tap replaces
+    // the previous lock, and a session close discards the pending release.
+    private final Runnable releaseFocus = () -> {
+        try {
+            triggerFocus(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w("iDroidCamera", "Cannot release focus", e);
+        }
+    };
+
+    private void triggerFocus(int action) throws CameraAccessException {
+        CaptureRequest.Builder builder = requestBuilder(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, action);
+        session.capture(builder.build(), null, handler);
+    }
+
+    private void repeatPreview(Client client, boolean focus) throws CameraAccessException {
+        CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
+        session.setRepeatingRequest(preview, null, handler);
+        if (focus && supported(client.info.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF))) {
+            handler.removeCallbacks(releaseFocus);
+            triggerFocus(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+            triggerFocus(CaptureRequest.CONTROL_AF_TRIGGER_START);
+            handler.postDelayed(releaseFocus, 3000);
+        }
+    }
+
+    private static boolean supported(Integer count) { return count != null && count > 0; }
+
+    private static void applyMetering(Client client, CaptureRequest.Builder builder) {
+        CameraCharacteristics info = client.info;
+        if (client.bias != 0) {
+            Range<Integer> range = info.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            Rational step = info.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if (range != null && step != null && step.floatValue() > 0)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        range.clamp(Math.round((client.bias - 96) / (6 * step.floatValue()))));
+        }
+        if (client.point == 0) return;
+        Rect sensor = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (sensor == null || sensor.isEmpty()) return;
+        // Invert the clockwise rotation applied by the scaler or CameraYuv.
+        float x = ((client.point >> 3) & 15) / 15f, y = (client.point & 7) / 7f;
+        for (int angle = client.rotation; angle > 0; angle -= 90) {
+            float previous = x;
+            x = y;
+            y = 1 - previous;
+        }
+        int size = Math.max(1, Math.min(sensor.width(), sensor.height()) / 8);
+        int left = Math.min(sensor.width() - size, Math.max(0, Math.round(x * sensor.width()) - size / 2));
+        int top = Math.min(sensor.height() - size, Math.max(0, Math.round(y * sensor.height()) - size / 2));
+        MeteringRectangle[] regions = {new MeteringRectangle(sensor.left + left, sensor.top + top,
+                size, size, MeteringRectangle.METERING_WEIGHT_MAX)};
+        if (supported(info.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)))
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
+        if (supported(info.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF))) {
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, regions);
+        }
+    }
+
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
+        return requestBuilder(template, target).build();
+    }
+
+    private CaptureRequest.Builder requestBuilder(int template, Surface target) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
         if (torchOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+        applyMetering(activeClient, builder);
         builder.addTarget(target);
-        return builder.build();
+        return builder;
     }
 
     private void startPreview(Client client, Source source) {
@@ -551,7 +641,6 @@ final class CameraLink implements Closeable {
         List<Surface> targets = new ArrayList<>();
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
-        CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
         final int opened = generation;
         camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
             @Override public void onConfigured(CameraCaptureSession configured) {
@@ -575,7 +664,7 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
-                    configured.setRepeatingRequest(preview, null, handler);
+                    repeatPreview(client, client.point != 0);
                     TorchLink.cameraStreaming(camera.getId(), torch);
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
                 catch (IOException e) { disconnect(client.socket); }
@@ -719,6 +808,7 @@ final class CameraLink implements Closeable {
 
     private void releaseCamera() {
         generation++;
+        handler.removeCallbacks(releaseFocus);
         activeClient = null;
         torchOn = false;
         TorchLink.cameraClosed(torch);

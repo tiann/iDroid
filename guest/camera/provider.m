@@ -317,6 +317,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
+    @"FocusPointOfInterest" : @{@"X": @0.5, @"Y": @0.5},
+    @"ExposurePointOfInterest" : @{@"X": @0.5, @"Y": @0.5},
+    @"ExposureTargetBias" : @0,
     @"PortType" : (NSString *)state->port,
     @"UniqueID" : (NSString *)state->unique
   };
@@ -382,6 +385,31 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   }
   return *out ? 0 : -12784;
 }
+// Keep commands atomic on the nonblocking stream. 1 is shutter, 64..127
+// encode sixths of an EV around 96, 128..255 a normalized 16 by 8 grid.
+// Called under the stream lock, including replay before the first frame.
+static void send_metering(struct StreamState *state, CFStringRef key, id value) {
+  if (!state->control || !value) return;
+  uint8_t command;
+  if (CFEqual(key, CFSTR("ExposureTargetBias"))) {
+    if (![value isKindOfClass:[NSNumber class]]) return;
+    double ev = [value doubleValue];
+    if (!isfinite(ev)) return;
+    command = 96 + lround(fmax(-5, fmin(5, ev)) * 6);
+  } else if (CFEqual(key, CFSTR("FocusPointOfInterest")) ||
+             CFEqual(key, CFSTR("ExposurePointOfInterest"))) {
+    if (![value isKindOfClass:[NSDictionary class]]) return;
+    NSNumber *x = value[@"X"], *y = value[@"Y"];
+    if (![x isKindOfClass:[NSNumber class]] || ![y isKindOfClass:[NSNumber class]]) return;
+    double u = x.doubleValue, v = y.doubleValue;
+    if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) return;
+    command = 128 + lround(u * 15) * 8 + lround(v * 7);
+  } else {
+    return;
+  }
+  while (send(state->control - 1, &command, 1, MSG_DONTWAIT) < 0 && errno == EINTR) {}
+}
+
 static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("FormatIndex")))
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
@@ -410,6 +438,7 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
       CFEqual(k, CFSTR("VideoOutputHandlers")) ||
       CFEqual(k, CFSTR("VideoOutputConfigurations")))
     state->outputsChanged = true;
+  send_metering(state, k, (id)v);
   old = [state->properties[(NSString *)k] retain];
   if (v)
     state->properties[(NSString *)k] = (id)v;
@@ -717,6 +746,8 @@ static int start_stream(CFTypeRef stream) {
   uint64_t session = ++state->session;
   state->hasStillOutput = hasStillOutput;
   state->control = control + 1;
+  for (NSString *key in @[@"ExposureTargetBias", @"ExposurePointOfInterest", @"FocusPointOfInterest"])
+    send_metering(state, (CFStringRef)key, state->properties[key]);
   state->pumping = true;
   state->hasPumpThread = false;
   CFRetain(stream);
