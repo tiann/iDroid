@@ -639,6 +639,11 @@ void set_pty_owner(unsigned n, uint32_t uid) {
   if (owners && n < kMaxPtys) owners[n].store(uid + 1, std::memory_order_relaxed);
 }
 
+void forget_pty_owner(unsigned n) {
+  auto* owners = static_cast<std::atomic<uint32_t>*>(shared_slot("ptys", sizeof(uint32_t) * kMaxPtys));
+  if (owners && n < kMaxPtys) owners[n].store(0, std::memory_order_relaxed);
+}
+
 uint32_t pty_owner(unsigned n) {
   auto* owners = static_cast<std::atomic<uint32_t>*>(shared_slot("ptys", sizeof(uint32_t) * kMaxPtys));
   const uint32_t v = owners && n < kMaxPtys ? owners[n].load(std::memory_order_relaxed) : 0;

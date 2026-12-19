@@ -33,6 +33,9 @@ void* shared_slot(const char* name, size_t size);
 // numbered kMaxPtys and above, and one not granted, are the caller's own.
 inline constexpr unsigned kMaxPtys = 1024;
 void set_pty_owner(unsigned n, uint32_t uid);
+// A new pair took number n (an open of /dev/ptmx): the grant of the pair that had it before
+// is gone with that pair.
+void forget_pty_owner(unsigned n);
 uint32_t pty_owner(unsigned n);
 
 // The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
