@@ -113,3 +113,4 @@ Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-cache-permanent-graphics-pipeline-creation-f.patch
 Runtime-skip-the-fetch-restart-before-a-rendering-in.patch
 Runtime-a-slot-a-function-only-queries-is-no-read-of.patch
+Runtime-a-copy-s-slab-barrier-orders-each-slab-s-wri.patch
