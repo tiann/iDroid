@@ -65,6 +65,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
+    /** The refresh rate of the display mode this window last asked for (applyRate), 0 before. */
+    private volatile float askedModeHz;
     private volatile boolean saverOn;  // saver as last applied; any thread
     // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
@@ -390,6 +392,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!reset && !failed) return;
         layerFramesAtBoot = DisplayLink.frames();
         requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
+        askedModeHz = 0;
         failed = false;
         status = "";
         statusDetail = "";
@@ -1469,6 +1472,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    /** The refresh rate of the display mode this window last asked for; 0 before any ask. */
+    float askedModeHz() {
+        return askedModeHz;
+    }
+
     /** Whether iOS's screen is on (its side button, Auto-Lock). */
     boolean isPanelOn() {
         return panelOn;
@@ -1539,6 +1547,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
             float rate = best.getRefreshRate();
+            askedModeHz = rate;
             if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
             attrs.preferredDisplayModeId = best.getModeId();
             attrs.preferredRefreshRate = rate;

@@ -64,6 +64,8 @@ public final class MainActivity extends Activity {
     private float lastRefreshModeHz;
     private float lastRefreshLiveHz;
     private boolean lastRefreshCapped;
+    private final RefreshLimit refreshLimit = new RefreshLimit();
+    private final Runnable refreshLimitCheck = this::checkRefreshLimit;
     private int lastDisplayRotationState = -1;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
@@ -166,6 +168,7 @@ public final class MainActivity extends Activity {
 
     private void syncDisplayRefreshRate(android.view.Display d) {
         if (d == null) return;
+        checkRefreshLimit();
         // Pass both active mode and live render rate so native code can accept skin-temperature or
         // vendor thermal caps while ignoring idle LTPO dips when frames are not flowing.
         android.view.Display.Mode mode = d.getMode();
@@ -188,6 +191,31 @@ public final class MainActivity extends Activity {
         lastRefreshLiveHz = liveHz;
         lastRefreshCapped = capped;
         DisplayLink.displayRefreshRate(displayId, modeHz, liveHz, capped);
+    }
+
+    /**
+     * Whether Android holds the screen below the mode the panel asked for (RefreshLimit), read
+     * on each display change and every RefreshLimit.SUSTAIN_MS while iOS is on the screen. A
+     * new limit is kept for Settings and said once; the mode as asked clears it.
+     */
+    private void checkRefreshLimit() {
+        if (panel == null) return;
+        panel.removeCallbacks(refreshLimitCheck);
+        if (mac || watch) return;
+        boolean showing = resumed && !isInPictureInPictureMode() && panel.isPanelOn();
+        android.view.Display d = currentDisplay();
+        android.view.Display.Mode mode = d != null ? d.getMode() : null;
+        float modeHz = mode != null ? mode.getRefreshRate() : 0f;
+        int verdict = refreshLimit.update(android.os.SystemClock.elapsedRealtime(), panel.askedModeHz(),
+                modeHz, showing, isDisplayRateCapped());
+        if (verdict == RefreshLimit.FULL) {
+            Gpu.saveSystemRefreshLimit(this, 0);
+        } else if (verdict > 0 && verdict != Gpu.systemRefreshLimit(this)) {
+            Gpu.saveSystemRefreshLimit(this, verdict);
+            android.widget.Toast.makeText(this, getString(R.string.refresh_system_limit, verdict),
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+        if (showing) panel.postDelayed(refreshLimitCheck, RefreshLimit.SUSTAIN_MS);
     }
 
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -984,6 +1012,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        refreshLimit.reset();
+        if (panel != null) panel.removeCallbacks(refreshLimitCheck);
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);

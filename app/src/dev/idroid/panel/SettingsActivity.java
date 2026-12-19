@@ -1465,7 +1465,11 @@ public final class SettingsActivity extends Activity {
                 if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
             }
         }
-        ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
+        int systemLimit = Gpu.systemRefreshLimit(this);
+        String refreshDetail = refresh == Gpu.RefreshMode.AUTO && systemLimit > 0
+                ? getString(R.string.settings_refresh_auto_system_limit, systemLimit)
+                : getString(refresh.detail);
+        ui.row(rate, getString(R.string.settings_refresh), refreshDetail,
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.cpuChosen(this)) {

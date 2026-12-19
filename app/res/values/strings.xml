@@ -290,6 +290,8 @@
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_auto_system_limit">Auto: Android keeps iDroid at %1$d Hz. Raise the refresh rate in Android’s display settings for smoother motion</string>
+    <string name="refresh_system_limit">Android is keeping iDroid at %1$d Hz. For smoother motion, raise the refresh rate in Android’s display settings.</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>

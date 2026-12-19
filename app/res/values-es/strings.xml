@@ -287,6 +287,8 @@
     <string name="settings_refresh">Frecuencia de actualización</string>
     <string name="settings_refresh_auto">Automática</string>
     <string name="settings_refresh_auto_detail">Automática: dibuja a la misma frecuencia que esta pantalla</string>
+    <string name="settings_refresh_auto_system_limit">Automática: Android limita iDroid a %1$d Hz. Para un movimiento más fluido, sube la frecuencia de actualización en los ajustes de pantalla de Android</string>
+    <string name="refresh_system_limit">Android limita iDroid a %1$d Hz. Para un movimiento más fluido, sube la frecuencia de actualización en los ajustes de pantalla de Android.</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz: movimiento más estable y menos consumo de batería</string>
     <string name="settings_refresh_30">30 Hz (dispositivos de gama baja)</string>

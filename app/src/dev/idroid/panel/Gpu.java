@@ -778,6 +778,22 @@ final class Gpu {
         }
     }
 
+    private static final String SYSTEM_REFRESH_LIMIT = "refresh_system_limit";
+
+    /**
+     * The rate in Hz Android was last seen holding the screen at, below the mode iDroid's
+     * window asked for (RefreshLimit, MainActivity); 0 for none seen, or seen lifted since.
+     */
+    static int systemRefreshLimit(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt(SYSTEM_REFRESH_LIMIT, 0);
+    }
+
+    static void saveSystemRefreshLimit(Context c, int hz) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getInt(SYSTEM_REFRESH_LIMIT, 0) == hz) return;
+        prefs.edit().putInt(SYSTEM_REFRESH_LIMIT, hz).apply();
+    }
+
     /**
      * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
      * limit where it is under what the screen allows, otherwise 0, nothing to pass.
