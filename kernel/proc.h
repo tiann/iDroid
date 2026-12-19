@@ -28,6 +28,12 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
+// The owner of a pseudo-terminal's far end (/dev/ttysNNN, the host's /dev/pts/N): XNU's
+// grantpt (TIOCPTYGRANT) gives it to the caller's real user, with the group tty. Terminals
+// numbered kMaxPtys and above, and one not granted, are the caller's own.
+inline constexpr unsigned kMaxPtys = 1024;
+void set_pty_owner(unsigned n, uint32_t uid);
+uint32_t pty_owner(unsigned n);
 
 // The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
 // futex-woken after the events it follows: exec, fork and exit of the processes it has

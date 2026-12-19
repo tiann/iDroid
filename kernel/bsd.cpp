@@ -3179,7 +3179,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return host(ioctl(fd, 0x5414, gp<void>(a[2])));
       if (req == 0x20007454u) {  // TIOCPTYGRANT: a pty's master alone has it, as it alone
         unsigned int ptn = 0;      // answers Linux's TIOCGPTN.
-        if (ioctl(fd, 0x80045430u, &ptn) == 0) return Sys::ok();
+        if (ioctl(fd, 0x80045430u, &ptn) == 0) {
+          // XNU's pty_grant gives the far end to the caller's real user, group tty.
+          proc::set_pty_owner(ptn, proc::cred().ruid);
+          return Sys::ok();
+        }
         // Of anything else that is open the host's refusal varies (an app's policy says
         // EACCES, and EBADF of a descriptor opened with O_SYMLINK, which is O_PATH here):
         // ENOTTY for all of it, and EBADF only for what is not open.

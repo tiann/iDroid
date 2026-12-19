@@ -6,6 +6,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <cerrno>
 #include <cstdio>
@@ -641,6 +642,16 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   return 0;
 }
 
+}  // namespace idroid::darwin
+
+namespace idroid::proc {
+// proc.cpp's; weak, so that a program built with this file and not that one (the host
+// tests) shows a terminal as any other device.
+uint32_t pty_owner(unsigned n) __attribute__((weak));
+}  // namespace idroid::proc
+
+namespace idroid::darwin {
+
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
   const bool immutable = host_path && is_immutable_system_path(host_path);
@@ -659,6 +670,14 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     }
   }
   if (!need_owner && !need_mode) return;
+  if (need_owner && proc::pty_owner && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
+    // A pseudo-terminal's far end (Linux's devpts major; the minor is its number): the
+    // user grantpt gave it to, with the group tty, as XNU's pty_grant makes it. The host's
+    // node is the app's user's, whom the guest sees as root. Its mode is the host's.
+    st.st_uid = proc::pty_owner(minor(st.st_rdev));
+    st.st_gid = 4;
+    return;
+  }
   if (immutable) {
     if (need_owner) {
       st.st_uid = st.st_gid = 0;
