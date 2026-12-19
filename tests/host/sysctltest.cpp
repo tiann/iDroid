@@ -36,7 +36,9 @@ bool path_of(int32_t, char* out, size_t cap) {
 static char kept_args[1024];
 static size_t kept_len;
 static uint32_t kept_argc;
-bool args_of(int32_t, uint32_t* argc, char* out, size_t cap, size_t* len) {
+bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
+             size_t* len) {
+  if (!path_of(pid, path, path_cap)) return false;
   const size_t n = kept_len <= cap ? kept_len : 0;
   memcpy(out, kept_args, n);
   *len = n;

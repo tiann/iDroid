@@ -667,16 +667,19 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   if (pid <= 0 || !proc::info_of_pid(pid, &info) || info.exited) return Sys::fail(d::EINVAL_);
   const proc::Cred& caller = proc::cred();
   if (caller.euid != 0 && info.cred.euid != caller.euid) return Sys::fail(d::EINVAL_);
-  // argc, the path and its padding, then the kept arguments (proc::args_of: up to 1 KiB) or
+  // argc, the path and its padding, then the kept arguments (proc::exec_of: up to 1 KiB) or
   // the path again, and the last NUL.
   static_assert(path::kMax >= 1024);
   char data[4 + path::kMax + 8 + path::kMax + 1] = {};
-  if (!proc::path_of(pid, data + 4, path::kMax)) return Sys::fail(d::EINVAL_);
-  // XNU pads the path with NULs to a multiple of 8 bytes (none where its NUL ends one).
-  const size_t at = 4 + ((strlen(data + 4) + 1 + 7) & ~size_t{7});
+  // The path and the arguments of one exec, read together: XNU's come from the one image.
+  char kept_args[1024];
   uint32_t kept = 0;
   size_t args = 0;
-  proc::args_of(pid, &kept, data + at, 1024, &args);
+  if (!proc::exec_of(pid, data + 4, path::kMax, &kept, kept_args, sizeof kept_args, &args))
+    return Sys::fail(d::EINVAL_);
+  // XNU pads the path with NULs to a multiple of 8 bytes (none where its NUL ends one).
+  const size_t at = 4 + ((strlen(data + 4) + 1 + 7) & ~size_t{7});
+  memcpy(data + at, kept_args, args);
   int32_t argc = static_cast<int32_t>(kept);
   if (!args) {
     // None kept (a process that has not been through exec here): the path as argv[0].

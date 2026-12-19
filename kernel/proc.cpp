@@ -881,7 +881,8 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap) {
+void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap, int argc,
+                       const char* const* argv) {
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
@@ -904,9 +905,21 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   g_image_fd = img.fd;
   {
     shm::Hold h(g->lock);
-    snprintf(self().path, sizeof self().path, "%s", stored);
-    set_comm(self(), stored);
-    self().image = img;
+    Proc& me = self();
+    snprintf(me.path, sizeof me.path, "%s", stored);
+    set_comm(me, stored);
+    me.image = img;
+    // What KERN_PROCARGS2 answers others with (ps, pkill -f): the arguments that fit. With the
+    // path, under the one hold, so that no one reads the new path with the old arguments.
+    me.argc = 0;
+    me.args_len = 0;
+    for (int i = 0; i < argc; ++i) {
+      const size_t n = strlen(argv[i]) + 1;
+      if (me.args_len + n > sizeof me.args) break;
+      memcpy(me.args + me.args_len, argv[i], n);
+      me.args_len = static_cast<uint16_t>(me.args_len + n);
+      ++me.argc;
+    }
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
@@ -1134,21 +1147,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 
   ipc::set_reclaim_buffer(0, 0);
   char resolved[path::kMax];
-  record_exec_image(path_buf, resolved, sizeof resolved);
-  {
-    // What KERN_PROCARGS2 answers others with (ps, pkill -f): the arguments that fit.
-    shm::Hold h(g->lock);
-    Proc& me = self();
-    me.argc = 0;
-    me.args_len = 0;
-    for (int i = 0; i < argc; ++i) {
-      const size_t n = strlen(argv[i]) + 1;
-      if (me.args_len + n > sizeof me.args) break;
-      memcpy(me.args + me.args_len, argv[i], n);
-      me.args_len = static_cast<uint16_t>(me.args_len + n);
-      ++me.argc;
-    }
-  }
+  record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
   snprintf(g_exe_path, 1024, "%s", resolved);
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
@@ -3931,10 +3930,12 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   return trap::Sys::ok();
 }
 
-bool args_of(int32_t pid, uint32_t* argc, char* out, size_t cap, size_t* len) {
+bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
+             size_t* len) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return false;
+  snprintf(path, path_cap, "%s", p->path);
   const size_t n = p->args_len <= cap ? p->args_len : 0;
   memcpy(out, p->args, n);
   *len = n;
