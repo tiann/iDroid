@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -19,6 +21,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -67,10 +70,16 @@ char g_cache_dir[256];
 constexpr int kMaxExecMaps = 192;
 constexpr int kMaxPacgaRegions = 64;
 vm::Range g_exec_maps[kMaxExecMaps];
+struct ExecSource {
+  uint8_t uuid[16];
+  uint64_t file_off;
+  std::string host_path;
+};
+ExecSource g_exec_sources[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
-vm::Range g_pacga_keep;  // code that checks its own bytes: never rewritten
+vm::Range g_corecrypto;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
@@ -157,8 +166,13 @@ void map_cache_file(const char* host_path, bool first) {
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
     memobj::bump_maps_gen();
-    if ((cm.init_prot & 4) && g_nexec_maps < kMaxExecMaps)
+    if ((cm.init_prot & 4) && g_nexec_maps < kMaxExecMaps) {
+      auto& src = g_exec_sources[g_nexec_maps];
+      memcpy(src.uuid, hdr + 0x58, 16);
+      src.file_off = cm.file_off;
+      src.host_path = host_path;
       g_exec_maps[g_nexec_maps++] = {cm.addr, cm.addr + cm.size};
+    }
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
       g_cache_overflow = true;
@@ -390,6 +404,7 @@ void set_counter_rate() {
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
+constexpr uint32_t kMovFromX18 = 0xAA1203E0u;        // mov xN, x18
 constexpr uint32_t kMovFromXzr = 0xAA1F03E0u;        // mov xN, xzr
 constexpr char kCoreCrypto[] = "/usr/lib/system/libcorecrypto.dylib";
 
@@ -509,11 +524,13 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
 // scratch register across calls into libsystem. Read the current thread's TSD
 // without disturbing the caller's x18, even when it holds a valid address.
 //
-// The prepared instruction is indistinguishable from an ordinary mov. Rely
-// on the platform register convention only in libSystem's component dylibs,
-// in pure __TEXT,__text. Keep corecrypto's self-checked code intact (as in
+// Older caches have no record of which moves came from TPIDRRO_EL0. Rely
+// on the platform register convention only in libSystem and the Objective-C
+// runtime's pure __TEXT,__text. Keep corecrypto's self-checked code intact (as in
 // fwprep's codeKeep). Never infer a TSD read from a mov in application code.
 bool is_tsd_library(std::string_view name) {
+  // objc_autoreleasePoolPush reads the pool for the current thread here.
+  if (name == "/usr/lib/libobjc.A.dylib") return true;
   constexpr std::string_view dir = "/usr/lib/system/";
   if (!name.starts_with(dir) || name == kCoreCrypto) return false;
   name.remove_prefix(dir.size());
@@ -522,7 +539,7 @@ bool is_tsd_library(std::string_view name) {
 
 bool is_tsd_read(uint32_t insn) {
   const uint32_t rd = insn & 31;
-  return (insn & 0xFFFFFFE0u) == 0xAA1203E0u && rd != 18 && rd != 31;
+  return (insn & 0xFFFFFFE0u) == kMovFromX18 && rd != 18 && rd != 31;
 }
 
 // B to the stub and back, changing only the original destination register.
@@ -536,21 +553,132 @@ bool emit_tsd_read(uint32_t* stub, uint64_t site, uint32_t rd, uint32_t* branch)
   return true;
 }
 
-void patch_tsd_reads(vm::Range text) {
-  std::vector<std::pair<uint64_t, uint32_t>> patches;
-  for (uint64_t pc = text.lo; pc + 4 <= text.hi; pc += 4) {
-    const uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
-    if (is_tsd_read(insn)) patches.emplace_back(pc, insn & 31);
+using TSDSites = std::vector<std::pair<uint64_t, uint32_t>>;
+
+// fwprep's writeTSDIndex records (PC << 5 | Rd) before rewriting the MRS.
+// Validate the entire index before using any entry. An empty index is
+// authoritative too: an ordinary mov from x18 must stay a mov.
+bool read_tsd_index(int dir, int map, TSDSites& sites) {
+  const vm::Range r = g_exec_maps[map];
+  char name[40];
+  snprintf(name, sizeof name, "idroid-tsd-%llx", (unsigned long long)r.lo);
+  int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat st;
+  uint8_t hdr[32];
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || read(fd, hdr, sizeof hdr) != sizeof hdr ||
+      memcmp(hdr, "TSD1", 4) || memcmp(hdr + 8, g_exec_sources[map].uuid, 16) || rd<uint64_t>(hdr + 24) != r.lo) {
+    close(fd);
+    return false;
   }
+  const uint32_t count = rd<uint32_t>(hdr + 4);
+  if (count > (1u << 20) || count > (r.hi - r.lo) / 4 || st.st_size != 32 + count * 8) {
+    close(fd);
+    return false;
+  }
+  std::vector<uint64_t> entries(count);
+  const ssize_t bytes = count * 8;
+  const bool ok = !count || read(fd, entries.data(), bytes) == bytes;
+  close(fd);
+  if (!ok) return false;
+  uint64_t prev = 0;
+  for (uint64_t entry : entries) {
+    const uint64_t pc = entry >> 5;
+    if ((entry & 31) == 31 || (pc & 3) || pc < r.lo || pc + 4 > r.hi || pc <= prev) return false;
+    prev = pc;
+  }
+  for (uint64_t entry : entries) {
+    const uint64_t pc = entry >> 5;
+    const uint32_t reg = entry & 31;
+    if (pc >= g_corecrypto.lo && pc < g_corecrypto.hi) continue;
+    // Cache overlays may have replaced a site since preparation.
+    if (*reinterpret_cast<const uint32_t*>(pc) == (kMovFromX18 | reg)) sites.emplace_back(pc, reg);
+  }
+  return true;
+}
+
+// A full index can touch thousands of pages. Making them all private dirty
+// pages makes every fork copy their page tables. Build a file-backed copy of
+// each run instead, including overlays already applied. The guest still gets
+// a private RX mapping, so later writes in a child stay local to that child.
+bool map_tsd_run(const TSDSites& patches, size_t begin, size_t end, vm::Range mapping) {
+  const uint64_t lo = vm::round_down(patches[begin].first);
+  const uint64_t hi = vm::round_up(patches[end - 1].first + 4);
+  const size_t size = hi - lo;
+  if (lo < mapping.lo || hi > mapping.hi || lo % getpagesize() || size % getpagesize() ||
+      (lo < g_corecrypto.hi && hi > g_corecrypto.lo)) return false;
+  // A write past the guest's soft limit would deliver SIGXFSZ before
+  // we could fall back to the ordinary page writer.
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_FSIZE, &limit) || size > limit.rlim_cur) return false;
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-tsd", 1 /* MFD_CLOEXEC */));
+  if (fd < 0) return false;
+  auto* at = reinterpret_cast<char*>(lo);
+  // A short write (e.g. out of space) or denied executable memfd must
+  // leave the original mapping intact for the ordinary patch path.
+  uint8_t buf[vm::kPage];
+  for (uint64_t page = lo; page < hi; page += vm::kPage) {
+    memcpy(buf, reinterpret_cast<const void*>(page), sizeof buf);
+    while (begin < end && patches[begin].first < page + vm::kPage) {
+      memcpy(buf + (patches[begin].first - page), &patches[begin].second, 4);
+      ++begin;
+    }
+    if (write(fd, buf, sizeof buf) != sizeof buf) {
+      close(fd);
+      return false;
+    }
+  }
+  void* rx = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+  if (rx == MAP_FAILED) {
+    close(fd);
+    return false;
+  }
+  if (mremap(rx, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+    // A late MREMAP_FIXED failure may already have unmapped the destination.
+    // Restore the whole patched run from the still-open file before continuing.
+    munmap(rx, size);
+    if (mmap(at, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED)
+      fatal("map TSD run at %#llx: %s", (unsigned long long)lo, strerror(errno));
+  }
+  close(fd);
+  __builtin___clear_cache(at, at + size);
+  memobj::bump_maps_gen(lo, hi);
+  return true;
+}
+
+void patch_tsd_branches(TSDSites& patches, vm::Range mapping) {
+  if (!mapping.hi) return patch_pages_words(patches);
+  // Indexed sites are sorted and confined to one executable mapping. Bridge
+  // short gaps to limit the number of VMAs inherited at fork. Never copy
+  // through corecrypto or across a mapping boundary.
+  constexpr uint64_t kMaxGap = 384 << 10;
+  size_t pending = 0;
+  for (size_t i = 0; i < patches.size();) {
+    size_t j = i + 1;
+    for (; j < patches.size(); ++j) {
+      const uint64_t prev = vm::round_up(patches[j - 1].first + 4);
+      const uint64_t next = vm::round_down(patches[j].first);
+      if (next > prev + kMaxGap || (prev <= g_corecrypto.lo && next >= g_corecrypto.hi)) break;
+    }
+    if (!map_tsd_run(patches, i, j, mapping)) {
+      for (size_t k = i; k < j; ++k) patches[pending++] = patches[k];
+    }
+    i = j;
+  }
+  patches.resize(pending);
+  patch_pages_words(patches);
+}
+
+void patch_tsd_sites(TSDSites& patches, vm::Range mapping = {}) {
   if (patches.empty()) return;
 
   // The first gap after a subcache can be over 120 MiB away. Check both
-  // branches before publishing any of this image's sites.
+  // branches before publishing any of this batch's sites.
+  const uint64_t first = patches.front().first;
   const uint64_t len = vm::round_up(patches.size() * 12);
-  const uint64_t addr = alloc_trampoline_near(patches.front().first, patches.back().first + 4,
-                                              len, 1ull << 27);
+  const uint64_t addr = alloc_trampoline_near(first, patches.back().first + 4, len, 1ull << 27);
   if (!addr || g_nro_ranges >= kMaxRoRanges) {
-    ILOG(kLoad, "no room for TSD stubs near %#llx", (unsigned long long)text.lo);
+    ILOG(kLoad, "no room for TSD stubs near %#llx", (unsigned long long)first);
     return;
   }
   void* mem = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
@@ -572,8 +700,30 @@ void patch_tsd_reads(vm::Range text) {
   }
   vm::mark(addr, len, true);
   g_ro_ranges[g_nro_ranges++] = {addr, addr + len};
-  patch_pages_words(patches);
-  ILOG(kLoad, "patched %zu TSD reads in shared cache at %#llx", patches.size(), (unsigned long long)text.lo);
+  const size_t count = patches.size();
+  patch_tsd_branches(patches, mapping);
+  ILOG(kLoad, "patched %zu TSD reads in shared cache at %#llx", count, (unsigned long long)first);
+}
+
+void patch_tsd_reads(int dir, const std::vector<vm::Range>& legacy) {
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    TSDSites sites;
+    if (read_tsd_index(dir, i, sites)) {
+      // Share a stub allocation across the images of each executable mapping.
+      patch_tsd_sites(sites, g_exec_maps[i]);
+      continue;
+    }
+    const vm::Range r = g_exec_maps[i];
+    for (auto text : legacy) {
+      if (text.lo < r.lo || text.hi > r.hi) continue;
+      sites.clear();
+      for (uint64_t pc = text.lo; pc + 4 <= text.hi; pc += 4) {
+        const uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+        if (is_tsd_read(insn)) sites.emplace_back(pc, insn & 31);
+      }
+      patch_tsd_sites(sites);
+    }
+  }
 }
 
 // Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
@@ -726,10 +876,7 @@ constexpr uint64_t kPacgaRegionBytes = 0x80000;  // 512 KiB: some 7,700 stubs
 void reserve_pacga_regions() {
   g_npacga_regions = 0;
   g_pacga_sites = 0;
-  g_pacga_keep = {};
   if (!isa_compat::pacga_stubs()) return;
-  // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
-  g_pacga_keep = image_text(kCoreCrypto);
   for (int i = 0; i < g_nexec_maps && g_npacga_regions < kMaxPacgaRegions; ++i) {
     const uint64_t lo = vm::round_up(g_exec_maps[i].hi);
     if (lo < vm::kSharedRegionBase || lo + kPacgaRegionBytes > vm::kNestingStart) continue;
@@ -788,6 +935,19 @@ const char* known_path(uint64_t dev, uint64_t ino) {
   return nullptr;
 }
 
+const char* cache_region_path(const char* name, uint64_t lo, uint64_t hi, uint64_t& off) {
+  if (strcmp(name, "/memfd:ikernel-tsd (deleted)") && strcmp(name, "/memfd:ikernel-tsd")) return name;
+  // Subcaches have the same layout in every guest process. A later
+  // mprotect may have split a run, so use the queried VMA's start.
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    const auto r = g_exec_maps[i];
+    if (lo < r.lo || hi > r.hi || off > lo - r.lo) continue;
+    off = g_exec_sources[i].file_off + (lo - r.lo);
+    return g_exec_sources[i].host_path.c_str();
+  }
+  return name;
+}
+
 const char* shared_cache_dir() {
   // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
   static const char* const kDirs[] = {
@@ -830,7 +990,6 @@ void map_shared_cache(const char* guest_dir) {
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
   }
-  closedir(d);
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
@@ -857,6 +1016,8 @@ void map_shared_cache(const char* guest_dir) {
       isa_compat::set_soft_pacga(true);
     }
   }
+  // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
+  g_corecrypto = image_text(kCoreCrypto);
   reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -867,7 +1028,8 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_overflow = true;
     }
   }
-  for (auto text : tsd_text) patch_tsd_reads(text);
+  patch_tsd_reads(dirfd(d), tsd_text);
+  closedir(d);
   if (!g_cache_overflow && g_nro_ranges > 0) {
     std::sort(g_ro_ranges, g_ro_ranges + g_nro_ranges,
               [](const vm::Range& a, const vm::Range& b) { return a.lo < b.lo; });
@@ -900,7 +1062,7 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void patch_pacga(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return;
+  if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return;
   // A thread that finds another patching goes on trapping here until a later run.
   if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
   struct Unlock {
@@ -933,7 +1095,7 @@ void patch_pacga(uint64_t site, uint32_t insn) {
 }
 
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return false;
+  if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return false;
   bool code = false;
   for (int i = 0; i < g_nexec_maps && !code; ++i)
     code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
@@ -989,7 +1151,7 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     if (vmaxvq_u32(any) != 0) {
       for (uint64_t j = i; j < i + 16; ++j) {
         if ((w[j] & 0xFFFFFFE0u) == 0xD53BD060u) {
-          w[j] = 0xAA1203E0u | (w[j] & 31);
+          w[j] = kMovFromX18 | (w[j] & 31);
           ++hits;
         } else if ((w[j] & kMrsTpidrMask) == kMrsTpidrEl0) {
           w[j] = kMovFromXzr | (w[j] & 31);
@@ -1001,7 +1163,7 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 #endif
   for (; i < n; ++i) {
     if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
+      w[i] = kMovFromX18 | (w[i] & 31);
       ++hits;
     } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
       w[i] = kMovFromXzr | (w[i] & 31);

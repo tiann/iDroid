@@ -438,13 +438,14 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             if (flavor != 23 && hi <= want) return true;
             if (prot == 0) return true;
             while (*p == ' ' || *p == '\t') ++p;
-            char fpath[512] = {};
+            char name[512] = {};
             if (*p == '/') {
               size_t len = strcspn(p, "\r\n");
-              if (len >= sizeof fpath) len = sizeof fpath - 1;
-              memcpy(fpath, p, len);
-              fpath[len] = 0;
+              if (len >= sizeof name) len = sizeof name - 1;
+              memcpy(name, p, len);
+              name[len] = 0;
             }
+            const char* fpath = loader::cache_region_path(name, lo, hi, off);
             if (!fpath[0] && (flavor == 22 || flavor == 23 || flavor == 31)) return true;
             struct stat st{};
             bool have_stat = fpath[0] && stat(fpath, &st) == 0;
