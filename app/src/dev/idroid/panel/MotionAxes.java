@@ -16,8 +16,8 @@ final class MotionAxes {
     static final int ROTATION_0 = 0, ROTATION_90 = 1, ROTATION_180 = 2, ROTATION_270 = 3;
     private static final float INV_SQRT2 = 0.70710678f;
 
-    // Where gravity is in the screen's plane for portrait, upside down, landscape left, right.
-    private static final double[] ANGLES = {0, 0, 180, -90, 90};
+    static final int IDLE_US = 200_000;
+    private static final long FRESH_NS = 250_000_000L;  // Device motion FastPath in iokit.cpp.
 
     private MotionAxes() { }
 
@@ -80,35 +80,122 @@ final class MotionAxes {
         }
     }
 
-    /**
-     * UIDeviceOrientation (1 portrait, 2 upside down, 3 landscape left, 4 landscape right,
-     * 5 face up, 6 face down) from Android's accelerometer reading `v` (m/s²) and the
-     * display's current `rotation`, with 60° hysteresis from `held`.
-     */
-    static int fromGravity(float[] v, float gEarth, int rotation, int held) {
-        float sx = remapX(rotation, v[0], v[1]);
-        float sy = remapY(rotation, v[0], v[1]);
-        // iOS's acceleration, in g: gravity reads -1 along the way down.
-        float x = -sx / gEarth, y = -sy / gEarth, z = -v[2] / gEarth;
-        float g = (float) Math.sqrt(x * x + y * y + z * z);
-        if (g < 0.8f || g > 1.2f) return held;  // moving, not held still
-        int now = held;
-        if (Math.hypot(x, y) > 0.5f * g) {
-            // Gravity's angle in the screen's plane: 0 portrait, 90 landscape to the right.
-            double angle = Math.toDegrees(Math.atan2(x, -y));
-            if (held < 1 || held > 4 || distance(angle, ANGLES[held]) > 60) {
-                now = 1;
-                for (int o = 2; o <= 4; ++o)
-                    if (distance(angle, ANGLES[o]) < distance(angle, ANGLES[now])) now = o;
-            }
-        } else if (Math.abs(z) > 0.9f * g) {
-            now = z < 0 ? 5 : 6;
-        }
-        return now;
+    // Display turns don't change Z or the length of gravity in the screen plane.
+    static int flatFromGravity(float[] v, float g, int held) {
+        float xy2 = v[0] * v[0] + v[1] * v[1], z2 = v[2] * v[2];
+        float total = xy2 + z2;
+        if (total < 0.64f * g * g || total > 1.44f * g * g) return held;
+        if (xy2 > 0.25f * total) return 0;
+        if (z2 > 0.81f * total) return v[2] > 0 ? 5 : 6;
+        return held;
     }
 
-    private static double distance(double a, double b) {
-        double d = Math.abs(a - b) % 360;
-        return d > 180 ? 360 - d : d;
+    // Some unbatched linear sensors run at 50 Hz even when iOS asks for 5 Hz.
+    static boolean useRaw(int us, int linearMaxUs, int accelMaxUs) {
+        return us >= IDLE_US && us * 1000L < FRESH_NS && linearMaxUs > 0
+                && linearMaxUs <= us / 2 && accelMaxUs >= us;
+    }
+
+    static int batchLatencyUs(int us, int maxDelayUs, int fifo) {
+        // Only delay a sensor that can actually collect multiple samples in the FIFO.
+        return us >= IDLE_US && fifo > 1 && maxDelayUs > 0 && maxDelayUs <= 100_000 ? 100_000 : 0;
+    }
+
+    static final class RateGate {
+        // Leave headroom inside FastPath's 250 ms window for jitter and delivery latency.
+        private static final long FRESH_LIMIT_NS = FRESH_NS - 20_000_000L;
+        private long previous, sent = -1, recentStep;
+
+        boolean accept(long ns, int us) {
+            if (us == 0) return false;
+            if (us < IDLE_US) return true;
+            long step = ns - previous, elapsed = ns - sent;
+            previous = ns;
+            long period = us * 1000L;
+            if (sent >= 0 && step >= 0) {
+                // Choose the nearest sample, keeping a jitter margin inside FastPath's freshness limit.
+                boolean fresh = period >= FRESH_NS;
+                if (!fresh) {
+                    long capped = Math.min(step, period);
+                    recentStep = Math.max(capped, recentStep - (recentStep >>> 3));
+                    fresh = elapsed < FRESH_LIMIT_NS - recentStep - recentStep / 4;
+                }
+                if (elapsed < period - step / 2 && fresh) return false;
+            } else {
+                recentStep = 0;
+            }
+            sent = ns;
+            return true;
+        }
+    }
+
+    static final class RawAcceleration {
+        private static final int RAW_SLOTS = 8;
+        private final float[] previous = new float[4], result = new float[3];
+        // Keep recent readings so multiple accel callbacks arriving ahead of attitude do not drop one.
+        private final float[][] raws = new float[RAW_SLOTS][3];
+        private final long[] rawTimes = new long[RAW_SLOTS];
+        private long previousTime = -1;
+        private int head = RAW_SLOTS - 1;
+
+        RawAcceleration() {
+            java.util.Arrays.fill(rawTimes, -1L);
+        }
+
+        void record(long at, float[] values) {
+            if (at < 0) return;
+            if (rawTimes[head] != at) head = (head + 1) % RAW_SLOTS;
+            System.arraycopy(values, 0, raws[head], 0, 3);
+            rawTimes[head] = at;
+        }
+
+        float[] sample(long ns, float[] q, float g) {
+            long span = ns - previousTime;
+            float[] raw = null;
+            long at = -1;
+            for (int i = 0; i < RAW_SLOTS; i++) {
+                int slot = (head + 1 + i) % RAW_SLOTS;
+                long t = rawTimes[slot];
+                if (usable(t, ns, span) && t >= at) {
+                    raw = raws[slot];
+                    at = t;
+                }
+            }
+            float[] acceleration = null;
+            if (raw != null) {
+                if (at == ns) {
+                    if (userAcceleration(q, q, 1, raw, g, result)) acceleration = result;
+                } else {
+                    float fraction = (float) (at - previousTime) / span;
+                    if (userAcceleration(previous, q, fraction, raw, g, result)) acceleration = result;
+                }
+            }
+            System.arraycopy(q, 0, previous, 0, 4);
+            previousTime = ns;
+            return acceleration;
+        }
+
+        private boolean usable(long at, long ns, long span) {
+            return at >= 0 && (at == ns
+                    || (previousTime >= 0 && at >= previousTime && at < ns && span < FRESH_NS));
+        }
+    }
+
+    // Interpolate attitude at the accelerometer timestamp rather than extrapolating
+    // a single gyro reading over a whole turn. q and -q describe the same attitude.
+    static boolean userAcceleration(float[] before, float[] after, float fraction,
+                                    float[] raw, float g, float[] out) {
+        float dot = 0;
+        for (int i = 0; i < 4; i++) dot += before[i] * after[i];
+        float a = 1 - fraction, b = dot < 0 ? -fraction : fraction;
+        float w = a * before[0] + b * after[0], x = a * before[1] + b * after[1];
+        float y = a * before[2] + b * after[2], z = a * before[3] + b * after[3];
+        // World +Z in natural device axes, minus Android's proper acceleration in g.
+        float scale = 2 / (w * w + x * x + y * y + z * z);
+        if (!Float.isFinite(scale)) return false;
+        out[0] = scale * (x * z - w * y) - raw[0] / g;
+        out[1] = scale * (y * z + w * x) - raw[1] / g;
+        out[2] = 1 - scale * (x * x + y * y) - raw[2] / g;
+        return true;
     }
 }

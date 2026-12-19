@@ -2,10 +2,7 @@
 
 package dev.idroid.panel;
 
-/**
- * Host JVM unit tests for MotionAxes display-rotation remapping (vectors, quaternions,
- * and gravity-derived UIDeviceOrientation).
- */
+/** Host JVM checks for motion sampling and display-frame conversion. */
 public final class MotionAxesTest {
     private static final float G = 9.80665f;
     private static final float S2 = (float) Math.sqrt(0.5);
@@ -39,38 +36,214 @@ public final class MotionAxesTest {
               "ROTATION_270 maps natural (+x, +y) to screen (-y, +x)");
     }
 
-    private static void testFoldablePortraitAndLandscapeGravity() {
-        // Portrait-natural phone (ROTATION_0): gravity up along +y is portrait (1),
-        // +x is landscape left (3), -x is landscape right (4), -y is upside down (2).
-        check(MotionAxes.fromGravity(new float[]{0, G, 0}, G, MotionAxes.ROTATION_0, 0) == 1,
-              "ROTATION_0 +Y gravity is portrait (1)");
-        check(MotionAxes.fromGravity(new float[]{0, -G, 0}, G, MotionAxes.ROTATION_0, 0) == 2,
-              "ROTATION_0 -Y gravity is upside down (2)");
-        check(MotionAxes.fromGravity(new float[]{G, 0, 0}, G, MotionAxes.ROTATION_0, 0) == 3,
-              "ROTATION_0 +X gravity is landscape left (3)");
-        check(MotionAxes.fromGravity(new float[]{-G, 0, 0}, G, MotionAxes.ROTATION_0, 0) == 4,
-              "ROTATION_0 -X gravity is landscape right (4)");
+    private static void testFlatFromGravity() {
+        check(MotionAxes.flatFromGravity(new float[]{0, 0, G}, G, 0) == 5 &&
+              MotionAxes.flatFromGravity(new float[]{0, 0, -G}, G, 5) == 6,
+              "face up and face down follow the sign of Z");
+        for (int sign : new int[]{-1, 1}) {
+            check(MotionAxes.flatFromGravity(new float[]{sign * G, 0, 0}, G, 5) == 0 &&
+                  MotionAxes.flatFromGravity(new float[]{0, sign * G, 0}, G, 6) == 0,
+                  "upright in either display frame leaves the turn to Android");
+        }
+        for (int held : new int[]{0, 5, 6}) {
+            check(MotionAxes.flatFromGravity(new float[]{0.47f * G, 0, 0.88f * G}, G, held) == held &&
+                  MotionAxes.flatFromGravity(new float[]{0, 0, 0.7f * G}, G, held) == held &&
+                  MotionAxes.flatFromGravity(new float[]{1.3f * G, 0, 0}, G, held) == held &&
+                  MotionAxes.flatFromGravity(new float[]{Float.NaN, 0, G}, G, held) == held,
+                  "hysteresis and motion preserve state " + held);
+        }
+    }
 
-        // Landscape-natural foldable/tablet held upright in Android portrait (ROTATION_90):
-        // natural +X points up along the portrait display, so accelerometer reads (+G, 0, 0).
-        check(MotionAxes.fromGravity(new float[]{G, 0, 0}, G, MotionAxes.ROTATION_90, 0) == 1,
-              "ROTATION_90 +X gravity (upright portrait on landscape-natural display) is portrait (1)");
-        // Same display rotated to ROTATION_270: natural -X points up -> (-G, 0, 0) is portrait (1).
-        check(MotionAxes.fromGravity(new float[]{-G, 0, 0}, G, MotionAxes.ROTATION_270, 0) == 1,
-              "ROTATION_270 -X gravity is portrait (1)");
-        // Turned 90° sideways while display stays locked at ROTATION_90: natural -Y points up -> landscape left (3).
-        check(MotionAxes.fromGravity(new float[]{0, -G, 0}, G, MotionAxes.ROTATION_90, 0) == 3,
-              "ROTATION_90 -Y gravity is landscape left (3)");
-        // Face up / face down are unaffected by display rotation around Z.
-        check(MotionAxes.fromGravity(new float[]{0, 0, G}, G, MotionAxes.ROTATION_90, 0) == 5,
-              "ROTATION_90 +Z gravity stays face up (5)");
-        check(MotionAxes.fromGravity(new float[]{0, 0, -G}, G, MotionAxes.ROTATION_270, 0) == 6,
-              "ROTATION_270 -Z gravity stays face down (6)");
-        // Hysteresis holds current portrait within 60° tilt on a rotated display.
-        float tilt = (float) Math.toRadians(50);
-        check(MotionAxes.fromGravity(new float[]{G * (float) Math.cos(tilt), G * (float) Math.sin(tilt), 0},
-                G, MotionAxes.ROTATION_90, 1) == 1,
-              "ROTATION_90 preserves 60-degree hysteresis");
+    private static long[] runGate(int us, long... millis) {
+        MotionAxes.RateGate gate = new MotionAxes.RateGate();
+        long count = 0, maxGap = 0, last = -1;
+        for (long ms : millis) {
+            long ns = ms * 1_000_000L;
+            if (gate.accept(ns, us)) {
+                if (last >= 0) maxGap = Math.max(maxGap, ns - last);
+                last = ns;
+                count++;
+            }
+        }
+        return new long[]{count, maxGap};
+    }
+
+    private static long[] alternatingMillis(int count, long a, long b) {
+        long[] out = new long[count];
+        for (int i = 1; i < count; i++) out[i] = out[i - 1] + ((i & 1) == 1 ? a : b);
+        return out;
+    }
+
+    private static void testIdleSampling() {
+        check(MotionAxes.useRaw(200_000, 20_000, 200_000) &&
+              !MotionAxes.useRaw(500_000, 20_000, 500_000) &&
+              !MotionAxes.useRaw(200_000, 0, 200_000) &&
+              !MotionAxes.useRaw(200_000, 200_000, 200_000) &&
+              !MotionAxes.useRaw(200_000, 20_000, 40_000),
+              "only substitute when the accelerometer can meet the slow request");
+        check(MotionAxes.batchLatencyUs(200_000, 20_000, 16) == 100_000 &&
+              MotionAxes.batchLatencyUs(200_000, 20_000, 0) == 0 &&
+              MotionAxes.batchLatencyUs(200_000, 200_000, 16) == 0 &&
+              MotionAxes.batchLatencyUs(200_000, 0, 16) == 0,
+              "only batch an oversampling auxiliary sensor with a FIFO");
+        for (int us : new int[]{10_000, 20_000, 50_000, 100_000, 199_999}) {
+            MotionAxes.RateGate gate = new MotionAxes.RateGate();
+            check(!MotionAxes.useRaw(us, 5_000, 200_000) &&
+                  MotionAxes.batchLatencyUs(us, 5_000, 16) == 0 &&
+                  gate.accept(0, us) && gate.accept(5_000_000, us),
+                  "native, immediate samples at " + us + " us");
+        }
+        MotionAxes.RateGate gate = new MotionAxes.RateGate();
+        int count = 0;
+        for (int i = 0; i < 50; i++) {
+            if (gate.accept(i * 20_000_000L, 200_000)) count++;
+        }
+        check(count == 5, "50 Hz input delivers five samples per second at idle");
+        check(gate.accept(10, 200_000) && gate.accept(190_000_010, 200_000),
+              "clock reset and on-rate jitter do not cost a sample");
+        check(!gate.accept(191_000_000, 200_000) && !gate.accept(192_000_000, 0) &&
+              new MotionAxes.RateGate().accept(193_000_000, 200_000),
+              "a fresh registration does not inherit the previous deadline");
+        gate = new MotionAxes.RateGate();
+        check(gate.accept(0, 200_000) && gate.accept(130_000_000, 200_000),
+              "do not turn a 130 ms cadence into a stale 260 ms gap");
+        gate = new MotionAxes.RateGate();
+        check(gate.accept(0, 500_000) && !gate.accept(250_000_000, 500_000) &&
+              gate.accept(500_000_000, 500_000), "honor intervals longer than the FastPath window");
+
+        long[] jitter120 = runGate(200_000, 0, 120, 260);
+        check(jitter120[0] == 3 && jitter120[1] == 140_000_000L,
+              "0, 120, 260 ms jitter keeps FastPath gaps under 250 ms");
+        long[] repeat120 = runGate(200_000, alternatingMillis(9, 120, 140));
+        long[] repeat110 = runGate(200_000, alternatingMillis(9, 110, 140));
+        long[] longShort = runGate(200_000, 0, 145, 240, 395, 490, 645);
+        long[] threeStep = runGate(200_000, 0, 75, 150, 250, 325, 400, 500);
+        check(repeat120[1] < 250_000_000L && repeat110[1] < 250_000_000L &&
+              longShort[1] < 250_000_000L && threeStep[1] < 250_000_000L,
+              "sustained and alternating jitter never exceed the 250 ms FastPath window");
+
+        long[] steady10Hz = runGate(200_000, 0, 100, 200, 300, 400, 500, 600, 700, 800, 900);
+        long[] steady15Hz = runGate(200_000, 0, 67, 133, 200, 267, 333, 400, 467, 533, 600,
+                                    667, 733, 800, 867, 933);
+        long[] jitter50Hz = runGate(200_000, alternatingMillis(50, 15, 25));
+        long[] jitter20Hz = runGate(200_000, alternatingMillis(20, 40, 60));
+        long[] burstAfterSlow = runGate(200_000, 0, 210, 211, 420);
+        check(steady10Hz[0] == 5 && steady10Hz[1] == 200_000_000L &&
+              steady15Hz[0] == 5 && steady15Hz[1] == 200_000_000L &&
+              jitter50Hz[0] == 5 && jitter50Hz[1] < 250_000_000L &&
+              jitter20Hz[0] == 5 && jitter20Hz[1] < 250_000_000L &&
+              burstAfterSlow[0] == 3 && burstAfterSlow[1] == 210_000_000L,
+              "in-budget cadences stay at idle rate without extra wakeups");
+    }
+
+    private static void testUserAcceleration() {
+        float[] out = new float[3], flat = {1, 0, 0, 0}, pitch = {S2, S2, 0, 0};
+        check(MotionAxes.userAcceleration(flat, flat, 1, new float[]{0, 0, 2 * G}, G, out) &&
+              near(out[0], 0) && near(out[1], 0) && near(out[2], -1),
+              "upward acceleration has the iOS sign and units");
+        check(MotionAxes.userAcceleration(pitch, pitch, 1, new float[]{G / 2, G, 0}, G, out) &&
+              near(out[0], -0.5f) && near(out[1], 0) && near(out[2], 0) &&
+              near(MotionAxes.remapY(MotionAxes.ROTATION_270, out[0], out[1]), 0.5f),
+              "subtract portrait gravity before remapping lateral acceleration");
+        float[] roll = {2, 0, 2, 0};
+        check(MotionAxes.userAcceleration(roll, roll, 1, new float[]{-G, 0, 0}, G, out) &&
+              near(out[0], 0) && near(out[1], 0) && near(out[2], 0),
+              "non-unit quaternion still removes one g");
+        MotionAxes.RawAcceleration raw = new MotionAxes.RawAcceleration();
+        float[] tilted = {0, G * S2, G * S2};
+        check(raw.sample(0, flat, G) == null, "no acceleration before the first reading");
+        raw.record(100_000_000, tilted);
+        out = raw.sample(200_000_000, new float[]{-S2, -S2, 0, 0}, G);
+        check(out != null && near(out[0], 0) && near(out[1], 0) && near(out[2], 0),
+              "halfway through a pitch, a quaternion sign flip does not leak gravity");
+        check(raw.sample(400_000_000, pitch, G) == null,
+              "do not reuse a stale reading across intervals");
+        raw.record(600_000_000, tilted);
+        check(raw.sample(700_000_000, pitch, G) == null,
+              "do not interpolate across an interrupted attitude span");
+        raw.record(910_000_000, tilted);
+        check(raw.sample(900_000_000, pitch, G) == null,
+              "do not extrapolate future readings");
+        raw.record(900_000_000, tilted);
+        check(raw.sample(900_000_000, new float[4], G) == null,
+              "invalid attitude cannot replay the previous acceleration");
+        raw = new MotionAxes.RawAcceleration();
+        raw.record(90, tilted);
+        boolean firstNull = raw.sample(100, flat, G) == null;
+        raw.record(101, new float[]{0, 0, G});
+        check(firstNull && raw.sample(101, flat, G) != null,
+              "a reconnect needs matching timestamps or two fresh attitudes");
+
+        // Interleaved callbacks: raw accel repeatedly arrives ahead of attitude timestamps.
+        raw = new MotionAxes.RawAcceleration();
+        raw.record(100_000_000, new float[]{G / 2, G * S2, G * S2});
+        boolean leadingNull = raw.sample(0, flat, G) == null;
+        raw.record(300_000_000, new float[]{-G / 4, G, 0});
+        float[] s1 = raw.sample(200_000_000, new float[]{-S2, -S2, 0, 0}, G);
+        boolean ok1 = s1 != null && near(s1[0], -0.5f) && near(s1[1], 0) && near(s1[2], 0);
+        raw.record(500_000_000, new float[]{G / 4, G * S2, G * S2});
+        float[] s2 = raw.sample(400_000_000, pitch, G);
+        boolean ok2 = s2 != null && near(s2[0], 0.25f) && near(s2[1], 0) && near(s2[2], 0);
+        raw.record(700_000_000, new float[]{0, 0, G});
+        float[] s3 = raw.sample(600_000_000, flat, G);
+        boolean ok3 = s3 != null && near(s3[0], -0.25f) && near(s3[1], 0) && near(s3[2], 0);
+        check(leadingNull && ok1 && ok2 && ok3,
+              "interleaved accel ahead of attitude interpolates the prior raw reading");
+
+        // Ring history also covers exact matches and duplicate future timestamps, while newer usable wins.
+        raw = new MotionAxes.RawAcceleration();
+        raw.record(0, new float[]{G / 2, 0, G});
+        raw.record(200_000_000, new float[]{0, 0, G});
+        raw.record(200_000_000, new float[]{0, 0, G});
+        out = raw.sample(0, flat, G);
+        boolean exactPrior = out != null && near(out[0], -0.5f) && near(out[1], 0) && near(out[2], 0);
+        raw = new MotionAxes.RawAcceleration();
+        raw.sample(0, flat, G);
+        raw.record(50_000_000, new float[]{G, 0, G});
+        raw.record(150_000_000, new float[]{G / 4, 0, G});
+        out = raw.sample(200_000_000, flat, G);
+        boolean prefersNewer = out != null && near(out[0], -0.25f) && near(out[1], 0) && near(out[2], 0);
+        check(exactPrior && prefersNewer,
+              "ring history keeps exact prior matches and picks the newer usable sample");
+
+        // Multi-callback accel lead: 190, 210, 230 ms arrive before attitude at 200 ms.
+        raw = new MotionAxes.RawAcceleration();
+        float[] accel190 = {G / 2, G, 0};
+        float[] expected = new float[3];
+        MotionAxes.userAcceleration(flat, pitch, 190f / 200f, accel190, G, expected);
+        boolean startNull = raw.sample(0, flat, G) == null;
+        raw.record(190_000_000, accel190);
+        raw.record(210_000_000, new float[]{0, G, 0});
+        raw.record(230_000_000, new float[]{-G, G, 0});
+        out = raw.sample(200_000_000, pitch, G);
+        check(startNull && out != null && near(out[0], -0.5f) &&
+              near(out[0], expected[0]) && near(out[1], expected[1]) && near(out[2], expected[2]),
+              "multi-callback accel lead picks 190 ms reading for 200 ms attitude");
+
+        // Repeated cycles of 50 Hz accel with delayed 5 Hz attitude delivery and duplicate timestamps.
+        raw = new MotionAxes.RawAcceleration();
+        boolean cyclesOk = raw.sample(0, flat, G) == null;
+        float[] prevQ = flat;
+        long nextAccelMs = 10;
+        for (int cycle = 1; cycle <= 4; cycle++) {
+            long attitudeMs = cycle * 200L;
+            long targetMs = attitudeMs - 10;
+            while (nextAccelMs <= attitudeMs + 50) {
+                raw.record(nextAccelMs * 1_000_000L, new float[]{(nextAccelMs / 1000f) * G, 0, G});
+                nextAccelMs += 20;
+            }
+            // Duplicate newest timestamp and negative timestamp must not evict usable readings.
+            raw.record((nextAccelMs - 20) * 1_000_000L, new float[]{0, 0, G});
+            raw.record(-1, new float[]{9 * G, 0, G});
+            float[] curQ = (cycle & 1) == 1 ? pitch : flat;
+            MotionAxes.userAcceleration(prevQ, curQ, 190f / 200f,
+                    new float[]{(targetMs / 1000f) * G, 0, G}, G, expected);
+            out = raw.sample(attitudeMs * 1_000_000L, curQ, G);
+            cyclesOk &= out != null && near(out[0], -targetMs / 1000f) &&
+                    near(out[0], expected[0]) && near(out[1], expected[1]) && near(out[2], expected[2]);
+            prevQ = curQ;
+        }
+        check(cyclesOk, "oversampled accel with delayed attitude delivery stays interpolated across cycles");
     }
 
     private static void testFoldingDisplay() {
@@ -149,7 +322,9 @@ public final class MotionAxesTest {
 
     public static void main(String[] args) {
         testVectorRemap();
-        testFoldablePortraitAndLandscapeGravity();
+        testFlatFromGravity();
+        testIdleSampling();
+        testUserAcceleration();
         testFoldingDisplay();
         testQuaternionRemap();
         if (failures > 0) {
