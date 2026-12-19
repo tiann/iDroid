@@ -108,6 +108,8 @@ void on_exit(int status);
 // so the safe-mode fallback notice can report which tweak to remove in Sileo.
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
+// Safe to check while holding a shared lock. Never park a thread with a lock held.
+bool ending();
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 

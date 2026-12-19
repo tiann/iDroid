@@ -52,6 +52,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
+#include "sysv_sem.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -366,13 +367,17 @@ void release_slot(Proc& p) {
 }
 
 void finish_cleanup(int slot, int task, int32_t pid) {
+  // A reaping parent must see SEM_UNDO even if task destruction is deferred.
+  sysv_sem::release(pid);
   if (g_self != 0) {
+    int32_t lost_initial = 0;
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
     {
       shm::Hold h(g->lock);
       Proc& initial = g->procs[0];
       if (!initial.exited && self().parent_slot == 0 && ::getppid() != initial.host_pid) {
         initial.exited = true;  // reparented after an unreported host death
+        lost_initial = initial.pid;
         w.add_watchers(initial);
         w.bump();
       }
@@ -381,6 +386,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
         return;
       }
     }
+    if (lost_initial) sysv_sem::release(lost_initial);
     w.send();
   }
   // Serialize the handoff with in-flight cleanup and with other survivors.
@@ -1395,6 +1401,8 @@ static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
 
+bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
+
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
@@ -1477,6 +1485,7 @@ void on_exit(int status) {
     static thread_local Pending pending[kMaxProcs];
     int count = 0;
     bool detached;
+    int32_t lost_initial = 0;
     Wakes handoff;
     {
       shm::Hold h(g->lock);
@@ -1488,8 +1497,9 @@ void on_exit(int status) {
         task = take_task(initial);
         for (auto& survivor : g->procs)
           if (survivor.used && !survivor.exited) shm::wake_all(&survivor.child_events);
-      } else if (p.parent_slot == 0 && ::getppid() != initial.host_pid) {
+      } else if (!initial.exited && p.parent_slot == 0 && ::getppid() != initial.host_pid) {
         initial.exited = true;
+        lost_initial = initial.pid;
       }
       detached = initial.exited;
       if (detached) {
@@ -1531,6 +1541,7 @@ void on_exit(int status) {
         handoff.bump();
       }
     }
+    if (lost_initial) sysv_sem::release(lost_initial);
     for (int k = 0; k < count; ++k)
       finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
     if (task >= 0) ipc::task_destroy(task, self().pid);
@@ -1539,6 +1550,8 @@ void on_exit(int status) {
   // Fileport and other teardown callbacks can take process-local locks.
   // Finish them before parking siblings that may still own those locks.
   shm::quiesce_others();
+  // A sibling blocked in semop must not consume an adjustment as we exit.
+  if (g) sysv_sem::release(self_pid());
   if (g && g_self != 0) {
     Wakes w;
     {
