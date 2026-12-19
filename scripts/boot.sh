@@ -23,19 +23,10 @@ build/host/fwprep registry -root build/registry work/fw/dt/d27ap.dtree
 R=build/registry/System/Library/Caches/idroid
 for f in registry.bin registry.version DeviceTree; do adb push -q "$R/$f" "$D/root/System/Library/Caches/idroid/$f" >/dev/null; done
 scripts/install-dns.sh
-island_fill=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--dynamic-island" ]; then
-    if [ "$arg" = "always" ]; then island_fill=1; else island_fill=""; fi
-    prev=""
-  elif [ "$arg" = "--dynamic-island" ]; then
-    prev="--dynamic-island"
-  else
-    prev=""
-  fi
-done
-IDROID_ISLAND_FILL="$island_fill" scripts/prepare-data.sh >/dev/null
+resolve_island_fill "$@"
+if [ -z "$IDROID_ISLAND_SCRATCH" ]; then
+  IDROID_ISLAND_FILL="$IDROID_ISLAND_FILL" scripts/prepare-data.sh >/dev/null
+fi
 scripts/install-audio.sh
 scripts/install-installer.sh
 adb forward tcp:27042 tcp:27042 >/dev/null

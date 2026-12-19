@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 func writeTestApp(t *testing.T, dir, bundleID, version string) {
@@ -789,5 +792,135 @@ func TestJobCmdIslandFill(t *testing.T) {
 	doc, _ = readSpringBoardPlist(t, path)
 	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true {
 		t.Fatalf("jobCmd yes mismatch: %#v", doc)
+	}
+}
+
+func TestSyncSpringBoardIslandFillPreservesGuestXattrs(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, springBoardManagedRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(path, map[string]any{
+		"SBDontLockEver":      true,
+		"SBDisallowGlassTime": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var wantMode [2]byte
+	binary.LittleEndian.PutUint16(wantMode[:], 0o0444)
+	var wantOwner [8]byte
+	binary.LittleEndian.PutUint32(wantOwner[0:4], 501)
+	binary.LittleEndian.PutUint32(wantOwner[4:8], 501)
+	if err := unix.Setxattr(path, "user.idroid.mode", wantMode[:], 0); err != nil {
+		if err == unix.ENOTSUP || err == unix.EOPNOTSUPP || err == unix.ENOSYS {
+			t.Skipf("xattrs unsupported on test filesystem: %v", err)
+		}
+		t.Fatalf("set user.idroid.mode: %v", err)
+	}
+	if err := unix.Setxattr(path, "user.idroid.owner", wantOwner[:], 0); err != nil {
+		t.Fatalf("set user.idroid.owner: %v", err)
+	}
+
+	for _, fill := range []bool{true, false} {
+		if err := syncSpringBoardIslandFill(root, fill); err != nil {
+			t.Fatalf("fill=%v: %v", fill, err)
+		}
+		var gotMode [2]byte
+		n, err := unix.Lgetxattr(path, "user.idroid.mode", gotMode[:])
+		if err != nil || n != len(wantMode) || !bytes.Equal(gotMode[:], wantMode[:]) {
+			t.Fatalf("fill=%v user.idroid.mode lost: n=%d err=%v got=%x want=%x", fill, n, err, gotMode, wantMode)
+		}
+		var gotOwner [8]byte
+		n, err = unix.Lgetxattr(path, "user.idroid.owner", gotOwner[:])
+		if err != nil || n != len(wantOwner) || !bytes.Equal(gotOwner[:], wantOwner[:]) {
+			t.Fatalf("fill=%v user.idroid.owner lost: n=%d err=%v got=%x want=%x", fill, n, err, gotOwner, wantOwner)
+		}
+	}
+}
+
+func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	disks := filepath.Join(base, "disks")
+	if err := os.MkdirAll(disks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Existing non-empty disk0s1 lets makeDisk return without invoking ikernel.
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysDir := filepath.Join(root, "System/Library/CoreServices")
+	if err := os.MkdirAll(sysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(sysDir, "SystemVersion.plist"), map[string]any{
+		"ProductBuildVersion": "24B156",
+		"ProductVersion":      "27.2.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(root, springBoardManagedRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	xmlRaw, err := plist.Marshal(map[string]any{"Custom": "keep"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, xmlRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// dataCmd -island-fill keeps XML format, Custom key, and 0600 mode while setting defaults + fill.
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill"}); err != nil {
+		t.Fatalf("dataCmd -island-fill: %v", err)
+	}
+	doc, format := readSpringBoardPlist(t, path)
+	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDontLockEver"] != true ||
+		doc["SBDisallowGlassTime"] != true || doc[islandFillKey] != true {
+		t.Fatalf("dataCmd -island-fill mismatch: format=%d doc=%#v", format, doc)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("dataCmd mode changed: err=%v mode=%o", err, info.Mode().Perm())
+	}
+
+	// dataCmd -lockscreen keeps XML + Custom, clears SBDontLockEver and island fill.
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
+		t.Fatalf("dataCmd -lockscreen: %v", err)
+	}
+	doc, format = readSpringBoardPlist(t, path)
+	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDisallowGlassTime"] != true {
+		t.Fatalf("dataCmd -lockscreen mismatch: format=%d doc=%#v", format, doc)
+	}
+	if _, ok := doc["SBDontLockEver"]; ok {
+		t.Fatalf("dataCmd -lockscreen kept SBDontLockEver: %#v", doc)
+	}
+	if _, ok := doc[islandFillKey]; ok {
+		t.Fatalf("dataCmd -lockscreen kept %s: %#v", islandFillKey, doc)
+	}
+
+	// Symlink at com.apple.springboard.plist is rejected without touching its target or failing boot.
+	outside := filepath.Join(t.TempDir(), "outside.plist")
+	outsideRaw, err := plist.Marshal(map[string]any{"Keep": "outside"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, outsideRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(path)
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill"}); err != nil {
+		t.Fatalf("dataCmd symlink should warn and succeed, got: %v", err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink was replaced: err=%v info=%v", err, info)
+	}
+	if got, _ := os.ReadFile(outside); !bytes.Equal(got, outsideRaw) {
+		t.Fatalf("symlink target was modified by dataCmd")
 	}
 }
