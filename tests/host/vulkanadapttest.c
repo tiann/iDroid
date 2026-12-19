@@ -360,18 +360,20 @@ int main(void) {
     assert(verified_arm_int64_driver(&other_vendor) == 0);
     puts("Vulkan adapter: verified ARM int64 driver filter passed");
 
+    // Maleoon 920 on any driver gets its capability fixes; Huawei's other GPUs only the
+    // InterpolateAtOffset lowering, which is exact on any driver; other vendors neither.
     VkPhysicalDeviceProperties ok_maleoon = {.vendorID = 0x19e5, .driverVersion = 0xfc9172c4u};
     strcpy(ok_maleoon.deviceName, "Maleoon 920");
-    assert(verified_maleoon_driver(&ok_maleoon) == 1);
-    VkPhysicalDeviceProperties other_m_gpu = ok_maleoon;
-    strcpy(other_m_gpu.deviceName, "Maleoon 910");
-    assert(verified_maleoon_driver(&other_m_gpu) == 0);
+    assert(maleoon_920(&ok_maleoon) == 1 && huawei_gpu(&ok_maleoon) == 1);
     VkPhysicalDeviceProperties other_m_drv = ok_maleoon;
     other_m_drv.driverVersion = 0xfc9172c5u;
-    assert(verified_maleoon_driver(&other_m_drv) == 0);
+    assert(maleoon_920(&other_m_drv) == 1 && huawei_gpu(&other_m_drv) == 1);
+    VkPhysicalDeviceProperties other_m_gpu = ok_maleoon;
+    strcpy(other_m_gpu.deviceName, "Maleoon 910");
+    assert(maleoon_920(&other_m_gpu) == 0 && huawei_gpu(&other_m_gpu) == 1);
     VkPhysicalDeviceProperties other_m_vendor = ok_maleoon;
     other_m_vendor.vendorID = 0x13B5;
-    assert(verified_maleoon_driver(&other_m_vendor) == 0);
+    assert(maleoon_920(&other_m_vendor) == 0 && huawei_gpu(&other_m_vendor) == 0);
 
     // Maleoon SPIR-V *ArrayDynamicIndexing capability strip: removes caps 28..31 only in the
     // capability section, preserves other caps and module body, and returns NULL when unneeded.
@@ -407,6 +409,88 @@ int main(void) {
         free(stripped);
     }
     puts("Vulkan adapter: Maleoon 920 driver filter and SPIR-V cap strip passed");
+
+    // Maleoon NoPerspective InterpolateAtOffset lowering: the op becomes the input as loaded
+    // plus its derivatives times (pixel centre - FragCoord + offset), with a FragCoord input
+    // declared, decorated and listed in the fragment interface; the module's own vec2, vec4 and
+    // result id are kept. An input without NoPerspective is left alone.
+    {
+#define I(n, op) ((uint32_t)(n) << 16 | (op))
+        // %1 GLSL.std.450, %2 main, %3 v (NoPerspective input), %4 o, %5 void, %6 fn, %7 float,
+        // %8 vec4, %9 vec2, %10 *Input vec4, %11 *Output vec4, %12 0.0, %13 vec2(0), %14 label,
+        // %15 the interpolated value.
+        uint32_t module[] = {
+            0x07230203u, 0x00010000u, 0, 16, 0,
+            I(2, 17), 1,                                           // OpCapability Shader
+            I(2, 17), 52,                                          // OpCapability InterpolationFunction
+            I(6, 11), 1, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0, // %1 = OpExtInstImport "GLSL.std.450"
+            I(3, 14), 0, 1,                                        // OpMemoryModel Logical GLSL450
+            I(7, 15), 4, 2, 0x6E69616Du, 0, 3, 4,                  // OpEntryPoint Fragment %2 "main" %3 %4
+            I(3, 16), 2, 7,                                        // OpExecutionMode %2 OriginUpperLeft
+            I(4, 71), 3, 30, 0,                                    // OpDecorate %3 Location 0
+            I(3, 71), 3, 13,                                       // OpDecorate %3 NoPerspective
+            I(4, 71), 4, 30, 0,                                    // OpDecorate %4 Location 0
+            I(2, 19), 5,                                           // %5 = OpTypeVoid
+            I(3, 33), 6, 5,                                        // %6 = OpTypeFunction %5
+            I(3, 22), 7, 32,                                       // %7 = OpTypeFloat 32
+            I(4, 23), 8, 7, 4,                                     // %8 = OpTypeVector %7 4
+            I(4, 23), 9, 7, 2,                                     // %9 = OpTypeVector %7 2
+            I(4, 32), 10, 1, 8,                                    // %10 = OpTypePointer Input %8
+            I(4, 32), 11, 3, 8,                                    // %11 = OpTypePointer Output %8
+            I(4, 59), 10, 3, 1,                                    // %3 = OpVariable %10 Input
+            I(4, 59), 11, 4, 3,                                    // %4 = OpVariable %11 Output
+            I(4, 43), 7, 12, 0,                                    // %12 = OpConstant %7 0.0
+            I(5, 44), 9, 13, 12, 12,                               // %13 = OpConstantComposite %9 %12 %12
+            I(5, 54), 5, 2, 0, 6,                                  // %2 = OpFunction %5 None %6
+            I(2, 248), 14,                                         // %14 = OpLabel
+            I(7, 12), 8, 15, 1, 78, 3, 13,                         // %15 = OpExtInst %8 %1 InterpolateAtOffset %3 %13
+            I(3, 62), 4, 15,                                       // OpStore %4 %15
+            I(1, 253),                                             // OpReturn
+            I(1, 56),                                              // OpFunctionEnd
+        };
+        const size_t words = sizeof module / 4;
+        size_t out_n = 0;
+        uint32_t* lowered = lower_np_interpolate_at_offset(module, words, &out_n);
+        assert(lowered && out_n > words);
+        assert(lowered[0] == module[0] && lowered[3] > module[3]);
+        uint32_t frag_coord = 0, new_vectors = 0, dpdx = 0, dpdy = 0, fract = 0, interface_has = 0;
+        uint32_t defines_result = 0, offsets_used = 0, loads_v = 0;
+        size_t i = 5;
+        for (; i < out_n; i += lowered[i] >> 16) {
+            const uint32_t* w = lowered + i;
+            uint32_t n = w[0] >> 16, op = w[0] & 0xffff;
+            assert(n && i + n <= out_n);
+            if (op == 71 && n == 4 && w[2] == 11 && w[3] == 15) frag_coord = w[1];
+            if (op == 23) new_vectors++;
+            if (op == 12) {
+                assert(w[4] != 78);  // no InterpolateAtOffset left
+                fract += w[4] == 10;
+            }
+            dpdx += op == 207;
+            dpdy += op == 208;
+            if (op == 129 && w[2] == 15) defines_result = w[1] == 8;
+            if (op == 129) offsets_used += w[3] == 13 || w[4] == 13;
+            if (op == 61 && w[3] == 3) loads_v = w[1] == 8;
+        }
+        assert(i == out_n);
+        assert(frag_coord >= 16 && frag_coord < lowered[3]);
+        for (i = 5; i < out_n; i += lowered[i] >> 16)
+            if ((lowered[i] & 0xffff) == 15)
+                for (uint32_t k = 5; k < (lowered[i] >> 16); k++) interface_has |= lowered[i + k] == frag_coord;
+        assert(interface_has);
+        assert(new_vectors == 2);  // the module's own vec4 and vec2, none added
+        assert(dpdx == 1 && dpdy == 1 && fract == 1 && defines_result && offsets_used == 1 && loads_v);
+        free(lowered);
+
+        // Without NoPerspective the driver's own InterpolateAtOffset stays.
+        uint32_t smooth[sizeof module / 4];
+        memcpy(smooth, module, sizeof module);
+        for (i = 5; i < words; i += smooth[i] >> 16)
+            if (smooth[i] == I(3, 71) && smooth[i + 2] == 13) smooth[i + 2] = 0 /* RelaxedPrecision */;
+        assert(lower_np_interpolate_at_offset(smooth, words, &out_n) == NULL);
+#undef I
+    }
+    puts("Vulkan adapter: Maleoon 920 NoPerspective InterpolateAtOffset lowering passed");
 
     // Deferred pipeline compilation failure: suppress draws and propagate via EndCommandBuffer.
     {
@@ -580,6 +664,24 @@ int main(void) {
         assert(GetInstanceProcAddr(maleoon_in->handle, "vkQueueSubmit2") == dummy_next_fn);
         assert(__atomic_load_n(&maleoon_in->has_adapted, __ATOMIC_RELAXED) == 0);
         assert(__atomic_load_n(&maleoon_in->has_maleoon_caps, __ATOMIC_RELAXED) == 1);
+        // Another driver of it, and another of Huawei's GPUs, are wrapped as well.
+        for (int k = 0; k < 2; k++) {
+            stub_pd_driver = k ? 0xfc9172c4u : 0xfd000000u;
+            stub_pd_name = k ? "Maleoon 910" : "Maleoon 920";
+            Instance* hw = calloc(1, sizeof *hw);
+            hw->handle = (VkInstance)(uintptr_t)(0x3010 + k);
+            hw->gipa = stub_gipa;
+            hw->has_adapted = -1;
+            hw->EnumeratePhysicalDevices = stub_enum_pd;
+            hw->GetPhysicalDeviceProperties = stub_pd_props;
+            hw->EnumerateDeviceExtensionProperties = stub_enum_dev_exts;
+            map_put(&instances, H(hw->handle), hw);
+            assert(GetInstanceProcAddr(hw->handle, "vkCreateShaderModule") == (PFN_vkVoidFunction)CreateShaderModule);
+            map_take(&instances, H(hw->handle));
+            free(hw);
+        }
+        stub_pd_driver = 0xfc9172c4u;
+        stub_pd_name = "Maleoon 920";
 
         // Unaffected Vulkan 1.3 instance must pass vkCreateShaderModule straight through.
         assert(GetInstanceProcAddr(unadapted->handle, "vkCreateShaderModule") == dummy_next_fn);
