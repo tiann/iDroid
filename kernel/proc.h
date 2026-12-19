@@ -370,6 +370,17 @@ trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);
 bool task_role_of_pid(int32_t pid, int32_t* role);
 bool set_task_role_of_pid(int32_t pid, int32_t role);
+struct TaskSuppressionPolicy {
+  int32_t active;
+  int32_t lowpri_cpu;
+  int32_t timer_throttle;
+  int32_t disk_throttle;
+  int32_t throughput_qos;
+  int32_t suppressed_cpu;
+  int32_t background_sockets;
+};
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out);
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
