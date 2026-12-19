@@ -223,6 +223,7 @@ class FrameHint {
     if (unsupported_) return;
     // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
     // for a placement scan's snapshot, and theirs are not read again at each of those frames.
+    const bool guest_was_new = guest_target_ns_ <= 0;
     if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) update_guests(now);
     if (!session_ && !guest_session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
@@ -231,7 +232,8 @@ class FrameHint {
         seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     if (guest_session_ && effective_target != guest_target_ns_ &&
-        should_relax_target(guest_target_ns_, effective_target, actual_ns, period_ns) &&
+        (guest_was_new ||
+         should_relax_target(guest_target_ns_, effective_target, actual_ns, period_ns)) &&
         seams_.update_target(guest_session_, effective_target) == 0)
       guest_target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;

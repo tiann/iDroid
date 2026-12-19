@@ -1114,6 +1114,15 @@ void test_target_held_on_spike_relaxed_when_caught_up() {
   hint.report(30000000, 8333332);
   check(fake.targets == std::vector<int64_t>({6249999, 12499998, 6249999}),
         "tightening to 120 Hz applies immediately even during a spike");
+
+  // A newly created guest session on a slow (30 Hz) display receives the display's initial target
+  // even if the first frame exceeds the period, instead of staying pinned to the host's 120 Hz
+  // target.
+  fake.guests[500] = "app";
+  hint.add_guest(500);
+  hint.report(40000000, 33333332);
+  check(fake.targets.back() == 24999999,
+        "initial guest target matches slow display period even during a spike");
 }
 
 int main() {
