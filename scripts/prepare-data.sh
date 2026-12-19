@@ -17,9 +17,9 @@ if [ "${IDROID_TARGET:-shell}" = local ]; then
   scripts/build-fwprep.sh host
   mkdir -p "$DEV"
   dput build/host/fwprep "$DEV/fwprep"
-  exec "$DEV/fwprep" data -root "$D/root" -ikernel "$IK" ${IDROID_LOCKSCREEN:+-lockscreen}
+  exec "$DEV/fwprep" data -root "$D/root" -ikernel "$IK" ${IDROID_LOCKSCREEN:+-lockscreen} ${IDROID_ISLAND_FILL:+-island-fill}
 fi
 scripts/build-fwprep.sh android
 dsh "mkdir -p $DEV"
 dput build/android/fwprep $DEV/fwprep
-dsh "$DEV/fwprep data -root $D/root -ikernel $IK ${IDROID_LOCKSCREEN:+-lockscreen}"
+dsh "$DEV/fwprep data -root $D/root -ikernel $IK ${IDROID_LOCKSCREEN:+-lockscreen} ${IDROID_ISLAND_FILL:+-island-fill}"

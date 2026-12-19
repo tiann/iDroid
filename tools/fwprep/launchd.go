@@ -939,8 +939,12 @@ func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
+	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if *islandFill != "" && *islandFill != "yes" && *islandFill != "no" {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
@@ -999,6 +1003,11 @@ func jobCmd(args []string) (result error) {
 	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
+	}
+	if !isWatch(*root) && *islandFill != "" {
+		if err := syncSpringBoardIslandFill(*root, *islandFill == "yes"); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set Dynamic Island fill: %v\n", err)
+		}
 	}
 	// The packages' IOKit services too, before what may fail: a boot without packages has
 	// none, nor any of the firmware's jobs such a service brought back.

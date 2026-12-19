@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -110,7 +109,6 @@ int main(int argc, char** argv) {
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
-  bool island_fill = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -152,8 +150,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--dynamic-island") && i + 1 < argc) {
       const char* how = argv[++i];
-      if (!strcmp(how, "always")) island_fill = true;
-      else if (strcmp(how, "activities")) usage();
+      if (strcmp(how, "always") && strcmp(how, "activities")) usage();
       iokit::g_dynamic_island = true;
     }
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
@@ -324,28 +321,6 @@ int main(int argc, char** argv) {
           fclose(f);
         }
       }
-    }
-    // An idle Dynamic Island is a CAGainMapLayer, whose black comes from the display's gain map,
-    // which iDroid's framebuffer does not carry: the pill is not there until a Live Activity
-    // fills it. SpringBoard's default SBAlwaysRenderSystemApertureFillOnGPU draws its fill into
-    // the frame (found by #1412). --dynamic-island always sets it as a managed preference, a
-    // file of its own that SpringBoard's preferences are left alone by, and removed otherwise.
-    const std::string managed = std::string(root) + "/Library/Managed Preferences";
-    const std::string fill = managed + "/mobile/com.apple.springboard.plist";
-    if (island_fill) {
-      mkdir(managed.c_str(), 0755);
-      mkdir((managed + "/mobile").c_str(), 0755);
-      if (FILE* f = fopen(fill.c_str(), "w")) {
-        fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-              "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-              "<plist version=\"1.0\"><dict>"
-              "<key>SBAlwaysRenderSystemApertureFillOnGPU</key><true/>"
-              "</dict></plist>\n", f);
-        fclose(f);
-      }
-    } else {
-      unlink(fill.c_str());
     }
   }
   {
