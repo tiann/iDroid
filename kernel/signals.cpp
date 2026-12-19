@@ -154,12 +154,14 @@ uint64_t take_retired() {
 // The threads that can run guest code, for thread_suspend_port to find by their ports.
 constexpr int kMaxLive = 1024;
 std::atomic<ThreadHost*> g_live[kMaxLive];
+std::atomic<int> g_unregistered{0};
 
 void live_add(ThreadHost* th) {
   for (auto& slot : g_live) {
     ThreadHost* none = nullptr;
     if (slot.compare_exchange_strong(none, th)) return;
   }
+  ++g_unregistered;
   logf("ikernel: more than %d threads: thread_suspend will not find thread %d", kMaxLive, th->host_tid);
 }
 
@@ -168,6 +170,7 @@ void live_remove(ThreadHost* th) {
     ThreadHost* was = th;
     if (slot.compare_exchange_strong(was, nullptr)) return;
   }
+  --g_unregistered;
 }
 
 bool live_has(const ThreadHost* th) {
@@ -225,8 +228,16 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
   __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
   futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
   // The main thread: a host leader that exits turns the process into a zombie in /proc.
-  if (gettid() == getpid())
-    for (;;) pause();
+  if (gettid() == getpid()) {
+    // This parked leader must never consume a process-directed signal
+    // intended for the new image running on a secondary host thread.
+    sigset_t set;
+    sigfillset(&set);
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    live_remove(th);
+    // pause() on Android can temporarily replace the blocked mask.
+    for (;;) sigsuspend(&set);
+  }
   thread_retire();
   pthread_exit(nullptr);
 }
@@ -680,6 +691,36 @@ int thread_terminate_port(uint32_t port) {
 
 bool thread_ending() { return g_tls_th && __atomic_load_n(&g_tls_th->terminating, __ATOMIC_ACQUIRE) != 0; }
 
+void end_if_terminating() {
+  if (!thread_ending()) return;
+  int32_t asked = 1;
+  if (__atomic_compare_exchange_n(&g_tls_th->terminating, &asked, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    thread_end(g_tls_th);
+}
+
+bool stop_exec_siblings() {
+  // Unlike thread_terminate, exec also ends pthreads. Never unmap their stacks
+  // while a trap can still copy out a reply or a worker can return to user code.
+  RetiredHold h;
+  // Never replace mappings on the strength of a partial registry.
+  bool alone = !g_unregistered.load();
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load();
+    if (!th || th == g_tls_th) continue;
+    alone = false;
+    int32_t none = 0;
+    if (__atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+      futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    }
+    if (load(&th->terminating) == 2) continue;
+    int32_t in = 1;
+    __atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    syscall(SYS_tgkill, getpid(), th->host_tid, kTerminateSignal);
+  }
+  return alone;
+}
+
 int thread_resume_port(uint32_t port) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
@@ -964,8 +1005,8 @@ void thread_retire() {
   if (!th) return;
   g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
-  live_remove(th);
   RetiredHold h;
+  live_remove(th);
   if (g_nretired == kMaxRetired) {
     // Full: give back the ones whose threads are gone.
     for (int i = 0; i < g_nretired;) {
@@ -987,6 +1028,8 @@ void threads_retired_reset() {
   // The threads of the parent but this one are not here.
   for (auto& slot : g_live)
     if (slot.load() != g_tls_th) slot.store(nullptr);
+  g_unregistered.store(0);
+  if (g_tls_th && !live_has(g_tls_th)) live_add(g_tls_th);
 }
 
 bool thread_registered(const ThreadHost* th) { return live_has(th); }
@@ -2176,6 +2219,11 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->can_restart = 0;
     th->thread_port_key = 0;
     th->pthread_made = 0;  // the child's one thread is its main thread
+    // A sibling may have begun exec around the host fork. Its stop request
+    // belongs to the parent and cannot be completed in this process.
+    th->terminating = th->suspend_count = th->stopped = 0;
+    th->stopped_uc = nullptr;
+    th->call_state = th->in_call ? 1 : 0;
     th->location_wait = nullptr;
   }
 }

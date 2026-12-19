@@ -2280,6 +2280,18 @@ Sys psynch_rw_lock(int kind, const uint64_t* a) {
   rw_enqueue(*q, kind, &self);
   rw_table_unlock();
   while (!self.granted.load(std::memory_order_acquire)) {
+    if (thread_ending()) {
+      // The queue holds our stack address until grant or removal.
+      rw_table_lock();
+      RwWaiter** link = &q->first[kind];
+      while (*link && *link != &self) link = &(*link)->next;
+      if (*link) {
+        *link = self.next;
+        --q->count[kind];
+      }
+      rw_table_unlock();
+      return Sys::fail(d::EINTR_);
+    }
     threads::BlockingGuard bg;
     syscall(SYS_futex, &self.granted, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
   }
@@ -2530,6 +2542,7 @@ Sys psynch_mutexwait(uint64_t m) {
   MutexGrant* g = mutex_slot(m);
   if (!g) return Sys::fail(d::ENOMEM_);
   while (true) {
+    if (thread_ending()) return Sys::fail(d::EINTR_);
     uint32_t v = g->grants.load();
     if (v > 0) {
       if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
@@ -3861,6 +3874,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // performance hint (gpu.h).
         if (app) gpu::frame_thread();
       }
+      threads::registered();
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
       return Sys::ok(0x400000DF);  // + WORKLOOP
