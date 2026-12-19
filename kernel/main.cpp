@@ -37,6 +37,7 @@
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
+#include "tcp_endpoints.h"
 #include "ipc.h"
 #include "iokit.h"
 #include "sandbox.h"
@@ -367,6 +368,7 @@ int main(int argc, char** argv) {
   proc::init_first(first_pid);
   proc::load_tweak_daemons();
   fileport::init();
+  if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
   iosurface::init();
   iokit::init_input();
