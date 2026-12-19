@@ -336,7 +336,11 @@ public final class MainActivity extends Activity {
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
         if (Build.VERSION.SDK_INT >= 28) configureDisplayCutout();
-        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            getWindow().setPreferMinimalPostProcessing(true);
+        }
+        if (Build.VERSION.SDK_INT >= 35) configureFrameRateApi35();
 
         audio = getSystemService(android.media.AudioManager.class);
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
@@ -667,6 +671,18 @@ public final class MainActivity extends Activity {
         attrs.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
                 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        getWindow().setAttributes(attrs);
+    }
+
+    /**
+     * Opts out of Android 15+ dVRR power-saving refresh stepping so LTPO panels stay at iOS's
+     * target refresh rate during subtle scrolls and animations, while keeping touch rate boost on.
+     */
+    @android.annotation.TargetApi(35)
+    private void configureFrameRateApi35() {
+        WindowManager.LayoutParams attrs = getWindow().getAttributes();
+        attrs.setFrameRatePowerSavingsBalanced(false);
+        attrs.setFrameRateBoostOnTouchEnabled(true);
         getWindow().setAttributes(attrs);
     }
 

@@ -1092,6 +1092,166 @@ void test_no_hal_no_guest_session() {
         "without a HAL, no session of iOS's threads is asked for");
 }
 
+void test_lane_never_evicted_by_queues_and_touch_boost() {
+  static std::vector<FrameHint::Thread> entries;
+  entries.clear();
+  entries.push_back({100, "reims-vgpu.wind"});
+  entries.push_back({101, "m2v-submit"});
+  entries.push_back({102, "m2v-complete"});
+  entries.push_back({103, "gpu-service"});
+  entries.push_back({104, "display-link"});
+  entries.push_back({105, "display-link-rx"});
+  // 35 older per-app rvg-queue-* threads with lower TIDs than rvg-lane-0x1000.
+  for (int32_t i = 0; i < 35; ++i) entries.push_back({200 + i, "rvg-queue-0x100"});
+  entries.push_back({900, "rvg-lane-0x1000"});
+  entries.push_back({901, "rvg-ring0-0"});
+  entries.push_back({902, "rvg-control"});
+
+  Fake fake;
+  g = &fake;
+  fake.self = 105;
+  for (const auto& e : entries) fake.threads.push_back(e.tid);
+  auto seams = test_seams();
+  seams.thread_kind = [](int32_t tid) {
+    for (const auto& e : entries)
+      if (e.tid == tid) return FrameHint::classify_comm(e.comm.c_str());
+    return FrameHint::ThreadKind::kHost;
+  };
+  FrameHint hint(seam_say, seams, &fake);
+  second(hint);
+  check(!fake.made.empty() && fake.made.back().size() == 32, "session caps at 32 threads");
+  auto has_tid = [&](int32_t tid) {
+    const auto& s = fake.made.back();
+    return std::find(s.begin(), s.end(), tid) != s.end();
+  };
+  check(has_tid(900) && has_tid(901) && has_tid(902),
+        "rvg-lane-0x1000, rvg-ring0-0, and rvg-control are never evicted by 35 rvg-queue-* threads");
+  check(has_tid(234) && !has_tid(200),
+        "newest rvg-queue-* threads outrank oldest background queues when capped at 32");
+
+  // Touch boost notifies immediately and throttles within 80 ms.
+  const size_t before = fake.workload_increases.size();
+  hint.touch_boost();
+  check(fake.workload_increases.size() == before + 1, "touch_boost notifies workload increase immediately");
+  hint.touch_boost();
+  check(fake.workload_increases.size() == before + 1, "touch_boost throttles within 80 ms");
+  fake.now += 100000000;
+  hint.touch_boost();
+  check(fake.workload_increases.size() == before + 2, "touch_boost notifies again after 80 ms");
+
+  // 40 rvg-lane-* threads must never evict rvg-ring0-0 or rvg-control, and a fresh snapshot
+  // with a new rvg-lane-* joins the session immediately without waiting 2 seconds.
+  Fake burst;
+  g = &burst;
+  burst.self = 105;
+  std::vector<FrameHint::Thread> snap = {
+      {100, "reims-vgpu.wind"}, {101, "m2v-submit"}, {102, "m2v-complete"},
+      {103, "gpu-service"}, {104, "display-link"}, {105, "display-link-rx"},
+      {110, "ImageReader-117"}, {111, "rvg-control"}, {112, "rvg-ring0-0"},
+  };
+  for (int32_t i = 0; i < 40; ++i) snap.push_back({300 + i, "rvg-lane-0x1000"});
+  for (const auto& e : snap) burst.threads.push_back(e.tid);
+  entries = snap;
+  FrameHint lane_hint(seam_say, seams, &burst);
+  lane_hint.report(4000000, 8000000, true, true);
+  auto burst_has = [&](const std::vector<int32_t>& v, int32_t tid) {
+    return std::find(v.begin(), v.end(), tid) != v.end();
+  };
+  check(!burst.made.empty() && burst_has(burst.made.back(), 110) &&
+            burst_has(burst.made.back(), 111) && burst_has(burst.made.back(), 112) &&
+            burst_has(burst.made.back(), 339) && !burst_has(burst.made.back(), 300),
+        "40 rvg-lane-* threads never evict ImageReader/rvg-control/rvg-ring0 and newest lanes win");
+  burst.now += 50000000;  // 50 ms (< 2 s interval)
+  snap.push_back({450, "rvg-lane-0x1000"});
+  lane_hint.offer_threads(snap);
+  lane_hint.report(4000000, 8000000, true, true);
+  check(burst.sets == 1 && burst_has(burst.set_to.back(), 450),
+        "a fresh placement snapshot with a new rvg-lane-* updates the session immediately");
+
+  // Spawning an unrelated compile worker must NOT let previously excluded older lanes
+  // (300..316) displace retained newer lanes or trigger a spurious setThreads call.
+  const int sets_before_compile = burst.sets;
+  burst.now += 2100000000;
+  snap.push_back({460, "rvg-compile-0"});
+  lane_hint.offer_threads(snap);
+  lane_hint.report(4000000, 8000000, true, true);
+  check(burst.sets == sets_before_compile,
+        "an unrelated compile worker does not let capped-out older lanes evict newer retained lanes");
+}
+
+void test_api35_power_efficiency_and_work_duration2() {
+  struct WorkDur {
+    int64_t start = 0;
+    int64_t total = 0;
+    int64_t cpu = 0;
+    int64_t gpu = 0;
+  };
+  struct Rec {
+    void* session = nullptr;
+    WorkDur wd;
+  };
+  static std::vector<std::pair<void*, bool>> power_eff_calls;
+  static std::vector<Rec> report2_calls;
+  static int wd_created = 0, wd_released = 0;
+  static bool fail_report2 = false;
+  power_eff_calls.clear();
+  report2_calls.clear();
+  wd_created = wd_released = 0;
+  fail_report2 = false;
+
+  Fake fake;
+  g = &fake;
+  fake.threads = {100, 101};
+  fake.guests = {{500, "SpringBoard"}};
+  auto seams = test_seams();
+  seams.prefer_power_efficiency = [](void* s, bool enabled) -> int {
+    power_eff_calls.push_back({s, enabled});
+    return 0;
+  };
+  seams.work_duration_create = []() -> void* {
+    ++wd_created;
+    return new WorkDur();
+  };
+  seams.work_duration_release = [](void* p) {
+    ++wd_released;
+    delete static_cast<WorkDur*>(p);
+  };
+  seams.work_duration_set_start = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->start = v; };
+  seams.work_duration_set_total = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->total = v; };
+  seams.work_duration_set_cpu = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->cpu = v; };
+  seams.work_duration_set_gpu = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->gpu = v; };
+  seams.report2 = [](void* s, void* p) -> int {
+    if (fail_report2) return -1;
+    report2_calls.push_back({s, *static_cast<WorkDur*>(p)});
+    return 0;
+  };
+
+  {
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500, true);
+    hint.report(4000000, 8000000);
+    check(power_eff_calls.size() == 2 && !power_eff_calls[0].second && !power_eff_calls[1].second,
+          "setPreferPowerEfficiency(false) is applied to both host and guest sessions");
+    check(report2_calls.size() == 2 &&
+              report2_calls[0].wd.gpu == 0 && report2_calls[0].wd.cpu == 4000000 &&
+              report2_calls[1].wd.gpu == 0 && report2_calls[1].wd.cpu == 4000000,
+          "reportActualWorkDuration2 reports CPU duration and leaves unmeasured GPU duration 0");
+    check(fake.reports.empty(), "legacy reportActualWorkDuration is skipped when report2 succeeds");
+
+    hint.touch_boost();
+    check(fake.workload_increases.size() == 2 &&
+              fake.workload_increases[0].cpu && fake.workload_increases[0].gpu &&
+              fake.workload_increases[1].cpu && !fake.workload_increases[1].gpu,
+          "touch_boost notifies predictive CPU+GPU workload increase on host and CPU-only on guest");
+
+    fail_report2 = true;
+    fake.now += 10000000;
+    hint.report(3000000, 8000000);
+    check(fake.reports.size() == 2, "legacy reportActualWorkDuration runs as fallback when report2 fails");
+  }
+  check(wd_created == 1 && wd_released == 1, "AWorkDuration is reused across frames and released on destruction");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1123,6 +1283,8 @@ int main() {
   test_guest_compositor_stays();
   test_no_hal_no_guest_session();
   test_driver_and_display_reader_classification();
+  test_lane_never_evicted_by_queues_and_touch_boost();
+  test_api35_power_efficiency_and_work_duration2();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

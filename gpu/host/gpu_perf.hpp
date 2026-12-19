@@ -368,17 +368,21 @@ class GpuPerf {
     return false;
   }
 
-  static constexpr int kCompileNice = 4;
+  // Lower than normal/UI/frame threads (-8..-4..0) so shader compilation never preempts
+  // active frames, without pushing compile workers into background-only EAS throttling
+  // during cold/warm app launches where frames wait on first-use pipelines.
+  static constexpr int kCompileNice = 1;
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.
   static bool is_frame_thread(const std::string& comm) {
     const auto kind = FrameHint::classify_comm(comm.c_str());
     return kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame ||
-           kind == FrameHint::ThreadKind::kVgpu || comm.compare(0, 11, "gpu-client-") == 0;
+           kind == FrameHint::ThreadKind::kVgpu || kind == FrameHint::ThreadKind::kVgpuLane ||
+           kind == FrameHint::ThreadKind::kVgpuQueue || comm.compare(0, 11, "gpu-client-") == 0;
   }
 
-  // Whether `comm` is a background shader compile pool thread: lowered to nice +4 without P-core
+  // Whether `comm` is a background shader compile pool thread: lowered to kCompileNice without P-core
   // pinning so shader compiles yield CPU and prime cores to frame and compositor threads.
   // Match only the post-rename `rvg-compile-` prefix; `reims-vgpu.grap` is shared by frame
   // workers (control, ring, queue, lane, surface) before their `rvg-*` rename and stays untouched.

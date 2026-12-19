@@ -2190,7 +2190,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // a frame's batch is handed over as the frame begins, so every move waited for the next
         // frame before iOS could have it, up to a whole refresh, and iOS's own beat found the
         // newest sample that much older.
-        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            requestUnbufferedDispatch(e);
+            DisplayLink.touchBoost(this);
+        }
         if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         if (mac && e.getActionMasked() == MotionEvent.ACTION_DOWN) mouseHasLast = false;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's

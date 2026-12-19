@@ -52,6 +52,11 @@ class DisplayOut {
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
+  void set_touch_boost(void (*cb)(void*), void* ctx) {
+    touch_boost_ctx_ = ctx;
+    touch_boost_cb_.store(cb, std::memory_order_release);
+  }
+
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
@@ -508,6 +513,11 @@ class DisplayOut {
           if (n > 0) say_("the display: incomplete release packet");
           break;
         }
+        if (p.magic == kDisplayTouchBoost) {
+          if (fence >= 0) close(fence);
+          if (auto cb = touch_boost_cb_.load(std::memory_order_acquire)) cb(touch_boost_ctx_);
+          continue;
+        }
         std::lock_guard<std::mutex> hold(lock_);
         if (released) {
           auto it = held_.find(p.a);
@@ -596,6 +606,8 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
+  std::atomic<void (*)(void*)> touch_boost_cb_{nullptr};
+  void* touch_boost_ctx_ = nullptr;
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;

@@ -414,6 +414,10 @@ class Host {
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
+    if (display_out_ && g_frame_hint) {
+      display_out_->set_touch_boost(
+          [](void* ctx) { static_cast<Host*>(ctx)->frame_hint_.touch_boost(); }, this);
+    }
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
     if (surface_ram_bytes) {
