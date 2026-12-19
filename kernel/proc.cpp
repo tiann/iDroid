@@ -2836,6 +2836,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+int set_groups(const uint32_t* gids, uint32_t n) {
+  uint32_t kept[16];
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < n && i < 16; ++i) {
+    bool dup = false;
+    for (uint32_t j = 0; j < k; ++j) dup |= kept[j] == gids[i];
+    if (!dup) kept[k++] = gids[i];
+  }
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  if (cr.euid != 0) return d::EPERM_;
+  const uint32_t seq = cr.groups_seq;
+  __atomic_store_n(&cr.groups_seq, seq + 1, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  for (uint32_t i = 0; i < 16; ++i) __atomic_store_n(&cr.groups[i], i < k ? kept[i] : 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&cr.ngroups, k, __ATOMIC_RELAXED);
+  __atomic_store_n(&cr.groups_seq, seq + 2, __ATOMIC_RELEASE);
+  return 0;
+}
+
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
   // Serialize the decision and commit with other setters and fork's credential snapshot.
   shm::Hold h(g->lock);
