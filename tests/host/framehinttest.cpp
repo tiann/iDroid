@@ -1092,6 +1092,30 @@ void test_no_hal_no_guest_session() {
         "without a HAL, no session of iOS's threads is asked for");
 }
 
+// When the panel drops from 120 Hz to 60 Hz mid-spike, keep the tighter ADPF target until a frame
+// finishes within the new refresh period; relax immediately for idle or smooth 60 fps frames, and
+// tighten immediately on 60 Hz -> 120 Hz.
+void test_target_held_on_spike_relaxed_when_caught_up() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  // Start at 120 Hz (8.33 ms period -> 6.25 ms target).
+  hint.report(4000000, 8333332);
+  check(fake.targets == std::vector<int64_t>({6249999}), "initial 120 Hz target");
+  // Drop to 60 Hz (16.67 ms) during a 40 ms spike: keep the tighter 6.25 ms target.
+  hint.report(40000000, 16666665);
+  check(fake.targets.size() == 1, "target stays tight while frame exceeds new 60 Hz period");
+  // Smooth 60 fps frame (9 ms <= 16.67 ms): relax immediately so 60 fps does not stay boosted.
+  hint.report(9000000, 16666665);
+  check(fake.targets == std::vector<int64_t>({6249999, 12499998}),
+        "target relaxes once frames fit within the 60 Hz period");
+  // Switch back to 120 Hz during a spike: tighten immediately.
+  hint.report(30000000, 8333332);
+  check(fake.targets == std::vector<int64_t>({6249999, 12499998, 6249999}),
+        "tightening to 120 Hz applies immediately even during a spike");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1121,6 +1145,7 @@ int main() {
   test_guest_capped_session_follows();
   test_guest_no_retry_while_threads_stand();
   test_guest_compositor_stays();
+  test_target_held_on_spike_relaxed_when_caught_up();
   test_no_hal_no_guest_session();
   test_driver_and_display_reader_classification();
   if (failures) {
