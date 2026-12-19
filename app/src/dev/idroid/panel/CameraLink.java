@@ -7,6 +7,9 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.hardware.camera2.params.MeteringRectangle;
+import java.io.DataInputStream;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
@@ -57,6 +60,7 @@ final class CameraLink implements Closeable {
         final boolean wide;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
+        final CameraMetering.State metering = new CameraMetering.State();
         boolean asked; // UI thread only, once per guest connection
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
@@ -98,6 +102,10 @@ final class CameraLink implements Closeable {
     private ImageReader stillReader;
     private CameraCaptureSession session;
     private Integer cameraRotation;
+    private CameraCharacteristics characteristics;
+    private int streamRotation;
+    private final Runnable resumeContinuousFocus = this::endScan;
+    private boolean scanning;
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
@@ -168,8 +176,14 @@ final class CameraLink implements Closeable {
             }
             Client active = client;
             activity.runOnUiThread(() -> startWhenAllowed(active));
-            while (socket.getInputStream().read() == 1)
-                handler.post(() -> captureStill(active));
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            for (int command; (command = input.read()) != -1;) {
+                if (command == 1) handler.post(() -> captureStill(active));
+                else {
+                    CameraMetering update = CameraMetering.read(command, input);
+                    handler.post(() -> meter(active, update));
+                }
+            }
         } catch (IOException e) {
             if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
         } finally {
@@ -241,6 +255,8 @@ final class CameraLink implements Closeable {
                         }
                         camera = device;
                         cameraRotation = rotation;
+                        characteristics = info;
+                        streamRotation = degrees;
                         zoomRatio = source.zoom;
                         copyRotation = softwareRotation;
                         startPreview(client, source);
@@ -517,14 +533,92 @@ final class CameraLink implements Closeable {
     }
 
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
+        return builder(template, target).build();
+    }
+
+    private CaptureRequest.Builder builder(int template, Surface target) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
+        if (scanning) builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+        region(builder, activeClient.metering.af, CameraCharacteristics.CONTROL_MAX_REGIONS_AF, CaptureRequest.CONTROL_AF_REGIONS);
+        region(builder, activeClient.metering.ae, CameraCharacteristics.CONTROL_MAX_REGIONS_AE, CaptureRequest.CONTROL_AE_REGIONS);
+        if (activeClient.metering.bias != null) {
+            android.util.Range<Integer> range = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            android.util.Rational step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if (range != null && step != null && step.floatValue() > 0)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        activeClient.metering.bias.compensation(step.floatValue(), range.getLower(), range.getUpper()));
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
         if (torchOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
         builder.addTarget(target);
-        return builder.build();
+        return builder;
+    }
+
+    private void meter(Client client, CameraMetering update) {
+        if (current != client) return;
+        client.metering.update(update);
+        if (update.kind == CameraMetering.CLEAR_AF && activeClient == client) {
+            handler.removeCallbacks(resumeContinuousFocus);
+            scanning = false;
+        }
+        if (activeClient == client && session != null) applyMetering(client);
+    }
+
+    private void applyMetering(Client client) {
+        try {
+            Surface target = reader.getSurface();
+            boolean trigger = client.metering.takeTrigger();
+            if (trigger) {
+                int[] modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+                if (modes != null)
+                    for (int mode : modes)
+                        if (mode == CaptureRequest.CONTROL_AF_MODE_AUTO) scanning = true;
+            }
+            if (trigger && scanning) {
+                // Keep AUTO in the repeating request while the one-shot scan completes.
+                handler.removeCallbacks(resumeContinuousFocus);
+                handler.postDelayed(resumeContinuousFocus, 3000);
+            }
+            session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, target), null, handler);
+            if (trigger && scanning) {
+                CaptureRequest.Builder scan = builder(CameraDevice.TEMPLATE_PREVIEW, target);
+                scan.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+                session.capture(scan.build(), null, handler);
+            }
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w("iDroidCamera", "Metering update failed", e);
+        }
+    }
+
+    private void endScan() {
+        scanning = false;
+        if (session == null || current != activeClient) return;
+        try {
+            session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), null, handler);
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w("iDroidCamera", "Cannot resume autofocus", e);
+        }
+    }
+
+    private void region(CaptureRequest.Builder builder, CameraMetering point,
+                        CameraCharacteristics.Key<Integer> limit, CaptureRequest.Key<MeteringRectangle[]> key) {
+        if (point == null) return;
+        Integer count = characteristics.get(limit);
+        Rect area = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (area == null || area.isEmpty() || count == null || count < 1) return;
+        int side = Math.max(1, Math.min(area.width(), area.height()) / 8);
+        boolean swap = copyRotation == 90 || copyRotation == 270;
+        int[] xy = point.sensor(activeClient.metering, streamRotation,
+                swap ? reader.getHeight() : reader.getWidth(), swap ? reader.getWidth() : reader.getHeight(),
+                area.width(), area.height());
+        int x = area.left + xy[0], y = area.top + xy[1];
+        int left = Math.max(area.left, Math.min(area.right - side, x - side / 2));
+        int top = Math.max(area.top, Math.min(area.bottom - side, y - side / 2));
+        builder.set(key, new MeteringRectangle[]{new MeteringRectangle(left, top, side, side,
+                MeteringRectangle.METERING_WEIGHT_MAX)});
     }
 
     private void startPreview(Client client, Source source) {
@@ -551,7 +645,6 @@ final class CameraLink implements Closeable {
         List<Surface> targets = new ArrayList<>();
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
-        CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
         final int opened = generation;
         camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
             @Override public void onConfigured(CameraCaptureSession configured) {
@@ -572,6 +665,13 @@ final class CameraLink implements Closeable {
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
+                    if (client.metering.pending) {
+                        handler.post(() -> {
+                            if (session == configured && current == client && client.metering.pending)
+                                applyMetering(client);
+                        });
+                    }
+                    CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
@@ -719,6 +819,8 @@ final class CameraLink implements Closeable {
 
     private void releaseCamera() {
         generation++;
+        scanning = false;
+        handler.removeCallbacks(resumeContinuousFocus);
         activeClient = null;
         torchOn = false;
         TorchLink.cameraClosed(torch);

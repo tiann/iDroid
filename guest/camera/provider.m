@@ -345,6 +345,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     pthread_mutex_unlock(&state->lock);
     if (torch_host_has_flash(state))
       props[@"TorchLevel"] = [NSDictionary dictionary];
+    for (NSString *key in @[@"AFWindowParams", @"AEWindowParams", @"AutoFocusNow",
+                            @"FocusNow", @"ExposureBias"])
+      props[key] = empty;
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
@@ -382,6 +385,72 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   }
   return *out ? 0 : -12784;
 }
+// Stream keys from CMCapture's kFigCaptureStreamProperty and kFigCapturePropertyValue.
+// Commands share the shutter socket. Keep each update in one send under state->lock.
+static void send_control(struct StreamState *state, NSString *key, id value) {
+  if (!state->control) return;
+  uint8_t packet[6];
+  size_t size;
+  if ([key isEqual:@"VideoOutputConfigurations"]) {
+    // Only PrimaryScaler supplies the viewfinder. A recorder may have a different crop.
+    NSDictionary *config = [value isKindOfClass:[NSDictionary class]] ? value[@"PrimaryScaler"] : nil;
+    id pool = [config isKindOfClass:[NSDictionary class]] ? config[@"BufferPool"] : nil;
+    NSDictionary *attrs = pool && pool != [NSNull null] ?
+        (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : nil;
+    unsigned w = [attrs[(NSString *)kCVPixelBufferWidthKey] unsignedIntValue];
+    unsigned h = [attrs[(NSString *)kCVPixelBufferHeightKey] unsignedIntValue];
+    packet[0] = 2;
+    packet[1] = 7;
+    packet[2] = w >> 8;
+    packet[3] = w;
+    packet[4] = h >> 8;
+    packet[5] = h;
+    size = 6;
+  } else if (!value) {
+    packet[0] = 2;
+    if ([key isEqual:@"AFWindowParams"]) packet[1] = 4;
+    else if ([key isEqual:@"AEWindowParams"]) packet[1] = 5;
+    else if ([key isEqual:@"ExposureBias"]) packet[1] = 6;
+    else return;
+    size = 2;
+  } else if ([key isEqual:@"ExposureBias"]) {
+    if ([value isKindOfClass:[NSDictionary class]]) value = value[@"ExposureBias"];
+    if (![value isKindOfClass:[NSNumber class]] || !isfinite([value doubleValue])) return;
+    packet[0] = 3;
+    packet[1] = (int8_t)lround(fmax(-127, fmin(127, [value doubleValue] * 16)));
+    size = 2;
+  } else if ([key isEqual:@"AutoFocusNow"] || [key isEqual:@"FocusNow"]) {
+    packet[0] = 2;
+    packet[1] = 0;
+    size = 2;
+  } else if ([key isEqual:@"AFWindowParams"] || [key isEqual:@"AEWindowParams"]) {
+    if ([value isKindOfClass:[NSArray class]]) value = [value firstObject];
+    if (![value isKindOfClass:[NSDictionary class]]) return;
+    for (NSString *field in @[@"hStart", @"vStart", @"width", @"height"])
+      if (![value[field] isKindOfClass:[NSNumber class]]) return;
+    double w = [value[@"width"] doubleValue], h = [value[@"height"] doubleValue];
+    double x = [value[@"hStart"] doubleValue] + w / 2;
+    double y = [value[@"vStart"] doubleValue] + h / 2;
+    if (!(w > 0 && h > 0 && x >= 0 && y >= 0)) return;
+    if (w > 1 || h > 1 || x > 1 || y > 1) {
+      x /= state->width;
+      y /= state->height;
+    }
+    if (!(x <= 1 && y <= 1)) return;
+    packet[0] = 2;
+    packet[1] = [key isEqual:@"AFWindowParams"] ? 1 : 2;
+    packet[2] = lround(x * 255);
+    packet[3] = lround(y * 255);
+    size = 4;
+  } else return;
+  ssize_t n;
+  do {
+    n = send(state->control - 1, packet, size, MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  // A partial command would consume the next shutter as data.
+  if (n > 0 && n < (ssize_t)size) shutdown(state->control - 1, SHUT_RDWR);
+}
+
 static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("FormatIndex")))
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
@@ -415,6 +484,7 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
+  send_control(state, (NSString *)k, (id)v);
   pthread_mutex_unlock(&state->lock);
   [old release];
   return 0;
@@ -717,6 +787,8 @@ static int start_stream(CFTypeRef stream) {
   uint64_t session = ++state->session;
   state->hasStillOutput = hasStillOutput;
   state->control = control + 1;
+  for (NSString *key in @[@"VideoOutputConfigurations", @"AFWindowParams", @"AEWindowParams", @"ExposureBias"])
+    if (state->properties[key]) send_control(state, key, state->properties[key]);
   state->pumping = true;
   state->hasPumpThread = false;
   CFRetain(stream);
