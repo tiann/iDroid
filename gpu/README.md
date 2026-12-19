@@ -700,11 +700,16 @@ instances' and triangles' writes. Core Animation clears, fills and blits a path'
 coverage with instanced strips that read it in place: drawn whole, their instances
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
-The restart is left out where the draw before, in the same rendering instance,
-was itself a split draw that fetched all the colours this one fetches.
-The in-pass barrier orders the first piece just as it orders later pieces.
-The `reims-vgpu: passes over` line in the GPU host's log counts skipped
-restarts.
+The restart is left out before the first split of a rendering instance when no
+draw has run in it yet, the pass has one layer and one sample, no write, owed
+barrier or shadow copy needs the restart, and every fetched colour is read in
+place through the pass's own inputs: the in-place load-to-read barrier already
+orders the load. It is left out after a later split where the draw before, in
+the same rendering instance, was itself a split draw that fetched all the
+colours this one fetches and no intervening ordinary draw could have written a
+pixel it reads; the in-pass barrier orders the first piece just as it orders
+later pieces. The `reims-vgpu: passes over` line in the GPU host's log counts
+skipped restarts.
 
 After the first split, a 4 × 8 grid tracks the union of the scissors of
 intervening ordinary colour draws. A later split can skip the restart when
