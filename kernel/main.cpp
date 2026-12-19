@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
     const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
     snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
-             iokit::g_dynamic_island ? " island" : "");
+             iokit::g_dynamic_island ? " island" : (identity::display_scale() == 2 ? " notch2x" : ""));
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');

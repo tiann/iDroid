@@ -1993,6 +1993,11 @@ int main() {
     put32(island, 16);
     expect("no island without --dynamic-island",
            ask(2812, static_cast<uint32_t>(node), island), kIOReturnNoResources);
+    std::string subtype, reply;
+    putCStr(subtype, "artwork-device-subtype");
+    put32(subtype, 16);
+    expect("read 2x notch subtype", ask(2812, static_cast<uint32_t>(node), subtype, &reply), 0);
+    expect("2x notch subtype", reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 1792, 1);
   }
   std::string text;
   putCStr(text, "Text");

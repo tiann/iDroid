@@ -1385,7 +1385,18 @@ void load() {
   if (product)
     if (const Value* v = product->props.get("island-notch-location"))
       native_island = v->s.find_first_not_of('\0') != std::string::npos;
-  if (product && identity::phone() && (g_dynamic_island || native_island)) {
+  auto u32 = [](uint32_t v) {
+    Value d;
+    d.t = Value::kData;
+    d.s.assign(reinterpret_cast<const char*>(&v), 4);
+    return d;
+  };
+  if (product && identity::phone() && identity::display_scale() == 2 &&
+      !g_dynamic_island && !native_island) {
+    // UIKit selects a status bar shape by artwork subtype. Pair the 2x backing
+    // scale with the iPhone 11 notch (828 x 1792), keeping the requested panel size.
+    set_prop(product->props, "artwork-device-subtype", u32(1792));
+  } else if (product && identity::phone() && (g_dynamic_island || native_island)) {
     // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
     // around it, the corners) follows /product's artwork-device-subtype and
     // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
@@ -1399,12 +1410,6 @@ void load() {
     const gen::IslandPhone* model = &gen::kIslandPhones[0];
     for (const auto& m : gen::kIslandPhones)
       if (distance(m) < distance(*model)) model = &m;
-    auto u32 = [](uint32_t v) {
-      Value d;
-      d.t = Value::kData;
-      d.s.assign(reinterpret_cast<const char*>(&v), 4);
-      return d;
-    };
     if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
     set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
     // The radius in pixels, then the scale it is at.
