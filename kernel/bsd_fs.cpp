@@ -2500,7 +2500,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
       struct stat st;
       if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
-      bool follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20 /*AT_SYMLINK_NOFOLLOW*/));
+      bool follow = n != B_lchown && !(n == B_fchownat && d::at_link_itself(a[4]));
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
       if (fd < 0) {
         e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp) : path::resolve(gstr(a[0]), follow, hp);

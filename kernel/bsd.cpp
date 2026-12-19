@@ -3063,7 +3063,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
-      bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
+      bool follow = !d::at_link_itself(a[3]);
       struct stat st;
       bool have_st = false;
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
@@ -3087,7 +3087,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
       const size_t asked_len = strlen(asked);
       const bool as_dir = asked_len > 1 && asked[asked_len - 1] == '/';
-      const bool link_itself = (aflags & d::AT_SYMLINK_NOFOLLOW_) && !as_dir;
+      const bool link_itself = d::at_link_itself(aflags) && !as_dir;
       int e = n == B_access ? path::resolve(asked, true, hp)
                             : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp);
       if (e) return Sys::fail(e);

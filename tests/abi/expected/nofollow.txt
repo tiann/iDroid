@@ -34,6 +34,8 @@ getattrlist prefix dir link slash NOFOLLOW_ANY: r=-1 errno=62
 getattrlist dir link slash NOFOLLOW: r=0 errno=0 type=2
 getattrlist dir link slash NOFOLLOW_ANY: r=-1 errno=62
 getattrlist reg slash: r=-1 errno=20
+fstatat final link NOFOLLOW_ANY: r=0 errno=0 link=1
+fstatat final dir link NOFOLLOW_ANY: r=0 errno=0 link=1
 setattrlist prefix final link: r=-1 errno=62
 setattrlist prefix final link NOFOLLOW: r=0 errno=0
 end: reached

@@ -180,6 +180,14 @@ int main(void) {
           getattrlist(lnkdir_slash, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW_ANY));
   errno = 0;
   rec_err("getattrlist reg slash", getattrlist(reg_slash, &al, &abuf, sizeof abuf, 0));
+  // fstatat(AT_SYMLINK_NOFOLLOW_ANY) on a final link: the link itself, as FSOPT_NOFOLLOW_ANY
+  // (ditto copies a framework's links to folders this way).
+  errno = 0;
+  r = fstatat(AT_FDCWD, lnk, &st, AT_SYMLINK_NOFOLLOW_ANY);
+  REC("fstatat final link NOFOLLOW_ANY", "r=%d errno=%d link=%d", r, r ? errno : 0, r == 0 && S_ISLNK(st.st_mode));
+  errno = 0;
+  r = fstatat(AT_FDCWD, lnkdir, &st, AT_SYMLINK_NOFOLLOW_ANY);
+  REC("fstatat final dir link NOFOLLOW_ANY", "r=%d errno=%d link=%d", r, r ? errno : 0, r == 0 && S_ISLNK(st.st_mode));
 
   struct attrlist empty = {.bitmapcount = ATTR_BIT_MAP_COUNT};
   errno = 0;

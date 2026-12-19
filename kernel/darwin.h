@@ -44,6 +44,10 @@ inline constexpr int AT_FDCWD_ = -2;
 inline constexpr int AT_EACCESS_ = 0x10;
 inline constexpr int AT_SYMLINK_NOFOLLOW_ = 0x20;
 inline constexpr int AT_REMOVEDIR_ = 0x80;
+// AT_SYMLINK_NOFOLLOW_ANY (0x800) leaves the last component a link as AT_SYMLINK_NOFOLLOW
+// does (ditto copies a framework's links to folders with it); links before it are followed.
+inline constexpr int AT_SYMLINK_NOFOLLOW_ANY_ = 0x800;
+inline bool at_link_itself(uint64_t flags) { return flags & (AT_SYMLINK_NOFOLLOW_ | AT_SYMLINK_NOFOLLOW_ANY_); }
 // The bits fstatat, and fchmodat and fchownat, take for flags: AT_SYMLINK_NOFOLLOW 0x20,
 // AT_SYMLINK_NOFOLLOW_ANY 0x800, AT_RESOLVE_BENEATH 0x2000 and AT_UNIQUE 0x8000, and of
 // fstatat alone AT_REALDEV 0x200 and AT_FDONLY 0x400. XNU answers EINVAL for any other bit

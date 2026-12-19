@@ -1125,6 +1125,72 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+// A mount point outside /Volumes: the volume attaches in /Volumes and the place asked for
+// becomes a link to it. A detach by the volume's own path removes the link (and only that
+// link: a user's own shortcut stays), the place can be attached at again, an attach whose
+// link cannot be made fails and leaves nothing attached, a place whose folder is missing
+// fails before anything is unpacked, and a place inside another (read-only) volume is refused.
+static void test_external_mount_point(const std::string& top) {
+  std::string root = top + "/root", tmp = root + "/tmp";
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  mkdir((root + "/Users").c_str(), 0755);
+  mkdir((root + "/Users/u").c_str(), 0755);
+  mkdir(tmp.c_str(), 0777);
+  put_file(root + "/Users/u/Ext.dmg", 4096);
+  char on[1024] = "", msg[1024] = "", to[1024];
+  struct stat st;
+
+  int e = diskimage::attach("/Users/u/Ext.dmg", "/tmp/x", true, on, sizeof on, msg, sizeof msg);
+  ssize_t n = readlink((tmp + "/x").c_str(), to, sizeof to - 1);
+  if (n >= 0) to[n] = 0;
+  check(e == 0 && strncmp(on, "/Volumes/", 9) == 0 && n > 0 && strcmp(to, on) == 0,
+        "an attach at /tmp/x attaches in /Volumes, with /tmp/x a link to it");
+  symlink(on, (root + "/Users/u/shortcut").c_str());
+  check(diskimage::detach(on, true) == 0 && lstat((tmp + "/x").c_str(), &st) != 0,
+        "a detach by the volume's own path removes the link");
+  check(exists(root + "/Users/u/shortcut"), "a link of the user's own to the volume stays");
+  unlink((root + "/Users/u/shortcut").c_str());
+
+  mkdir((tmp + "/x").c_str(), 0700);
+  e = diskimage::attach("/Users/u/Ext.dmg", "/tmp/x", true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && lstat((tmp + "/x").c_str(), &st) == 0 && S_ISLNK(st.st_mode),
+        "the place attaches again, its empty folder replaced by the link");
+  std::string vol = root + on;
+  check(e == 0 && diskimage::detach(on, true) == 0 && !exists(tmp + "/x") && !exists(vol), "and detaches");
+
+  // A link put at the recorded place meanwhile is not the attach's: it stays.
+  e = diskimage::attach("/Users/u/Ext.dmg", "/tmp/x", true, on, sizeof on, msg, sizeof msg);
+  unlink((tmp + "/x").c_str());
+  symlink(on, (tmp + "/x").c_str());
+  check(e == 0 && diskimage::detach(on, true) == 0 && exists(tmp + "/x"), "a replaced link is left alone");
+  unlink((tmp + "/x").c_str());
+
+  e = diskimage::attach("/Users/u/Ext.dmg", "/tmp/none/x", true, on, sizeof on, msg, sizeof msg);
+  check(e == darwin::ENOENT_ && count_prefixed(root + "/Volumes", ".idroid-attach-") == 0,
+        "a place whose folder is missing fails, nothing unpacked");
+
+  mkdir((tmp + "/ro").c_str(), 0555);
+  e = diskimage::attach("/Users/u/Ext.dmg", "/tmp/ro/x", true, on, sizeof on, msg, sizeof msg);
+  bool left = false;
+  std::vector<trap::AttachedVolume> vols(16);
+  int count = trap::list_volumes(vols.data(), 16);
+  for (int i = 0; i < count; ++i) left |= strstr(vols[i].on, "/Volumes/Fake") == vols[i].on;
+  check(getuid() == 0 || (e != 0 && !left && !exists(tmp + "/ro/x")),
+        "an attach whose link cannot be made fails, and its volume goes again");
+  rmdir((tmp + "/ro").c_str());
+
+  e = diskimage::attach("/Users/u/Ext.dmg", "/Volumes/Holder", true, on, sizeof on, msg, sizeof msg);
+  char on2[1024] = "";
+  put_file(root + "/Users/u/Ext2.dmg", 4096);
+  int e2 = diskimage::attach("/Users/u/Ext2.dmg", "/Volumes/Holder/App.app/inner", true, on2, sizeof on2, msg,
+                             sizeof msg);
+  check(e == 0 && e2 == darwin::EROFS_, "a place inside another volume is refused as read-only");
+  if (e == 0) diskimage::detach(on, true);
+  diskimage::g_fwprep = nullptr;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1153,6 +1219,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_external_mount_point(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 
