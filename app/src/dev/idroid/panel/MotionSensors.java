@@ -89,7 +89,10 @@ final class MotionSensors implements SensorEventListener {
         if (us != 0) refreshDisplayRotation();
         if (sensor == DEVICE_MOTION) {
             if (rotation == null) return;
-            if (motion != null) manager.unregisterListener(motion);
+            if (motion != null) {
+                manager.unregisterListener(motion);
+                motion.stop();
+            }
             micros[sensor] = us;
             motion = us == 0 ? null : new DeviceMotion(Math.max(us, FASTEST_US));
             if (motion != null) motion.start();
@@ -134,7 +137,10 @@ final class MotionSensors implements SensorEventListener {
     /** All off: the link is gone (a new one says again what it wants). */
     synchronized void off() {
         manager.unregisterListener(this);
-        if (motion != null) manager.unregisterListener(motion);
+        if (motion != null) {
+            manager.unregisterListener(motion);
+            motion.stop();
+        }
         motion = null;
         java.util.Arrays.fill(gates, null);
         manager.unregisterListener(orientation);
@@ -210,11 +216,27 @@ final class MotionSensors implements SensorEventListener {
     // A new registration starts with empty caches, even on a reconnect at the same rate.
     private final class DeviceMotion implements SensorEventListener {
         private final int us, rateLatency, accelerationLatency;
-        private final MotionAxes.RateGate gate = new MotionAxes.RateGate();
         private final float[] lastRate = new float[3], lastAcceleration = new float[3];
         private final float[] quaternion = new float[4], motionSample = new float[10];
         private long rateTime, accelerationTime = -1;
-        private volatile MotionAxes.RawAcceleration raw;
+        private MotionAxes.MotionPacer pacer;
+        private final Runnable flushPending = () -> {
+            synchronized (MotionSensors.this) {
+                if (motion == this && pacer != null) pacer.onFlushTimeout(G);
+            }
+        };
+        private final Runnable coalesceTimeout = () -> {
+            synchronized (MotionSensors.this) {
+                if (motion == this && pacer != null) pacer.onCoalesceTimeout(G);
+            }
+        };
+        private final MotionAxes.MotionPacer.Callback pacerCallback = new MotionAxes.MotionPacer.Callback() {
+            @Override public void emit(long ns, float[] q, float[] acceleration) { send(ns, q, acceleration); }
+            @Override public void scheduleFlush(long delayMs) { handler.postDelayed(flushPending, delayMs); }
+            @Override public void cancelFlush() { handler.removeCallbacks(flushPending); }
+            @Override public void scheduleCoalesce(long delayMs) { handler.postDelayed(coalesceTimeout, delayMs); }
+            @Override public void cancelCoalesce() { handler.removeCallbacks(coalesceTimeout); }
+        };
 
         DeviceMotion(int us) {
             this.us = us;
@@ -231,15 +253,22 @@ final class MotionSensors implements SensorEventListener {
             Sensor accel = sensors[ACCELEROMETER];
             if (!manager.registerListener(this, rotation, us, handler)) return;
             if (rate != null) manager.registerListener(this, rate, us, rateLatency, handler);
+            MotionAxes.RawAcceleration raw = null;
             if (userAcceleration != null && accel != null && userAcceleration.getFifoMaxEventCount() == 0
-                    && MotionAxes.useRaw(us, userAcceleration.getMaxDelay(), accel.getMaxDelay())) {
+                    && MotionAxes.useRaw(us, userAcceleration.getMaxDelay(), accel.getMaxDelay())
+                    && manager.registerListener(this, accel, us, handler)) {
                 raw = new MotionAxes.RawAcceleration();
-                if (manager.registerListener(this, accel, us, handler)) return;
-                raw = null;
             }
-            if (userAcceleration != null) {
+            pacer = new MotionAxes.MotionPacer(us, raw, pacerCallback);
+            if (raw == null && userAcceleration != null) {
                 manager.registerListener(this, userAcceleration, us, accelerationLatency, handler);
             }
+        }
+
+        void stop() {
+            if (pacer != null) pacer.cancel();
+            handler.removeCallbacks(flushPending);
+            handler.removeCallbacks(coalesceTimeout);
         }
 
         private boolean fresh(long ns, long at, int latencyUs) {
@@ -256,46 +285,43 @@ final class MotionSensors implements SensorEventListener {
                 rateTime = e.timestamp;
                 return;
             }
-            if (e.sensor == sensors[ACCELEROMETER]) {
-                MotionAxes.RawAcceleration r = raw;
-                if (r != null) r.record(e.timestamp, e.values);
-                return;
-            }
             if (e.sensor == userAcceleration) {
                 // iOS's is in g, and the acceleration itself (Android's is the force).
                 for (int i = 0; i < 3; ++i) lastAcceleration[i] = -e.values[i] / G;
                 accelerationTime = e.timestamp;
                 return;
             }
-            if (!gate.accept(e.timestamp, us)) return;
             synchronized (MotionSensors.this) {
-                if (motion == this) send(e);
+                if (motion != this || pacer == null) return;
+                if (e.sensor == sensors[ACCELEROMETER]) {
+                    pacer.onRawAcceleration(e.timestamp, e.values, G);
+                    return;
+                }
+                SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
+                pacer.onAttitude(e.timestamp, SystemClock.elapsedRealtimeNanos(), quaternion, G);
             }
         }
 
-        private void send(SensorEvent e) {
+        private void send(long ns, float[] q, float[] acceleration) {
             int rot = cachedPortraitRotation;
-            SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
             float[] m = motionSample;
             java.util.Arrays.fill(m, 0f);
-            MotionAxes.remapQuaternion(rot, quaternion, m);
-            if (fresh(e.timestamp, rateTime, rateLatency)) {
+            MotionAxes.remapQuaternion(rot, q, m);
+            if (fresh(ns, rateTime, rateLatency)) {
                 m[4] = MotionAxes.remapX(rot, lastRate[0], lastRate[1]);
                 m[5] = MotionAxes.remapY(rot, lastRate[0], lastRate[1]);
                 m[6] = lastRate[2];
             }
-            float[] acceleration = null;
-            MotionAxes.RawAcceleration r = raw;
-            if (r != null)
-                acceleration = r.sample(e.timestamp, quaternion, G);
-            else if (fresh(e.timestamp, accelerationTime, accelerationLatency))
+            if (acceleration == null && !pacer.usesRaw()
+                    && fresh(ns, accelerationTime, accelerationLatency)) {
                 acceleration = lastAcceleration;
+            }
             if (acceleration != null) {
                 m[7] = MotionAxes.remapX(rot, acceleration[0], acceleration[1]);
                 m[8] = MotionAxes.remapY(rot, acceleration[0], acceleration[1]);
                 m[9] = acceleration[2];
             }
-            link.deviceMotion(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m);
+            link.deviceMotion(ns - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m);
         }
 
         @Override

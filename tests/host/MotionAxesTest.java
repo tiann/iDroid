@@ -244,6 +244,236 @@ public final class MotionAxesTest {
             prevQ = curQ;
         }
         check(cyclesOk, "oversampled accel with delayed attitude delivery stays interpolated across cycles");
+
+        // Consumed exact/trailing readings never replay, and backward attitudes do not clear tracking.
+        raw = new MotionAxes.RawAcceleration();
+        raw.record(0, new float[]{G / 2, 0, G});
+        float[] exact0 = raw.sample(0, flat, G);
+        boolean noReplay0 = exact0 != null && near(exact0[0], -0.5f) &&
+                raw.sample(200_000_000, flat, G) == null;
+        raw.record(200_000_000, new float[]{-G / 4, 0, G});
+        boolean exact200 = raw.sample(200_000_000, flat, G) != null;
+        boolean backwardDropped = raw.sample(190_000_000, flat, G, MotionAxes.COALESCE_NS) == null &&
+                raw.sample(400_000_000, flat, G) == null;
+        raw.record(401_000_000, new float[]{G / 4, 0, G});
+        float[] trail400 = raw.sample(400_000_000, flat, G, MotionAxes.COALESCE_NS);
+        boolean noReplayTrail = trail400 != null && near(trail400[0], -0.25f) &&
+                raw.sample(600_000_000, flat, G, MotionAxes.COALESCE_NS) == null;
+        check(noReplay0 && exact200 && backwardDropped && noReplayTrail,
+              "consumed readings never replay and backward attitudes preserve consumed state");
+    }
+
+    private static final class PacerRig implements MotionAxes.MotionPacer.Callback {
+        final java.util.List<long[]> times = new java.util.ArrayList<long[]>();
+        final java.util.List<float[]> qs = new java.util.ArrayList<float[]>(),
+                accels = new java.util.ArrayList<float[]>();
+        final MotionAxes.MotionPacer pacer;
+        long nowNs, lastEmittedNs = -1, maxAgeNs, flushAtNs = -1, coalesceAtNs = -1;
+        int flushScheduled, flushFired, flushCancelled, coalesceScheduled, coalesceFired, coalesceCancelled;
+
+        PacerRig(int us, boolean withRaw) {
+            pacer = new MotionAxes.MotionPacer(us, withRaw ? new MotionAxes.RawAcceleration() : null, this);
+        }
+
+        @Override public void emit(long ns, float[] q, float[] accel) {
+            if (lastEmittedNs >= 0) maxAgeNs = Math.max(maxAgeNs, nowNs - lastEmittedNs);
+            times.add(new long[]{nowNs, ns});
+            qs.add(q.clone());
+            accels.add(accel == null ? null : accel.clone());
+            lastEmittedNs = ns;
+        }
+
+        @Override public void scheduleFlush(long delayMs) { flushScheduled++; flushAtNs = nowNs + delayMs * 1_000_000L; }
+        @Override public void cancelFlush() { flushCancelled++; flushAtNs = -1; }
+        @Override public void scheduleCoalesce(long delayMs) { coalesceScheduled++; coalesceAtNs = nowNs + delayMs * 1_000_000L; }
+        @Override public void cancelCoalesce() { coalesceCancelled++; coalesceAtNs = -1; }
+
+        void advanceTo(long targetNs) {
+            while (true) {
+                long next = Long.MAX_VALUE;
+                boolean runCoalesce = false;
+                if (flushAtNs >= 0 && flushAtNs <= targetNs && flushAtNs < next) next = flushAtNs;
+                if (coalesceAtNs >= 0 && coalesceAtNs <= targetNs && coalesceAtNs <= next) {
+                    next = coalesceAtNs;
+                    runCoalesce = true;
+                }
+                if (next == Long.MAX_VALUE) break;
+                nowNs = next;
+                if (lastEmittedNs >= 0) maxAgeNs = Math.max(maxAgeNs, nowNs - lastEmittedNs);
+                if (runCoalesce) { coalesceAtNs = -1; coalesceFired++; pacer.onCoalesceTimeout(G); }
+                else { flushAtNs = -1; flushFired++; pacer.onFlushTimeout(G); }
+            }
+            nowNs = targetNs;
+            if (lastEmittedNs >= 0) maxAgeNs = Math.max(maxAgeNs, nowNs - lastEmittedNs);
+        }
+
+        void attitude(long sampleMs, long deliverMs, float[] q) {
+            advanceTo(deliverMs * 1_000_000L);
+            float[] scratch = q.clone();
+            pacer.onAttitude(sampleMs * 1_000_000L, nowNs, scratch, G);
+            java.util.Arrays.fill(scratch, 99f);
+        }
+
+        void accel(long sampleMs, long deliverMs, float[] values) {
+            advanceTo(deliverMs * 1_000_000L);
+            float[] scratch = values.clone();
+            pacer.onRawAcceleration(sampleMs * 1_000_000L, scratch, G);
+            java.util.Arrays.fill(scratch, 99f);
+        }
+
+        boolean emittedMs(long... expectedMs) {
+            if (times.size() != expectedMs.length) return false;
+            for (int i = 0; i < expectedMs.length; i++) {
+                if (times.get(i)[1] != expectedMs[i] * 1_000_000L) return false;
+            }
+            return true;
+        }
+    }
+
+    private static void testIdleFlush() {
+        float[] flat = {1, 0, 0, 0}, pitch = {S2, S2, 0, 0};
+
+        PacerRig steady5 = new PacerRig(200_000, false);
+        for (int i = 0; i < 5; i++) steady5.attitude(i * 200L, i * 200L, flat);
+        PacerRig steady50 = new PacerRig(200_000, false);
+        for (int i = 0; i < 50; i++) steady50.attitude(i * 20L, i * 20L + 5, flat);
+        PacerRig slow500 = new PacerRig(500_000, false);
+        for (long ms : new long[]{0, 250, 500}) slow500.attitude(ms, ms, flat);
+        check(steady5.emittedMs(0, 200, 400, 600, 800) && steady5.flushScheduled == 0 &&
+              steady50.emittedMs(0, 200, 400, 600, 800) && steady50.flushFired == 0 &&
+              steady50.maxAgeNs < 250_000_000L &&
+              slow500.emittedMs(0, 500) && slow500.flushScheduled == 0,
+              "steady 5 Hz, steady 50 Hz, and >= 250 ms intervals fire zero extra flushes");
+
+        // Parameterized 50 Hz -> 5 Hz transitions across stop offsets (20 ms cancels; 60/140/180 flush).
+        boolean stopsOk = true;
+        for (int stopMs : new int[]{20, 60, 140, 180}) {
+            PacerRig rig = new PacerRig(200_000, false);
+            for (int ms = 0; ms <= stopMs; ms += 20) rig.attitude(ms, ms + 5, ms == stopMs ? pitch : flat);
+            rig.attitude(stopMs + 200, stopMs + 205, flat);
+            rig.attitude(stopMs + 400, stopMs + 405, flat);
+            boolean flushes = stopMs >= 60;
+            stopsOk &= rig.maxAgeNs < 250_000_000L && rig.flushFired == (flushes ? 1 : 0) &&
+                    (flushes
+                            ? rig.emittedMs(0, stopMs, stopMs + 200, stopMs + 400) &&
+                              near(rig.qs.get(1)[0], pitch[0]) && near(rig.qs.get(1)[1], pitch[1])
+                            : rig.emittedMs(0, stopMs + 200, stopMs + 400));
+        }
+        check(stopsOk, "50 Hz -> 5 Hz stops at 20/60/140/180 ms keep FastPath under 250 ms");
+    }
+
+    private static void testTrailingRawCoalesce() {
+        float[] flat = {1, 0, 0, 0}, pitch = {S2, S2, 0, 0}, expected = new float[3];
+
+        // Parameterized raw-accel phase offsets: leading (-10 ms), +50 ms 5 Hz phase (-150 ms),
+        // trailing before (-1 ms), and trailing after (+1 ms).
+        int[][] phases = {
+                {-10, 0, 0, 0},     // accel leads by 10 ms: zero coalesce timers
+                {-150, 0, 1, 1},    // 50/250/450 ms vs 0/200/400 ms: startup timeout only, zero after
+                {-1, 3, 3, 0},      // 199/399/599 ms trailing 2 ms late: coalesced, zero timeouts
+                {1, 2, 4, 0},       // 201/401/601 ms trailing 2 ms late: coalesced, zero timeouts
+        };
+        boolean phasesOk = true;
+        for (int[] p : phases) {
+            int offsetMs = p[0], lagMs = p[1], wantSched = p[2], wantFired = p[3];
+            PacerRig rig = new PacerRig(200_000, true);
+            if (offsetMs == -10 || offsetMs == -1) rig.accel(0, 0, new float[]{0, 0, G});
+            rig.attitude(0, 0, flat);
+            if (offsetMs == 1) rig.accel(1, 3, new float[]{G / 4, 0, G});
+            float[] prevQ = flat;
+            for (int i = 1; i <= 3; i++) {
+                long attMs = i * 200L, rawMs = attMs + offsetMs;
+                float[] curQ = (i & 1) == 1 ? pitch : flat;
+                float[] rawVals = {i * 0.25f * G, G, 0};
+                if (rawMs + lagMs < attMs) {
+                    rig.accel(rawMs, rawMs + lagMs, rawVals);
+                    rig.attitude(attMs, attMs, curQ);
+                } else {
+                    rig.attitude(attMs, attMs, curQ);
+                    rig.accel(rawMs, rawMs + lagMs, rawVals);
+                }
+                if (offsetMs > 0) MotionAxes.userAcceleration(curQ, curQ, 1, rawVals, G, expected);
+                else MotionAxes.userAcceleration(prevQ, curQ, (200f + offsetMs) / 200f, rawVals, G, expected);
+                float[] got = rig.accels.get(i);
+                phasesOk &= rig.times.get(i)[1] == attMs * 1_000_000L && got != null &&
+                        near(got[0], expected[0]) && near(got[1], expected[1]) &&
+                        near(got[2], expected[2]) && !near(got[0], 0f);
+                prevQ = curQ;
+            }
+            phasesOk &= rig.coalesceScheduled == wantSched && rig.coalesceFired == wantFired &&
+                    rig.maxAgeNs < 250_000_000L;
+            if (offsetMs == 1) {
+                rig.attitude(800, 800, flat);
+                rig.advanceTo(830_000_000L);
+                phasesOk &= rig.accels.get(4) == null;
+            }
+        }
+        check(phasesOk, "raw accel works across leading, +50 ms phase, -1 ms trailing, and +1 ms trailing");
+
+        // Backward/duplicate attitudes drop cleanly without replaying consumed accel or regressing FastPath.
+        PacerRig backward = new PacerRig(200_000, true);
+        backward.accel(0, 0, new float[]{0, 0, G});
+        backward.attitude(0, 0, flat);
+        backward.accel(200, 200, new float[]{G / 2, 0, G});
+        backward.attitude(200, 200, pitch);
+        backward.attitude(190, 205, flat);  // backward
+        backward.attitude(200, 210, flat);  // duplicate
+        backward.attitude(400, 400, flat);
+        backward.advanceTo(430_000_000L);
+        PacerRig backSup = new PacerRig(200_000, false);
+        backSup.attitude(0, 0, flat);
+        backSup.attitude(20, 20, flat);
+        backSup.attitude(60, 60, pitch);    // suppressed
+        backSup.attitude(40, 65, flat);     // backward relative to suppressed 60
+        backSup.advanceTo(240_000_000L);
+        check(backward.emittedMs(0, 200, 400) && backward.accels.get(2) == null &&
+              backward.lastEmittedNs == 400_000_000L &&
+              backSup.emittedMs(0, 60) && near(backSup.qs.get(1)[0], pitch[0]),
+              "backward and duplicate attitudes never replay raw accel or regress timestamps");
+
+        // Stalled accel clamps coalesce to FastPath budget; newer accepted attitude flushes prior deferred.
+        PacerRig stalled = new PacerRig(200_000, true);
+        stalled.accel(0, 0, new float[]{0, 0, G});
+        stalled.attitude(0, 0, flat);
+        stalled.attitude(200, 215, flat);  // clamped to 15 ms (fires at 230 ms)
+        stalled.advanceTo(235_000_000L);
+        int schedBeforeLate = stalled.coalesceScheduled;
+        stalled.attitude(400, 435, flat);  // past 200 + 230 ms: sends immediately
+        PacerRig burst = new PacerRig(200_000, true);
+        burst.accel(0, 0, new float[]{0, 0, G});
+        burst.attitude(0, 0, flat);
+        burst.attitude(200, 200, pitch);
+        burst.attitude(400, 205, flat);
+        burst.advanceTo(230_000_000L);
+        check(stalled.emittedMs(0, 200, 400) && stalled.times.get(1)[0] == 230_000_000L &&
+              stalled.accels.get(1) == null && stalled.times.get(2)[0] == 435_000_000L &&
+              stalled.coalesceScheduled == schedBeforeLate &&
+              burst.emittedMs(0, 200, 400) && burst.coalesceCancelled == 1 &&
+              near(burst.qs.get(1)[0], pitch[0]),
+              "stalled accel respects FastPath budget and newer accepted attitude preserves order");
+
+        // Combined 50 Hz drop flush + trailing accel coalesce, plus cancel/stop hygiene.
+        PacerRig combined = new PacerRig(200_000, true);
+        for (int ms = 0; ms <= 180; ms += 20) {
+            combined.accel(ms, ms, new float[]{0.5f * G, 0, G});
+            combined.attitude(ms, ms, flat);
+        }
+        combined.attitude(380, 380, flat);
+        combined.accel(379, 382, new float[]{-0.5f * G, 0, G});
+        PacerRig stopped = new PacerRig(200_000, true);
+        stopped.attitude(0, 0, flat);
+        stopped.attitude(20, 10, pitch);
+        boolean armed = stopped.flushAtNs >= 0 && stopped.coalesceAtNs >= 0;
+        stopped.pacer.cancel();
+        stopped.pacer.onCoalesceTimeout(G);
+        stopped.pacer.onFlushTimeout(G);
+        check(combined.emittedMs(0, 180, 380) && combined.flushFired == 1 &&
+              combined.coalesceFired == 0 && combined.maxAgeNs < 250_000_000L &&
+              combined.accels.get(1) != null && near(combined.accels.get(1)[0], -0.5f) &&
+              combined.accels.get(2) != null && near(combined.accels.get(2)[0], 0.5f) &&
+              armed && stopped.flushAtNs < 0 && stopped.coalesceAtNs < 0 &&
+              stopped.flushCancelled == 1 && stopped.coalesceCancelled == 1 && stopped.times.isEmpty(),
+              "50 Hz drop flush, trailing coalesce, and cancel hygiene compose cleanly");
     }
 
     private static void testFoldingDisplay() {
@@ -325,6 +555,8 @@ public final class MotionAxesTest {
         testFlatFromGravity();
         testIdleSampling();
         testUserAcceleration();
+        testIdleFlush();
+        testTrailingRawCoalesce();
         testFoldingDisplay();
         testQuaternionRemap();
         if (failures > 0) {
