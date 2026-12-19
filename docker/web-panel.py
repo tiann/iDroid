@@ -286,6 +286,30 @@ class PanelBridge:
             self._send_touch(2, x1, y1)
 
 
+MAX_CONTROL_BODY = 1 << 20
+
+
+class InvalidContentLength(ValueError):
+    pass
+
+
+class ContentTooLarge(ValueError):
+    pass
+
+
+def parse_content_length(value: str | None) -> int:
+    """Length of a JSON control request; reject missing, invalid, negative or huge values."""
+    if value is None:
+        raise InvalidContentLength("missing Content-Length")
+    value = value.strip()
+    if not value or not value.isascii() or not value.isdigit():
+        raise InvalidContentLength("invalid Content-Length")
+    length = int(value)
+    if length > MAX_CONTROL_BODY:
+        raise ContentTooLarge("control request body too large")
+    return length
+
+
 def _host_matches(url_header: str, host_header: str) -> bool:
     parsed = urlparse(url_header)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -387,8 +411,15 @@ def make_handler(bridge: PanelBridge):
             if not self._same_origin_ok():
                 self.send_error(HTTPStatus.FORBIDDEN, "cross-origin or non-JSON control request rejected")
                 return
-            n = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                n = parse_content_length(self.headers.get("Content-Length"))
+            except ContentTooLarge as e:
+                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(e))
+                return
+            except InvalidContentLength as e:
+                self.send_error(HTTPStatus.BAD_REQUEST, str(e))
+                return
+            raw = self.rfile.read(n) if n > 0 else b""
             try:
                 data = json.loads(raw.decode("utf-8"))
             except Exception:
