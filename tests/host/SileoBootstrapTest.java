@@ -196,6 +196,12 @@ public final class SileoBootstrapTest {
     public static void main(String[] args) throws Exception {
         Path tmp = Files.createTempDirectory("sileo-bootstrap-test");
         try {
+            // A header cut short is not a zero-filled terminator.
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(new byte[100]),
+                        tmp.resolve("truncated-tar").toFile(), SileoBootstrap::setPosixMode);
+                throw new AssertionError("truncated tar header accepted");
+            } catch (java.io.EOFException expected) { }
             File root = tmp.resolve("root").toFile();
             SileoBootstrap.Archive apk1 = archive(buildSampleTar("v1"));
             SileoBootstrap.Archive apk2 = archive(buildSampleTar("v2-upgraded"));
