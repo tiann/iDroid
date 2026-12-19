@@ -517,7 +517,8 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 18): the --system-env
+
+// The strings added to a program's environment, into `out` (room for 19): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -549,6 +550,15 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
   }
+  // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
+  // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
+  // 39-bit hosts have nothing there either), so a JVM asked for ZGC cannot start ("Failed to
+  // reserve enough address space for Java heap": Ani). _JAVA_OPTIONS, which the JVM reads
+  // after an app's own options, turns ZGC off: the JVM picks G1 instead. A JVM older than
+  // ZGC (JDK 8) refuses an option it does not know unless told to ignore those. Appended, so
+  // a _JAVA_OPTIONS of the program's own comes first and is the one used.
+  if (vm::guest_hi() < (uint64_t{1} << 43))
+    out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
   if (identity::phone() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)
@@ -2396,7 +2406,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   char** argv = copy_strings(a[3]);
   const char* spawn_path = canonical;
-  const char* added[18];
+  const char* added[20];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -2807,7 +2817,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
-  const char* added[18];
+  const char* added[20];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   prepare_exec_replace();
@@ -2817,7 +2827,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[20];
+  const char* env[22];
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);
