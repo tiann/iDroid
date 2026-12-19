@@ -119,8 +119,11 @@ public final class SileoBootstrapTest {
                 "a.tar.zst\t" + a.length + "\t" + sha256(a) + "\thttps://one.invalid/a\n"
                 + "b.deb\t" + b.length + "\t" + sha256(b) + "\thttps://two.invalid/b\n");
         check(items.size() == 2 && items.get(1).url.equals("https://two.invalid/b"), "listing parsed");
+        String notHex = String.join("", java.util.Collections.nCopies(64, "z"));
         for (String bad : new String[] {"", "x\t1\t" + sha256(a) + "\thttp://plain.invalid/x\n",
-                "../x\t1\t" + sha256(a) + "\thttps://one.invalid/x\n", "x\tmany\t" + sha256(a) + "\thttps://one.invalid/x\n"}) {
+                "../x\t1\t" + sha256(a) + "\thttps://one.invalid/x\n", "x\tmany\t" + sha256(a) + "\thttps://one.invalid/x\n",
+                "x\t-1\t" + sha256(a) + "\thttps://one.invalid/x\n", "\t1\t" + sha256(a) + "\thttps://one.invalid/x\n",
+                "x\t1\t" + notHex + "\thttps://one.invalid/x\n"}) {
             try {
                 SileoDownload.parse(bad);
                 throw new AssertionError("accepted listing: " + bad);
