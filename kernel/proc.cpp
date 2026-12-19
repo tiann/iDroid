@@ -3356,6 +3356,26 @@ uint64_t start_abstime_of(int32_t pid) {
   return (p && !p->exited) ? p->start_abstime : 0;
 }
 
+bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec) {
+  uint64_t start;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p) return false;
+    start = p->start_abstime;
+  }
+  // The table keeps the start in Mach time: the wall clock now, less the time since.
+  const uint64_t now = commpage::absolute_time();
+  timespec real{};
+  clock_gettime(CLOCK_REALTIME, &real);
+  const uint64_t ago = now > start ? now - start : 0;
+  const int64_t ago_us = static_cast<int64_t>(ago / (commpage::kFrequency / 1000000));
+  const int64_t at = static_cast<int64_t>(real.tv_sec) * 1000000 + real.tv_nsec / 1000 - ago_us;
+  *sec = at / 1000000;
+  *usec = static_cast<int32_t>(at % 1000000);
+  return true;
+}
+
 trap::Sys setsid() {
   pid_t r = ::setsid();
   if (r < 0) {

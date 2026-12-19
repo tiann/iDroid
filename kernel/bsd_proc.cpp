@@ -336,8 +336,15 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         }
         uint32_t pgid = static_cast<uint32_t>(self);
         memcpy(b + 100, &pgid, 4);
-        uint64_t start = static_cast<uint64_t>(g_start);
-        memcpy(b + 120, &start, 8);
+        // pbi_start_tvsec and pbi_start_tvusec: when the process started.
+        int64_t sec;
+        int32_t usec;
+        if (!proc::start_time_of(self, &sec, &usec)) {
+          sec = static_cast<int64_t>(g_start);
+          usec = 0;
+        }
+        const uint64_t tv[2] = {static_cast<uint64_t>(sec), static_cast<uint64_t>(usec)};
+        memcpy(b + 120, tv, 16);
       };
       auto taskinfo = [pid](uint8_t* b) {
         uint8_t task[96] = {};

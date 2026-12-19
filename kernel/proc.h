@@ -277,6 +277,10 @@ struct NetSnapshot {
 };
 int snapshot_net(NetSnapshot* out, int max_out);
 uint64_t start_abstime_of(int32_t pid);
+// When a process started, on the wall clock (XNU's p_start: kinfo_proc's p_starttime and
+// proc_bsdinfo's pbi_start_tvsec/usec, from which ps reckons ELAPSED and STARTED).
+// false: no such process.
+bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {

@@ -32,6 +32,7 @@ bool path_of(int32_t, char* out, size_t cap) {
   snprintf(out, cap, "%s", executable);
   return true;
 }
+bool start_time_of(int32_t, int64_t*, int32_t*) { return false; }
 }  // namespace idroid::proc
 
 bool idroid::memobj::prepare_write(uint64_t, uint64_t) { return false; }

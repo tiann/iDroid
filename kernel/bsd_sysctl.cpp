@@ -523,6 +523,13 @@ constexpr size_t kKinfoProcSize = 648;
 // One process's struct kinfo_proc into b (kKinfoProcSize bytes, zeroed by the caller).
 void fill_kinfo_proc(const proc::Info& info, uint8_t* b) {
   auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
+  // p_un.__p_starttime (struct timeval): ps reckons ELAPSED and STARTED from it.
+  int64_t sec;
+  int32_t usec;
+  if (proc::start_time_of(info.pid, &sec, &usec)) {
+    memcpy(b, &sec, 8);
+    memcpy(b + 8, &usec, 4);
+  }
   put(32, 0x4);                   // p_flag: P_LP64
   b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
   put(40, static_cast<uint32_t>(info.pid));
