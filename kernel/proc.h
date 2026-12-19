@@ -135,6 +135,9 @@ int terminate_process(int32_t pid);
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
+// The arguments of the process's exec (the first ones, whole, NUL-ended; argc counts them),
+// for KERN_PROCARGS2. len is 0 where none were kept. false: no such process.
+bool args_of(int32_t pid, uint32_t* argc, char* out, size_t cap, size_t* len);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
 // reinstalled while it runs keeps the old build's signature until it exits. The process
