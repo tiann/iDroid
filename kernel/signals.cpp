@@ -254,20 +254,6 @@ void park(ThreadHost* th, ucontext_t* uc) {
 }
 
 // Darwin arm64 signal ABI structures (public XNU/Darwin layouts for 64-bit arm64).
-struct DarwinSigInfo {
-  int32_t signo;
-  int32_t err;
-  int32_t code;
-  int32_t pid;
-  uint32_t uid;
-  int32_t status;
-  uint64_t addr;
-  uint64_t value;
-  int64_t band;
-  uint64_t pad[7];
-};
-static_assert(sizeof(DarwinSigInfo) == 104);
-
 struct DarwinSigAltStack {
   uint64_t ss_sp;
   uint64_t ss_size;

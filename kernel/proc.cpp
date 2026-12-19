@@ -3413,12 +3413,19 @@ bool take_child_exited() {
 }
 
 namespace {
+struct WaitReport {
+  uint64_t address;
+  bool autoreap;
+  bool terminal = false;
+};
+
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 // ru, when given, gets the reaped child's resource usage (wait4's rusage).
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
-                     struct rusage* ru = nullptr) {
+                     struct rusage* ru = nullptr, WaitReport* report = nullptr,
+                     int events = WEXITED, int32_t group = -1) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
   constexpr int64_t kPollNs = 50000000;
@@ -3437,6 +3444,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
         if (!p.used || p.auto_collect || p.ppid != self().pid) continue;
+        if (group >= 0 && p.pgid != group) continue;
         if (selector > 0 && p.pid != selector) continue;
         if (selector == 0 && p.pgid != self().pgid) continue;
         if (selector < -1 && p.pgid != -static_cast<int64_t>(selector)) continue;
@@ -3444,12 +3452,16 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           live = true;
           continue;
         }
-        if (g_self != 0 && !p.exited) {
+        if (report && !events) {
+          live = true;  // WNOHANG alone still checks for a matching child.
+          continue;
+        }
+        if (report || (g_self != 0 && !p.exited)) {
           // Save the final status before a consuming syscall. Even if the
           // caller dies immediately after waitpid, pid 1 can distinguish a
           // consumed zombie from a running orphan and finish retirement.
           siginfo_t info{};
-          int flags = WEXITED | WNOWAIT | WNOHANG;
+          int flags = events | WNOWAIT | WNOHANG;
           if (options & WUNTRACED) flags |= WSTOPPED;
           int r;
           do r = waitid(P_PID, p.host_pid, &info, flags);
@@ -3463,6 +3475,44 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
             exiting |= p.exit_reported;
             if (selector > 0) wait_host = p.host_pid;
             continue;
+          }
+          if (report) {
+            report->terminal = info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED;
+            if (!report->terminal || !report->autoreap) {
+              DarwinSigInfo result{};
+              result.pid = p.pid;
+              result.uid = p.cred.ruid;
+              result.signo = 20;  // SIGCHLD
+              result.code = info.si_code;
+              result.status = info.si_code == CLD_EXITED ? info.si_status : linux_signal_to_darwin(info.si_status);
+              if (info.si_code == CLD_EXITED && p.exit_reported) {
+                if (WIFSIGNALED(p.status)) {
+                  result.code = CLD_KILLED;
+                  result.status = WTERMSIG(p.status);
+                } else {
+                  // on_exit keeps the guest bits that Linux waitid truncates.
+                  result.status = static_cast<uint32_t>(p.status) >> 8;
+                }
+              }
+              // A failed copyout must leave the notification waitable.
+              if (!trap::copy_out(report->address, &result, sizeof result)) return trap::Sys::fail(d::EFAULT_);
+              if (options & WNOWAIT) return trap::Sys::ok(p.pid);
+            }
+            // Consume a stop/continue with the same event filter. A wait4
+            // here could reap an intervening exit even without WEXITED.
+            if (info.si_code == CLD_STOPPED || info.si_code == CLD_TRAPPED || info.si_code == CLD_CONTINUED) {
+              siginfo_t change{};
+              int event = info.si_code == CLD_CONTINUED ? WCONTINUED : WSTOPPED;
+              if (waitid(P_PID, p.host_pid, &change, event | WNOHANG) < 0) {
+                if (errno == ECHILD) continue;
+                return trap::Sys::fail(d::err(errno));
+              }
+              if (!change.si_pid) {
+                live = true;
+                continue;
+              }
+              return trap::Sys::ok(p.pid);
+            }
           }
           if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
             if (info.si_code != CLD_EXITED)
@@ -3528,7 +3578,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
       // consume its status here. A competing waiter may win, so recheck
       // the guest PID and collect only under the process lock above.
       siginfo_t info{};
-      int flags = WEXITED | WNOWAIT;
+      int flags = events | WNOWAIT;
       if (options & WUNTRACED) flags |= WSTOPPED;
       threads::BlockingGuard bg;
       if (waitid(P_PID, static_cast<id_t>(wait_host), &info, flags) < 0) {
@@ -3579,6 +3629,36 @@ void add_children_usage(const struct rusage& ru) {
 void children_usage(struct rusage* out) {
   shm::Hold h(g->lock);
   *out = self().children_ru;
+}
+
+// waitid(idtype, id, infop, options). The guest bsd/sys/wait.h numbers
+// differ from Linux. WNOWAIT observes the same child without retiring it.
+trap::Sys wait_id(trap::Ctx& c, const uint64_t* a) {
+  const int type = a[0], id = a[1], flags = a[3];
+  constexpr int kAll = 0, kPid = 1, kPgid = 2;
+  if (type < kAll || type > kPgid || (type == kPid && id <= 0) || (type == kPgid && id < 0) ||
+      (flags & ~0x3d) || !flags)
+    return trap::Sys::fail(d::EINVAL_);
+  // wait4 uses -1 for any child. Keep an explicit group of 1 distinct.
+  const int selector = type == kPid ? id : -1;
+  const int group = type == kPgid ? id : -1;
+  int events = 0, options = flags & 1 ? WNOHANG : 0;
+  if (flags & 4) events |= WEXITED;
+  if (flags & 8) { events |= WSTOPPED; options |= WUNTRACED; }
+  if (flags & 16) events |= WCONTINUED;
+  if (flags & 32) options |= WNOWAIT;
+  const bool autoreap = guest_sigchld_autoreap();
+  if (autoreap) reap_auto_reaped_children();
+  for (;;) {
+    int st = 0;
+    struct rusage ru{};
+    WaitReport report{a[2], autoreap};
+    auto result = wait_child(selector, options, st, c.th, &ru, &report, events, group);
+    if (result.err || !result.v0) return result;
+    if (autoreap && report.terminal) continue;
+    if (report.terminal && !(options & WNOWAIT)) add_children_usage(ru);
+    return trap::Sys::ok();
+  }
 }
 
 // wait4(pid, status*, options, rusage*)

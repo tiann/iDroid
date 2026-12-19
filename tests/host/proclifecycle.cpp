@@ -24,6 +24,11 @@ void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
 }
 namespace trap {
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!dst) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
