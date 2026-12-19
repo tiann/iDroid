@@ -41,7 +41,8 @@ def terms(text):
     # two sources' terms apart.
     rest, notice = [], False
     for line in lines:
-        notice = bool(HOLDER.match(line)) or (notice and bool(line.strip()))
+        notice = bool(HOLDER.match(line)) or (
+            notice and bool(line.strip()) and not TERMS.search(line))
         if not notice:
             rest.append(line)
     rest = '\n'.join(rest)
