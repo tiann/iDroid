@@ -39,6 +39,9 @@ public final class IpaSpaceTest {
                 zip.write(new byte[3]);
                 zip.putNextEntry(new ZipEntry("Other/ignored"));
                 zip.write(new byte[5000]);
+                // Resolves outside Payload: the installer refuses it, so it needs no room.
+                zip.putNextEntry(new ZipEntry("Payload/../outside"));
+                zip.write(new byte[1 << 20]);
             }
             long bytes = IpaSpace.payloadBytes(ipa);
             if (bytes != (2 << 20) + 13) throw new AssertionError("payload bytes: " + bytes);

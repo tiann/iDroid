@@ -44,6 +44,8 @@ final class IpaSpace {
                 int start = 0;
                 while (e.getName().startsWith("./", start)) start += 2;
                 if (e.isDirectory() || !e.getName().startsWith("Payload/", start)) continue;
+                String normalized = java.nio.file.Paths.get(e.getName().substring(start)).normalize().toString();
+                if (!normalized.startsWith("Payload/") || normalized.equals("Payload")) continue;
                 long size = e.getSize();
                 if (size < 0) return 0;
                 if (size > Long.MAX_VALUE - bytes) return Long.MAX_VALUE;
