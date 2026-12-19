@@ -50,10 +50,10 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  17 files changed, 656 insertions(+), 12 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 26c57163571475daa2da9078a88cb220c55f0849..00d65203971e2f1257417eaf83c01c7e5722ff64 100644
+index 2713af5c5429e556bc6f6591d6507077f8ede45f..c721a0b26a98151c7231490902da67cf8012ab0a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -752,6 +752,7 @@ labels! {
+@@ -753,6 +753,7 @@ labels! {
      MinLod = "min_lod",
      Mipmaps = "mipmaps",
      MismatchedVaryings = "mismatched_varyings",
@@ -221,7 +221,7 @@ index 9b82fbd97f717ddbc41faa8ee14421f83c0239c1..06097473e99816ce7206e9ec6dcd1096
  
  codec_enum! {
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5ee608d73d078d43500b03d1ef6144f4407635a5..634f48fb9401720b8962fec3e66ba2dde7194743 100644
+index 0c8fdf2818d55f64dfce4ed707d796d799e72fe9..f73a1bd5ffb31ccd1e86f45857c9aec467df8df8 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
