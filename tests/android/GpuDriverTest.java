@@ -259,6 +259,44 @@ public class GpuDriverTest {
         if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
     }
 
+    private static void checkDriverCache(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        File records = ShaderPrecompile.dir(home), force = new File(records, "force");
+        String name = String.format("pipelines-%064x", 1);
+        String old = "v2|old.apk|1:2|3:4|5:6|system", now = "v2|new.apk|7:8|9:0|5:6|system";
+        String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+        File blob = new File(rt, name);
+        Files.createDirectories(new File(rt, "g1").toPath());
+        Files.createDirectories(mesa.toPath());
+        Files.write(blob.toPath(), new byte[] { 42 });
+        Files.createFile(new File(rt, name + ".tmp").toPath());
+        Files.createFile(new File(rt, "g1/" + name).toPath());
+        Files.createFile(new File(mesa, name).toPath());
+        Files.createDirectory(new File(rt, name.replace('1', '2')).toPath());
+        if (File.separatorChar == '/')
+            Files.createSymbolicLink(new File(rt, name.replace('1', '3')).toPath(), blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, "changed");
+        if (!Arrays.equals(Files.readAllBytes(blob.toPath()), new byte[] { 42 })
+                || rt.list().length != 1 || mesa.exists() || !force.isFile())
+            throw new AssertionError("only regular top-level driver blobs survive a GPU update");
+        for (List<String> previous : Arrays.asList(Arrays.asList(old + "-ota", key),
+                Arrays.asList("v1|old.apk|1:2|3:4|5:6|system", key), Arrays.asList("broken", key),
+                Arrays.asList(old, "truncated"))) {
+            Files.createDirectories(rt.toPath());
+            Files.write(blob.toPath(), new byte[] { 42 });
+            Gpu.updateCaches(home, marker, previous, now, "changed");
+            if (rt.exists()) throw new AssertionError("driver blob survived a full reset");
+        }
+        Files.createDirectories(rt.toPath());
+        Files.createFile(blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, null);
+        if (rt.exists()) throw new AssertionError("driver blob survived an unknown GPU key");
+        Files.delete(force.toPath());
+        Files.delete(records.toPath());
+        Files.delete(cache.toPath());
+    }
+
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         File records = ShaderPrecompile.dir(home), force = new File(records, "force");
@@ -354,6 +392,7 @@ public class GpuDriverTest {
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
             checkCacheReset(home);
+            checkDriverCache(home);
             checkAdapterCompositor(home, log);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",

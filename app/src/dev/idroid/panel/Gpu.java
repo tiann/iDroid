@@ -878,7 +878,8 @@ final class Gpu {
         if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
             // A failed cleanup must never leave a reusable key for a later rollback.
             Files.deleteIfExists(marker.toPath());
-            resetCaches(dir);
+            resetCaches(dir, key != null && prev.size() == 2 && prev.get(1).matches("[A-Za-z0-9+/]{43}=")
+                    && sameSystem(prev.get(0), fp));
             ShaderPrecompile.start(ShaderPrecompile.dir(dir));
             if (key == null) return;
         }
@@ -887,20 +888,37 @@ final class Gpu {
         }
     }
 
-    private static void resetCaches(File dir) throws IOException {
+    // v2 records the Android build after the APK, host and bundle stamps.
+    // A system update or an unrecognised marker still gets a full reset.
+    private static boolean sameSystem(String old, String now) {
+        String[] a = old.split("\\|", -1), b = now.split("\\|", -1);
+        return a.length == 6 && b.length == 6 && a[0].equals("v2") && b[0].equals("v2")
+                && !a[5].isEmpty() && a[5].equals(b[5]);
+    }
+
+    private static void resetCaches(File dir, boolean keepDriver) throws IOException {
         File cacheDir = new File(dir, ".cache");
         if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
                 && !Files.isDirectory(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS))
             throw new IOException("invalid GPU cache directory " + cacheDir);
-        deleteTree(new File(cacheDir, "reims-vgpu-rt"));
-        deleteTree(new File(cacheDir, "mesa"));
+        deleteTree(new File(cacheDir, "reims-vgpu-rt"), keepDriver);
+        deleteTree(new File(cacheDir, "mesa"), false);
     }
 
-    private static void deleteTree(File f) throws IOException {
+    private static void deleteTree(File f, boolean keepDriver) throws IOException {
         if (Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             File[] children = f.listFiles();
             if (children == null) throw new IOException("cannot enumerate " + f);
-            for (File child : children) deleteTree(child);
+            boolean kept = false;
+            for (File child : children) {
+                // 只保留顶层驱动缓存。metal2vulkan 加载前会检查完整的 32 字节 Vulkan 头和内容。
+                if (keepDriver && child.getName().matches("pipelines-[0-9a-f]{64}")
+                        && Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS))
+                    kept = true;
+                else
+                    deleteTree(child, false);
+            }
+            if (kept) return;
         }
         Files.deleteIfExists(f.toPath());
     }
