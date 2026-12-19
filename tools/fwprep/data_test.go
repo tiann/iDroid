@@ -596,18 +596,15 @@ func TestSyncSpringBoardIslandFillBinary(t *testing.T) {
 }
 
 func TestSyncSpringBoardIslandFillRecoveryAndXML(t *testing.T) {
-	// Missing file (deleted by an earlier build) restores fwprep defaults for both fill states.
+	// Missing file (deleted by an earlier build) restores SBDontLockEver for both fill states.
 	root := t.TempDir()
 	path := filepath.Join(root, springBoardManagedRelPath)
 	if err := syncSpringBoardIslandFill(root, false); err != nil {
 		t.Fatalf("missing fill=false: %v", err)
 	}
 	doc, format := readSpringBoardPlist(t, path)
-	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc["SBDisallowGlassTime"] != true {
+	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || len(doc) != 1 {
 		t.Fatalf("missing fill=false mismatch: format=%d doc=%#v", format, doc)
-	}
-	if _, ok := doc[islandFillKey]; ok {
-		t.Fatalf("missing fill=false unexpectedly set %s", islandFillKey)
 	}
 	beforeNoop, _ := os.ReadFile(path)
 	if err := syncSpringBoardIslandFill(root, false); err != nil {
@@ -623,11 +620,11 @@ func TestSyncSpringBoardIslandFillRecoveryAndXML(t *testing.T) {
 		t.Fatalf("missing fill=true: %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, pathFill)
-	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc["SBDisallowGlassTime"] != true || doc[islandFillKey] != true {
+	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc[islandFillKey] != true || len(doc) != 2 {
 		t.Fatalf("missing fill=true mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// A 1-key XML plist written by an earlier always-mode boot recovers defaults for both fill states.
+	// A 1-key XML plist written by an earlier always-mode boot recovers SBDontLockEver for both fill states.
 	for _, fill := range []bool{true, false} {
 		overwritten, err := plist.Marshal(map[string]any{islandFillKey: true}, plist.XMLFormat)
 		if err != nil {
@@ -640,8 +637,11 @@ func TestSyncSpringBoardIslandFillRecoveryAndXML(t *testing.T) {
 			t.Fatalf("1-key recovery fill=%v: %v", fill, err)
 		}
 		doc, format = readSpringBoardPlist(t, path)
-		if format != plist.XMLFormat || doc["SBDontLockEver"] != true || doc["SBDisallowGlassTime"] != true {
-			t.Fatalf("1-key recovery fill=%v lost defaults: format=%d doc=%#v", fill, format, doc)
+		if format != plist.XMLFormat || doc["SBDontLockEver"] != true {
+			t.Fatalf("1-key recovery fill=%v lost SBDontLockEver: format=%d doc=%#v", fill, format, doc)
+		}
+		if _, ok := doc["SBDisallowGlassTime"]; ok {
+			t.Fatalf("1-key recovery fill=%v unexpectedly set SBDisallowGlassTime: %#v", fill, doc)
 		}
 		_, gotFill := doc[islandFillKey]
 		if gotFill != fill {
@@ -649,42 +649,36 @@ func TestSyncSpringBoardIslandFillRecoveryAndXML(t *testing.T) {
 		}
 	}
 
-	// A -lockscreen root keeps SBDontLockEver absent across fill toggles.
-	lockRaw, err := plist.Marshal(map[string]any{"SBDisallowGlassTime": true}, plist.BinaryFormat)
+	// A root carrying another key without SBDontLockEver keeps SBDontLockEver absent across fill toggles.
+	otherRaw, err := plist.Marshal(map[string]any{"Custom": "keep"}, plist.BinaryFormat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, lockRaw, 0o644); err != nil {
+	if err := os.WriteFile(path, otherRaw, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := syncSpringBoardIslandFill(root, false); err != nil {
-		t.Fatalf("lockscreen fill=false: %v", err)
+		t.Fatalf("other-key fill=false: %v", err)
 	}
-	if got, _ := os.ReadFile(path); string(got) != string(lockRaw) {
-		t.Fatalf("lockscreen fill=false modified plist")
+	if got, _ := os.ReadFile(path); string(got) != string(otherRaw) {
+		t.Fatalf("other-key fill=false modified plist")
 	}
 	if err := syncSpringBoardIslandFill(root, true); err != nil {
-		t.Fatalf("lockscreen fill=true: %v", err)
+		t.Fatalf("other-key fill=true: %v", err)
 	}
 	doc, _ = readSpringBoardPlist(t, path)
-	if doc["SBDisallowGlassTime"] != true || doc[islandFillKey] != true {
-		t.Fatalf("lockscreen fill=true mismatch: %#v", doc)
+	if doc["Custom"] != "keep" || doc[islandFillKey] != true {
+		t.Fatalf("other-key fill=true mismatch: %#v", doc)
 	}
 	if _, ok := doc["SBDontLockEver"]; ok {
-		t.Fatalf("lockscreen fill=true restored SBDontLockEver: %#v", doc)
+		t.Fatalf("other-key fill=true restored SBDontLockEver: %#v", doc)
 	}
 	if err := syncSpringBoardIslandFill(root, false); err != nil {
-		t.Fatalf("lockscreen fill=false after true: %v", err)
+		t.Fatalf("other-key fill=false after true: %v", err)
 	}
 	doc, _ = readSpringBoardPlist(t, path)
-	if doc["SBDisallowGlassTime"] != true {
-		t.Fatalf("lockscreen fill=false lost SBDisallowGlassTime: %#v", doc)
-	}
-	if _, ok := doc["SBDontLockEver"]; ok {
-		t.Fatalf("lockscreen fill=false restored SBDontLockEver: %#v", doc)
-	}
-	if _, ok := doc[islandFillKey]; ok {
-		t.Fatalf("lockscreen fill=false left %s: %#v", islandFillKey, doc)
+	if doc["Custom"] != "keep" || len(doc) != 1 {
+		t.Fatalf("other-key fill=false mismatch: %#v", doc)
 	}
 
 	// XML plist stays XML and preserves unrelated keys.
@@ -873,13 +867,13 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting defaults + fill.
+	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting SBDontLockEver + fill.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "yes"}); err != nil {
 		t.Fatalf("dataCmd -island-fill yes: %v", err)
 	}
 	doc, format := readSpringBoardPlist(t, path)
 	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDontLockEver"] != true ||
-		doc["SBDisallowGlassTime"] != true || doc[islandFillKey] != true {
+		doc[islandFillKey] != true || len(doc) != 3 {
 		t.Fatalf("dataCmd -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
@@ -908,27 +902,41 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatalf("dataCmd -lockscreen: %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDisallowGlassTime"] != true {
+	if format != plist.XMLFormat || doc["Custom"] != "keep" || len(doc) != 1 {
 		t.Fatalf("dataCmd -lockscreen mismatch: format=%d doc=%#v", format, doc)
 	}
-	if _, ok := doc["SBDontLockEver"]; ok {
-		t.Fatalf("dataCmd -lockscreen kept SBDontLockEver: %#v", doc)
-	}
-	if _, ok := doc[islandFillKey]; ok {
-		t.Fatalf("dataCmd -lockscreen kept %s: %#v", islandFillKey, doc)
-	}
 
-	// dataCmd -island-fill keep on a fresh root still initializes default managed preferences.
+	// dataCmd -island-fill keep on a fresh root still initializes SBDontLockEver.
 	os.Remove(path)
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "keep"}); err != nil {
 		t.Fatalf("dataCmd -island-fill keep (missing): %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc["SBDisallowGlassTime"] != true {
+	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || len(doc) != 1 {
 		t.Fatalf("dataCmd -island-fill keep (missing) mismatch: format=%d doc=%#v", format, doc)
 	}
-	if _, ok := doc[islandFillKey]; ok {
-		t.Fatalf("dataCmd -island-fill keep (missing) unexpectedly set %s", islandFillKey)
+
+	// dataCmd -lockscreen removes the plist when SBDontLockEver was its only key, and keeps it absent.
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
+		t.Fatalf("dataCmd -lockscreen remove empty: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("dataCmd -lockscreen did not remove empty plist: %v", err)
+	}
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
+		t.Fatalf("dataCmd -lockscreen missing noop: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("dataCmd -lockscreen recreated plist: %v", err)
+	}
+
+	// dataCmd -lockscreen -island-fill yes creates a fill-only plist without SBDontLockEver.
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen", "-island-fill", "yes"}); err != nil {
+		t.Fatalf("dataCmd -lockscreen -island-fill yes: %v", err)
+	}
+	doc, format = readSpringBoardPlist(t, path)
+	if format != plist.BinaryFormat || doc[islandFillKey] != true || len(doc) != 1 {
+		t.Fatalf("dataCmd -lockscreen -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 
 	// Symlink at com.apple.springboard.plist is rejected without touching its target or failing boot.
