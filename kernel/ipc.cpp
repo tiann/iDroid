@@ -2677,10 +2677,14 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   if (owned) owner_link(g_task, id);
   const uint32_t name = insert(id, R_SEND);
   if (name != kDead) return name;
-  // This task's names are used up: insert let go of the only right, and a thread's or a
-  // semaphore's port does not go with it (no handle_object), so end it here rather than leave it
-  // allocated, unnamed, until the task goes. The creator is told with MACH_PORT_NULL.
-  if (owned) kill_port(id);
+  // This task's names are used up and insert let go of the only send right, which also ran the
+  // kind's release hook (a handle-backed kind such as an IOSurface is released there). Only a
+  // thread's or a semaphore's port does not go with it (no handle_object), so end it here rather
+  // than leave it allocated, unnamed, until the task goes, and tell the creator with
+  // MACH_PORT_NULL. Any other kind keeps the old result: returning 0 would make a caller that
+  // releases its own handle on failure release it a second time.
+  if (!owned) return name;
+  kill_port(id);
   return 0;
 }
 

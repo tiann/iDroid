@@ -134,7 +134,8 @@ void collect() {}
 void port_gone(uint64_t) {}
 }
 namespace iosurface {
-void port_gone(uint32_t) {}
+int port_gone_calls = 0;
+void port_gone(uint32_t) { ++port_gone_calls; }
 }
 namespace mig {
 constexpr uint32_t kTestRequest = 0x7373;
@@ -3802,6 +3803,16 @@ int main(int argc, char** argv) {
       made += ipc::kobject_port(mig::Kobj::kThread, 0) != 0;
     }
     check(made == 0, "names used up: a semaphore and a thread port are MACH_PORT_NULL, none left behind");
+    // A failed creation for any other kind (an IOSurface here) answers MACH_PORT_DEAD, not 0, and the
+    // surface is released exactly once, by the failed insertion itself: the caller is not to release
+    // it again (it would be released twice), so the surface stays usable until its client lets go.
+    {
+      const int before = iosurface::port_gone_calls;
+      bool dead_ok = true;
+      for (int i = 0; i < 10; ++i) dead_ok &= ipc::kobject_port(mig::Kobj::kIoSurface, 7) == 0xffffffffu;
+      check(dead_ok, "names used up: an IOSurface port is MACH_PORT_DEAD, not MACH_PORT_NULL");
+      check(iosurface::port_gone_calls - before == 10, "names used up: one release per failed IOSurface port");
+    }
     uint8_t rcv[512 + 68] = {};
     trap::Ctx ctx{};
     ipc::MsgArgs b{};
