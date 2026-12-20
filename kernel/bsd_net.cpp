@@ -2649,6 +2649,21 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  // Network.framework can retry QUIC path migration indefinitely without NECP
+  // flow registration. Refuse UDP/443 on both address families so connect and
+  // connectx fall back cleanly to HTTP/2 over TCP for all guest processes.
+  const bool https = (dst.storage.ss_family == AF_INET &&
+                      reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443)) ||
+                     (dst.storage.ss_family == AF_INET6 &&
+                      reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port == htons(443));
+  if (https && !lo_routed(dst)) {
+    int type = 0;
+    socklen_t length = sizeof type;
+    if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM) {
+      kevent::socket_ready(fd);
+      return Sys::fail(d::err(ENETUNREACH));
+    }
+  }
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
@@ -4497,16 +4512,6 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
-      }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);

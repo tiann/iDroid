@@ -777,7 +777,10 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   if (flavor == 17 ? *count < kNeonWords
       : flavor == 7 ? *count < kExcWords
                     : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
-    logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+    static std::atomic<uint32_t> logged_flavors{0};
+    const uint32_t bit = flavor < 32 ? (1u << flavor) : 0;
+    if (!bit || !(logged_flavors.fetch_or(bit, std::memory_order_relaxed) & bit))
+      logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
   if (flavor == 7) {

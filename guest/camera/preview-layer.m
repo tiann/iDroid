@@ -26,22 +26,37 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
 // processing the capture graph. Convert only the preview copy on the CPU.
 static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   CFTypeRef matrix = CVBufferCopyAttachment(source, kCVImageBufferYCbCrMatrixKey, NULL);
-  const vImage_YpCbCrToARGBMatrix *coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4;
+  bool known = true;
+  bool use709 = false;
   if (matrix) {
     if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2))
-      coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2;
+      use709 = true;
     else if (!CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4))
-      coefficients = NULL;
+      known = false;
     CFRelease(matrix);
   }
-  if (!coefficients) return false;
+  if (!known) return false;
   bool full = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-  vImage_YpCbCrPixelRange range = {full ? 0 : 16, 128, full ? 255 : 235, full ? 255 : 240,
-                                  255, 0, 255, 0};
-  vImage_YpCbCrToARGB info;
-  if (vImageConvert_YpCbCrToARGB_GenerateConversion(coefficients, &range, &info,
-                                                    kvImage420Yp8_CbCr8, kvImageARGB8888, 0))
-    return false;
+  static vImage_YpCbCrToARGB tables[4];
+  static bool valid[4];
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const vImage_YpCbCrToARGBMatrix *matrices[2] = {kvImage_YpCbCrToARGBMatrix_ITU_R_601_4,
+                                                    kvImage_YpCbCrToARGBMatrix_ITU_R_709_2};
+    for (int m = 0; m < 2; ++m) {
+      for (int f = 0; f < 2; ++f) {
+        vImage_YpCbCrPixelRange range = {f ? 0 : 16, 128, f ? 255 : 235, f ? 255 : 240,
+                                        255, 0, 255, 0};
+        valid[m * 2 + f] =
+            vImageConvert_YpCbCrToARGB_GenerateConversion(matrices[m], &range, &tables[m * 2 + f],
+                                                          kvImage420Yp8_CbCr8, kvImageARGB8888, 0) ==
+            kvImageNoError;
+      }
+    }
+  });
+  int key = (use709 ? 2 : 0) + (full ? 1 : 0);
+  if (!valid[key]) return false;
+  const vImage_YpCbCrToARGB *info = &tables[key];
 
   if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly)) return false;
   if (CVPixelBufferLockBaseAddress(image, 0)) {
@@ -58,7 +73,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
                           CVPixelBufferGetWidth(image), CVPixelBufferGetBytesPerRow(image)};
   const uint8_t bgra[] = {3, 2, 1, 0};
   vImage_Error err = vImageConvert_420Yp8_CbCr8ToARGB8888(
-      &planes[0], &planes[1], &output, &info, bgra, 255, kvImageDoNotTile);
+      &planes[0], &planes[1], &output, info, bgra, 255, kvImageDoNotTile);
   CVPixelBufferUnlockBaseAddress(image, 0);
   CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
   return err == kvImageNoError;
