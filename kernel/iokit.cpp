@@ -1212,10 +1212,45 @@ void size_disk() {
   struct statfs hs{};
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
-  for (auto& n : g_nodes) {
+  int whole_disk = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    auto& n = g_nodes[i];
+    if (n.id > top) top = n.id;
     if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
+    if (whole_disk < 0 && n.cls == "IOMedia") {
+      const Value* bsd = n.props.get("BSD Name");
+      const Value* whole = n.props.get("Whole");
+      if (bsd && bsd->s == "disk0" && whole && whole->t == Value::kBool && whole->b)
+        whole_disk = static_cast<int>(i);
+    }
+  }
+  // spaceattributiond resolves the boot container's root disk size by walking up parents
+  // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
+  // Ensure existing registries also sit the whole physical disk beneath one.
+  if (whole_disk >= 0) {
+    bool has_blk = false;
+    for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
+      if (conforms(g_nodes[p], "IOBlockStorageDevice")) { has_blk = true; break; }
+    }
+    if (!has_blk && g_nodes[whole_disk].parent >= 0) {
+      int par = g_nodes[whole_disk].parent;
+      int blk_idx = static_cast<int>(g_nodes.size());
+      Node blk;
+      blk.name = blk.cls = "IOBlockStorageDevice";
+      blk.chain = {"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"};
+      blk.id = ++top;
+      blk.planes = 1;
+      blk.props.t = Value::kDict;
+      blk.parent = par;
+      blk.children.push_back(whole_disk);
+      g_nodes.push_back(std::move(blk));
+      g_nodes[whole_disk].parent = blk_idx;
+      for (int& c : g_nodes[par].children)
+        if (c == whole_disk) { c = blk_idx; break; }
+    }
   }
 }
 
@@ -5136,13 +5171,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
         if (start >= 0) {
-          std::vector<int> stack = children_in(start, bit);
-          while (!stack.empty()) {
-            int c = stack.front();
-            stack.erase(stack.begin());
-            items.push_back(c);
-            if (options & 1)
-              for (int k : children_in(c, bit)) stack.push_back(k);
+          if (options & 2) {  // kIORegistryIterateParents
+            for (int p = g_nodes[start].parent; p >= 0; p = g_nodes[p].parent) {
+              if (g_nodes[p].planes & bit) items.push_back(p);
+              if (!(options & 1)) break;
+            }
+          } else {
+            std::vector<int> stack = children_in(start, bit);
+            while (!stack.empty()) {
+              int c = stack.front();
+              stack.erase(stack.begin());
+              items.push_back(c);
+              if (options & 1)
+                for (int k : children_in(c, bit)) stack.push_back(k);
+            }
           }
         }
       }

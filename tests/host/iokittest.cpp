@@ -1875,6 +1875,22 @@ int main() {
       {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
+  // inserts one so parent iteration from disk0s1 finds it and its child IOMedia size.
+  Val containerMedia = Val::dictOf({
+      {"name", Val("Container")}, {"class", Val("IOMedia")},
+      {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(16)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)}})},
+      {"children", Val::arrOf({})},
+  });
+  Val physicalDisk = Val::dictOf({
+      {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
+      {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(15)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"BSD Name", Val("disk0")}, {"Whole", Val(true)}, {"Size", Val(uint64_t{128} << 30)}})},
+      {"children", Val::arrOf({containerMedia})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -1882,7 +1898,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08)})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -3276,6 +3292,63 @@ auto test_compass_motion = []() {
 
   test_scaler_host_fallbacks();
   test_package_service(root);
+
+  {
+    // Legacy disk0 without IOBlockStorageDevice gets wrapped by size_disk(), and
+    // io_registry_entry_create_iterator with kIORegistryIterateParents (2) walks up.
+    std::string match;
+    putCStr(match, "<dict><key>BSD Name</key><string>disk0s1</string></dict>");
+    const uint64_t disk0s1 = ask_port(2873, mig::Kobj::kIoObject, 0, match);
+    expect("match disk0s1 container media", disk0s1 != ~0ull, 1);
+
+    auto conforms_to = [](uint64_t obj, const char* cls) -> bool {
+      std::string arg;
+      putCStr(arg, cls);
+      mig::Request rq{};
+      rq.id = 2801;  // io_object_conforms_to
+      rq.kobj_data = obj;
+      rq.data = reinterpret_cast<const uint8_t*>(arg.data());
+      rq.data_size = static_cast<uint32_t>(arg.size());
+      mig::ReplySpec out{};
+      if (!iokit::serve(mig::Kobj::kIoObject, rq, out) || out.ret || out.payload.size() < 4) return false;
+      uint32_t ok = 0;
+      memcpy(&ok, out.payload.data(), 4);
+      return ok != 0;
+    };
+
+    if (disk0s1 != ~0ull) {
+      std::string req_rec, req_one;
+      putCStr(req_rec, "IOService");
+      put32(req_rec, 3);  // kIORegistryIterateRecursively | kIORegistryIterateParents
+      const uint64_t it_rec = ask_port(2833, mig::Kobj::kIoObject, disk0s1, req_rec);
+      uint64_t blk_dev = ~0ull;
+      int steps = 0;
+      for (uint64_t cur = ask_port(2802, mig::Kobj::kIoIterator, it_rec); cur != ~0ull && steps < 16;
+           cur = ask_port(2802, mig::Kobj::kIoIterator, it_rec), ++steps) {
+        if (conforms_to(cur, "IOBlockStorageDevice")) { blk_dev = cur; break; }
+      }
+      expect("recursive parent iterator from disk0s1 reaches synthesized IOBlockStorageDevice",
+             blk_dev != ~0ull, 1);
+
+      putCStr(req_one, "IOService");
+      put32(req_one, 2);  // kIORegistryIterateParents (non-recursive)
+      const uint64_t it_one = ask_port(2833, mig::Kobj::kIoObject, disk0s1, req_one);
+      const uint64_t first_par = ask_port(2802, mig::Kobj::kIoIterator, it_one);
+      const uint64_t second_par = ask_port(2802, mig::Kobj::kIoIterator, it_one);
+      expect("non-recursive parent iterator yields only immediate IOMedia parent",
+             first_par != ~0ull && conforms_to(first_par, "IOMedia") && second_par == ~0ull, 1);
+
+      if (blk_dev != ~0ull) {
+        std::string req_down;
+        putCStr(req_down, "IOService");
+        put32(req_down, 1);  // kIORegistryIterateRecursively (children)
+        const uint64_t it_down = ask_port(2833, mig::Kobj::kIoObject, blk_dev, req_down);
+        const uint64_t child_media = ask_port(2802, mig::Kobj::kIoIterator, it_down);
+        expect("child iterator from IOBlockStorageDevice reaches APPLE SSD IOMedia",
+               child_media != ~0ull && conforms_to(child_media, "IOMedia"), 1);
+      }
+    }
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());
