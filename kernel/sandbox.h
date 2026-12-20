@@ -5,10 +5,15 @@
 // tests/host/sandboxtest.cpp can unit-test them directly without arm64 trap dependencies.
 #pragma once
 
+#include <sys/xattr.h>
+
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #include "codesign_parse.h"
 
@@ -549,6 +554,30 @@ enum class CheckResult {
   kUnsupported,    // cross-process check on a protected path where remote extensions are not visible
   kNoSuchProcess,  // target_pid does not exist
 };
+
+// Whether the directory (host_path, or fd when host_path is null) is a vault of sandbox profiles,
+// whoever asks: its storage class, of any length, ends in sandbox_profile.
+inline bool profile_vault(const char* host_path, int fd) {
+  // rootless_set_storage_class takes a class of any length: one that does not fit the usual
+  // buffer is read again whole rather than taken for no class.
+  constexpr char kAttr[] = "user.com.apple.rootless";
+  auto get = [&](void* buf, size_t cap) {
+    return host_path ? getxattr(host_path, kAttr, buf, cap) : fgetxattr(fd, kAttr, buf, cap);
+  };
+  char small[64];
+  ssize_t n = get(small, sizeof small);
+  if (n >= 0 || errno != ERANGE) return n > 0 && sandbox_profile_class(small, static_cast<size_t>(n));
+  for (int tries = 0; tries < 3; ++tries) {  // the class can change between asking its size and reading it
+    const ssize_t size = get(nullptr, 0);
+    if (size <= 0) return false;
+    std::unique_ptr<char[]> big(new (std::nothrow) char[static_cast<size_t>(size)]);
+    if (!big) return false;
+    n = get(big.get(), static_cast<size_t>(size));
+    if (n >= 0) return n > 0 && sandbox_profile_class(big.get(), static_cast<size_t>(n));
+    if (errno != ERANGE) return false;
+  }
+  return false;
+}
 
 // Whether this process is sandboxed and the directory (host_path, or fd when host_path is null)
 // is a vault of sandbox profiles, which no profile opens to its own process. Checked where a

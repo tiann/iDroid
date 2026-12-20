@@ -4,6 +4,10 @@
 // and verification, path canonicalization, ExtensionTable lifecycle, cross-app Data
 // container isolation, Keychains/keybags protection, and container-manager authorization.
 //   scripts/test-host.sh
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -298,6 +302,40 @@ static void test_extension_table_and_policy() {
         exts.count() == 0 && !exts.allows(app_b, false) && !exts.release(h_one));
 }
 
+// The storage class is read from the directory itself, by path and by descriptor, whatever its
+// length (rootless_set_storage_class sets no limit).
+static void test_profile_vault_xattr() {
+  char dir[] = "/data/local/tmp/sandboxtest-vault.XXXXXX";
+  char* base = mkdtemp(dir);
+  if (!base) base = mkdtemp(strcpy(dir, "/tmp/sandboxtest-vault.XXXXXX"));
+  check("vault test directory", base != nullptr);
+  if (!base) return;
+  std::string vault = std::string(base) + "/vault", other = std::string(base) + "/other", plain = std::string(base) + "/plain";
+  mkdir(vault.c_str(), 0755);
+  mkdir(other.c_str(), 0755);
+  mkdir(plain.c_str(), 0755);
+  const std::string long_class = std::string(200, 'x') + "_sandbox_profile";
+  const char* thumbs = "com.apple.QuickLook.thumbnailcache";
+  bool set = !setxattr(vault.c_str(), "user.com.apple.rootless", long_class.data(), long_class.size(), 0) &&
+             !setxattr(other.c_str(), "user.com.apple.rootless", thumbs, strlen(thumbs), 0);
+  check("set storage classes", set);
+  if (set) {
+    check("a class longer than the first buffer is still a profile vault", sb::profile_vault(vault.c_str(), -1));
+    int vfd = open(vault.c_str(), O_RDONLY | O_DIRECTORY);
+    check("and by descriptor", vfd >= 0 && sb::profile_vault(nullptr, vfd));
+    if (vfd >= 0) close(vfd);
+    const char* shortc = "shortcuts_sandbox_profile";
+    check("the Shortcuts class is a profile vault",
+          !setxattr(vault.c_str(), "user.com.apple.rootless", shortc, strlen(shortc), 0) && sb::profile_vault(vault.c_str(), -1));
+    check("another vault is not", !sb::profile_vault(other.c_str(), -1));
+    check("a directory without a class is not", !sb::profile_vault(plain.c_str(), -1));
+  }
+  rmdir(vault.c_str());
+  rmdir(other.c_str());
+  rmdir(plain.c_str());
+  rmdir(base);
+}
+
 static void test_container_manager_auth() {
   const char* app_a = "/private/var/mobile/Containers/Data/Application/UUID-A";
   check("root may manage containers", sb::may_manage_containers(0, false, false, app_a, "/usr/local/bin/x"));
@@ -325,6 +363,7 @@ int main() {
   check("class merely containing the word stays open", !cls("sandbox_profile_backup"));
   check("no class", !sb::sandbox_profile_class(nullptr, 0) && !cls(""));
   test_hmac_rfc4231();
+  test_profile_vault_xattr();
   test_tokens();
   test_paths_and_containers();
   test_extension_table_and_policy();

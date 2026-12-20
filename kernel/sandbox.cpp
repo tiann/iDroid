@@ -4,7 +4,6 @@
 
 #include <fcntl.h>
 #include <sys/random.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -160,12 +159,9 @@ bool profile_vault_denied(const char* host_path, int fd) {
   // applying the profile, then lists it and exits unless refused (NSFileReadNoPermissionError),
   // even as root. Other vaults stay open to their entitled, sandboxed owners (ThumbnailsAgent's
   // com.apple.QuickLook.thumbnailcache). The storage class test is #4020's.
-  if (!proc::sandboxed(proc::self_pid())) return false;
-  char sc[64];
-  const ssize_t n = host_path ? getxattr(host_path, "user.com.apple.rootless", sc, sizeof sc)
-                              : fgetxattr(fd, "user.com.apple.rootless", sc, sizeof sc);
-  return n > 0 && sandbox_profile_class(sc, static_cast<size_t>(n));
+  return proc::sandboxed(proc::self_pid()) && profile_vault(host_path, fd);
 }
+
 
 bool host_path_denied(const char* host_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
