@@ -438,14 +438,68 @@ int main() {
       check_str("per-thread cwd + relative CHDIR canonical path", spath, want);
       path::thread_cwd_clear();
 
-      // Unsupported PSFA_FCHDIR fails explicitly instead of resolving in the wrong directory.
+      auto set_fd_action = [&](int idx, int type, int src, int dst = 0) {
+        uint8_t* act = fa_bytes + 8 + static_cast<size_t>(idx) * 1040;
+        memcpy(act, &type, 4);
+        memcpy(act + 4, &src, 4);
+        memcpy(act + 8, &dst, 4);
+      };
+      int bundle = open((var_link + "/containers/Bundle").c_str(), O_RDONLY | O_DIRECTORY);
+      check("open directory for FCHDIR", bundle >= 0);
+      set_hdr(2);
+      set_fd_action(0, 6, bundle);
+      set_chdir(1, "Application/UUID-1/Demo.app");
+      char base[path::kMax];
+      check("FCHDIR then relative CHDIR resolves executable",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 2080, hpath, spath, &snap, base) == 0);
+      check_str("FCHDIR canonical path", spath, want);
+      check_str("FCHDIR effective cwd", base, "/private/var/containers/Bundle/Application/UUID-1/Demo.app");
+      check("FCHDIR only rewrites the private snapshot",
+            snap.size() == 2080 && snap[0] == 5 && fa_bytes[8] == 6 &&
+            !strcmp(reinterpret_cast<const char*>(snap.data() + 8), "/private/var/containers/Bundle"));
+      check_str("FCHDIR leaves parent cwd alone", path::cwd(), "/");
+      set_hdr(3);
+      set_fd_action(0, 2, bundle, 97);
+      set_fd_action(1, 1, bundle);
+      set_fd_action(2, 6, 97);
+      check("DUP2 preserves the directory after source CLOSE",
+            proc::resolve_spawn_path("Application/UUID-1/Demo.app/Demo", fa_addr, 8 + 3120,
+                                     hpath, spath) == 0 && !strcmp(spath, want));
+      set_fd_action(2, 6, bundle);
+      check("CLOSE before FCHDIR returns EBADF",
+            proc::resolve_spawn_path("/", fa_addr, 8 + 3120, hpath, spath) == darwin::EBADF_);
+      check("parent descriptor remains open", fcntl(bundle, F_GETFD) >= 0);
+      close(bundle);
+      set_hdr(4);
+      set_chdir(0, "/var/containers");
+      set_fd_action(1, 0, 97);
+      strcpy(reinterpret_cast<char*>(fa_bytes + 8 + 1040 + 14), "Bundle");
+      set_chdir(2, "/usr");
+      set_fd_action(3, 6, 97);
+      check("FCHDIR uses the cwd at the time of OPEN",
+            proc::resolve_spawn_path("Application/UUID-1/Demo.app/Demo", fa_addr, 8 + 4160,
+                                     hpath, spath) == 0 && !strcmp(spath, want));
+      set_fd_action(1, 0, 97, darwin::O_WRONLY_);
+      check("FCHDIR rejects an OPEN for writing a directory",
+            proc::resolve_spawn_path("/", fa_addr, 8 + 4160, hpath, spath) == darwin::EISDIR_);
+      set_fd_action(1, 0, 97, darwin::O_CREAT_ | darwin::O_EXCL_);
+      check("FCHDIR reports an exclusive OPEN of an existing directory",
+            proc::resolve_spawn_path("/", fa_addr, 8 + 4160, hpath, spath) == darwin::EEXIST_);
+      int outside = open(tmp, O_RDONLY | O_DIRECTORY);
       set_hdr(1);
-      {
-        int fchdir_type = 6;
-        memcpy(fa_bytes + 8, &fchdir_type, 4);
-      }
-      check("PSFA_FCHDIR returns ENOTSUP",
-            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOTSUP_);
+      set_fd_action(0, 6, outside);
+      check("FCHDIR rejects a host directory outside the guest root",
+            outside >= 0 && proc::resolve_spawn_path("/", fa_addr, 8 + 1040, hpath, spath) == darwin::EBADF_);
+      close(outside);
+      set_hdr(1);
+      set_fd_action(0, 6, -1);
+      check("invalid FCHDIR fd returns EBADF",
+            proc::resolve_spawn_path("/", fa_addr, 8 + 1040, hpath, spath) == darwin::EBADF_);
+      int regular = open(bin_host.c_str(), O_RDONLY);
+      set_fd_action(0, 6, regular);
+      check("FCHDIR to regular file returns ENOTDIR",
+            proc::resolve_spawn_path("/", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOTDIR_);
+      close(regular);
 
       // Invalid PSFA_CHDIR targets fail with matching Darwin errnos before resolving gpath.
       set_hdr(1);
