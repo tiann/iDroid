@@ -4,7 +4,7 @@
 // reims-vgpu's guest Metal bundle on it (/System/Library/Extensions/reims-graphics.bundle,
 // class RgfxMetalDevice), with ikernel in the place of that project's guest kext.
 //
-// Apple's IOGPU base's two calls are answered here. The bundle's own client is one of two:
+// Apple's IOGPU base's calls are answered here. The bundle's own client is one of two:
 //  - with a host (--gpu SOCKET), the process's client at the GPU's host process, which holds
 //    reims-vgpu's device and does the kext's part (kernel/gpu_link.h): its calls go there as
 //    they are, and the blocks of the device's region it is given are mapped here, in its window;
@@ -70,6 +70,8 @@ void reset_after_fork();
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out);
+// iokit_user_client_trap on a connection of `type`: index and its arguments. Returns an IOReturn.
+int32_t trap(uint32_t type, uint32_t index, const uint64_t* args);
 
 // ---- shared events across processes (with a host) ------------------------------------------------
 //

@@ -222,7 +222,21 @@ int main() {
     return 1;
   host.thread = std::thread([&] { host.serve(); });
 
+  const uint64_t trap_args[6] = {};
+  constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
+  check(gpu::trap(1, 13, trap_args) == kIOReturnUnsupported,
+        "gpu::trap returns unsupported before a device is adopted");
+
   check(gpu::use_host(host.name.c_str()), "use_host adopts the mock device");
+  check(gpu::trap(1, 13, trap_args) == 0, "IOGPU device client trap 13 succeeds");
+  check(gpu::trap(0x00020001u, 13, trap_args) == 0,
+        "IOGPU device client with options mask trap 13 succeeds");
+  check(gpu::trap(1, 12, trap_args) == kIOReturnUnsupported,
+        "IOGPU device client unknown trap index is unsupported");
+  check(gpu::trap(gpu::kBundleClient, 13, trap_args) == kIOReturnUnsupported,
+        "RGFX bundle client rejects trap 13");
+  check(gpu::trap(5, 13, trap_args) == kIOReturnUnsupported,
+        "non-device IOGPU client type 5 rejects trap 13");
   uint32_t vendor_id = 0, device_id = 0;
   check(gpu::pci_ids(&vendor_id, &device_id) && vendor_id == 0x5143u && device_id == 0x44050a31u,
         "pci_ids parses vendor and device from architecture_name");

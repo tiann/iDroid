@@ -176,6 +176,13 @@ int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, const std::stri
   if (room >= 3) bytes = {1, 2, 3};
   return 0;
 }
+static uint32_t last_trap_type = 0, last_trap_index = 0;
+int32_t trap(uint32_t type, uint32_t index, const uint64_t*) {
+  last_trap_type = type;
+  last_trap_index = index;
+  if ((type & 0xffff) == 1 && index == 13) return 0;
+  return static_cast<int32_t>(0xE00002C7);
+}
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t name, uint32_t, std::span<const uint64_t> in, std::span<uint64_t> out) {
   if (in.size() != 3 || out.size() != 2) return -1;
@@ -394,6 +401,10 @@ uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
 bool io_interest_alive(uint64_t) { abort(); }
 bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
+  if (name >= 0x2000 && name < 0x2100) {
+    if (data) *data = name - 0x2000;
+    return mig::Kobj::kIoConnect;
+  }
   if (name >= 0x3000 && name < 0x3100) {
     if (data) *data = gpu::kEventPortTag | (name - 0x3000);
     return mig::Kobj::kIoConnect;
@@ -1034,6 +1045,24 @@ static void test_gpu_methods() {
   put64(want, 42);
   put64(want, 0);
   check("GPU event scalars", call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2), want);
+
+  std::string dev_type;
+  put32(dev_type, 0x00010001u);  // IOGPU device client with options in upper bits
+  const auto dev_conn = ask_port(2862, mig::Kobj::kIoObject, node, dev_type);
+  expect("open IOGPU device client", dev_conn != ~0ull, 1);
+  if (dev_conn != ~0ull) {
+    constexpr uint64_t unsupported = 0xE00002C7ull;
+    const uint64_t ok_args[8] = {0x2000u + dev_conn, 13, 0};
+    expect("IOGPU background role trap succeeds", iokit::user_client_trap(ok_args) == 0 ? 1 : 0, 1);
+    expect("IOGPU trap forwarded connect type and index",
+           gpu::last_trap_type == 0x00010001u && gpu::last_trap_index == 13 ? 1 : 0, 1);
+    const uint64_t bad_idx[8] = {0x2000u + dev_conn, 99, 0};
+    expect("IOGPU unknown trap index unsupported",
+           iokit::user_client_trap(bad_idx) == unsupported ? 1 : 0, 1);
+    const uint64_t bundle_trap[8] = {0x2000u + conn, 13, 0};
+    expect("RGFX bundle client rejects IOGPU trap",
+           iokit::user_client_trap(bundle_trap) == unsupported ? 1 : 0, 1);
+  }
 }
 
 template <typename Fn>

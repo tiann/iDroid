@@ -4957,6 +4957,10 @@ uint64_t user_client_trap(const uint64_t* a) {
   if (!conn) return static_cast<uint32_t>(kIOReturnBadArgument);
   const std::string& cls = g_nodes[conn->node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
+  if (g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass)) {
+    const int32_t r = gpu::trap(conn->type, static_cast<uint32_t>(a[1]), a + 2);
+    if (r != kIOReturnUnsupported) return static_cast<uint32_t>(r);
+  }
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
   return static_cast<uint32_t>(kIOReturnUnsupported);
 }
