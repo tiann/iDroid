@@ -212,6 +212,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
+		{name: "version 17 without stylus pressure limit", stamp: "17\n", hasBattery: true},
 		{name: "version 7 without gamepad keys", stamp: "7\n", hasBattery: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -232,6 +233,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			for _, service := range platform.children {
 				if service.name == "mouse" || (service.name == "gamepad" && tc.stamp != "7\n") {
 					continue
+				}
+				if service.name == "stylus" {
+					if tc.stamp != "17\n" {
+						continue
+					}
+					service.props = slices.DeleteFunc(service.props, func(e kv) bool { return e.k == "AccurateMaxDigitizerPressureValue" })
 				}
 				if service.name == "gamepad" {
 					service.props.set("Keyboard", vDict{})
@@ -292,6 +299,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 				class, _ := node.get("class")
 				name, _ := node.get("name")
 				motion[name]++
+				if name == vStr("stylus") {
+					props, _ := node.get("props")
+					if max, _ := props.(vDict).get("AccurateMaxDigitizerPressureValue"); max != vNum(500) {
+						t.Errorf("stylus maximum pressure = %v, want 500", max)
+					}
+				}
 				if name == vStr("gamepad") {
 					props, _ := node.get("props")
 					keys, _ := props.(vDict).get("Keyboard")
@@ -323,7 +336,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "compassmotionaccessory", "orientation", "mouse", "gamepad", "keyboard", "als"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "compassmotionaccessory", "orientation", "stylus", "mouse", "gamepad", "keyboard", "als"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
