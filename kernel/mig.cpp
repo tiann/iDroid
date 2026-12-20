@@ -39,6 +39,7 @@ namespace {
 
 constexpr int32_t KERN_SUCCESS = 0;
 constexpr int32_t KERN_INVALID_ARGUMENT = 4;
+constexpr int32_t KERN_FAILURE = 5;
 constexpr int32_t KERN_NOT_SUPPORTED = 46;
 constexpr int32_t MIG_BAD_ID = -303;
 
@@ -365,8 +366,9 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
 }
 
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
-uint32_t vm_stats(int32_t* out, uint32_t cap) {
+uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
   uint32_t v[40] = {};
+  unsigned occupancy = 0;
   FILE* f = fopen("/proc/meminfo", "re");
   if (f) {
     char line[128], key[32];
@@ -374,9 +376,9 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
     while (fgets(line, sizeof line, f)) {
       if (sscanf(line, "%31s %llu", key, &kb) != 2) continue;
       uint32_t pages = static_cast<uint32_t>(kb / 16);
-      if (!strcmp(key, "MemFree:")) v[0] = pages;
-      else if (!strcmp(key, "Active:")) v[1] = pages;
-      else if (!strcmp(key, "Inactive:")) v[2] = pages;
+      if (!strcmp(key, "MemFree:")) { v[0] = pages; occupancy |= 1; }
+      else if (!strcmp(key, "Active:")) { v[1] = pages; occupancy |= 2; }
+      else if (!strcmp(key, "Inactive:")) { v[2] = pages; occupancy |= 4; }
       else if (!strcmp(key, "Unevictable:") || !strcmp(key, "SUnreclaim:") ||
                !strcmp(key, "KernelStack:") || !strcmp(key, "PageTables:")) v[3] += pages;
       else if (!strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):")) v[34] += pages;
@@ -384,8 +386,40 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
     }
     fclose(f);
   }
+  if (have_occupancy) *have_occupancy = occupancy == 7;
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);
+  return n;
+}
+
+// HOST_VM_INFO is the legacy ABI of host_statistics, not a host_info flavor.
+// Its four occupancy counters agree with HOST_VM_INFO64 and use guest pages.
+// Unlike that struct, its event counters use one natural_t word each. Linux
+// has no equivalent for several Darwin-specific counters; report none rather
+// than mislabeling Linux VM events or double-counting reclaimable memory.
+uint32_t vm_stats_legacy(int32_t* out, uint32_t cap) {
+  constexpr uint32_t kRev0 = 12, kRev1 = 14, kRev2 = 15;
+  if (cap < kRev0) return 0;
+  int32_t native[40];
+  bool have_occupancy = false;
+  vm_stats(native, 40, &have_occupancy);
+  if (!have_occupancy) return 0;  // Do not advertise a successful all-zero snapshot.
+  const uint32_t n = cap >= kRev2 ? kRev2 : cap >= kRev1 ? kRev1 : kRev0;
+  memcpy(out, native, 4 * sizeof *out);
+  memset(out + 4, 0, (n - 4) * sizeof *out);
+  return n;
+}
+
+// HOST_VM_INFO64 has the same revision convention, but wider counters.
+uint32_t vm_stats_revised64(int32_t* out, uint32_t cap) {
+  constexpr uint32_t kRev0 = 24, kRev1 = 38, kRev2 = 40;
+  if (cap < kRev0) return 0;
+  int32_t snapshot[kRev2];
+  bool have_occupancy = false;
+  vm_stats(snapshot, kRev2, &have_occupancy);
+  if (!have_occupancy) return 0;
+  const uint32_t n = cap >= kRev2 ? kRev2 : cap >= kRev1 ? kRev1 : kRev0;
+  memcpy(out, snapshot, n * sizeof *out);
   return n;
 }
 
@@ -758,8 +792,23 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = rq.id == gen::MIG_host_statistics64_from_user && flavor == 4
-                         ? vm_stats(buf, cnt) : host_info(flavor, buf, cnt);
+      uint32_t got;
+      if (rq.id != gen::MIG_host_info && flavor == 2 /* HOST_VM_INFO */) {
+        // XNU's host_statistics64 also supports the legacy flavors.
+        got = vm_stats_legacy(buf, cnt);
+      } else if (rq.id == gen::MIG_host_statistics64_from_user && flavor == 4 /* HOST_VM_INFO64 */) {
+        got = vm_stats_revised64(buf, cnt);
+      } else if ((rq.id == gen::MIG_host_info && flavor == 2) ||
+                 (rq.id == gen::MIG_host_statistics_from_user && flavor == 4)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      } else {
+        got = host_info(flavor, buf, cnt);
+      }
+      if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
+        n = r.simple(KERN_FAILURE);
+        return 0;
+      }
       // reply: NDR, RetCode, count, data
       uint8_t payload[4 + 128 * 4];
       memcpy(payload, &got, 4);
