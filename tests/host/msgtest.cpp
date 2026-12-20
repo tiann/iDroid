@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdarg>
@@ -428,6 +429,46 @@ static void descriptor_validation(uint32_t port) {
   fresh(1);
   put_desc(m + 28, 1, 8, 2, 0x1000);
   check(send_raw(m, 28 + 16, port, true) == kType, "an out-of-line copy option of 2: invalid type");
+
+  // The per-message port limit (16383) also counts port descriptors written one by one, and a list
+  // over it is refused at the descriptor that crosses it, whatever follows.
+  {
+    constexpr uint32_t kMaxPorts = 16383;
+    uint32_t zero_name[1] = {0};
+    std::vector<uint8_t> big(28 + 12 * (kMaxPorts + 2) + 16, 0);
+    auto build = [&](uint32_t inline_ports, bool with_array) {
+      std::fill(big.begin(), big.end(), 0);
+      const uint32_t ndesc = inline_ports + (with_array ? 1 : 0);
+      memcpy(big.data() + 24, &ndesc, 4);
+      for (uint32_t i = 0; i < inline_ports; ++i) put_desc(big.data() + 28 + 12 * i, 0, 0, 20);
+      if (with_array)
+        put_desc(big.data() + 28 + 12 * inline_ports, 2, 1, 20, reinterpret_cast<uint64_t>(zero_name));
+      return 28 + 12 * inline_ports + (with_array ? 16u : 0u);
+    };
+    auto drain_big = [&](uint32_t size) {
+      std::vector<uint8_t> rcv(size + 68 + 64, 0);
+      trap::Ctx ctx{};
+      ipc::MsgArgs b{};
+      b.options = 2 | 0x100;
+      b.buf = reinterpret_cast<uint64_t>(rcv.data());
+      b.rcv_size = static_cast<uint32_t>(rcv.size());
+      b.rcv_name = port;
+      check(ipc::mach_msg(ctx, b) == 0, "a long descriptor list is received");
+      uint32_t ndesc = 0;
+      memcpy(&ndesc, rcv.data() + 24, 4);
+      check(ndesc > 0 && rcv[28 + 11] == 0, "...with its port descriptors");
+    };
+    uint32_t size = build(kMaxPorts + 1, false);
+    check(send_raw(big.data(), size, port, true) == kLarge, "16384 port descriptors: too large");
+    size = build(kMaxPorts, true);
+    check(send_raw(big.data(), size, port, true) == kLarge, "16383 port descriptors and an array of one: too large");
+    size = build(kMaxPorts, false);
+    check(send_raw(big.data(), size, port, true) == 0, "16383 port descriptors: sent");
+    drain_big(size);
+    size = build(kMaxPorts - 1, true);
+    check(send_raw(big.data(), size, port, true) == 0, "16382 port descriptors and an array of one: sent");
+    drain_big(size);
+  }
 
   // A bogus name in an out-of-line port array: refused, rather than sent as if it held.
   uint32_t names[2] = {port, 0x7777};
