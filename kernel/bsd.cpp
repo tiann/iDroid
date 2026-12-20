@@ -1303,6 +1303,7 @@ bool anonymous_pipe(int fd) {
 // Serialize the marking syscall and registration together with fork.
 Lock g_pipe_exec_lock;
 std::unordered_map<int, ino_t> g_exec_pipes;
+std::vector<int> g_pending_pipe_dups;
 
 void note_exec_pipe(int fd) {
   struct stat st;
@@ -2441,6 +2442,10 @@ void open_after_fork(bool child) {
   if (child) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
+    // A concurrent dup3 may already have installed its pipe while the old
+    // socket lingers. Only the child knows which slot it actually inherited.
+    for (int fd : g_pending_pipe_dups) note_exec_pipe(fd);
+    g_pending_pipe_dups.clear();
     g_opening = 0;
     g_execing = false;
   }
@@ -2567,9 +2572,18 @@ int replace_guest_slot(int from, int to, int flags) {
   if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(to));
   if (!flags) return change_fd(to, [&] { return dup2(from, to); });
-  Hold hold(g_pipe_exec_lock);
+  // The slot stripe serializes replacements of this destination. Keep
+  // fork and unrelated registrations free to proceed during SO_LINGER.
+  {
+    Hold hold(g_pipe_exec_lock);
+    g_pending_pipe_dups.push_back(to);
+  }
   int result = change_fd(to, [&] { return dup3(from, to, flags); });
-  note_exec_pipe(result);
+  {
+    Hold hold(g_pipe_exec_lock);
+    std::erase(g_pending_pipe_dups, to);
+    note_exec_pipe(result);
+  }
   return result;
 }
 
@@ -2589,7 +2603,10 @@ void close_exec_pipes() {
     if (fd == kLogFd || fstat(fd, &st) || st.st_ino != ino || !S_ISFIFO(st.st_mode) ||
         !anonymous_pipe(fd) || fileport::is_internal_fd(fd)) continue;
     int flags = fcntl(fd, F_GETFD);
-    if (flags >= 0 && (flags & FD_CLOEXEC)) close_guest_slot(fd);
+    if (flags >= 0 && (flags & FD_CLOEXEC)) {
+      fsevents::forget(fd);
+      close_guest_slot(fd);
+    }
   }
   g_exec_pipes.clear();
 }

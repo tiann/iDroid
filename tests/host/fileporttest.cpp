@@ -82,6 +82,35 @@ static void sender_exit(int fd) {
   shm::free(key);
 }
 
+// With the relay enabled, both the local owner and the server hold a
+// private copy. Their slots must be available to the child as guest fds.
+static void reuse_relay_slots() {
+  int p[2];
+  assert(!pipe(p));
+  auto key = fileport::keep(p[1]);
+  assert(key);
+  int limit = fcntl(p[1], F_DUPFD_CLOEXEC, fileport::kPrivate);
+  assert(limit >= 0);
+  pid_t child = child_process();
+  if (!child) {
+    int reused = 0;
+    for (;;) {
+      int fd = fcntl(p[1], F_DUPFD_CLOEXEC, fileport::kPrivate);
+      assert(fd >= 0);
+      if (fd > limit) break;
+      assert(!fileport::is_internal_fd(fd));
+      ++reused;
+    }
+    assert(reused >= 2);
+    _exit(0);
+  }
+  reap(child);
+  fileport::port_gone(key);
+  close(limit);
+  close(p[0]);
+  close(p[1]);
+}
+
 static void read_only() {
   const char* dir = getenv("TMPDIR");
   if (!dir) dir = access("/tmp", W_OK) ? "/data/local/tmp" : "/tmp";
@@ -239,6 +268,7 @@ int main() {
   reap(child);
   ipc::init(100);
   fileport::init(false);
+  reuse_relay_slots();
   read_only();
   lifetime(false);
   lifetime(true);
