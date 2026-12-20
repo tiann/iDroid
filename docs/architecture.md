@@ -621,9 +621,10 @@ the app's network access:
   addresses and ports stay the host's. Such a socket cannot reach the network outside, and
   only its socket-level options apply. Run `IDROID_TARGET=app scripts/test-guest.sh loopdgram`
   on Android. Some devices deny the adb shell user filesystem socket binds.
-- WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
-  return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
-  implemented in `ikernel`.
+- WebKit Networking falls back to TCP for HTTPS: IPv4 and IPv6 UDP port 443 attempts via
+  `connect` and `connectx` (including IPv4 on dual-stack `AF_INET6` sockets with
+  `IPV6_V6ONLY` disabled) return `ENETUNREACH` because QUIC path migration requires NECP
+  flow registrations not yet implemented in `ikernel`.
 
 In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
 Android's validation and VPN state. Only **Run check** asks the running guest's

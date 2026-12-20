@@ -2662,9 +2662,17 @@ Sys connect_socket(int fd, Address& dst) {
     int type = 0, domain = 0;
     socklen_t length = sizeof type, dlen = sizeof domain;
     if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM &&
-        !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen) && domain == dst.storage.ss_family) {
-      kevent::socket_ready(fd);
-      return Sys::fail(d::err(ENETUNREACH));
+        !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen)) {
+      bool family_ok = domain == dst.storage.ss_family;
+      if (!family_ok && domain == AF_INET6 && dst.storage.ss_family == AF_INET) {
+        int v6only = 1;
+        socklen_t vlen = sizeof v6only;
+        family_ok = !getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &vlen) && v6only == 0;
+      }
+      if (family_ok) {
+        kevent::socket_ready(fd);
+        return Sys::fail(d::err(ENETUNREACH));
+      }
     }
   }
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
