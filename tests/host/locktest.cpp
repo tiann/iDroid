@@ -597,6 +597,41 @@ int main() {
       failures++;
     }
     const proc::ShedLevels small = proc::shed_levels(7594836);  // a Galaxy A56 (8 GB)
+    // A normal early pass must not keep killing a respawned widget during startup.
+    // A dip below the device's own floor immediately restores the shorter window.
+    constexpr int64_t second = 1000000000LL;
+    if (!proc::recently_shed(20 * second, 19, mid) ||
+        !proc::recently_shed(60 * second - 1, 12, mid) ||
+        proc::recently_shed(60 * second, 12, mid) ||
+        proc::recently_shed(20 * second, 11, mid) ||
+        !proc::recently_shed(20 * second - 1, 5, mid) ||
+        proc::recently_shed(20 * second, 16, small) ||
+        !proc::recently_shed(20 * second, 17, small)) {
+      printf("recently_shed: FAILED (early and low-memory windows)\n");
+      failures++;
+    }
+    const char* poster = "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension";
+    const char* files_share = "/Applications/Files.app/PlugIns/Share.appex/Share";
+    proc::ShedHistory history;
+    history.record(poster, 0);
+    history.record(files_share, 0);
+    if (history.recent(poster, 20 * second, 10, mid) ||
+        !history.recent(poster, 20 * second - 1, 10, mid)) {
+      printf("shed history: FAILED (first low-memory retry)\n");
+      failures++;
+    }
+    history.record(poster, 20 * second);
+    history.record(files_share, 20 * second);
+    if (!history.recent(poster, 40 * second, 10, mid) ||
+        !history.recent(poster, 120 * second - 1, mid.severe_pct, mid) ||
+        history.recent(poster, 120 * second, 10, mid) ||
+        history.recent(poster, 40 * second, mid.severe_pct - 1, mid) ||
+        !history.recent(poster, 40 * second - 1, mid.severe_pct - 1, mid) ||
+        history.recent(files_share, 40 * second, 10, mid) ||
+        history.recent("/Other.appex/Widget", 21 * second, 10, mid)) {
+      printf("shed history: FAILED (restarted extensions, severe pressure or unrelated paths)\n");
+      failures++;
+    }
     if (small.ondemand_pct != 17 || small.interactive_pct != 12 || small.severe_pct != 9) {
       printf("shed_levels(8 GB): FAILED (got %ld/%ld/%ld, expected 17/12/9)\n", small.ondemand_pct,
              small.interactive_pct, small.severe_pct);
