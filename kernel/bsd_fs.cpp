@@ -3192,6 +3192,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+      // Linux keeps user.* attributes off symbolic links: removing one from a link fails with
+      // EPERM, or with EBADF through the O_PATH descriptor O_SYMLINK opens a link with. ikernel
+      // can put none there, so there is none to remove, which XNU answers with ENOATTR (Squirrel's
+      // ShipIt clears the quarantine attribute from every item of an update, links included, and
+      // gives up on the install at any other answer).
+      if (r < 0 && (n == B_fremovexattr ? errno == EBADF : (errno == EPERM && (a[2] & 1)))) {
+        int saved = errno;
+        struct stat st;
+        int s = n == B_fremovexattr ? fstat(static_cast<int>(a[0]), &st) : lstat(hp, &st);
+        if (s == 0 && S_ISLNK(st.st_mode)) { *out = Sys::fail(d::ENOATTR_); return true; }
+        errno = saved;
+      }
       *out = host(r);
       return true;
     }
