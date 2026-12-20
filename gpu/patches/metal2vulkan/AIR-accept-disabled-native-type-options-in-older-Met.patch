@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:23:06 +0700
+Subject: [PATCH] AIR: accept disabled native type options in older Metal
+ libraries
+
+Older Metal libraries (such as Tencent VAP shaders shipped in QQMusic)
+emit air.compile.native_double_disable,
+air.compile.native_long_long_disable, and
+air.compile.native_wide_vectors_disable in air.compile_options metadata.
+
+Accept those disabled native type flags cleanly in the AIR ABI parser
+instead of refusing the library with UnknownKey, add ABI unit tests
+covering them, and bump SEMANTICS_VERSION so cached rejections are
+retranslated.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/metal2vulkan-air/src/abi/module.rs |  4 ++++
+ crates/metal2vulkan-air/src/abi/tests.rs  | 25 +++++++++++++++--------
+ crates/metal2vulkan/src/cache/mod.rs      |  2 +-
+ 3 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air/src/abi/module.rs
+index 237e16763c1b7119cd642c570b0dee3c3dd2c2d5..722bd448717e67563230ca9cc0685b41322e4382 100644
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -347,6 +347,10 @@ fn compile_options(
+                 c.denorms_disable = true;
+                 continue;
+             }
++            // AIR 1.6 lists disabled native types. The IR already gives the types to lower.
++            b"air.compile.native_double_disable"
++            | b"air.compile.native_long_long_disable"
++            | b"air.compile.native_wide_vectors_disable" => continue,
+             _ => return Err(site.unknown(key, saw_str(option))),
+         };
+         if slot.is_some_and(|stated| stated != value) {
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index b2b3e5c9b5de4a241f4dc049b0bb85053cdae44d..3673de661ec98f80763e11966a079d7c0710b891 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -3072,6 +3072,9 @@ fn a_repeated_compile_option_states_it_once() {
+     };
+     let once = [
+         "air.compile.denorms_disable",
++        "air.compile.native_double_disable",
++        "air.compile.native_long_long_disable",
++        "air.compile.native_wide_vectors_disable",
+         "air.compile.fast_math_enable",
+         "air.compile.framebuffer_fetch_disable",
+     ];
+@@ -3110,14 +3113,20 @@ fn closed_module_level_sets() {
+         }),
+         AbiError::UnknownKey,
+     );
+-    // Unknown compile option.
+-    expect_abi(
+-        module_with(|b| {
+-            let n = node(b, &[S("air.compile.something_else")]);
+-            b.named_md("air.compile_options", &[n]);
+-        }),
+-        AbiError::UnknownKey,
+-    );
++    // Unknown compile options, including other native flags.
++    for option in [
++        "air.compile.something_else",
++        "air.compile.native_double_enable",
++        "air.compile.native_other_disable",
++    ] {
++        expect_abi(
++            module_with(|b| {
++                let n = node(b, &[S(option)]);
++                b.named_md("air.compile_options", &[n]);
++            }),
++            AbiError::UnknownKey,
++        );
++    }
+     // Contradictory compile options, alone and after a repeat of the first.
+     for list in [
+         &[
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6d0adbb8dba1c88068ce948e216ca34d554ba9ee..a3d0fa1ee0abc53c2967f3eb7acac02686f5744e 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2491;
++pub const SEMANTICS_VERSION: u32 = 2492;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
