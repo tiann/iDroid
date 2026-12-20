@@ -150,6 +150,10 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 }  // namespace idroid
 
 namespace idroid::trap {
+shm::Lock& status_lock() {
+  static shm::Lock lock;
+  return lock;
+}
 static int pending_receiver = -1;
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
@@ -800,6 +804,10 @@ static void socket_buffer_sizes() {
   int alias = dup(u);
   trap::necp_duplicated(u, alias);
   check("a duplicate reads the sizes", get(alias, kRcvBuf) == kSbMax && get(alias, kSndBuf) == 50000);
+  constexpr uint64_t kNoSigPipe = 0x1022;
+  check("SO_NOSIGPIPE defaults off, normalizes and follows dup",
+        get(u, kNoSigPipe) == 0 && !set(alias, kNoSigPipe, 5) && get(u, kNoSigPipe) == 1 &&
+        !set(u, kNoSigPipe, 0) && get(alias, kNoSigPipe) == 0);
   check("a size set through the duplicate reads back on the original",
         set(alias, kRcvBuf, 70000) == 0 && get(u, kRcvBuf) == 70000);
   for (int i = 0; i < 300; ++i) {

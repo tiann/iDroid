@@ -318,15 +318,86 @@ static const char* crtime_policy_path(const char* host_path, int fd, char* buf, 
   return buf;
 }
 
+namespace {
+// A link cannot carry a user.* xattr. Never write one on its target. Hold
+// the parent while checking that it still contains this particular link.
+struct LinkTime {
+  int64_t changed_sec, changed_nsec;
+  int64_t sec, nsec;
+};
+
+struct LinkParent {
+  int dir = -1;
+  char proc[32], key[80];
+  ~LinkParent() { if (dir >= 0) close(dir); }
+
+  bool open_for(const char* path, const struct ::stat& st, bool removed = false) {
+    if (!path) return false;
+    const char* slash = strrchr(path, '/');
+    if (!slash || slash == path || !slash[1] || slash - path >= static_cast<ptrdiff_t>(path::kMax)) return false;
+    char parent[path::kMax];
+    memcpy(parent, path, slash - path);
+    parent[slash - path] = 0;
+    dir = open(parent, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    path::format_proc_self_fd(proc, sizeof proc, dir);
+    // An ancestor may have changed since the guest lookup.
+    char actual[path::kMax];
+    ssize_t n = readlink(proc, actual, sizeof actual);
+    if (n <= 0 || n >= static_cast<ssize_t>(sizeof actual)) return false;
+    actual[n] = 0;
+    if (strcmp(parent, actual) || !path::strip_root(actual, parent)) return false;
+    if (!removed) {
+      struct ::stat now;
+      if (fstatat(dir, slash + 1, &now, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(now.st_mode) ||
+          now.st_dev != st.st_dev || now.st_ino != st.st_ino) return false;
+    }
+    snprintf(key, sizeof key, "user.idroid.linktime.%llx.%llx",
+             static_cast<unsigned long long>(st.st_dev), static_cast<unsigned long long>(st.st_ino));
+    return true;
+  }
+
+  bool read(const struct ::stat& st, LinkTime* time) const {
+    return getxattr(proc, key, time, sizeof *time) == sizeof *time &&
+           time->changed_sec == st.st_ctim.tv_sec && time->changed_nsec == st.st_ctim.tv_nsec;
+  }
+};
+
+bool link_crtime(const char* name, const struct ::stat& st, int64_t* sec, int64_t* nsec) {
+  LinkParent parent;
+  LinkTime time;
+  if (!parent.open_for(name, st) || !parent.read(st, &time)) return false;
+  *sec = time.sec;
+  *nsec = time.nsec;
+  return true;
+}
+}  // namespace
+
+void remove_link_crtime(const char* host_path, const struct ::stat& before) {
+  LinkParent parent;
+  LinkTime time;
+  if (parent.open_for(host_path, before, true) && parent.read(before, &time))
+    removexattr(parent.proc, parent.key);
+}
+
 int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   // Not written where get_guest_crtime never looks (iOS's immutable trees).
   char name[4096];
-  if (const char* p = crtime_policy_path(host_path, fd, name, sizeof name); p && crtime_never_kept(p)) return 0;
+  const char* p = crtime_policy_path(host_path, fd, name, sizeof name);
+  if (p && crtime_never_kept(p)) return 0;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
-  // user.* xattrs only on regular files and directories (set_guest_flags).
+  if (S_ISLNK(st.st_mode)) {
+    if (fd >= 0) p = crtime_policy_path(nullptr, fd, name, sizeof name);
+    LinkParent parent;
+    if (!parent.open_for(p, st)) return 0;
+    LinkTime time{st.st_ctim.tv_sec, st.st_ctim.tv_nsec, sec, nsec};
+    if (setxattr(parent.proc, parent.key, &time, sizeof time, 0) && errno != ENOTSUP && errno != EOPNOTSUPP)
+      return err(errno);
+    return 0;
+  }
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   int64_t v[2] = {sec, nsec};
   r = fd >= 0 ? fsetxattr(fd, kCrtimeAttr, v, sizeof v, 0)
@@ -336,22 +407,33 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
   return 0;
 }
 
-bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec) {
+bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec,
+                      const struct ::stat* known) {
   // The policy goes by the name (the descriptor's, where only it is given); the value is read
   // from the descriptor where there is one, so that a file unlinked or renamed since keeps its.
   char name[4096];
   const char* p = crtime_policy_path(host_path, fd, name, sizeof name);
   if (!p && fd < 0) return false;
   if (p && crtime_never_kept(p)) return false;  // no xattr lookups there
+  // fgetxattr on an O_PATH link can report either ENODATA or EBADF. Decide
+  // by the inode's type, reusing the caller's stat on the hot paths.
+  struct ::stat current;
+  if (!known && (fd >= 0 || !follow || p != host_path)) {
+    if (fd >= 0 ? fstat(fd, &current) : (follow ? stat(host_path, &current) : lstat(host_path, &current)))
+      return false;
+    known = &current;
+  }
+  if (known && S_ISLNK(known->st_mode)) {
+    if (fd >= 0 && host_path) p = crtime_policy_path(nullptr, fd, name, sizeof name);
+    return link_crtime(p, *known, sec, nsec);
+  }
   int64_t v[2];
   ssize_t n;
   if (fd >= 0) {
     n = fgetxattr(fd, kCrtimeAttr, v, sizeof v);
     // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name leads
-    // to the same open file. The descriptor's own type decides, not follow: O_SYMLINK opens a
-    // directory as O_PATH too, and only a link (which carries no user.* xattr) is skipped.
-    struct ::stat st;
-    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
+    // to the same open file. O_SYMLINK opens a directory as O_PATH too.
+    if (n < 0 && errno == EBADF) {
       char proc[32];
       path::format_proc_self_fd(proc, sizeof proc, fd);
       n = getxattr(proc, kCrtimeAttr, v, sizeof v);

@@ -227,6 +227,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
+    static final String RIGHT_EDGE = "ios-right-edge";
+    private boolean rightEdge;
     private final AtomicBoolean controlsRefreshQueued = new AtomicBoolean();
     private final Runnable controlsRefresh = () -> {
         controlsRefreshQueued.set(false);
@@ -526,15 +528,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /**
-     * Excludes the middle 200 dp of the left edge (Android's per-edge cap) from system Back
-     * gestures while iOS is showing, and clears exclusions while iOS is unavailable so Android
-     * Back still exits the task during boot, sleep, or disconnect. The right edge is left to
-     * Android along its whole length: a back from it is iOS's Home (MainActivity), which a strip
-     * of the edge where it did nothing would make hard to find. That costs the few swipes iOS
-     * apps take from the right edge (Safari's forward): they reached iOS in that strip alone
-     * before, and reach it nowhere on the edge now.
-     */
+    void setRightEdge(boolean enabled) {
+        if (rightEdge == enabled || Build.VERSION.SDK_INT < 29) return;
+        rightEdge = enabled;
+        exclusionWidth = 0;  // settings can change without a layout or density change
+        updateGestureExclusion(getWidth(), getHeight());
+    }
+
+    // While iOS is visible reserve the middle 200 dp on the left and optionally the
+    // right for direct touch. Android Back still goes Home above and below the strip.
     @android.annotation.TargetApi(29)
     private void updateGestureExclusion(int width, int height) {
         if (!showsIos()) {
@@ -557,8 +559,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         exclusionHeight = height;
         exclusionDensity = density;
         int exclTop = (height - exclH) / 2;
-        setSystemGestureExclusionRects(Collections.singletonList(
-                new Rect(0, exclTop, exclW, exclTop + exclH)));
+        Rect left = new Rect(0, exclTop, exclW, exclTop + exclH);
+        setSystemGestureExclusionRects(rightEdge
+                ? java.util.Arrays.asList(left, new Rect(width - exclW, exclTop, width, exclTop + exclH))
+                : Collections.singletonList(left));
     }
 
     @Override

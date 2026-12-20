@@ -87,7 +87,8 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type);
 
 // Resolves the executable path for posix_spawn, copying and validating guest
-// _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
+// _posix_spawn_file_actions via trap::copy_in and applying CHDIR and FCHDIR sequentially.
+// FCHDIR becomes an absolute CHDIR in the private snapshot for child replay.
 // When `actions_out` is non-null, writes the validated action snapshot into it so the
 // caller can execute file actions without re-reading guest memory.
 // Returns 0 or a Darwin errno.
@@ -209,6 +210,27 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex);
+// chronod often starts a widget again during the same boot. Give the replacement
+// a minute to finish, unless available memory falls below the on-demand floor.
+inline constexpr int64_t kEarlyShedCooldownNs = 60000000000LL;
+inline bool recently_shed(int64_t age_ns, long pct, const ShedLevels& levels) {
+  return age_ns < (pct >= levels.ondemand_pct ? kEarlyShedCooldownNs : 20000000000LL);
+}
+// The same poster or widget restarted immediately is likely still in use.
+// Under moderate pressure allow two attempts in two minutes. At the severe
+// threshold the ordinary low-memory cooldown alone applies.
+class ShedHistory {
+ public:
+  bool recent(const char* path, int64_t now, long pct, const ShedLevels& levels) const;
+  void record(const char* path, int64_t now);
+
+ private:
+  // At most 16 successful kills per second, including under severe pressure.
+  static constexpr int kCapacity = 2048;
+  struct Entry { uint64_t hash; int64_t at_ns; };
+  Entry entries_[kCapacity]{};
+  int next_ = 0;
+};
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;

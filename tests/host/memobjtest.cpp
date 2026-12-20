@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -522,6 +523,67 @@ int main() {
   sigaction(SIGSEGV, &sa, nullptr);
 
   test_remap_storage();
+
+  // Ownership belongs to the object. A whole mapping and a whole parent-derived
+  // name can share its backing index while differing in transfer eligibility.
+  {
+    constexpr int rw = PROT_READ | PROT_WRITE;
+    uint64_t size = 2 * vm::kPage, at = 0, data = 0;
+    uint32_t root_port = 0, child = 0, whole = 0, half = 0;
+    if (memobj::make_entry(&size, 0, 0x020000 | 0x002000 | rw, 0, &root_port) ||
+        ipc::kobject_of(root_port, &data) != mig::Kobj::kMemEntry ||
+        memobj::map_entry(memobj::entry_index(data), &at, size, 0, 1, 0, false, rw) ||
+        memobj::make_entry(&size, 0, rw, root_port, &child) ||
+        memobj::make_entry(&size, at, rw, 0, &whole))
+      fatal("create ledger views");
+    uint64_t part = vm::kPage;
+    if (memobj::make_entry(&part, at, rw, 0, &half)) fatal("create partial ledger view");
+    auto ledger = [](uint32_t name) {
+      uint64_t d = 0;
+      if (ipc::kobject_of(name, &d) != mig::Kobj::kMemEntry) fatal("missing ledger name");
+      return memobj::ledger_of(d);
+    };
+    check(ledger(root_port) == memobj::Ledger::kTagged && ledger(whole) == memobj::Ledger::kTagged,
+          "whole shared mapping retains ledger eligibility");
+    check(ledger(child) == memobj::Ledger::kNone && ledger(half) == memobj::Ledger::kNone,
+          "parent-derived and partial entries cannot transfer the ledger");
+    for (auto name : {child, half, whole, root_port}) ipc::port_deallocate(name);
+    vm::release(at, size);
+  }
+
+  // Copy from an unlinked file at a nonzero offset. A missing page must
+  // still fault in the copy, but the copied prefix must already be private.
+  for (int sharing : {MAP_SHARED, MAP_PRIVATE}) {
+    constexpr int rw = PROT_READ | PROT_WRITE;
+    constexpr uint64_t len = 256 * 1024, half = len / 2, off = vm::kPage;
+    char file[sizeof root + 32];
+    snprintf(file, sizeof file, "%s/copy.XXXXXX", root);
+    int fd = mkstemp(file);
+    uint64_t src = 0, dst = 0;
+    if (fd < 0 || unlink(file) || ftruncate(fd, off + half) ||
+        vm::map_anon(&src, len, 0, 1, rw) || vm::map_anon(&dst, len, 0, 1, rw) ||
+        mmap(reinterpret_cast<void*>(src), len, rw, sharing | MAP_FIXED, fd, off) == MAP_FAILED)
+      fatal("set up vm_copy past EOF");
+    memobj::bump_maps_gen();
+    auto* from = reinterpret_cast<uint8_t*>(src);
+    auto* to = reinterpret_cast<uint8_t*>(dst);
+    memset(from, 0x53, half);
+    memset(to, 0x6a, len);
+    if (memobj::vm_copy(src, len, dst)) fatal("vm_copy past EOF");
+    from[0] = 0x24;
+    check(to[0] == 0x53 && to[half - 1] == 0x53, "vm_copy past EOF snapshots the readable prefix");
+    uint8_t byte = 0;
+    iovec local{&byte, 1}, remote{to + half, 1};
+    check(process_vm_readv(getpid(), &local, 1, &remote, 1, 0) < 0 && errno == EFAULT,
+          "vm_copy past EOF preserves the fault");
+    if (ftruncate(fd, off + len) || pwrite(fd, "x", 1, off + half) != 1) fatal("grow vm_copy file");
+    check(to[half] == 'x', "vm_copy past EOF follows growth at the correct file offset");
+    to[half] = 'y';
+    check(from[half] == 'x', "vm_copy past EOF keeps writes private after growth");
+    vm::release(src, len);
+    vm::release(dst, len);
+    close(fd);
+  }
 
   // Export a subrange of a shared anonymous remap, then drop the entry
   // port. All three live views must still refer to the same bytes.

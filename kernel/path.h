@@ -135,6 +135,10 @@ void fork_child();
 // FSOPT_NOFOLLOW_ANY.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr, bool no_link_anywhere = false);
+// FSOPT_RESOLVE_BENEATH. On success the caller owns *held (O_PATH). host_out
+// is for sandbox and volume checks only. Change the file through *held.
+int open_beneath(int dirfd, const char* guest, bool follow_last, bool no_link_anywhere,
+                 char* host_out, int* held);
 // Like resolve(), and also gives the final component's lstat metadata, where the walk took
 // one that is not a link, so the caller need not stat the same file again. have_st says
 // whether it did.

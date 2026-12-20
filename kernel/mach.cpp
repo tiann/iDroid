@@ -125,7 +125,9 @@ uint64_t own_space_only(uint64_t task) {
 
 uint64_t mach(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
-    case M_task_self_trap: return ipc::kTaskName;
+    // The name stays pinned. Each trap copies out a send reference that
+    // dyld or the caller may release or move (tests/abi/taskselfrefs.c).
+    case M_task_self_trap: return ipc::task_port_name(ipc::current_task());
     case M_host_self_trap: return ipc::kHostName;
     case M_thread_self_trap: {
       ThreadHost* th = c.th;

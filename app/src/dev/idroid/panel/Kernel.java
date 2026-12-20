@@ -304,7 +304,9 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         if (device == Device.PHONE || device == Device.MAC) {
-            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
+            boolean automatic = !safe && program.isEmpty()
+                    && panelPrefs.getBoolean(VideoDecoderLink.AUTO + device.model, false);
+            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC, automatic);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {

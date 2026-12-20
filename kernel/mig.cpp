@@ -929,10 +929,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, payload, 8);
       return 0;
     }
-    case gen::MIG_semaphore_destroy:
+    case gen::MIG_semaphore_destroy: {
       // (task) semaphore: a port descriptor
-      n = r.simple(rq.nports ? static_cast<int>(ipc::semaphore_destroy(rq.ports[0])) : KERN_INVALID_ARGUMENT);
+      uint64_t result = rq.nports ? ipc::semaphore_destroy(rq.ports[0]) : KERN_INVALID_ARGUMENT;
+      if (result == ipc::MACH_SEND_INVALID_RIGHT) return result;
+      n = r.simple(static_cast<int>(result));
       return 0;
+    }
     case gen::MIG_semaphore_create: {
       // policy, value
       // The new right is the caller's only one: hand it over (MOVE_SEND).

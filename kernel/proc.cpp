@@ -1759,6 +1759,35 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   return std::clamp(early_appex - limit, 0, 8);
 }
 
+static uint64_t shed_path_hash(const char* path) {
+  uint64_t hash = 1469598103934665603ull;
+  for (; *path; ++path) {
+    hash ^= static_cast<uint8_t>(*path);
+    hash *= 1099511628211ull;
+  }
+  return hash ? hash : 1;
+}
+
+bool ShedHistory::recent(const char* path, int64_t now, long pct, const ShedLevels& levels) const {
+  const uint64_t hash = shed_path_hash(path);
+  int hits = 0;
+  for (int i = 1; i <= kCapacity; ++i) {
+    const Entry& entry = entries_[(next_ + kCapacity - i) % kCapacity];
+    const int64_t age = now - entry.at_ns;
+    if (!entry.hash || age >= 2 * kEarlyShedCooldownNs) break;
+    if (entry.hash != hash) continue;
+    if (recently_shed(age, pct, levels)) return true;
+    if (pct < levels.severe_pct) return false;
+    if (++hits == 2) return is_early_shed_appex(path);
+  }
+  return false;
+}
+
+void ShedHistory::record(const char* path, int64_t now) {
+  entries_[next_] = {shed_path_hash(path), now};
+  next_ = (next_ + 1) % kCapacity;
+}
+
 namespace {
 
 void shed_under_pressure() {
@@ -1832,43 +1861,15 @@ void shed_under_pressure() {
       ++n;
     }
   }
-  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-  // and entries are recorded only after a successful kill.
-  constexpr int kCooldownCap = 512;
-  constexpr int64_t kCooldownNs = 20000000000LL;
-  static struct {
-    uint64_t hash;
-    int64_t at_ns;
-  } shed[kCooldownCap];
+  static ShedHistory shed;
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
-      uint64_t vh = 1469598103934665603ull;
-      for (const char* s = victims[i].path; *s; ++s) {
-        vh ^= static_cast<uint8_t>(*s);
-        vh *= 1099511628211ull;
-      }
-      if (vh == 0) vh = 1;
-      bool recent = false;
-      int free_slot = -1;
-      for (int j = 0; j < kCooldownCap; ++j) {
-        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
-          recent = true;
-          break;
-        }
-        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
-          free_slot = j;
-      }
-      if (recent) continue;
+      if (shed.recent(victims[i].path, now, pct, levels)) continue;
       if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
       ++killed;
-      if (free_slot >= 0) {
-        shed[free_slot].hash = vh;
-        shed[free_slot].at_ns = now;
-      }
+      shed.record(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb);
     }
@@ -1935,6 +1936,60 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t
   return 0;
 }
 
+// Follow earlier file actions backwards without opening or closing anything in the
+// parent. A DUP2 captures its source at the time of the action, even if later closed.
+static int spawn_directory_fd(const uint8_t* actions, size_t index, int fd,
+                              const std::vector<std::string>& open_bases, char* dir) {
+  if (fd < 0) return d::EBADF_;
+  while (index) {
+    const uint8_t* prior = actions + --index * 1040;
+    int type, src;
+    memcpy(&type, prior, 4);
+    memcpy(&src, prior + 4, 4);
+    if (type == 2) {
+      int dst;
+      memcpy(&dst, prior + 8, 4);
+      if (dst == fd) {
+        if (src < 0) return d::EBADF_;
+        fd = src;
+      }
+    } else if (src == fd && type == 1) {
+      return d::EBADF_;
+    } else if (src == fd && type == 0) {
+      int flags;
+      memcpy(&flags, prior + 8, 4);
+      const char* name = reinterpret_cast<const char*>(prior + 14);
+      if (!*name) return d::ENOENT_;
+      char host[path::kMax];
+      const char* base = index < open_bases.size() && !open_bases[index].empty()
+                             ? open_bases[index].c_str() : nullptr;
+      if (int e = path::resolve(name, !(flags & (d::O_NOFOLLOW_ | d::O_SYMLINK_)),
+                                host, dir, base)) return e;
+      struct stat st;
+      if (lstat(host, &st)) return d::err(errno);
+      if ((flags & d::O_CREAT_) && (flags & d::O_EXCL_)) return d::EEXIST_;
+      if (S_ISLNK(st.st_mode) && !(flags & d::O_SYMLINK_)) return d::ELOOP_;
+      if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
+      if (flags & (d::O_ACCMODE_ | d::O_TRUNC_)) return d::EISDIR_;
+      return 0;
+    }
+  }
+  struct stat st;
+  if (fstat(fd, &st)) return d::err(errno);
+  if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
+  char link[64], host[path::kMax];
+  path::format_proc_self_fd(link, sizeof link, fd);
+  ssize_t n = readlink(link, host, sizeof host);
+  if (n < 0) return d::err(errno);
+  if (n == sizeof host) return d::ENAMETOOLONG_;
+  host[n] = 0;
+  if (!path::strip_root(host, dir)) return d::EBADF_;
+  struct stat current;
+  if (stat(host, &current) || st.st_dev != current.st_dev || st.st_ino != current.st_ino)
+    return d::ENOENT_;
+  return 0;
+}
+
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
                        std::vector<uint8_t>* actions_out, char* base_out) {
@@ -1945,19 +2000,29 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 
   const char* base = nullptr;
   char chdir_cwd[path::kMax];
+  std::vector<std::string> open_bases;
   const size_t fa_count = actions.size() / 1040;
   for (size_t i = 0; i < fa_count; ++i) {
-    const uint8_t* act = actions.data() + i * 1040;
+    uint8_t* act = actions.data() + i * 1040;
     int type = 0;
     memcpy(&type, act, 4);
     if (type == 0) {  // PSFA_OPEN: path occupies 1024 bytes starting at offset 14
       if (strnlen(reinterpret_cast<const char*>(act + 14), 1024) >= 1024) return d::ENAMETOOLONG_;
+      if (base && act[14] != '/') {
+        open_bases.resize(i + 1);
+        open_bases[i] = base;
+      }
       continue;
     }
-    if (type == 6) {
-      // PSFA_FCHDIR is unimplemented; fail instead of resolving in the wrong directory.
-      ILOG(kMissing, "posix_spawn file action %d", type);
-      return d::ENOTSUP_;
+    if (type == 6) {  // PSFA_FCHDIR: use the same guest directory for lookup and child replay.
+      int fd;
+      memcpy(&fd, act + 4, 4);
+      char dir[path::kMax];
+      if (int e = spawn_directory_fd(actions.data(), i, fd, open_bases, dir)) return e;
+      if (strlen(dir) >= 1024) return d::ENAMETOOLONG_;
+      type = 5;
+      memcpy(act, &type, 4);
+      strcpy(reinterpret_cast<char*>(act + 8), dir);
     }
     if (type != 5) continue;  // PSFA_CHDIR
     const char* raw_dir = reinterpret_cast<const char*>(act + 8);
@@ -2654,7 +2719,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&nfd, act + 8, 4);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-    } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+    } else if (fd >= 0 && fd < 1024 && (type == 0 || type == 3)) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
     // the old socket or kqueue association on close or replacement.
     if (type == 1) {

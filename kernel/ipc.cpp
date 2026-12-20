@@ -1356,16 +1356,8 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       break;
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
-      if (e->send_urefs == 1 && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask &&
-          p.kobj_data == static_cast<uint64_t>(t)) {
-        // The task's own port is pinned, as XNU pins task self: its last reference moves as
-        // a copy, and the name stays (tests/abi/taskselfrefs.c). Chromium's helpers
-        // send mach_task_self() with MOVE_SEND; losing the name, every later MIG call to it
-        // failed with MACH_SEND_INVALID_DEST and they ended at their first shared memory.
-        p.srights++;
-      } else if (--e->send_urefs == 0 && !e->recv && !e->sonce) {
-        free_name_in(t, name);
-      }
+      if (name == kTaskName && e->send_urefs == 1) return false;  // pinned in this space
+      if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name_in(t, name);
       *right_out = R_SEND;
       break;
     case 18:  // MOVE_SEND_ONCE
@@ -1516,7 +1508,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
     shm::free(m);
-    return MACH_SEND_INVALID_RIGHT;
+    return MACH_SEND_INVALID_REPLY;
   }
   if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
   const uint8_t* p = buf + 24;
@@ -2787,6 +2779,12 @@ static uint64_t not_a_semaphore(uint32_t name) {
 
 uint64_t semaphore_destroy(uint32_t name) {
   IpcHold h;
+  // The MIG request moves a send right. Check it under the same lock as
+  // destruction so a stale name fails at send time, before any reply.
+  if (name && name != kDead) {
+    Entry* right = entry(name);
+    if (!right || !right->send_urefs) return MACH_SEND_INVALID_RIGHT;
+  }
   Port* p = semaphore_port(name);
   if (!p || p->owner_task != g_task) return 15;
   kill_port(static_cast<uint32_t>(p - g->ports));
@@ -3262,7 +3260,8 @@ int port_deallocate_in(int t, uint32_t name) {
   }
   if (e->send_urefs) {
     uint32_t id = e->port;
-    if (fixed_kobj(g->ports[id]) && e->send_urefs == 1) return 0;  // keep the task's own ports
+    if (name == kTaskName && e->send_urefs == 1) return 20;  // KERN_INVALID_CAPABILITY
+    if (fixed_kobj(g->ports[id]) && e->send_urefs == 1) return 0;
     --e->send_urefs;
     drop_send(id);
     if (!e->send_urefs && !e->recv && !e->sonce) free_name_in(t, name);
@@ -3386,8 +3385,10 @@ int port_mod_refs_in(int t, uint32_t name, uint32_t right, int32_t delta) {
         if (!e->dead_urefs) free_name_in(t, name);
         return 0;
       }
-      if (delta < 0 && static_cast<uint32_t>(-delta) > e->send_urefs) return 18;
-      if (fixed_kobj(g->ports[e->port])) {
+      if (delta < 0 && -static_cast<int64_t>(delta) > e->send_urefs) return 18;
+      if (name == kTaskName) {
+        if (static_cast<int64_t>(e->send_urefs) + delta == 0) return 20;  // KERN_INVALID_CAPABILITY
+      } else if (fixed_kobj(g->ports[e->port])) {
         int32_t v = static_cast<int32_t>(e->send_urefs) + delta;
         e->send_urefs = v < 1 ? 1 : static_cast<uint32_t>(v);
         return 0;
@@ -3991,14 +3992,15 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
   uint32_t rsize = 0;
   uint64_t reply_notifier = 0;
-  mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
+  if (uint64_t error = mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier))
+    return error;
   ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
   uint32_t local_disp = (a.bits >> 8) & 0x1F;
   if ((a.local && rsize) || reply_notifier) {
     uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
     if (r && a.local && rsize) {
       logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
-      return 0x10000009;  // MACH_SEND_INVALID_REPLY
+      return MACH_SEND_INVALID_REPLY;
     }
   }
   return MACH_MSG_SUCCESS;

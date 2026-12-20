@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="settings_advanced_graphics">Advanced graphics</string>
+    <string name="settings_video_decoder">Hardware video decoding (experimental)</string>
+    <string name="settings_video_decoder_detail">Use Android hardware for supported video formats after the next guest restart. Turn this off if playback fails.</string>
     <string name="settings_developer_diagnostics">Developer diagnostics</string>
     <string name="settings_help_button">Help for %1$s</string>
     <string name="settings_mac_resolution_help">Caps the macOS render resolution on this device\'s built-in screen while keeping its aspect ratio. External monitors and Desktop on a computer are unaffected. Lowering it reduces GPU and memory load on high-resolution tablets and mid-range GPUs. Changes take effect the next time macOS starts.</string>

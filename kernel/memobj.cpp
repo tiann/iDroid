@@ -2,12 +2,14 @@
 
 #include "memobj.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -598,9 +600,13 @@ bool retain(int i, bool* is_immutable = nullptr) {
   return true;
 }
 
-uint32_t port_for(int i, int prot = 7) {
+// A parent-derived name cannot transfer ownership even when its extent covers
+// the entire backing. Keep this property on the name, like its protection.
+constexpr uint64_t kParentView = 1ull << 35;
+uint32_t port_for(int i, int prot = 7, bool parent_view = false) {
   return ipc::kobject_port(mig::Kobj::kMemEntry,
-                           static_cast<uint64_t>(i) | static_cast<uint64_t>(~prot & 7) << 32);
+                           static_cast<uint64_t>(i) | static_cast<uint64_t>(~prot & 7) << 32 |
+                           (parent_view ? kParentView : 0));
 }
 
 void reclaim_dead_remote() {
@@ -1362,7 +1368,6 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
   int root_id = -1;
   uint64_t root_off = 0;
   bool root_immutable = false;
-  Ledger root_ledger = Ledger::kNone;
   bool need_collect = false;
   {
     shm::Hold h(g->lock);
@@ -1381,7 +1386,6 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     add_ref_locked(root_id);
     if (root_off == 0 && len == root.size) return root_id;
     root_immutable = root.immutable;
-    root_ledger = root.ledger;
     need_collect = threshold_reached_locked();
   }
   if (need_collect) {
@@ -1403,7 +1407,8 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
         e.size = len;
         e.file_size.store(0, std::memory_order_relaxed);
         e.ref_state.store(1, std::memory_order_release);
-        e.ledger = root_ledger;
+        // Whole mappings returned root_id above. A slice owns no object of its own.
+        e.ledger = Ledger::kNone;
         ++e.gen;
         idx = i;
         break;
@@ -2034,6 +2039,71 @@ int zero(uint64_t addr, uint64_t size) {
   return 0;
 }
 
+// Read a fresh VMA, including mappings outside the guest reservation. A staged
+// mapping must name the same object even if a sibling recycled its descriptor.
+static bool file_region(uint64_t addr, uint64_t size, Region* out) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  MapsReader reader(addr, 0, UINT64_MAX);
+  bool found = false;
+  auto& scratch = maps_scratch();
+  while (!found) {
+    ssize_t n = read(fd, scratch.chunk, sizeof scratch.chunk);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    found = reader.take(scratch.chunk, n);
+  }
+  close(fd);
+  if (!found || !reader.inode || reader.lo > addr || reader.hi - addr < size) return false;
+  *out = {reader.lo, reader.hi, reader.offset, reader.prot, reader.shared, reader.dev, reader.inode};
+  return true;
+}
+
+// A byte snapshot would turn a fault past EOF into permanent zeroes. Give the
+// destination a private mapping of the file and dirty only the readable prefix.
+// Linux then delivers SIGBUS for missing pages and faults them in after growth.
+// Borrow a live descriptor, including for an unlinked file. Closing a dup would
+// discard the process's POSIX locks. No other descriptor is opened on the file.
+static bool copy_across_eof(uint64_t src, uint64_t size, uint64_t dst, int prot) {
+  uint8_t byte;
+  iovec local{&byte, 1}, remote{reinterpret_cast<void*>(src + size - 1), 1};
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) >= 0 || errno != EFAULT) return false;
+  Region source;
+  if (!file_region(src, size, &source)) return false;
+  const uint64_t offset = source.offset + (src - source.lo);
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) return false;
+  void* staged = MAP_FAILED;
+  uint64_t prefix = 0;
+  while (dirent* de = readdir(dir)) {
+    if (de->d_name[0] == '.') continue;
+    int fd = atoi(de->d_name);
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_ino != source.inode ||
+        major(st.st_dev) != source.dev >> 32 || minor(st.st_dev) != (source.dev & 0xffffffffu))
+      continue;
+    const uint64_t page = getpagesize();
+    const uint64_t end = (static_cast<uint64_t>(st.st_size) + page - 1) & ~(page - 1);
+    prefix = end > offset ? end - offset : 0;
+    if (prefix >= size) break;
+    staged = mmap(nullptr, size, prot, MAP_PRIVATE, fd, offset);
+    if (staged != MAP_FAILED) break;
+  }
+  closedir(dir);
+  if (staged == MAP_FAILED) return false;
+  Region check;
+  const uint64_t at = reinterpret_cast<uint64_t>(staged);
+  if (file_region(at, size, &check) && check.dev == source.dev && check.inode == source.inode &&
+      check.offset + (at - check.lo) == offset) {
+    local = {staged, prefix};
+    remote = {reinterpret_cast<void*>(src), prefix};
+    if ((!prefix || process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(prefix)) &&
+        !vm::map_staged(&dst, size, 0, 0x4000 /*OVERWRITE*/, prot, staged)) return true;
+  }
+  munmap(staged, size);
+  return false;
+}
+
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (!size) return 0;
   if (!vm::range_in_guest(src, size) || !vm::range_in_guest(dst, size)) return kKernInvalidAddress;
@@ -2092,6 +2162,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
     const bool uniform_src = uniform_logical_prot(src, src + size, mi.prot, &src_prot);
     const bool readable = uniform_src ? ((src_prot & PROT_READ) != 0) : ((mi.prot & PROT_READ) != 0);
     if (readable) {
+      if (mi.path[0] == '/' && copy_across_eof(src, size, dst, dst_prot)) return 0;
       int idx = -1;
       int fd = new_backing(size, &idx, /*immutable=*/true);
       if (fd >= 0) {
@@ -2158,7 +2229,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     int idx = new_view(static_cast<int>(entry_index(pdata)), vm::round_down(offset), len, /*imm_filter=*/-1);
     if (idx < 0) return 4;
     *size = len;
-    *name = port_for(idx, prot);
+    *name = port_for(idx, prot, /*parent_view=*/true);
     return 0;
   }
 
@@ -2419,6 +2490,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 }
 
 Ledger ledger_of(uint64_t data) {
+  if (data & kParentView) return Ledger::kNone;
   const uint64_t index = entry_index(data);
   ensure_table();
   shm::Hold h(g->lock);
