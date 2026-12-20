@@ -959,6 +959,10 @@ func jobCmd(args []string) (result error) {
 	// jobs (after cache repairs, which may re-prune launchd from .orig), and the login
 	// background and password hint for older roots.
 	if isMac(*root) {
+		// macOS's launchd has dirs_cleaner set aside /tmp, /var/run and /var/boot at every
+		// boot as iOS's does, and nothing deletes them here either. First, so that no failure
+		// of the jobs below keeps it from being done.
+		clearSetAside(*root)
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
