@@ -70,7 +70,8 @@ struct ReplySpec {
 };
 
 // Builds the reply for a kernel-object request into out (capacity cap). Returns
-// the MACH_MSG return code for the receive side (0 on success) and the reply size.
+// a MACH_MSG error when the request cannot be delivered. Otherwise returns 0
+// and writes the reply size, including for a server-side kern_return_t error.
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier);
 
