@@ -1759,6 +1759,35 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   return std::clamp(early_appex - limit, 0, 8);
 }
 
+static uint64_t shed_path_hash(const char* path) {
+  uint64_t hash = 1469598103934665603ull;
+  for (; *path; ++path) {
+    hash ^= static_cast<uint8_t>(*path);
+    hash *= 1099511628211ull;
+  }
+  return hash ? hash : 1;
+}
+
+bool ShedHistory::recent(const char* path, int64_t now, long pct, const ShedLevels& levels) const {
+  const uint64_t hash = shed_path_hash(path);
+  int hits = 0;
+  for (int i = 1; i <= kCapacity; ++i) {
+    const Entry& entry = entries_[(next_ + kCapacity - i) % kCapacity];
+    const int64_t age = now - entry.at_ns;
+    if (!entry.hash || age >= 2 * kEarlyShedCooldownNs) break;
+    if (entry.hash != hash) continue;
+    if (recently_shed(age, pct, levels)) return true;
+    if (pct < levels.severe_pct) return false;
+    if (++hits == 2) return is_early_shed_appex(path);
+  }
+  return false;
+}
+
+void ShedHistory::record(const char* path, int64_t now) {
+  entries_[next_] = {shed_path_hash(path), now};
+  next_ = (next_ + 1) % kCapacity;
+}
+
 namespace {
 
 void shed_under_pressure() {
@@ -1832,43 +1861,15 @@ void shed_under_pressure() {
       ++n;
     }
   }
-  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-  // and entries are recorded only after a successful kill.
-  constexpr int kCooldownCap = 512;
-  constexpr int64_t kCooldownNs = 20000000000LL;
-  static struct {
-    uint64_t hash;
-    int64_t at_ns;
-  } shed[kCooldownCap];
+  static ShedHistory shed;
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
-      uint64_t vh = 1469598103934665603ull;
-      for (const char* s = victims[i].path; *s; ++s) {
-        vh ^= static_cast<uint8_t>(*s);
-        vh *= 1099511628211ull;
-      }
-      if (vh == 0) vh = 1;
-      bool recent = false;
-      int free_slot = -1;
-      for (int j = 0; j < kCooldownCap; ++j) {
-        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
-          recent = true;
-          break;
-        }
-        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
-          free_slot = j;
-      }
-      if (recent) continue;
+      if (shed.recent(victims[i].path, now, pct, levels)) continue;
       if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
       ++killed;
-      if (free_slot >= 0) {
-        shed[free_slot].hash = vh;
-        shed[free_slot].at_ns = now;
-      }
+      shed.record(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb);
     }
