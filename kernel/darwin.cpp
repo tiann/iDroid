@@ -571,6 +571,34 @@ Owner default_owner(const char* host_path, int fd) {
   return {0, 0};
 }
 
+// A symbolic link has no owner of its own here: Linux keeps user.* attributes off links, so
+// none can be recorded. Whoever made one could write to the directory it is in, which as a rule
+// is that directory's owner's: a link a user makes in a folder of theirs outside the home (their
+// temporary directory under /private/var/folders, where Squirrel's ShipIt stages an update and
+// then takes ownership of every item) is theirs as on XNU, not root's.
+static Owner link_owner(const char* host_path, int fd) {
+  char buf[path::kMax];
+  const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
+  if (!host_path || through_fd) {
+    char link[64];
+    if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
+    ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
+    if (n <= 0) return default_owner(host_path, fd);
+    buf[n] = 0;
+    host_path = buf;
+  }
+  const char* slash = strrchr(host_path, '/');
+  if (!slash) return default_owner(host_path, -1);
+  char parent[path::kMax];
+  const size_t length = slash == host_path ? 1 : static_cast<size_t>(slash - host_path);  // "/" kept
+  if (length >= sizeof parent) return default_owner(host_path, -1);
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  uint32_t own[2];
+  if (lgetxattr(parent, kOwnerAttr, own, sizeof own) == sizeof own) return {own[0], own[1]};
+  return default_owner(parent, -1);
+}
+
 // Whether host_path is under the installed apps' directory: at the start of the guest's path,
 // so a tree of the same names deeper down is no installed app's.
 static bool in_app_bundles(const char* host_path) {
@@ -681,7 +709,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_uid = own[0];
       st.st_gid = own[1];
     } else {
-      const Owner def = default_owner(host_path, fd);
+      const Owner def = S_ISLNK(st.st_mode) ? link_owner(host_path, fd) : default_owner(host_path, fd);
       st.st_uid = def.uid;
       st.st_gid = def.gid;
     }

@@ -274,6 +274,36 @@ int main() {
         "chown darwin:staff of a home is recorded");
   if (hffd >= 0) close(hffd);
 
+  // A link keeps no owner (Linux keeps user.* off links): it reads as its directory's owner's,
+  // whoever that is. darwin's temporary directory is outside the home (Squirrel's ShipIt
+  // stages updates there and takes ownership of every item, links included).
+  char folders[512], tmpdir[512], tlink[512], rootdir[512], rlink[512];
+  snprintf(folders, sizeof folders, "%s/private/var/folders", dir);
+  snprintf(tmpdir, sizeof tmpdir, "%s/private/var/folders/T", dir);
+  snprintf(tlink, sizeof tlink, "%s/private/var/folders/T/link", dir);
+  snprintf(rootdir, sizeof rootdir, "%s/private/var/rootdir", dir);
+  snprintf(rlink, sizeof rlink, "%s/private/var/rootdir/link", dir);
+  char pvar[512];
+  snprintf(pvar, sizeof pvar, "%s/private", dir);
+  mkdir(pvar, 0755);
+  snprintf(pvar, sizeof pvar, "%s/private/var", dir);
+  mkdir(pvar, 0755);
+  mkdir(folders, 0755);
+  mkdir(tmpdir, 0700);
+  mkdir(rootdir, 0755);
+  check(darwin::set_owner(tmpdir, -1, 501, 20, false) == 0 && recorded(tmpdir) && symlink("target", tlink) == 0 &&
+            symlink("target", rlink) == 0,
+        "a link in darwin's directory outside the home");
+  o = owner_of(tlink, -1);
+  check(o.uid == 501 && o.gid == 20, "a link reads as its directory's owner (darwin:staff) by path");
+  int lfd = open(tlink, O_PATH | O_NOFOLLOW);
+  o = owner_of(nullptr, lfd);
+  check(lfd >= 0 && o.uid == 501 && o.gid == 20, "a link reads as its directory's owner by O_PATH descriptor");
+  if (lfd >= 0) close(lfd);
+  check(darwin::set_owner(tlink, -1, 501, 20, false) == 0, "chown of a link to its owner is no error");
+  o = owner_of(rlink, -1);
+  check(o.uid == 0 && o.gid == 0, "a link in root's directory stays root:wheel");
+
   // A rename is no owner change (XNU), and it writes nothing: what darwin made keeps its record
   // wherever it goes; root's default (root:wheel outside a home) is still left unrecorded.
   auto is = [&](const char* path, uint32_t uid, uint32_t gid) {
