@@ -1007,6 +1007,14 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_display, indigo);
         }
 
+        if (videoSettingAvailable(current)) {
+            indexSetting(R.string.settings_video_decoder,
+                    "video playback decoder codec H.264 H.265 AVC HEVC 视频 播放 硬件 解码 "
+                            + (current == Device.MAC ? "VP9 AV1 " : "")
+                            + searchTranslations(R.string.settings_video_decoder_detail),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+        }
+
         // CONTROLS
         if (available(Page.CONTROLS)) {
             if (phone) {
@@ -1381,6 +1389,10 @@ public final class SettingsActivity extends Activity {
         }, "sileo-download").start();
     }
 
+    private static boolean videoSettingAvailable(Device device) {
+        return Build.VERSION.SDK_INT >= 29 && (device == Device.PHONE || device == Device.MAC);
+    }
+
     private void display() {
         title.setText(R.string.settings_cat_display);
         // Appearance belongs to this page, as in iOS/HyperOS: the rest of the page changes
@@ -1490,6 +1502,13 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
+        if (videoSettingAvailable(current)) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String key = VideoDecoderLink.AUTO + current.model;
+            ui.switchRow(g, getString(R.string.settings_video_decoder),
+                    getString(R.string.settings_video_decoder_detail), prefs.getBoolean(key, false),
+                    (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+        }
         if (Gpu.carriesBundledDriver(this)) {
             List<Gpu.DriverMode> modes = Gpu.driverModes(this);
             Gpu.DriverMode driver = Gpu.DriverMode.current(this);
@@ -1523,6 +1542,10 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            if (Build.VERSION.SDK_INT >= 29)
+                ui.switchRow(g, getString(R.string.nav_right_edge), getString(R.string.nav_right_edge_detail),
+                        prefs.getBoolean(PanelView.RIGHT_EDGE, false),
+                        (button, checked) -> prefs.edit().putBoolean(PanelView.RIGHT_EDGE, checked).apply());
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);

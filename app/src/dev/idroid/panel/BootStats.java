@@ -51,6 +51,21 @@ final class BootStats {
                 || "--vp9-decoder".equals(option) || "--av1-decoder".equals(option);
     }
 
+    // An explicit selection in ikernel.args wins over the settings switch.
+    // macOS queries VideoToolbox's registrations before opening a session.
+    static void selectDecoders(java.util.List<String> requested, boolean mac, boolean automatic,
+            java.util.function.Predicate<String> available) {
+        if (!requested.isEmpty()) {
+            if (mac) requested.removeIf(flag -> !available.test(flag));
+            return;
+        }
+        if (!automatic) return;
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder"}) {
+            if (!mac && ("--vp9-decoder".equals(flag) || "--av1-decoder".equals(flag))) continue;
+            if (available.test(flag)) requested.add(flag);
+        }
+    }
+
     // Option widths from kernel/main.cpp: the number of argv entries an option and its
     // values take. The input-device options (--keyboard, --mouse, --gamepad) take six values.
     static int optionWidth(String arg) {

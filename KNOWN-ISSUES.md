@@ -45,23 +45,23 @@ over it and keeps the iOS system; these need no new issue:
 The rest of what v0.5 fixed and brought (haptics, the motion sensors, Home from Android's Back) is
 in [its notes](https://github.com/tiann/iDroid/releases/tag/v0.5).
 
-Still open in v0.5 and on `main`:
+## Changes since v0.5 on `main`
 
-- **iOS shows Wi-Fi off and no cellular service.** iOS reaches the Internet through Android's
-  connection whatever these show (#96): try a page in Safari. iOS has no cellular modem; showing
-  Android's Wi-Fi in iOS is #235.
-- **No network in some apps, or in all of iOS**: #210.
-- **Photos draws a photo black at full size** (its thumbnail draws): #193.
-- **A large Unity game (星布谷地, `PetitPlanet`) opens, shows its notice and logs in, then cannot
-  download its data.** Its download is libcurl's `getaddrinfo()`, which #210 breaks; the game's own
-  `Player.log` says `error=No Internet Connection` for its first API call, and the JIGUANG SDK it
-  ships repeats `DNS request failed`. Login itself works because it goes through Network.framework.
-  While the game is up its UI runs at about 10 fps (the completion wait, #671), and `audiomxd`
-  asserts `waveform is not loaded` when the game asks for its audio.
-- **Android's navigation gestures get in the way of iOS's** swipe up from the bottom and its
-  swipes down from the top: #87. For the Home Screen, v0.5 takes a Back gesture from the right
-  edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
-  (Safari's forward) does not reach it for that.
+- **Wi-Fi and cellular service** (#96, #235). The Android app now feeds Wi-Fi state to iOS.
+  A shell boot without the app's Wi-Fi link can still look offline. iOS has no cellular
+  modem. Check a page in Safari to test connectivity separately from the status icons.
+- **Some apps cannot reach the network** (#210). The guest DNS bridge now serves both
+  `Network.framework` and libc's `getaddrinfo()`. If login works but a download fails,
+  include the network diagnostics with the report. The two operations can use different
+  resolvers, as seen in the original `PetitPlanet` report. The game's frame rate (#671)
+  and audio problems need separate testing.
+- **Black full-size photos** (#193). The 4:2:0 texture and plane transfer issue was
+  [fixed and tested on a Galaxy S24](https://github.com/tiann/iDroid/commit/45a3a39c).
+  For a recurrence, include the GPU model and whether the thumbnail still draws.
+- **Android navigation gestures** (#87). Android may take swipes from the top or bottom.
+  Back from the right edge goes Home by default. On Android 10 and later, enable
+  **Navigation and input → Right-edge swipes in iOS** to use the middle of the right
+  edge for Safari's forward gesture. The rest of that edge still goes Home.
 
 ## How long it takes
 
@@ -98,7 +98,7 @@ later, independent of the Linux kernel version.
 | GPU | State |
 | --- | --- |
 | Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver is below the floor, draws through Mesa's Turnip, which the package carries ([docs/gpu/adreno-740-turnip.md](docs/gpu/adreno-740-turnip.md)). Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | GPU rendering has been tested on Mali-G715 (Pixel 9a and Pixel 9 Pro XL), Mali-G2 Ultra NX (Dimensity 9600 Pro), Mali-G925-Immortalis (Xiaomi 15S Pro), and Mali-G615 MC6 (motorola edge 60 pro, driver r44p1; with the main-branch floor and camera patches the GPU draws and runs without `ERROR_DEVICE_LOST`, #28). Drivers without `VK_EXT_robustness2::nullDescriptor` use guarded texture accesses (#103, #541). `logicOp` and `dualSrcBlend` are optional too: a driver without them is above the floor where it meets the rest of it, and only a pipeline that asks for another logic operation, or whose fragment function declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it, is refused (#28). On Mali-G615 the missing `dualSrcBlend` refuses backboardd's `fixed_frag_lph_cph` pipeline, which restarts iOS when an app is killed from the guest's multitasking view (#472). Mali GPUs whose vendor driver is below the floor can use Mesa's PanVK, which the package carries (`JimVulkan/mali-panvk` r11, [docs/gpu/mali-panvk.md](docs/gpu/mali-panvk.md)): choose PanVK in Settings → Display and graphics → GPU Driver, or let Auto fall back to it on Mali's kbase. |
+| Mali | GPU rendering has been tested on Mali-G715 (Pixel 9a and Pixel 9 Pro XL), Mali-G2 Ultra NX (Dimensity 9600 Pro), Mali-G925-Immortalis (Xiaomi 15S Pro), and Mali-G615 MC6 (motorola edge 60 pro, driver r44p1; with the main-branch floor and camera patches the GPU draws and runs without `ERROR_DEVICE_LOST`, #28). Drivers without `VK_EXT_robustness2::nullDescriptor` use guarded texture accesses (#103, #541). `logicOp` and `dualSrcBlend` are optional too: a driver without them is above the floor where it meets the rest of it, and only a pipeline that asks for another logic operation, or whose fragment function declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it, is refused (#28). The BGR10_XR blend used by backboardd's `fixed_frag_lph_cph` now has a shader fallback when `dualSrcBlend` is missing (#2887). If dismissing an app still restarts iOS on Mali-G615 (#472), include the rejected pipeline from `gpu-host.log`. Mali GPUs whose vendor driver is below the floor can use Mesa's PanVK, which the package carries (`JimVulkan/mali-panvk` r11, [docs/gpu/mali-panvk.md](docs/gpu/mali-panvk.md)): choose PanVK in Settings → Display and graphics → GPU Driver, or let Auto fall back to it on Mali's kbase. |
 | PowerVR | Supported on the C-Series (driver 26.1, tested on the Pixel 11 Pro XL) and the D-Series (DXT-48-1536 MC1, driver 26.1, tested on the Pixel 10 Pro, [docs/gpu/powervr.md](docs/gpu/powervr.md)): `shaderOutputViewportIndex` is optional (#21) and `BGRA8Unorm` storage goes through an RGBA8 view (#121). A screen opened for the first time can still stall while the driver compiles its pipelines; the pipeline cache (#22) spares the next time. Tracked in #16. |
 
 One PowerVR D-Series limitation is known and accepted (#663): a shader that takes a derivative
