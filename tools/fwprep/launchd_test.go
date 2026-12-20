@@ -1840,7 +1840,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
-	for _, previous := range []string{"mac-7", "mac-8", "mac-9"} {
+	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13"} {
 		t.Run(previous, func(t *testing.T) { checkMacLaunchdUpgrade(t, previous) })
 	}
 }
@@ -1908,8 +1908,11 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 			"/System/Library/LaunchAgents/com.apple.replayd.plist": map[string]any{
 				"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
 			},
+			"/System/Library/LaunchAgents/com.apple.linkd.plist": map[string]any{
+				"Label": "com.apple.linkd", "RunAtLoad": true, "MachServices": map[string]any{"com.apple.linkd.autoShortcut": true},
+			},
 			"/System/Library/LaunchAgents/com.apple.siriactionsd.plist": map[string]any{
-				"Label": "com.apple.siriactionsd", "MachServices": map[string]any{"com.apple.siri.VoiceShortcuts.xpc": true},
+				"Label": "com.apple.siriactionsd", "KeepAlive": true, "MachServices": map[string]any{"com.apple.siri.VoiceShortcuts.xpc": true},
 			},
 			"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist": map[string]any{
 				"Label": "com.apple.accessibility.axassetsd", "MachServices": map[string]any{"com.apple.axassetsd": true},
@@ -2045,10 +2048,19 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	} else if _, err := plist.Unmarshal(b, &fileJob); err != nil || !reflect.DeepEqual(airport, fileJob) {
 		t.Errorf("airportd job differs from launchd cache: %v, %v", fileJob, err)
 	}
+	for label, endpoint := range map[string]string{
+		"com.apple.siriactionsd": "com.apple.siri.VoiceShortcuts.xpc",
+		"com.apple.linkd":        "com.apple.linkd.autoShortcut",
+	} {
+		job, _ := lds["/System/Library/LaunchAgents/"+label+".plist"].(map[string]any)
+		services, _ := job["MachServices"].(map[string]any)
+		if services[endpoint] != true || job["RunAtLoad"] != nil || job["KeepAlive"] != nil || job["LaunchEvents"] != nil {
+			t.Errorf("expected %s on demand, got %v", label, job)
+		}
+	}
 	for _, removed := range []string{
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
 		"/System/Library/LaunchAgents/com.apple.replayd.plist",
-		"/System/Library/LaunchAgents/com.apple.siriactionsd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
 		"/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 	} {
@@ -2089,7 +2101,6 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
 		"System/Library/LaunchAgents/com.apple.replayd.plist",
-		"System/Library/LaunchAgents/com.apple.siriactionsd.plist",
 		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {

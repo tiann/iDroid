@@ -1815,6 +1815,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
   char dev_dir[path::kMax];
   const bool have_guest_path = fd_guest_path(fd, dev_dir);
+  if (have_guest_path && sandbox::shortcuts_cache_denied(dev_dir)) return Sys::fail(d::EPERM_);
   const bool is_dev = have_guest_path && !strcmp(dev_dir, "/dev");
   int64_t base = 0;
   int64_t n;

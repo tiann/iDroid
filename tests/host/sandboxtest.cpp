@@ -318,6 +318,15 @@ static void test_container_manager_auth() {
 }
 
 int main() {
+  check("Shortcuts cache", sb::shortcuts_sandbox_cache(
+      "/private/var/folders/vb/user/C/com.apple.siriactionsd.ShortcutsSandboxCache"));
+  check("Shortcuts cached profile", sb::shortcuts_sandbox_cache(
+      "/var/folders/zz/user/C/./com.apple.siriactionsd.ShortcutsSandboxCache/hash"));
+  check("normal cache", !sb::shortcuts_sandbox_cache("/var/folders/vb/user/C/com.apple.siriactionsd"));
+  check("cache sibling", !sb::shortcuts_sandbox_cache(
+      "/var/folders/vb/user/C/com.apple.siriactionsd.ShortcutsSandboxCache.other"));
+  check("unrelated directory", !sb::shortcuts_sandbox_cache(
+      "/tmp/C/com.apple.siriactionsd.ShortcutsSandboxCache"));
   test_hmac_rfc4231();
   test_tokens();
   test_paths_and_containers();

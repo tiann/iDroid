@@ -3050,6 +3050,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int dfd = static_cast<int>(a[0]);
       char dir_guest[path::kMax];
       if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
+      if (sandbox::shortcuts_cache_denied(dir_guest)) { *out = Sys::fail(d::EPERM_); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
         *out = Sys::ok(0);
         return true;

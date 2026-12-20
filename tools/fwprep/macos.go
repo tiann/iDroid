@@ -730,11 +730,6 @@ var macCoreAgents = map[string]bool{
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
 // macCoreAgents above.
 var macDisabledAgents = map[string]bool{
-	// On macOS 27.2.1, siriactionsd exits with status 1 during WFSandboxEnter
-	// before it can serve VoiceShortcuts. Publishing the on-demand endpoint
-	// makes launchd retry every 10 s and AppKit wait 3 s for Services on a
-	// Finder reveal. Keep this Mac-only until its sandbox is supported.
-	"com.apple.siriactionsd":                                 true,
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
 	"com.apple.Siri.agent":                                   true,
@@ -773,7 +768,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.amsengagementd":                               true,
 	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
-	"com.apple.linkd":                                        true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,
 	"com.apple.knowledge-agent":                              true,
@@ -832,7 +826,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-13\n"
+const macLaunchdPruneVersion = "mac-14\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
