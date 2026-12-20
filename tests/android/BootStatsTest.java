@@ -56,7 +56,34 @@ public class BootStatsTest {
             throw new AssertionError("panel spec for " + extra + ": expected " + expected + " got " + got);
     }
 
+    private static void videoDecoders() {
+        java.util.List<String> flags = new java.util.ArrayList<>();
+        BootStats.selectDecoders(flags, false, false, flag -> true);
+        if (!flags.isEmpty()) throw new AssertionError("decoding defaults to off");
+        BootStats.selectDecoders(flags, false, true, flag -> true);
+        if (!flags.equals(java.util.Arrays.asList("--avc-decoder", "--hevc-decoder")))
+            throw new AssertionError("iPhone cannot register the Mac codecs");
+        flags.clear();
+        BootStats.selectDecoders(flags, false, true, flag -> "--avc-decoder".equals(flag));
+        if (!flags.equals(java.util.Collections.singletonList("--avc-decoder")))
+            throw new AssertionError("only the supported decoder is requested");
+        BootStats.selectDecoders(flags, false, true, flag -> true);
+        if (!flags.equals(java.util.Collections.singletonList("--avc-decoder")))
+            throw new AssertionError("manual decoder selection takes precedence");
+        flags.clear();
+        BootStats.selectDecoders(flags, true, true, flag -> false);
+        if (!flags.isEmpty()) throw new AssertionError("no hardware, no registrations");
+        BootStats.selectDecoders(flags, true, true, flag -> true);
+        if (!flags.equals(java.util.Arrays.asList("--avc-decoder", "--hevc-decoder",
+                "--vp9-decoder", "--av1-decoder")))
+            throw new AssertionError("Mac hardware decoders");
+        BootStats.selectDecoders(flags, true, false, flag -> "--av1-decoder".equals(flag));
+        if (!flags.equals(java.util.Collections.singletonList("--av1-decoder")))
+            throw new AssertionError("manual Mac registrations still respect hardware support");
+    }
+
     public static void main(String[] args) {
+        videoDecoders();
         slowBoot();
         java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                 "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",

@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="nav_right_edge">Right-edge swipes in iOS</string>
+    <string name="nav_right_edge_detail">Swipe from the middle of the right edge to go forward in Safari. Swipe from the top or bottom of that edge to go Home.</string>
     <string name="nav_wifi">Wi-Fi settings</string>
     <string name="nav_location">Location settings</string>
     <string name="nav_switch">Switch system</string>

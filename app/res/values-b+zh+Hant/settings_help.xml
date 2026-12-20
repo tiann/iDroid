@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="settings_advanced_graphics">進階圖形設定</string>
+    <string name="settings_video_decoder">硬體影片解碼（實驗性）</string>
+    <string name="settings_video_decoder_detail">下次啟動系統時，使用 Android 硬體解碼支援的影片格式。若播放異常，請關閉此選項。</string>
     <string name="settings_developer_diagnostics">開發人員診斷</string>
     <string name="settings_help_button">查看「%1$s」的說明</string>
     <string name="settings_refresh_help">選擇「自動」時，會採用 Android 允許的螢幕重新整理率。限制為 60 Hz 或 30 Hz 可以省電，但畫面可能較不流暢。變更會在下次啟動客體系統時生效。</string>

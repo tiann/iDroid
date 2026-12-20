@@ -488,7 +488,7 @@ public final class MainActivity extends Activity {
     /**
      * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
      * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
+     * it (PanelView.backStart). A right swipe Android takes outside any exclusion and a back with
      * no gesture (the button: onBackInvoked alone, or from Android 16 a gesture of no edge) go
      * through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
      */
@@ -969,6 +969,8 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
+        if (panel != null && Build.VERSION.SDK_INT >= 29 && Device.current(this) == Device.PHONE)
+            panel.setRightEdge(getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.RIGHT_EDGE, false));
         if (mac && macControls != null) {
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());

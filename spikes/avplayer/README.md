@@ -8,6 +8,13 @@ the link. No new Android permissions or network listeners are needed.
 
 ## Enable for one test boot
 
+On Android 10 or later, **Settings → Display and graphics → Hardware video decoding**
+selects the formats the device supports when the guest starts. This preference is
+off by default and separate for iPhone (AVC, HEVC) and Mac (also VP9 and AV1).
+It does not apply in safe mode or to a custom guest program. To test individual
+formats, the decoder flags below override automatic selection. To return to the
+guest decoder, turn off the preference, remove any decoder flags and restart the guest.
+
 Build the APK from this branch. Use the iPhone14,7 guest (24B156) and
 compatible hardware (Android 10+ for AVC, Android 13+ with P010 for HEVC).
 Add `--avc-decoder` for

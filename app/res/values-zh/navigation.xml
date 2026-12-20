@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="nav_right_edge">将右侧边缘手势交给 iOS</string>
+    <string name="nav_right_edge_detail">从右侧边缘中部向左滑，可在 Safari 中前进。从右侧边缘靠上或靠下的位置滑动，仍可返回主屏幕。</string>
     <string name="nav_wifi">无线网络设置</string>
     <string name="nav_location">定位设置</string>
     <string name="nav_switch">切换系统</string>

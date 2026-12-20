@@ -64,16 +64,15 @@ final class VideoDecoderLink implements Closeable {
     // kernel was given, independently of edits to ikernel.args for the next boot.
     // Keep the AVC marker and socket names when reattaching to an existing boot.
     private static final String ENABLED = "avc.enabled";
+    static final String AUTO = "video-decoder-auto-";  // followed by the guest model
 
-    static VideoDecoderLink forBoot(File home, java.util.List<String> requested, boolean mac) {
+    static VideoDecoderLink forBoot(File home, java.util.List<String> requested, boolean mac, boolean automatic) {
         File marker = new File(home, ENABLED);
         marker.delete();
-        if (requested.isEmpty()) return null;
+        if (requested.isEmpty() && !automatic) return null;
         VideoDecoderLink link = listen(home, mac);
         if (link != null) {
-            // macOS queries VT's hardware registrations before creating
-            // a factory. Do not register codecs available only in software.
-            if (mac) requested.removeIf(flag -> !link.supportsFlag(flag));
+            BootStats.selectDecoders(requested, mac, automatic, link::supportsFlag);
             if (requested.isEmpty()) {
                 link.close();
                 return null;
