@@ -539,6 +539,10 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     uint32_t fl = d::get_guest_flags(src, -1, false);
     if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
     if (fl) d::set_guest_flags(dst, -1, fl, false);
+  } else {
+    int64_t sec, nsec;
+    if (d::get_guest_crtime(src, -1, false, &sec, &nsec))
+      d::set_guest_crtime(dst, -1, sec, nsec, false);
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
@@ -812,9 +816,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x100: o.put32(0); break;
       case 0x200: {  // CRTIME: the recorded one (setattrlist), else the change time
         int64_t v[2];
-        // Only regular files and directories keep one (darwin.h set_guest_crtime).
-        if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
-            d::get_guest_crtime(host_path, fd, !nofollow, &v[0], &v[1]))
+        if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) &&
+            d::get_guest_crtime(host_path, fd, !nofollow, &v[0], &v[1], &st))
           o.put(v, 16);
         else ts(st.st_ctim);
         break;
@@ -1025,13 +1028,6 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 // options (FSOPT_*).
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
-// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
-// The other restriction a lookup can carry - nothing outside the starting directory,
-// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
-// here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for it is refused
-// before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -1103,7 +1099,14 @@ __attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[pa
 // Finish interrupted saves first while the original name is still visible
 // through /proc/self/fd, including when another process keeps the file open.
 Sys unlink_file(const char* name) {
-  if (!d::g_macos_ssv) return host(path::unlink_file(name));
+  auto perform = [&] {
+    struct stat before;
+    bool link = !lstat(name, &before) && S_ISLNK(before.st_mode);
+    Sys result = host(path::unlink_file(name));
+    if (!result.err && link) d::remove_link_crtime(name, before);
+    return result;
+  };
+  if (!d::g_macos_ssv) return perform();
   AttrHold order(name, name);
   int fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return Sys::fail(d::err(errno));
@@ -1116,17 +1119,45 @@ Sys unlink_file(const char* name) {
   }
   close(fd);
   if (e) return Sys::fail(e);
-  return host(path::unlink_file(name));
+  return perform();
 }
+
+// A link's creation time is on its parent. Carry it across the change of
+// parent or ctime, checking that the new name still refers to this link.
+struct MovedLink {
+  struct stat before;
+  int64_t sec, nsec;
+  bool recorded;
+  explicit MovedLink(const char* name)
+      : recorded(!lstat(name, &before) && S_ISLNK(before.st_mode) &&
+                 d::get_guest_crtime(name, -1, false, &sec, &nsec, &before)) {}
+  void finish(const char* old_name, const char* new_name) const {
+    if (!recorded) return;
+    d::remove_link_crtime(old_name, before);
+    if (!new_name) return;
+    int fd = open(new_name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat now;
+    if (!fstat(fd, &now) && S_ISLNK(now.st_mode) && now.st_dev == before.st_dev && now.st_ino == before.st_ino)
+      d::set_guest_crtime(nullptr, fd, sec, nsec, false);
+    close(fd);
+  }
+};
 
 // A document ID follows an ordinary move. A safe save instead replaces
 // the contents behind an existing name: NSData uses rename, NSFileVersion
 // swaps a temporary file with the document. Keep the ID at that name.
 Sys rename_files(const char* from, const char* to, unsigned flags) {
-  auto perform = [&] {
-    return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
-  };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
+  auto perform = [&] {
+    MovedLink source(from), replaced(to);
+    Sys result = host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
+    if (!result.err && strcmp(from, to)) {
+      source.finish(from, to);
+      replaced.finish(to, swap ? from : nullptr);
+    }
+    return result;
+  };
   if (!d::g_macos_ssv) return perform();
   // A second save to the same name must pin the new target, not the
   // previous one. The inode locks alone cannot serialize that lookup.
@@ -1366,12 +1397,17 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   struct stat before;
   if (fstat(held, &before) != 0) before = st;
   if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) {
+    // Re-stamp a link's record with the new ctime after changing its times.
+    if (is_link && !has_crtime) {
+      int64_t sec, nsec;
+      if (d::get_guest_crtime(nullptr, held, false, &sec, &nsec)) {
+        crtime = {sec, nsec};
+        has_crtime = true;
+      }
+    }
     if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
   }
-  // A symbolic link keeps no creation time here: Linux has no user.* xattrs on one, where
-  // XNU keeps the link's own (tests/abi/deviations.txt). Its creation time stays the change
-  // time, and setting one is accepted and has no effect.
-  if (has_crtime && !is_link) {
+  if (has_crtime) {
     if (int e = d::set_guest_crtime(host_path, fd, crtime.tv_sec, crtime.tv_nsec, follow)) return Sys::fail(e);
   } else if (ts[1].tv_nsec != UTIME_OMIT && !is_link) {
     // A modification time before the creation time takes the creation time back with it,
@@ -2969,12 +3005,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_setattrlistat;
       int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
       uint64_t opts = isat ? a[5] : a[4];
-      if (opts & kFsoptRestrictedLookup) {
-        ILOG(kMissing, "%s: lookup options %#llx are not kept", bsd_name(n),
-             static_cast<unsigned long long>(opts & kFsoptRestrictedLookup));
-        *out = Sys::fail(d::ENOTSUP_);
-        return true;
-      }
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
       // A path that ends in a slash names a directory: a link there is followed, and
@@ -2992,11 +3022,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
       // component: the resolver answers ELOOP for one in the middle.
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      // The file itself, held from here to the last change (do_setattrlist).
-      int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
+      int held = -1;
+      if (opts & kFsoptResolveBeneath)
+        e = path::open_beneath(static_cast<int>(dirfd), name, follow, no_links, hp, &held);
+      else
+        e = at_path(dirfd, name, follow, hp, nullptr, no_links);
+      if (e) { *out = Sys::fail(e); return true; }
+      if (sandbox::host_path_denied(hp, true)) e = d::EPERM_;
+      else if (d::is_read_only_host_path(hp)) e = d::EROFS_;
+      if (e) {
+        if (held >= 0) close(held);
+        *out = Sys::fail(e);
+        return true;
+      }
+      // Never reopen the result of a restricted lookup by name.
+      if (held < 0)
+        held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
       if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
       *out = do_setattrlist(held, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
       close(held);

@@ -128,6 +128,20 @@ int main() {
   fd = open(lnk, darwin::open_flags_to_linux(flags, lnk));
   struct stat st;
   check(fd >= 0 && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode), "O_SYMLINK opens the link itself");
+  {
+    int64_t s = 0, ns = 0;
+    check(darwin::set_guest_crtime(lnk, -1, 1500000000, 17, false) == 0 &&
+              darwin::get_guest_crtime(nullptr, fd, true, &s, &ns) && s == 1500000000 && ns == 17,
+          "a link's creation time by name is visible through O_SYMLINK");
+    check(darwin::set_guest_crtime(nullptr, fd, 1500000001, 19) == 0 &&
+              darwin::get_guest_crtime(lnk, -1, false, &s, &ns) && s == 1500000001 && ns == 19,
+          "a link's creation time by descriptor is visible through its name");
+    check(!darwin::get_guest_crtime(lnk, -1, true, &s, &ns) &&
+              !darwin::get_guest_crtime(reg, -1, true, &s, &ns),
+          "the link's target has no creation time from the link");
+    darwin::remove_link_crtime(lnk, st);
+    check(!darwin::get_guest_crtime(lnk, -1, false, &s, &ns), "discard a link's creation record");
+  }
   if (fd >= 0) close(fd);
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");

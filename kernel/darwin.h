@@ -18,7 +18,7 @@ enum : int {
   ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
-  EOWNERDEAD_ = 105,
+  EOWNERDEAD_ = 105, ENOTCAPABLE_ = 107,
 };
 
 // Linux errno -> Darwin errno.
@@ -158,11 +158,13 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint
 // fd where one is given (host_path, or else fd's name, decides only whether to look), and
 // returns false where none was recorded (callers fall back to the change time). follow
 // applies to host_path; an fd is read as the file it refers to. Neither looks at iOS's
-// immutable trees (set skips them) or the sealed macOS System volume (set: EROFS_). Only
-// regular files and directories keep one: Linux has no user.* xattrs on a symbolic link,
-// whose own XNU keeps (tests/abi/deviations.txt).
+// immutable trees (set skips them) or the sealed macOS System volume (set: EROFS_).
+// Linux disallows user.* on links. A link's record belongs to its parent directory,
+// keyed by inode and checked against the link's change time before use.
 int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow = true);
-bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec);
+bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec,
+                      const struct ::stat* known = nullptr);
+void remove_link_crtime(const char* host_path, const struct ::stat& before);
 // XNU (APFS) moves the creation time back to a modification time set before it, by utimes,
 // futimes or setattrlist without ATTR_CMN_CRTIME (tests/abi/setattrlist.c); call after the
 // times were set. old_ctime is the change time from before the call: a file with no

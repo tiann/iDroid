@@ -109,6 +109,34 @@ extern "C" int __wrap_setxattr(const char* path, const char* key, const void* da
   return r;
 }
 
+static void link_time_checks(const std::string& dir) {
+  const auto sub = dir + "/link-time", a = dir + "/link-a", b = sub + "/link-b", c = sub + "/link-c";
+  auto born = [](const std::string& name, int64_t want) {
+    int64_t sec, nsec;
+    return darwin::get_guest_crtime(name.c_str(), -1, false, &sec, &nsec) && sec == want && nsec == 9;
+  };
+  check(!mkdir(sub.c_str(), 0700) && !symlink("absent", a.c_str()) && !symlink("other", b.c_str()) &&
+            !darwin::set_guest_crtime(a.c_str(), -1, 123, 9, false) &&
+            !darwin::set_guest_crtime(b.c_str(), -1, 456, 9, false) && born(a, 123) && born(b, 456),
+        "two dangling links keep independent creation times");
+  check(trap::rename_files(a.c_str(), b.c_str(), 1).err && born(a, 123) && born(b, 456),
+        "a refused rename leaves both link times alone");
+  check(!trap::rename_files(a.c_str(), b.c_str(), 2).err && born(a, 456) && born(b, 123),
+        "link creation times follow an exchange across directories");
+  check(!trap::rename_files(b.c_str(), c.c_str(), 0).err && born(c, 123),
+        "a rename in place preserves a link's creation time");
+  check(!trap::rename_files(a.c_str(), c.c_str(), 0).err && born(c, 456),
+        "the replaced link's creation time goes away");
+  int64_t sec, nsec;
+  check(!trap::unlink_file(c.c_str()).err && !symlink("other", c.c_str()) &&
+            !darwin::get_guest_crtime(c.c_str(), -1, false, &sec, &nsec),
+        "a new link never inherits the old link's record");
+  unlink(a.c_str());
+  unlink(b.c_str());
+  unlink(c.c_str());
+  rmdir(sub.c_str());
+}
+
 static void save_checks(const std::string& dir) {
   const auto a = dir + "/staged", b = dir + "/saved";
   mode_t mask = umask(0444);
@@ -662,6 +690,7 @@ int main() {
     };
     check(!recover(kSystem, download), "Mac home is not an iOS search root");
     darwin::g_macos_ssv = true;
+    link_time_checks(root3_s + "/Users/darwin/Downloads");
     save_checks(root3_s + "/Users/darwin/Downloads");
     check(recover(kSystem, download), "cold Mac Downloads bookmark on the device of /");
     // Its physical identity, the Data volume's own fsid (statfs, ATTR_CMNEXT_REALFSID), names

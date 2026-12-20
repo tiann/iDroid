@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -312,6 +313,93 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   }
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);
+  return 0;
+}
+
+// A path may never leave the starting directory, even briefly. Keep the
+// directory chain open, so ".." goes back to a directory we actually visited.
+// Linux follows no links on this walk. Read each link through its own O_PATH
+// descriptor, including if another thread replaces it during the lookup.
+int open_beneath(int dirfd, const char* guest, bool follow_last, bool no_link_anywhere,
+                 char* host_out, int* held) {
+  *held = -1;
+  if (!guest) return darwin::EFAULT_;
+  if (!guest[0]) return darwin::ENOENT_;
+  if (guest[0] == '/') return darwin::ENOTCAPABLE_;
+  char pending[kMax], target[kMax], base[kMax];
+  size_t len = strlen(guest);
+  if (len >= sizeof pending) return darwin::ENAMETOOLONG_;
+  memcpy(pending, guest, len + 1);
+  constexpr int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+  int start;
+  if (dirfd == darwin::AT_FDCWD_) {
+    if (int e = resolve(".", true, base)) return e;
+    start = open(base, flags | O_DIRECTORY);
+  } else {
+    if (dirfd < 0) return darwin::EBADF_;
+    start = openat(dirfd, ".", flags | O_DIRECTORY);
+  }
+  if (start < 0) return darwin::err(errno);
+  struct Walk {
+    std::vector<int> fds;
+    ~Walk() { for (int fd : fds) close(fd); }
+    void pop() { close(fds.back()); fds.pop_back(); }
+  } walk{{start}};
+  auto fd_path = [](int fd, char* out) -> int {
+    char name[32];
+    format_proc_self_fd(name, sizeof name, fd);
+    ssize_t n = readlink(name, out, kMax);
+    if (n < 0) return darwin::err(errno);
+    if (n == kMax) return darwin::ENAMETOOLONG_;
+    out[n] = 0;
+    return 0;
+  };
+  if (int e = fd_path(start, base)) return e;
+  if (!strip_root(base, target)) return darwin::ENOTCAPABLE_;
+
+  unsigned links = 0;
+  char* part = pending;
+  while (*part) {
+    while (*part == '/') ++part;
+    if (!*part) break;
+    char* next = part + strcspn(part, "/");
+    const bool more = *next != 0;  // a trailing slash requires a directory too
+    *next = 0;
+    if (!strcmp(part, "..")) {
+      if (walk.fds.size() == 1) return darwin::ENOTCAPABLE_;
+      walk.pop();
+    } else if (strcmp(part, ".")) {
+      int fd = openat(walk.fds.back(), part, flags);
+      if (fd < 0) return darwin::err(errno);
+      walk.fds.push_back(fd);
+      struct stat st;
+      if (fstat(fd, &st)) return darwin::err(errno);
+      if (S_ISLNK(st.st_mode) && (more || follow_last)) {
+        if (no_link_anywhere || ++links > 32) return darwin::ELOOP_;
+        ssize_t n = readlinkat(fd, "", target, sizeof target);
+        if (n < 0) return darwin::err(errno);
+        if (!n) return darwin::ENOENT_;
+        if (target[0] == '/') return darwin::ENOTCAPABLE_;
+        walk.pop();
+        if (more) *next = '/';
+        size_t rest = strlen(next);
+        if (static_cast<size_t>(n) + rest >= sizeof pending) return darwin::ENAMETOOLONG_;
+        memmove(pending + n, next, rest + 1);
+        memcpy(pending, target, n);
+        part = pending;
+        continue;
+      }
+      if (more && !S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+    }
+    part = next + (more ? 1 : 0);
+  }
+  // Also reject a directory moved out from under us during the walk.
+  if (int e = fd_path(walk.fds.back(), host_out)) return e;
+  size_t prefix = strlen(base);
+  if (strncmp(host_out, base, prefix) || (prefix > 1 && host_out[prefix] && host_out[prefix] != '/'))
+    return darwin::ENOTCAPABLE_;
+  *held = walk.fds.back();
+  walk.fds.pop_back();
   return 0;
 }
 

@@ -115,6 +115,58 @@ int main() {
   at("/other", p); mkdir(p, 0755);
   at("/link", p); symlink("dir", p);
   path::set_root(root);
+  {
+    at("/dir", p);
+    int base = open(p, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (base < 0 || symlinkat("sub/../file", base, "inside") ||
+        symlinkat("../dir/file", base, "escape") || symlinkat("/dir/file", base, "absolute") ||
+        symlinkat("loop", base, "loop") || symlinkat("sub", base, "to-sub")) return 2;
+    auto beneath = [&](const char* name, int expected, const char* resolved = nullptr,
+                       bool follow = true, bool no_links = false) {
+      int fd = -1;
+      int e = path::open_beneath(base, name, follow, no_links, p, &fd);
+      if (resolved) at(resolved, want);
+      struct stat st{}, opened{};
+      if (e != expected || (e && fd != -1) ||
+          (!e && (!resolved || strcmp(p, want) || lstat(want, &st) || fstat(fd, &opened) ||
+                  st.st_dev != opened.st_dev || st.st_ino != opened.st_ino))) {
+        fprintf(stderr, "FAIL beneath %s: errno %d, want %d\n", name, e, expected);
+        ++failures;
+      } else {
+        printf("ok beneath %s\n", name);
+      }
+      if (fd >= 0) close(fd);
+    };
+    beneath(".", 0, "/dir");
+    beneath("sub//.././file", 0, "/dir/file");
+    beneath("inside", 0, "/dir/file");
+    beneath("to-sub/../file", 0, "/dir/file");
+    beneath("to-sub/", 0, "/dir/sub", false);
+    beneath("inside", 0, "/dir/inside", false, true);
+    beneath("to-sub/../file", darwin::ELOOP_, nullptr, true, true);
+    beneath("/dir/file", darwin::ENOTCAPABLE_);
+    beneath("../dir/file", darwin::ENOTCAPABLE_);
+    beneath("sub/../..", darwin::ENOTCAPABLE_);
+    beneath("escape", darwin::ENOTCAPABLE_);
+    beneath("absolute", darwin::ENOTCAPABLE_);
+    beneath("loop", darwin::ELOOP_);
+    beneath("file/..", darwin::ENOTDIR_);
+    beneath("missing/..", darwin::ENOENT_);
+    beneath("file/", darwin::ENOTDIR_);
+    beneath("", darwin::ENOENT_);
+    int held = -1;
+    struct stat st{}, pinned{};
+    if (path::open_beneath(base, "inside", true, false, p, &held) ||
+        renameat(base, "file", base, "moved") || symlinkat("../other", base, "file") ||
+        fstat(held, &pinned) || fstatat(base, "moved", &st, 0) || pinned.st_ino != st.st_ino) {
+      fprintf(stderr, "FAIL beneath keeps the opened file after replacement\n");
+      ++failures;
+    }
+    if (held >= 0) close(held);
+    renameat(base, "moved", base, "file");
+    for (auto name : {"inside", "escape", "absolute", "loop", "to-sub"}) unlinkat(base, name, 0);
+    close(base);
+  }
   if (!cache_links("/NetworkCache", false)) {
     fprintf(stderr, "FAIL NetworkCache blob links\n");
     ++failures;
