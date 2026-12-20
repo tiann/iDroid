@@ -247,14 +247,25 @@ int main() {
   check(commpage::ticks_to_ns_saturating(0) == 0, "0 ticks are 0 ns");
   check(commpage::ticks_to_ns_saturating(3) == 125, "3 ticks are 125 ns");
   check(commpage::ticks_to_ns_saturating(commpage::kFrequency) == 1000000000ull, "one second of ticks is a second");
-  const uint64_t edge = UINT64_MAX / 125 * 3;  // largest tick count whose result still fits
+  // The real boundary: the largest count whose nanoseconds fit is floor(UINT64_MAX * 3 / 125) (computed in
+  // 128 bits; dividing first would stop two ticks short). One tick more must hold at the maximum.
+  const uint64_t edge = static_cast<uint64_t>(static_cast<__uint128_t>(UINT64_MAX) * 3 / 125);
   check(commpage::ticks_to_ns_saturating(edge) == static_cast<uint64_t>(static_cast<__uint128_t>(edge) * 125 / 3),
         "the largest count that fits is exact");
-  const uint64_t far[] = {edge + 3, 1ull << 62, 0xF000000000000000ull, UINT64_MAX - 1, UINT64_MAX};
+  check(commpage::ticks_to_ns_saturating(edge) < UINT64_MAX, "the largest count that fits is below the maximum");
+  check(commpage::ticks_to_ns_saturating(edge - 1) == static_cast<uint64_t>(static_cast<__uint128_t>(edge - 1) * 125 / 3),
+        "the count below it is exact");
+  check(commpage::ticks_to_ns_saturating(edge + 1) == UINT64_MAX, "one count past it holds at the maximum");
+  const uint64_t far[] = {edge + 2, edge + 3, 1ull << 62, 0xF000000000000000ull, UINT64_MAX - 1, UINT64_MAX};
   for (uint64_t t : far)
     check(commpage::ticks_to_ns_saturating(t) == UINT64_MAX, "a far count holds at the maximum");
-  check(commpage::ticks_to_ns_saturating(1ull << 59) > 1000000000ull * 3600 * 24 * 365 * 100,
-        "a count that wrapped in 64 bits to a short sleep does not");
+  // UINT64_MAX / 125 + 1 ticks times 125 wraps in 64 bits to 9, which divided by 3 is a 3 ns sleep.
+  const uint64_t wrap = UINT64_MAX / 125 + 1;
+  check(static_cast<uint64_t>(wrap * 125) / 3 == 3, "the wrapped product is the short sleep this guards against");
+  check(commpage::ticks_to_ns_saturating(wrap) == static_cast<uint64_t>(static_cast<__uint128_t>(wrap) * 125 / 3),
+        "a count that wrapped in 64 bits to a 3 ns sleep gets its real length");
+  check(commpage::ticks_to_ns_saturating(wrap) > 1000000000ull * 3600 * 24 * 365 * 10,
+        "and it is years, not nanoseconds");
 
   printf(g_fails ? "%d failures\n" : "done\n", g_fails);
   return g_fails != 0;
