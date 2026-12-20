@@ -395,8 +395,7 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   if (!proc::image_of(target_pid, gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
   switch (ops) {
     case 0: {  // STATUS: platform binaries report CS_PLATFORM_BINARY; third-party apps
-               // (non-empty developer/App Store/sideload Team ID outside immutable system
-               // paths) keep CS_VALID | CS_ENTITLEMENTS_VALIDATED | CS_DYLD_PLATFORM |
+               // keep CS_VALID | CS_ENTITLEMENTS_VALIDATED | CS_DYLD_PLATFORM |
                // CS_SIGNED so securityd/tccd still honor their signed entitlements without
                // granting Apple platform-binary privileges.
       uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
@@ -503,8 +502,7 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
       return Sys::ok();
     }
     case 17: {  // VALIDATION_CATEGORY: platform (1) for OS/Apple binaries, development (3)
-                // or App Store (4) for third-party binaries carrying a Team ID outside
-                // immutable system paths.
+                // or App Store (4) for third-party binaries.
       uint32_t cat = codesign_parse::kValidationCategoryPlatform;
       if (!codesign_parse::is_system_binary_path(gpath)) {
         Hold lock(g_sig_mu);
