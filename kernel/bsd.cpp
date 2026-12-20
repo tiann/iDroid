@@ -834,6 +834,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   const bool destructive = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND));
   if (sandbox::host_path_denied(host_path, destructive)) return Sys::fail(d::EPERM_);
+  if ((lflags & O_DIRECTORY) && sandbox::profile_vault_denied(host_path, -1)) return Sys::fail(d::EPERM_);
   // Under /Volumes, checked with its folder pinned against an attach placing a volume there
   // (pin_volume_path, VolumePin), and opened through that folder (open_name) with nothing held.
   std::optional<VolumePin> pin;
@@ -1815,7 +1816,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
   char dev_dir[path::kMax];
   const bool have_guest_path = fd_guest_path(fd, dev_dir);
-  if (have_guest_path && sandbox::shortcuts_cache_denied(dev_dir)) return Sys::fail(d::EPERM_);
+  if (sandbox::profile_vault_denied(nullptr, fd)) return Sys::fail(d::EPERM_);
   const bool is_dev = have_guest_path && !strcmp(dev_dir, "/dev");
   int64_t base = 0;
   int64_t n;

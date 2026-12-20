@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/random.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -12,7 +13,6 @@
 #include <new>
 
 #include "darwin.h"
-#include "identity.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
@@ -92,7 +92,6 @@ bool current_self_container(char* out, size_t cap) {
 
 bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
-  if (shortcuts_cache_denied(guest_path)) return true;
   const uint32_t euid = proc::cred().euid;
   if (euid == 0 || g_bypass_entitlement) return false;
   if (!is_potentially_protected_path(guest_path)) return false;
@@ -155,11 +154,17 @@ void on_exec(const char* canonical_exe_path) {
   proc::set_sandbox_bypass(g_bypass_entitlement);
 }
 
-bool shortcuts_cache_denied(const char* guest_path) {
-  // WFSandboxEnter prepares its cache before applying the profile, then
-  // verifies that the sandbox can no longer enumerate it, even as root.
-  return identity::mac() && shortcuts_sandbox_cache(guest_path) &&
-         proc::sandboxed(proc::self_pid());
+bool profile_vault_denied(const char* host_path, int fd) {
+  // Profiles are not evaluated, but the vault that caches compiled ones is one no profile opens
+  // to its own process: WFSandboxEnter (siriactionsd, BackgroundShortcutRunner) fills it before
+  // applying the profile, then lists it and exits unless refused (NSFileReadNoPermissionError),
+  // even as root. Other vaults stay open to their entitled, sandboxed owners (ThumbnailsAgent's
+  // com.apple.QuickLook.thumbnailcache). The storage class test is #4020's.
+  if (!proc::sandboxed(proc::self_pid())) return false;
+  char sc[64];
+  const ssize_t n = host_path ? getxattr(host_path, "user.com.apple.rootless", sc, sizeof sc)
+                              : fgetxattr(fd, "user.com.apple.rootless", sc, sizeof sc);
+  return n > 0 && sandbox_profile_class(sc, static_cast<size_t>(n));
 }
 
 bool host_path_denied(const char* host_path, bool need_write) {
@@ -184,8 +189,6 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
   }
   proc::Cred cred{};
   if (!proc::cred_of_pid(target_pid, &cred)) return CheckResult::kNoSuchProcess;
-  if (identity::mac() && shortcuts_sandbox_cache(guest_path) && proc::sandboxed(target_pid))
-    return CheckResult::kDeny;
   if (cred.euid == 0) return CheckResult::kAllow;
 
   char target_container[kMaxPathLen];

@@ -318,15 +318,12 @@ static void test_container_manager_auth() {
 }
 
 int main() {
-  check("Shortcuts cache", sb::shortcuts_sandbox_cache(
-      "/private/var/folders/vb/user/C/com.apple.siriactionsd.ShortcutsSandboxCache"));
-  check("Shortcuts cached profile", sb::shortcuts_sandbox_cache(
-      "/var/folders/zz/user/C/./com.apple.siriactionsd.ShortcutsSandboxCache/hash"));
-  check("normal cache", !sb::shortcuts_sandbox_cache("/var/folders/vb/user/C/com.apple.siriactionsd"));
-  check("cache sibling", !sb::shortcuts_sandbox_cache(
-      "/var/folders/vb/user/C/com.apple.siriactionsd.ShortcutsSandboxCache.other"));
-  check("unrelated directory", !sb::shortcuts_sandbox_cache(
-      "/tmp/C/com.apple.siriactionsd.ShortcutsSandboxCache"));
+  auto cls = [](const char* c) { return sb::sandbox_profile_class(c, strlen(c)); };
+  check("Shortcuts profile vault class", cls("shortcuts_sandbox_profile"));
+  check("thumbnail cache vault stays open", !cls("com.apple.QuickLook.thumbnailcache"));
+  check("WebKit sandbox vault stays open", !cls("WebKitWebContentSandbox"));
+  check("class merely containing the word stays open", !cls("sandbox_profile_backup"));
+  check("no class", !sb::sandbox_profile_class(nullptr, 0) && !cls(""));
   test_hmac_rfc4231();
   test_tokens();
   test_paths_and_containers();

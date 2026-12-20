@@ -362,20 +362,13 @@ inline bool is_protected_keychain_path(const char* canonical_guest_path) {
          path_within(canonical_guest_path, "/private/var/keybags");
 }
 
-// The compiled profile lives beside the daemon's normal Darwin cache.
-// Match only the vault and its descendants under a per-user cache root.
-inline bool shortcuts_sandbox_cache(const char* path) {
-  constexpr char prefix[] = "/private/var/folders/";
-  constexpr char vault[] = "/C/com.apple.siriactionsd.ShortcutsSandboxCache";
-  if (!strstr(path, "ShortcutsSandboxCache")) return false;
-  char norm[kMaxSubjectLen];
-  if (!normalize_guest_path(path, norm, sizeof norm) ||
-      strncmp(norm, prefix, sizeof prefix - 1)) return false;
-  const char* bucket = norm + sizeof prefix - 1;
-  const char* user = strchr(bucket, '/');
-  if (!user || user == bucket) return false;
-  const char* cache = strchr(user + 1, '/');
-  return cache && cache != user + 1 && path_within(cache, vault);
+// Whether a data vault's storage class (its com.apple.rootless attribute, `len` bytes) is one
+// that caches sandbox profiles: shortcuts_sandbox_profile, the vault of siriactionsd's and
+// BackgroundShortcutRunner's compiled profiles.
+inline bool sandbox_profile_class(const char* storage_class, size_t len) {
+  constexpr char kProfiles[] = "sandbox_profile";
+  constexpr size_t kLen = sizeof kProfiles - 1;
+  return storage_class && len >= kLen && !memcmp(storage_class + len - kLen, kProfiles, kLen);
 }
 
 // Lock-free pre-filter for the syscall hot path: returns false only when `guest_path`
@@ -557,8 +550,10 @@ enum class CheckResult {
   kNoSuchProcess,  // target_pid does not exist
 };
 
-// Check directory descriptors opened before the process entered its profile.
-bool shortcuts_cache_denied(const char* guest_path);
+// Whether this process is sandboxed and the directory (host_path, or fd when host_path is null)
+// is a vault of sandbox profiles, which no profile opens to its own process. Checked where a
+// directory is opened and where one is listed (a descriptor opened before the profile applied).
+bool profile_vault_denied(const char* host_path, int fd);
 bool host_path_denied(const char* host_path, bool need_write);
 bool guest_path_denied(const char* guest_path, bool need_write);
 CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
