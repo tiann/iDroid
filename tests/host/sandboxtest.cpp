@@ -276,6 +276,27 @@ static void test_extension_table_and_policy() {
   check("macOS user Library/Keychains allowed",
         !sb::should_deny_path(mac_ctx, "/Users/mobile/Library/Keychains/login.keychain-db", false));
 
+  // App Sandbox temporary-exception path entitlements: NotificationCenter's "/" (read-only and
+  // read-write) lets it read the timelines widget extensions keep in their containers' SystemData.
+  // They open other containers, not /private/var/{Keychains,keybags}; read-only stays read-only.
+  sb::ExtensionTable grants;
+  sb::PolicyContext nc_ctx = mac_ctx;
+  nc_ctx.self_container = "/Users/mobile/Library/Containers/com.apple.notificationcenterui/Data";
+  nc_ctx.grants = &grants;
+  const char* timeline =
+      "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData/com.apple.chrono/timelines/com.apple.weather/x.chrono-timeline";
+  check("no grant: another container's SystemData denied", sb::should_deny_path(nc_ctx, timeline, false));
+  check("read-only grant of / added", grants.add(sb::Access::kReadOnly, "/") > 0);
+  check("read-only / grant reads another container's SystemData", !sb::should_deny_path(nc_ctx, timeline, false));
+  check("read-only / grant does not write it", sb::should_deny_path(nc_ctx, timeline, true));
+  check("read-only / grant does not open the Keychains", sb::should_deny_path(nc_ctx, "/private/var/Keychains/keychain-2.db", false));
+  check("read-write grant of a widget's SystemData added",
+        grants.add(sb::Access::kReadWrite, "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData") > 0);
+  check("read-write grant writes inside its subtree", !sb::should_deny_path(nc_ctx, timeline, true));
+  check("read-write grant does not write outside it",
+        sb::should_deny_path(nc_ctx, "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/Library/a", true));
+  check("another process's grants open nothing to an app without them", sb::should_deny_path(mac_ctx, timeline, false));
+
   // Table exhaustion and slot reuse.
   int64_t handles[sb::kMaxExtensions];
   bool all_added = true;

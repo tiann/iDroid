@@ -474,11 +474,21 @@ class ExtensionTable {
   size_t count_ = 0;
 };
 
+// A temporary-exception path entitlement opens another app's container to its holder (as on
+// macOS, where NotificationCenter's "/" lets it read the timelines widget extensions keep in their
+// containers' Data/SystemData), but not /private/var/{Keychains,keybags}.
+inline bool exception_grants_allow(const ExtensionTable* grants, const char* canonical_path, bool need_write) {
+  return grants && !is_protected_keychain_path(canonical_path) && grants->allows(canonical_path, need_write);
+}
+
 struct PolicyContext {
   uint32_t euid = 0;
   bool bypass_entitlement = false;
   const char* self_container = nullptr;
   const ExtensionTable* extensions = nullptr;
+  // The paths its executable's App Sandbox temporary-exception entitlements give it
+  // (com.apple.security.temporary-exception.files.absolute-path.read-only/read-write), until exec.
+  const ExtensionTable* grants = nullptr;
 };
 
 // Returns true when `guest_path` is a protected target (another app's Data container or
@@ -508,7 +518,7 @@ inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, b
   char norm[kMaxSubjectLen];
   if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm)) return false;
   if (ctx.extensions && ctx.extensions->allows(norm, need_write)) return false;
-  return true;
+  return !exception_grants_allow(ctx.grants, norm, need_write);
 }
 
 // Whether a caller is authorized to assign container paths (call 0x42) or issue
