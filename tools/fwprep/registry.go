@@ -892,7 +892,7 @@ const registryVersion = "17\n"
 const watchRegistryVersion = "3.4\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-6\n"
+const macRegistryVersion = "mac-8\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "pad-8\n"

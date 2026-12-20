@@ -197,16 +197,16 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		"System": 0x1, "User": 0x2, "Recovery": 0x4, "VM": 0x8, "Preboot": 0x10,
 		"Installer": 0x20, "Data": 0x40, "Update": 0xC0, "xART": 0x100, "Hardware": 0x140,
 	}
-	volume := func(bsd, role, name string, writable, sealed bool, snapshot string) *regNode {
-		parts := strings.Split(bsd, "s")
-		minor, _ := strconv.Atoi(parts[len(parts)-1])
+	// Both containers are published together, so the kernel's BSD minors must
+	// be unique across the entire device tree, not just within a container.
+	volume := func(bsd string, minor uint64, role, name string, writable, sealed bool, snapshot string) *regNode {
 		sealedStr := "No"
 		if sealed {
 			sealedStr = "Yes"
 		}
 		props := vDict{
 			{"BSD Name", vStr(bsd)}, {"RoleValue", vNum(roleValues[role])},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor + 3))},
+			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(minor)},
 			{"Role", strs(role)}, {"FullName", vStr(name)}, {"UUID", vStr(macVolumeUUID(bsd))},
 			{"Content", vStr(apfsContent)}, {"Writable", vBool(writable)}, {"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
@@ -239,12 +239,12 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"UUID", vStr("DAC00000-0000-4000-8000-0000000000C0")},
 		},
 		children: []*regNode{
-			volume("disk0s1s1", "System", "Macintosh HD", false, true, "com.apple.os.update-0000000000000000"),
-			volume("disk0s1s2", "Data", "Data", true, false, ""),
-			volume("disk0s1s3", "Preboot", "Preboot", true, false, ""),
-			volume("disk0s1s4", "VM", "VM", true, false, ""),
-			volume("disk0s1s5", "Recovery", "Recovery", true, false, ""),
-			volume("disk0s1s6", "Update", "Update", true, false, ""),
+			volume("disk0s1s1", 4, "System", "Macintosh HD", false, true, "com.apple.os.update-0000000000000000"),
+			volume("disk0s1s2", 5, "Data", "Data", true, false, ""),
+			volume("disk0s1s3", 6, "Preboot", "Preboot", true, false, ""),
+			volume("disk0s1s4", 7, "VM", "VM", true, false, ""),
+			volume("disk0s1s5", 8, "Recovery", "Recovery", true, false, ""),
+			volume("disk0s1s6", 9, "Update", "Update", true, false, ""),
 		},
 	}
 	const iscGUID = "69646961-6700-11AA-AA11-00306543ECAC"
@@ -258,9 +258,9 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"UUID", vStr("DAC00000-0000-4000-8000-0000000000C1")},
 		},
 		children: []*regNode{
-			volume("disk0s2s1", "Preboot", "iSCPreboot", true, false, ""),
-			volume("disk0s2s2", "xART", "xART", true, false, ""),
-			volume("disk0s2s3", "Hardware", "Hardware", true, false, ""),
+			volume("disk0s2s1", 10, "Preboot", "iSCPreboot", true, false, ""),
+			volume("disk0s2s2", 11, "xART", "xART", true, false, ""),
+			volume("disk0s2s3", 12, "Hardware", "Hardware", true, false, ""),
 		},
 	}
 	physical := &regNode{

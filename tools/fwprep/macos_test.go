@@ -383,3 +383,50 @@ func TestPruneMacSystemLibraryTreeStateMalformed(t *testing.T) {
 		pruneMacSystemLibraryTreeState(doc) // must not panic
 	}
 }
+
+func TestMacStorageDeviceNumbersAreUnique(t *testing.T) {
+	dt := &dtNode{props: []dtProp{{name: "model", value: []byte("MacBookAir10,1\x00")}}}
+	type dev struct{ major, minor vNum }
+	devices := make(map[dev]string)
+	names := make(map[string]dev)
+	var visit func(*regNode)
+	visit = func(n *regNode) {
+		name, _ := n.props.get("BSD Name")
+		major, _ := n.props.get("BSD Major")
+		minor, _ := n.props.get("BSD Minor")
+		if bsd, ok := name.(vStr); ok && (major != nil || minor != nil) {
+			maj, majOK := major.(vNum)
+			min, minOK := minor.(vNum)
+			if !majOK || !minOK {
+				t.Errorf("%s: incomplete BSD device number", bsd)
+			} else {
+				d := dev{maj, min}
+				if prior, exists := devices[d]; exists {
+					t.Errorf("%s and %s share device %d:%d", prior, bsd, maj, min)
+				}
+				if _, exists := names[string(bsd)]; exists {
+					t.Errorf("duplicate device node name %s", bsd)
+				}
+				devices[d] = string(bsd)
+				names[string(bsd)] = d
+			}
+		}
+		for _, child := range n.children {
+			visit(child)
+		}
+	}
+	visit(buildMacRegistry(dt))
+	if len(names) != 12 {
+		t.Errorf("found %d device nodes, want 12", len(names))
+	}
+	for name, want := range map[string]dev{
+		"disk0": {1, 0}, "disk0s1": {1, 1}, "disk0s2": {1, 2},
+		"disk0s1s1": {1, 4}, "disk0s1s2": {1, 5}, "disk0s1s3": {1, 6},
+		"disk0s1s4": {1, 7}, "disk0s1s5": {1, 8}, "disk0s1s6": {1, 9},
+		"disk0s2s1": {1, 10}, "disk0s2s2": {1, 11}, "disk0s2s3": {1, 12},
+	} {
+		if got := names[name]; got != want {
+			t.Errorf("%s = %v, want %v", name, got, want)
+		}
+	}
+}
