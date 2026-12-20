@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avarayr <7735415+avarayr@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:54:44 -0800
+Subject: [PATCH] Runtime: read multisampled colours through the feedback loop
+ on PowerVR
+
+Imagination's PowerVR driver (Pixel 11 Pro, Tensor G6, driverVersion
+0x006a5136) cannot compile a fragment shader that reads a multisampled
+tile image per sample (OpColorAttachmentReadEXT with its Sample operand):
+it logs "spvcompiler: Unimplemented SPIR-V op" and aborts inside
+vkCreateGraphicsPipelines. Control Center's 4x materials take that path.
+The driver guard catches the abort, but the driver's state is left behind:
+the next compile faults (signal 11) and the next vkQueueSubmit faults in
+RGXKickTA, ending gpu-host.
+
+Add DriverBug::TileImageMultisampledReads for IMAGINATION_PROPRIETARY
+(every version, no fixed driver yet). On such a driver a multisampled
+pipeline is lowered without tile-image reads and a multisampled pass reads
+its colours through the feedback loop; single-sample pipelines and passes
+keep their tile images.
+
+Measured on the Pixel 11 Pro: Control Center opened and backgrounded six
+times with gpu-host and SpringBoard unchanged (before: gpu-host ended on
+the first opening); no pipeline refused; 266 tile-image fragment shaders,
+none reading per sample.
+
+Test: powervr_tile_image_multisampled_reads_bug.
+
+iDroid: #3347
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: avarayr <7735415+avarayr@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  7 +++++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 13 +++++++++
+ crates/metal2vulkan-runtime/src/floor.rs      |  5 ++++
+ crates/metal2vulkan-runtime/src/render.rs     |  5 +++-
+ .../src/render_encoder.rs                     |  2 ++
+ .../src/tests/driver_bugs.rs                  | 29 +++++++++++++++++--
+ 6 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 906b9a1cf9cd701353267a2113a24a8752b43561..a035933e537013b13fac82d6c9f86c36c55413f3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -319,6 +319,10 @@ pub(crate) struct Core {
+     /// function fetches in place through its tile image where the attachment allows it
+     /// (`crate::render_encoder`'s attachment reads), with no barrier.
+     pub(crate) tile_image_color_read: bool,
++    /// [`tile_image_color_read`](Self::tile_image_color_read) holds for multisampled pipelines and
++    /// passes too: false on a driver of `floor::DriverBug::TileImageMultisampledReads`, where a
++    /// multisampled pass reads its colours through the feedback loop.
++    pub(crate) tile_image_multisampled: bool,
+     /// Device creation enabled unified image layouts (`floor::Capabilities::unified_layouts`):
+     /// every image's home is the general layout, and a pass, blit, copy or staging write uses an
+     /// image there with no move ([`home`](Self::home)).
+@@ -1338,6 +1342,9 @@ impl Device {
+             render_pass_inputs: capabilities.render_pass_inputs(),
+             loop_enable,
+             tile_image_color_read: capabilities.tile_image_color_read,
++            tile_image_multisampled: capabilities.tile_image_color_read
++                && !(capabilities.driver_bugs)
++                    .contains(&floor::DriverBug::TileImageMultisampledReads),
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+             raster_order_all: capabilities.raster_order && arm_proprietary,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index f5d9bcf0d27e6e0033ad0a87f322134e1177b84d..ae883f11e365caf6c3effe8df7070b13461060ce 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -130,6 +130,19 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_declared_shared_heap_coherence_bug_range",
+     },
++    // Imagination's PowerVR driver (reproduced on the Pixel 11 Pro / Tensor G6 / CXTP-48-1536,
++    // driverVersion 0x006a5136, Android 17): a fragment shader reading a multisampled tile image
++    // per sample (`OpColorAttachmentReadEXT` with its `Sample` operand, Control Center's 4x
++    // materials) logs `spvcompiler: Unimplemented SPIR-V op` and aborts in vkCreateGraphicsPipelines.
++    // The driver guard's recovery leaves the driver's state behind, and a later compile or
++    // `vkQueueSubmit` faults (`RGXKickTA`). Single-sample tile-image reads compile. No fixed
++    // driver exists.
++    DriverBug {
++        bug: DriverBug::TileImageMultisampledReads,
++        driver: vk::DriverId::IMAGINATION_PROPRIETARY,
++        versions: 0..,
++        repro: "https://github.com/tiann/iDroid/issues/3347",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f1affea99ed24dee9b2fb47f385a820d554a416c..7ecf9b270ac1e3a40dc501a7768c8722abe31595 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1349,6 +1349,11 @@ pub enum DriverBug {
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+     DeclaredSharedHeapCoherence,
++    /// A fragment shader's `OpColorAttachmentReadEXT` of a multisampled tile image (its `Sample`
++    /// operand) ends the driver's shader compiler (`Unimplemented SPIR-V op`, then `abort`). A
++    /// multisampled pipeline is lowered without tile-image reads, and a multisampled pass reads
++    /// its colours through the feedback loop; single-sample passes keep their tile images.
++    TileImageMultisampledReads,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index ee2e9b0bc7234bf099c035ca2c6d7aa4f32feb97..4c5d3ac8fe0dfa32ab76e3702e0f95e2c3948550 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2431,7 +2431,10 @@ fn lowered_content(
+     let mut variant = VariantKey::new();
+     variant.depth_range_fold = fold;
+     variant.input_attachments = inputs && core.render_pass_inputs;
+-    variant.tile_image_attachments = core.tile_image_color_read;
++    variant.tile_image_attachments = match descriptor.raster_sample_count > 1 {
++        true => core.tile_image_multisampled,
++        false => core.tile_image_color_read,
++    };
+     let mut keys = translating(core, TranslatorCall::Render, || {
+         (core.translator).render_variant_key(descriptor, &variant, budget, entries)
+     })
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..91df4df8658658c04f8070c744879770f09b89f7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5995,6 +5995,8 @@ impl RenderCommandEncoder {
+             );
+             let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
+                 || (self.core.tile_image_color_read
++                    && (self.pass.samples == vk::SampleCountFlags::TYPE_1
++                        || self.core.tile_image_multisampled)
+                     && target.stand_in.is_none()
+                     && target.attachment.aspects == vk::ImageAspectFlags::COLOR
+                     && draws.planes_fetched.binary_search(&color).is_err());
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 36be1fe17ed50466fa5f55e3c7cf56f861204987..dd770797933947b7ad63aac1d52ca748aacc6207 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -187,8 +187,8 @@ fn applying_reads_vulkan12_driver_info_exact() {
+ 
+ /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
+ /// graphics pipeline libraries where Vulkan names AMD's open-source driver, the two Mali r49p1
+-/// rows on ARM's `0x0c40_1000` driver except the verified-clean `v1.r49p1-03bet0` builds, and no
+-/// row elsewhere. Its capabilities line is printed, for the leg's log.
++/// rows on ARM's `0x0c40_1000` driver except the verified-clean `v1.r49p1-03bet0` builds, the
++/// multisampled tile-image row on Imagination's driver, and no row elsewhere. Its capabilities line is printed, for the leg's log.
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ #[test]
+ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+@@ -218,6 +218,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+             && version == 0x0c40_1000
+             && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
+         let panvk = driver.driver_id == vk::DriverId::MESA_PANVK;
++        let powervr = driver.driver_id == vk::DriverId::IMAGINATION_PROPRIETARY;
+         let want: &[DriverBug] = if amdvlk {
+             &[DriverBug::PipelineLibraries]
+         } else if mali_r49p1 {
+@@ -227,6 +228,8 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+             ]
+         } else if panvk {
+             &[DriverBug::OptimalColorAfbc]
++        } else if powervr {
++            &[DriverBug::TileImageMultisampledReads]
+         } else {
+             &[]
+         };
+@@ -249,3 +252,25 @@ fn panvk_optimal_color_afbc_bug() {
+     let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
+     assert_eq!(bugs, vec![DriverBug::OptimalColorAfbc]);
+ }
++
++/// The multisampled tile-image row applies to Imagination's proprietary driver at every version
++/// (no fixed driver exists) and to no other driver ID.
++#[test]
++fn powervr_tile_image_multisampled_reads_bug() {
++    let powervr = vk::DriverId::IMAGINATION_PROPRIETARY;
++    for version in [0, 0x006a_5136, u32::MAX] {
++        assert_eq!(
++            applying_to(powervr, version, b""),
++            [DriverBug::TileImageMultisampledReads],
++            "PowerVR at {version:#x}"
++        );
++        for driver in (0..=64).map(vk::DriverId::from_raw) {
++            let bugs = applying_to(driver, version, b"");
++            let id = driver.as_raw();
++            assert!(
++                driver == powervr || !bugs.contains(&DriverBug::TileImageMultisampledReads),
++                "driver ID {id} at {version:#x}: {bugs:?}"
++            );
++        }
++    }
++}
