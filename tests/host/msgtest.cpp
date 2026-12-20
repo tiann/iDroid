@@ -3792,6 +3792,16 @@ int main(int argc, char** argv) {
     check(kr == 3 /*KERN_NO_SPACE*/ && dead.size() > 60000, "names used up: KERN_NO_SPACE");
     uint32_t again = ipc::port_allocate(1, &kr);
     check(again == 0 && kr == 3, "names used up: a new port is KERN_NO_SPACE too");
+    // A timer, a thread's port and a semaphore need a name here too: each is MACH_PORT_NULL, not the
+    // MACH_PORT_DEAD a caller would take for a name, and none stays allocated without one. The table
+    // holds 65536 ports, so a creation that stranded its port would run it out well within this loop.
+    check(ipc::mk_timer_create() == 0, "names used up: a timer is MACH_PORT_NULL");
+    uint32_t made = 0;
+    for (int i = 0; i < 70000; ++i) {
+      made += ipc::semaphore_create(0) != 0;
+      made += ipc::kobject_port(mig::Kobj::kThread, 0) != 0;
+    }
+    check(made == 0, "names used up: a semaphore and a thread port are MACH_PORT_NULL, none left behind");
     uint8_t rcv[512 + 68] = {};
     trap::Ctx ctx{};
     ipc::MsgArgs b{};
@@ -3835,14 +3845,19 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 100 && mine == 6; ++i) ipc::port_allocate(1, &mine);
     check(mine == 6 || mine == 3, "ports used up: asked again and again, the same answer");
     check(ipc::mk_timer_create() == 0, "ports used up: a timer is MACH_PORT_NULL");
-    if (!csets.empty()) {
-      for (int i = 0; i < 10 && !csets.empty(); ++i) {
-        ipc::port_destroy(child, csets.back(), cpid);
-        csets.pop_back();
-      }
-      uint32_t back = 0;
-      check(ipc::port_allocate_task(ctp, 3, &back) == 0 && back != 0, "ports freed: a port again");
+    // Give back ports that are known to be there, from the child if it holds some and from this
+    // task otherwise (this one may have filled the table itself), and the child can have a port again.
+    int freed = 0;
+    for (; freed < 10 && !csets.empty(); ++freed) {
+      ipc::port_destroy(child, csets.back(), cpid);
+      csets.pop_back();
     }
+    for (; freed < 10 && !sets.empty(); ++freed) {
+      ipc::port_destroy(me, sets.back());
+      sets.pop_back();
+    }
+    uint32_t back = 0;
+    check(freed > 0 && ipc::port_allocate_task(ctp, 3, &back) == 0 && back != 0, "ports freed: a port again");
     for (uint32_t n : sets) ipc::port_destroy(me, n);
     ipc::task_destroy(child, cpid);
   }

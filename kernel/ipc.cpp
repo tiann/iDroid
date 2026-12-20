@@ -2673,9 +2673,15 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   g->ports[id].kobj = kind;
   g->ports[id].kobj_data = data;
   g->ports[id].srights = 1;
-  if (kind == mig::Kobj::kThread || kind == mig::Kobj::kSemaphore)
-    owner_link(g_task, id);
-  return insert(id, R_SEND);
+  const bool owned = kind == mig::Kobj::kThread || kind == mig::Kobj::kSemaphore;
+  if (owned) owner_link(g_task, id);
+  const uint32_t name = insert(id, R_SEND);
+  if (name != kDead) return name;
+  // This task's names are used up: insert let go of the only right, and a thread's or a
+  // semaphore's port does not go with it (no handle_object), so end it here rather than leave it
+  // allocated, unnamed, until the task goes. The creator is told with MACH_PORT_NULL.
+  if (owned) kill_port(id);
+  return 0;
 }
 
 // A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and
@@ -4252,7 +4258,10 @@ uint32_t mk_timer_create() {
   IpcHold h;
   uint32_t id = try_alloc_port(Kind::kTimer);
   if (!id) return 0;  // MACH_PORT_NULL: the table is full
-  return insert(id, R_RECEIVE);
+  const uint32_t name = insert(id, R_RECEIVE);
+  // No name left in this task: insert has ended the timer, and the failure is MACH_PORT_NULL as
+  // for a full table, not the MACH_PORT_DEAD a caller would take for a timer.
+  return name == kDead ? 0 : name;
 }
 
 int mk_timer_destroy(uint32_t name) {
