@@ -1284,11 +1284,11 @@ Sys duplicated(int from, int to, bool clofork = false) {
   return host(to);
 }
 
-// All three read-modify-write paths (F_SETFL, F_SETNOSIGPIPE and FIONBIO)
+// Status updates (F_SETFL, F_SETNOSIGPIPE, SO_NOSIGPIPE and FIONBIO)
 // share this lock across fork and descriptor passing. Never hold it over a write.
 shm::Lock* g_status_lock;
 
-// F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
+// Signal suppression belongs to the open file description. On pipes and sockets there
 // is no file access time to maintain, so a Linux flag hidden from Darwin keeps
 // the bit across dup, fork and descriptor passing, and drops it on last close.
 bool anonymous_pipe(int fd) {
@@ -1302,7 +1302,9 @@ template <typename Write, typename ShortWrite>
 ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   int flags = fcntl(fd, F_GETFL);
   const bool may_block = flags >= 0 && !(flags & O_NONBLOCK);
-  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) {
+  struct statfs fs;
+  if (flags < 0 || !(flags & O_NOATIME) || fstatfs(fd, &fs) ||
+      (fs.f_type != PIPEFS_MAGIC && fs.f_type != SOCKFS_MAGIC)) {
     threads::BlockingGuard bg(may_block);
     return op();
   }
@@ -1375,7 +1377,7 @@ Sys do_fcntl(const uint64_t* a) {
       int cur = fcntl(fd, F_GETFL);
       if (cur < 0) return host(cur);
       int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
-      next |= cur & O_NOATIME;  // Keep the pipe's F_SETNOSIGPIPE bit.
+      next |= cur & O_NOATIME;  // Keep F_SETNOSIGPIPE / SO_NOSIGPIPE.
       // Preserve Linux's O_DIRECT packet-mode flag on pipes (e.g. /dev/idroid-torch one-way opens).
       if (cur & O_DIRECT) {
         struct stat st;
@@ -2501,6 +2503,8 @@ bool synthetic_device(const char* host_path) {
 }
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
+
+shm::Lock& status_lock() { return *g_status_lock; }
 
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
