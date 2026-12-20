@@ -453,15 +453,20 @@ static void descriptor_validation(uint32_t port) {
       b.buf = reinterpret_cast<uint64_t>(rcv.data());
       b.rcv_size = static_cast<uint32_t>(rcv.size());
       b.rcv_name = port;
-      check(ipc::mach_msg(ctx, b) == 0, "a long descriptor list is received");
+      const bool received = ipc::mach_msg(ctx, b) == 0;
+      check(received, "a long descriptor list is received");
       uint32_t ndesc = 0;
       memcpy(&ndesc, rcv.data() + 24, 4);
-      check(ndesc == inline_ports + (with_array ? 1 : 0), "...with every descriptor");
+      const bool all = ndesc == inline_ports + (with_array ? 1 : 0);
+      check(all, "...with every descriptor");
       check(inline_ports > 0 && rcv[28 + 11] == 0 && rcv[28 + 12 * (inline_ports - 1) + 11] == 0,
             "...the inline ones port descriptors, first and last");
       if (!with_array) return;
       const uint8_t* d = rcv.data() + 28 + 12 * inline_ports;
-      check(d[11] == 2, "...and the array of one still last");
+      const bool last = d[11] == 2;
+      check(last, "...and the array of one still last");
+      // Without the array in the message, d is not a descriptor: do not read or free through it.
+      if (!received || !all || !last) return;
       uint64_t addr;
       uint32_t count;
       memcpy(&addr, d, 8);
