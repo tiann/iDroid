@@ -32,11 +32,10 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 
 // Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
 // its own made with MAP_MEM_NAMED_CREATE and MAP_MEM_LEDGER_TAGGED or MAP_MEM_PURGABLE, not
-// a copy or the pages of a region of no such object. An entry of part of such an object (a
-// sub-entry, a region over part of its mapping) is the object's own entry here, so it can
-// give them as XNU's cannot (tests/abi/deviations.txt).
+// a copy, a parent-derived entry or a partial mapping. A whole shared mapping of
+// the object keeps its eligibility (tests/abi/memory_entry_ownership.c).
 enum class Ledger : uint8_t { kNone, kTagged, kPurgeable };
-Ledger ledger_of(uint64_t index);
+Ledger ledger_of(uint64_t data);
 
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
