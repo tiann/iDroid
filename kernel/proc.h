@@ -87,7 +87,8 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type);
 
 // Resolves the executable path for posix_spawn, copying and validating guest
-// _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
+// _posix_spawn_file_actions via trap::copy_in and applying CHDIR and FCHDIR sequentially.
+// FCHDIR becomes an absolute CHDIR in the private snapshot for child replay.
 // When `actions_out` is non-null, writes the validated action snapshot into it so the
 // caller can execute file actions without re-reading guest memory.
 // Returns 0 or a Darwin errno.
