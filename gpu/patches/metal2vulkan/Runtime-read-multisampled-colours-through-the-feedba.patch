@@ -24,7 +24,14 @@ times with gpu-host and SpringBoard unchanged (before: gpu-host ended on
 the first opening); no pipeline refused; 266 tile-image fragment shaders,
 none reading per sample.
 
-Test: powervr_tile_image_multisampled_reads_bug.
+SEMANTICS_VERSION 2491 -> 2492 (a multisampled pipeline on such a driver
+lowers without tile-image reads, so a render record kept before this
+change cannot supply the old fragment lowering), RUNTIME_VERSION
+2640 -> 2641 (attachment selection and refusals of multisampled passes).
+
+Test: powervr_tile_image_multisampled_reads_bug;
+every_device_blends_4x_bgra10_xr_through_input_attachment_views expects
+the 4x refusal where multisampled tile-image reads are off.
 
 iDroid: #3347
 Upstream-Status: Pending
@@ -38,7 +45,9 @@ Signed-off-by: avarayr <7735415+avarayr@users.noreply.github.com>
  crates/metal2vulkan-runtime/src/render.rs     |  5 +++-
  .../src/render_encoder.rs                     |  2 ++
  .../src/tests/driver_bugs.rs                  | 29 +++++++++++++++++--
- 6 files changed, 58 insertions(+), 3 deletions(-)
+ .../src/tests/extended_range.rs               |  4 ++-
+ crates/metal2vulkan/src/cache/mod.rs          |  4 +--
+ 8 files changed, 63 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 906b9a1cf9cd701353267a2113a24a8752b43561..a035933e537013b13fac82d6c9f86c36c55413f3 100644
@@ -192,3 +201,40 @@ index 36be1fe17ed50466fa5f55e3c7cf56f861204987..dd770797933947b7ad63aac1d52ca748
 +        }
 +    }
 +}
+diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range.rs b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+index 72c81e1d4780ae501d4d732067a09bb791d9e75f..7e8894699399969c807c83ff8186f074dac25c44 100644
+--- a/crates/metal2vulkan-runtime/src/tests/extended_range.rs
++++ b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+@@ -1427,7 +1427,9 @@ mod on_device {
+             }
+             drop(view);
+ 
+-            if !core.render_pass_inputs && !core.tile_image_color_read {
++            // A 4x pipeline reads its tile images only where the driver compiles multisampled
++            // tile-image reads (`Core::tile_image_multisampled`).
++            if !core.render_pass_inputs && !core.tile_image_multisampled {
+                 match device.new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers) {
+                     Err(Error::Translation { .. }) => return,
+                     Err(other) => {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6d0adbb8dba1c88068ce948e216ca34d554ba9ee..cd8c41f8cba9e28af01d1d733035bf066e7a611c 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2491;
++pub const SEMANTICS_VERSION: u32 = 2492;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2640;
++pub const RUNTIME_VERSION: u32 = 2641;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
