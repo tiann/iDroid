@@ -1693,7 +1693,8 @@ int lo_convert(int fd, uint32_t port) {
   }
   int status = fcntl(fd, F_GETFL);
   // Set status before publishing any duplicate. Descriptor flags are per fd.
-  if (status < 0 || ((status & O_NONBLOCK) && fcntl(s, F_SETFL, O_NONBLOCK) < 0)) {
+  const int inherited = status & (O_NONBLOCK | O_NOATIME);
+  if (status < 0 || (inherited && fcntl(s, F_SETFL, inherited) < 0)) {
     int e = errno;
     unlink(un.sun_path);
     close(s);
@@ -1956,8 +1957,16 @@ Sys lo_connected(int fd, const Address& dst, Sys r) {
 }
 
 int message_flags(uint32_t flags) {
+  // XNU bsd/sys/socket.h: MSG_NOSIGNAL is a per-send override.
   return ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
-         ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0);
+         ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0) |
+         ((flags & 0x80000) ? MSG_NOSIGNAL : 0);
+}
+
+int send_flags(int fd, int flags) {
+  if (flags & MSG_NOSIGNAL) return flags;
+  const int status = fcntl(fd, F_GETFL);
+  return status >= 0 && (status & O_NOATIME) ? flags | MSG_NOSIGNAL : flags;
 }
 
 // Control messages: Darwin's header is 32-bit length, level, type (data at 12, each
@@ -2361,7 +2370,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
-    int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+    int sflags = send_flags(fd, flags) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
     long r;
@@ -2618,9 +2627,10 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   set_local_dgram(conn, false);
   meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
   tcp_endpoints::connected(conn);
-  // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
+  // Darwin's new socket keeps the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
-  if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
+  if (flags >= 0 && (flags & (O_NONBLOCK | O_NOATIME)))
+    fcntl(conn, F_SETFL, flags & (O_NONBLOCK | O_NOATIME));
   if (dst) peer.write(gp<void>(dst), gp<uint32_t>(len));
   return Sys::ok(static_cast<uint64_t>(conn));
 }
@@ -2977,6 +2987,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // SOL_SOCKET / SO_NOSIGPIPE (XNU bsd/sys/socket.h), including socket pairs.
+  if (level == 0xffff && opt == 0x1022) {
+    if (get) {
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return Sys::fail(d::err(errno));
+      return option_result(a, flags & O_NOATIME ? 1 : 0);
+    }
+    bool on = false;
+    if (int e = parse_bool_opt(a[3], a[4], &on, false)) return Sys::fail(e);
+    shm::Hold hold(status_lock());
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return Sys::fail(d::err(errno));
+    return host(fcntl(fd, F_SETFL, on ? flags | O_NOATIME : flags & ~O_NOATIME));
+  }
   // Local (AF_UNIX) peer PID: Darwin SOL_LOCAL (0), LOCAL_PEERPID (2) returns the peer's
   // guest PID translated from Linux SO_PEERCRED.
   if (domain == AF_UNIX && get && level == 0 && opt == 2) {
@@ -3025,7 +3049,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   const int darwin_level = level, darwin_opt = opt;
-  bool nosigpipe = false;
   bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
   bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
   bool bytes_policy = false; // variable-length NECP attributes option
@@ -3053,7 +3076,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     constexpr int kSoError = 0x1007;
     constexpr int kSoType = 0x1008;
     constexpr int kSoNread = 0x1020;
-    constexpr int kSoNoSigPipe = 0x1022;
     constexpr int kSoNoAddrErr = 0x1023;
     constexpr int kSoNwrite = 0x1024;
     constexpr int kSoLingerSec = 0x1080;
@@ -3104,10 +3126,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoNwrite:
         if (!get) return Sys::fail(d::ENOPROTOOPT_);
         return queued_bytes(fd, a, opt == kSoNread);
-      case kSoNoSigPipe:
-        if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
-        nosigpipe = true;
-        break;
       case kSoTimestamp:
       case kSoTimestampMonotonic:
       case kSoTimestampContinuous:
@@ -3445,14 +3463,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     *len = sizeof type;
     return Sys::ok();
   }
-  if (out_if || nosigpipe || policy) {
+  if (out_if || policy) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
     *len = sizeof value;
-    if (nosigpipe) {
-      value = 1;
-    } else if (policy) {
+    if (policy) {
       value = 0;
     } else {
       // Network.framework associates a connected socket with its NECP path.
@@ -4639,7 +4655,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                         a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
       }
       bool dgram = !e && local_dgram(fd);
-      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+      int sflags = send_flags(fd, message_flags(a[3])) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {
         return sendto(fd, gp<void>(a[1]), a[2], sflags, a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
       };

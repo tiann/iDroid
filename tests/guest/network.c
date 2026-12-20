@@ -10,6 +10,7 @@
 #include <net/if.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -186,13 +187,38 @@ static int through_dup(int edge);
 static int evfilt_sock_through_dup(void);
 static int http(int port);
 
+static volatile sig_atomic_t pipe_signals;
+static void count_pipe(int sig) { if (sig == SIGPIPE) ++pipe_signals; }
+
+static int socket_sigpipe(void) {
+  int s[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, s)) return 1;
+  int alias = dup(s[0]);
+  close(s[1]);
+  void (*old)(int) = signal(SIGPIPE, count_pipe);
+  int on = 1, off = 0;
+  int bad = alias < 0 || old == SIG_ERR ||
+            setsockopt(alias, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) ||
+            fcntl(s[0], F_SETFL, O_NONBLOCK) ||
+            send(s[0], "x", 1, 0) != -1 || errno != EPIPE || pipe_signals ||
+            write(s[0], "x", 1) != -1 || errno != EPIPE || pipe_signals ||
+            setsockopt(s[0], SOL_SOCKET, SO_NOSIGPIPE, &off, sizeof off) ||
+            send(alias, "x", 1, MSG_NOSIGNAL) != -1 || errno != EPIPE || pipe_signals ||
+            send(alias, "x", 1, 0) != -1 || errno != EPIPE || pipe_signals != 1 ||
+            write(alias, "x", 1) != -1 || errno != EPIPE || pipe_signals != 2;
+  if (old != SIG_ERR) signal(SIGPIPE, old);
+  if (alias >= 0) close(alias);
+  close(s[0]);
+  return bad;
+}
+
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
             listener() | through_dup(0) | through_dup(1) | evfilt_sock_through_dup() | interfaces() |
             routing_socket() | refused() | socket_pair_type(SOCK_STREAM) |
-            socket_pair_type(SOCK_DGRAM);
+            socket_pair_type(SOCK_DGRAM) | socket_sigpipe();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -214,6 +240,9 @@ static int sockopts_and_close_reuse(void) {
       got.tv_sec != 1 || got.tv_usec < 250000 || got.tv_usec >= 260000) return 1;
   int nosig = 0;
   len = sizeof nosig;
+  if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig) != 0 ||
+      getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, &len) != 0 || nosig != 0) return 1;
+  nosig = 5;
   if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig) != 0 ||
       getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, &len) != 0 || nosig != 1) return 1;
   // Darwin SO_LINGER uses 1/100 s ticks; SO_LINGER_SEC uses seconds directly.
