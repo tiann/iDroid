@@ -2649,17 +2649,20 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
-  // Network.framework can retry QUIC path migration indefinitely without NECP
-  // flow registration. Refuse UDP/443 on both address families so connect and
-  // connectx fall back cleanly to HTTP/2 over TCP for all guest processes.
+  // WebKit retries QUIC path migration indefinitely without NECP flow
+  // registrations. Keep the UDP/443 -> ENETUNREACH fallback scoped to WebKit
+  // Networking on both AF_INET and AF_INET6 across connect and connectx,
+  // preserving ordinary UDP connectivity and socket-family errors elsewhere.
+  const bool webkit = std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking");
   const bool https = (dst.storage.ss_family == AF_INET &&
                       reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443)) ||
                      (dst.storage.ss_family == AF_INET6 &&
                       reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port == htons(443));
-  if (https && !lo_routed(dst)) {
-    int type = 0;
-    socklen_t length = sizeof type;
-    if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM) {
+  if (webkit && https && !lo_routed(dst)) {
+    int type = 0, domain = 0;
+    socklen_t length = sizeof type, dlen = sizeof domain;
+    if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM &&
+        !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen) && domain == dst.storage.ss_family) {
       kevent::socket_ready(fd);
       return Sys::fail(d::err(ENETUNREACH));
     }
