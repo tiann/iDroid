@@ -445,7 +445,7 @@ static void descriptor_validation(uint32_t port) {
         put_desc(big.data() + 28 + 12 * inline_ports, 2, 1, 20, reinterpret_cast<uint64_t>(zero_name));
       return 28 + 12 * inline_ports + (with_array ? 16u : 0u);
     };
-    auto drain_big = [&](uint32_t size) {
+    auto drain_big = [&](uint32_t size, uint32_t inline_ports, bool with_array) {
       std::vector<uint8_t> rcv(size + 68 + 64, 0);
       trap::Ctx ctx{};
       ipc::MsgArgs b{};
@@ -456,7 +456,18 @@ static void descriptor_validation(uint32_t port) {
       check(ipc::mach_msg(ctx, b) == 0, "a long descriptor list is received");
       uint32_t ndesc = 0;
       memcpy(&ndesc, rcv.data() + 24, 4);
-      check(ndesc > 0 && rcv[28 + 11] == 0, "...with its port descriptors");
+      check(ndesc == inline_ports + (with_array ? 1 : 0), "...with every descriptor");
+      check(inline_ports > 0 && rcv[28 + 11] == 0 && rcv[28 + 12 * (inline_ports - 1) + 11] == 0,
+            "...the inline ones port descriptors, first and last");
+      if (!with_array) return;
+      const uint8_t* d = rcv.data() + 28 + 12 * inline_ports;
+      check(d[11] == 2, "...and the array of one still last");
+      uint64_t addr;
+      uint32_t count;
+      memcpy(&addr, d, 8);
+      memcpy(&count, d + 12, 4);
+      check(count == 1 && addr && reinterpret_cast<const uint32_t*>(addr)[0] == 0, "...holding its one null name");
+      if (addr) vm::deallocate(addr, count * 4ull);
     };
     uint32_t size = build(kMaxPorts + 1, false);
     check(send_raw(big.data(), size, port, true) == kLarge, "16384 port descriptors: too large");
@@ -464,10 +475,10 @@ static void descriptor_validation(uint32_t port) {
     check(send_raw(big.data(), size, port, true) == kLarge, "16383 port descriptors and an array of one: too large");
     size = build(kMaxPorts, false);
     check(send_raw(big.data(), size, port, true) == 0, "16383 port descriptors: sent");
-    drain_big(size);
+    drain_big(size, kMaxPorts, false);
     size = build(kMaxPorts - 1, true);
     check(send_raw(big.data(), size, port, true) == 0, "16382 port descriptors and an array of one: sent");
-    drain_big(size);
+    drain_big(size, kMaxPorts - 1, true);
   }
 
   // A bogus name in an out-of-line port array: refused, rather than sent as if it held.
