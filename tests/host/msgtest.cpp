@@ -1700,6 +1700,8 @@ int main(int argc, char** argv) {
     check(ipc::semaphore_signal(sem, false) == 0, "the semaphore still signals");
     check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
     check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
+    check(ipc::semaphore_destroy(sem) == ipc::MACH_SEND_INVALID_RIGHT,
+          "destroying a semaphore twice fails to move the stale send right");
     uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
     ipc::kobject_destroy(thread);
     check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
@@ -2103,6 +2105,14 @@ int main(int argc, char** argv) {
                 ipc::port_get_refs(orig, ipc::kTaskName, 0, &refs) == 0 && refs == task_refs &&
                 ipc::kobject_of(ipc::kTaskName) == mig::Kobj::kTask,
             "port_destroy on pinned task self port returns KERN_INVALID_CAPABILITY");
+      check(task_refs && !ipc::port_mod_refs(ipc::kTaskName, 0, 1 - static_cast<int32_t>(task_refs)) &&
+                ipc::port_mod_refs(ipc::kTaskName, 0, -1) == 20 &&
+                ipc::port_deallocate(ipc::kTaskName) == 20 &&
+                ipc::task_port_name(orig) == ipc::kTaskName &&
+                !ipc::port_get_refs(orig, ipc::kTaskName, 0, &refs) && refs == 2 &&
+                !ipc::port_deallocate(ipc::kTaskName) &&
+                !ipc::port_mod_refs(ipc::kTaskName, 0, static_cast<int32_t>(task_refs) - 1),
+            "pinned task self keeps one reference and releases a fresh copyout");
       check(ipc::port_mod_refs(ipc::kHostName, 0, +2) == 0 &&
                 ipc::port_destroy(orig, ipc::kHostName) == 0 &&
                 ipc::port_get_refs(orig, ipc::kHostName, 0, &refs) == 0 && refs == 1 &&
