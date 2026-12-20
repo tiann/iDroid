@@ -61,7 +61,10 @@ namespace {
 // Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
 // ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
 thread_local ThreadHost* g_tls_th = nullptr;
+std::atomic<bool> g_lc32_shim{false};
 }  // namespace
+
+void set_lc32_shim(bool on) { g_lc32_shim.store(on, std::memory_order_release); }
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
@@ -1871,6 +1874,17 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       break;
     case SIGTRAP:
       if (probe_hit(uc)) return;
+      // oaknut::DualCodeBlock::JIT26PrepareRegion issues `brk #0xf00d` (0xd43e01a0) with
+      // x16 == 1 if the host device tree ever advertises SPTM + TXM. Treat it as a no-op
+      // inside LiveExec32 shim processes.
+      if (g_lc32_shim.load(std::memory_order_acquire) && (pc & 3) == 0 && vm::range_in_guest(pc, 4)) {
+        uint32_t insn = 0;
+        if (read_guest(pc, &insn, sizeof insn) && insn == 0xd43e01a0u &&
+            uc->uc_mcontext.regs[16] == 1) {
+          uc->uc_mcontext.pc = pc + 4;
+          return;
+        }
+      }
       if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;

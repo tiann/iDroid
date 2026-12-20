@@ -56,6 +56,7 @@ struct Image {
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
   uint8_t cdhash[20] = {};
   bool has_cdhash = false;
+  bool is_lc32_shim = false;  // LiveExec32 injected arm64 launcher (__TEXT,__lc32shim)
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);

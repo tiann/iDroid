@@ -90,6 +90,19 @@ final class GuestFiles {
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
+        boolean enableLiveExec32 = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(LiveExec32Runtime.ENABLED + device.model, false);
+        File lc32Downloads = LiveExec32Runtime.downloadsDir(root.getParentFile());
+        if (enableLiveExec32 && !LiveExec32Runtime.isInstalled(root)
+                && LiveExec32Runtime.downloadsReady(lc32Downloads)) {
+            try {
+                File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+                LiveExec32Runtime.unpack(fwprep, lc32Downloads, root);
+            } catch (IOException e) {
+                Log.w(TAG, "cannot unpack LiveExec32 runtime", e);
+                LiveExec32Runtime.reject(lc32Downloads);
+            }
+        }
     }
 
     /**

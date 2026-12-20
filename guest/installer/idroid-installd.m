@@ -61,6 +61,7 @@ extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buf
 #import "install_transaction.h"
 #import "install_registration.h"
 #import "jb_sync.h"
+#include "legacy_bundle_layout.h"
 #import "network_check.h"
 #include "pkg_spawn.h"
 
@@ -603,6 +604,9 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
   for (NSString* rel in entries) {
+    // LiveExec32 embeds a 32-bit guest RootFS inside the app bundle. Its binaries are
+    // loaded by Dynarmic rather than host arm64 dyld, so skip walking/signing RootFS/.
+    if ([rel isEqualToString:@"RootFS"] || [rel hasPrefix:@"RootFS/"]) continue;
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
       chmod(full.fileSystemRepresentation, 0755);
@@ -622,8 +626,14 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   report(@"moving", nil);
   NSError* err = nil;
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
-  if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
+  NSURL* dataContainer = container(@"MCMAppDataContainer", bundleID, &err);
+  if (!bundle || !dataContainer)
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
+  if (idroid_lc32_needs_legacy_layout([app stringByAppendingPathComponent:exe].fileSystemRepresentation)) {
+    int linkErr = idroid_lc32_create_legacy_outer_link(dataContainer.path.fileSystemRepresentation);
+    if (linkErr != 0)
+      NSLog(@"%@: could not create legacy LiveExec32 bundle link: %s", bundleID, strerror(linkErr));
+  }
   // Our install path skips MobileInstallation's provisioning of the document group.
   if ([bundleID isEqual:@"dev.idroid.install"]) {
     NSString* groupID = @"group.dev.idroid.install.folder";

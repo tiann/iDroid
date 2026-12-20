@@ -66,6 +66,8 @@ func main() {
 		err = wifiCmd(os.Args[2:])
 	case "sileo":
 		err = sileoCmd(os.Args[2:])
+	case "liveexec32":
+		err = liveExec32Cmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -92,6 +94,9 @@ func usage() {
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
        fwprep sileo list
-       fwprep sileo tar DOWNLOADS > JB.tar`)
+       fwprep sileo tar DOWNLOADS > JB.tar
+       fwprep liveexec32 list
+       fwprep liveexec32 unpack [-skip-verify] DOWNLOADS DEST
+       fwprep liveexec32 prepare -runtime RUNTIME_DIR -app APP_DIR`)
 	os.Exit(2)
 }

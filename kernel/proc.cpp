@@ -1426,6 +1426,26 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
+  set_lc32_shim(exe.is_lc32_shim);
+  // Configure LiveExec32/Dynarmic JIT mapping mode automatically before dyld runs static
+  // constructors unless the caller already provided an explicit override.
+  if (exe.is_lc32_shim) {
+    bool has_dual_mapped = false;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], "DYNARMIC_DUAL_MAPPED=", 21) == 0) {
+        has_dual_mapped = true;
+        break;
+      }
+    }
+    if (!has_dual_mapped) {
+      char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+      if (new_envp) {
+        envp = new_envp;
+        envp[nenv++] = strdup(vm::memfd_exec_allowed() ? "DYNARMIC_DUAL_MAPPED=1" : "DYNARMIC_DUAL_MAPPED=0");
+        envp[nenv] = nullptr;
+      }
+    }
+  }
   // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
   __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
                    __ATOMIC_RELEASE);

@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_liveexec32">32-bit apps (LiveExec32)</string>
+    <string name="settings_liveexec32_detail">Download LiveExec32 to run decrypted 32-bit iOS apps</string>
+    <string name="settings_liveexec32_detail_on">Enabled · Decrypted 32-bit IPAs are prepared on install</string>
+    <string name="settings_liveexec32_confirm">Enable 32-bit apps?</string>
+    <string name="settings_liveexec32_enable">Enable</string>
+    <string name="settings_liveexec32_warning">Off by default. LiveExec32 is not part of iDroid: enabling downloads it (about 15 MB) from github.com/LiveContainer/LiveExec32 under the Apache 2.0 license and verifies its SHA-256 checksum. When turned on, newly installed decrypted 32-bit IPAs are prepared with LiveExec32 before installation. Native 64-bit apps are left untouched. App Store encrypted apps cannot be run.</string>
+    <string name="settings_liveexec32_downloading">Downloading LiveExec32… %1$d%%</string>
+    <string name="settings_liveexec32_unpacking">Installing LiveExec32 runtime…</string>
+    <string name="settings_liveexec32_download_failed">Could not set up LiveExec32. 32-bit app support stays off.\n\n%1$s</string>
+    <string name="ipa_liveexec32_prepare_failed">LiveExec32 could not prepare this 32-bit app: %1$s</string>
+</resources>

@@ -155,6 +155,8 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = fa
 // faults are held: write_held), so no write is lost. The caller can lend a fresh,
 // zero-filled file of size len so a later memory entry can reuse the same pages.
 bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd = -1);
+// Cached probe for whether this host permits shared PROT_READ|PROT_EXEC mappings of memfd.
+bool memfd_exec_allowed();
 // Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
 // there: the same pages at both. False if src is not shared memory.
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);

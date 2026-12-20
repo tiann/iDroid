@@ -737,6 +737,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
         else if (titleRes == R.string.settings_sileo) summaryRes = R.string.settings_sileo_detail;
         else if (titleRes == R.string.settings_tweaks) summaryRes = R.string.settings_tweaks_detail;
+        else if (titleRes == R.string.settings_liveexec32) summaryRes = R.string.settings_liveexec32_detail;
         else if (titleRes == R.string.settings_mac_keyboard_button)
             summaryRes = R.string.settings_mac_keyboard_button_detail;
         else if (titleRes == R.string.settings_mac_top_handle)
@@ -1095,6 +1096,9 @@ public final class SettingsActivity extends Activity {
             }
             indexSetting(R.string.folder_title,
                     "android folder files shared directory 文件 目录 共享", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+            indexSetting(R.string.settings_liveexec32,
+                    "liveexec32 32-bit 32bit armv7 legacy classic ipa 32位", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
         }
 
@@ -1655,6 +1659,92 @@ public final class SettingsActivity extends Activity {
             row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                 v -> AndroidFolder.choose(this, current));
+        android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+        String lc32Key = LiveExec32Runtime.ENABLED + current.model;
+        java.io.File home = current.home(this);
+        java.io.File root = new java.io.File(home, "root");
+        boolean lc32There = LiveExec32Runtime.isAvailable(home);
+        boolean lc32On = lc32There && prefs.getBoolean(lc32Key, false);
+        LinearLayout lc32Group = group(null);
+        ui.switchRow(lc32Group, getString(R.string.settings_liveexec32),
+                getString(lc32On ? R.string.settings_liveexec32_detail_on : R.string.settings_liveexec32_detail),
+                lc32On,
+                (button, checked) -> {
+                    if (!checked) {
+                        prefs.edit().putBoolean(lc32Key, false).apply();
+                        button.post(this::render);
+                        return;
+                    }
+                    button.setChecked(false);
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_liveexec32_confirm)
+                            .setMessage(R.string.settings_liveexec32_warning)
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .setPositiveButton(R.string.settings_liveexec32_enable, (dialog, which) -> {
+                                if (LiveExec32Runtime.isInstalled(root)) {
+                                    prefs.edit().putBoolean(lc32Key, true).apply();
+                                    render();
+                                } else {
+                                    downloadAndInstallLiveExec32(home, root, prefs, lc32Key);
+                                }
+                            }).show();
+                });
+    }
+
+    /** Downloads, verifies, and unpacks LiveExec32; activates the toggle once ready. */
+    private void downloadAndInstallLiveExec32(java.io.File home, java.io.File root,
+            android.content.SharedPreferences prefs, String key) {
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        java.io.File dlDir = LiveExec32Runtime.downloadsDir(home);
+        boolean needDownload = !LiveExec32Runtime.downloadsReady(dlDir);
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_liveexec32)
+                .setMessage(needDownload
+                        ? getString(R.string.settings_liveexec32_downloading, 0)
+                        : getString(R.string.settings_liveexec32_unpacking))
+                .setCancelable(false)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelled.set(true))
+                .show();
+        java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        String agent = "iDroid/" + UpdateCheck.currentVersion(this);
+        new Thread(() -> {
+            String error = null;
+            try {
+                if (needDownload) {
+                    int[] shown = {0};
+                    LiveExec32Runtime.fetch(LiveExec32Runtime.items(fwprep), dlDir,
+                            LiveExec32Runtime.https(agent), (done, total) -> {
+                                int percent = (int) (done * 100 / total);
+                                if (percent == shown[0]) return;
+                                shown[0] = percent;
+                                runOnUiThread(() -> progress.setMessage(
+                                        getString(R.string.settings_liveexec32_downloading, percent)));
+                            }, cancelled);
+                }
+                if (cancelled.get()) throw new java.io.InterruptedIOException("cancelled");
+                if (new java.io.File(root, "sbin/launchd").exists()) {
+                    runOnUiThread(() -> progress.setMessage(getString(R.string.settings_liveexec32_unpacking)));
+                    LiveExec32Runtime.unpack(fwprep, dlDir, root);
+                }
+            } catch (java.io.IOException e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                if (failure == null) {
+                    prefs.edit().putBoolean(key, true).apply();
+                    render();
+                } else if (!cancelled.get()) {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_liveexec32)
+                            .setMessage(getString(R.string.settings_liveexec32_download_failed, failure))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                }
+            });
+        }, "liveexec32-download").start();
     }
 
     private void hardware() {

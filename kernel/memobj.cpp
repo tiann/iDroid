@@ -2646,9 +2646,14 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
     const uint64_t n = (mi.hi < start + len ? mi.hi : start + len) - p;
     if (!mi.shared) {
       const bool anonymous = mi.path[0] == 0 || mi.path[0] == '[';
-      if (!anonymous || (mi.prot & PROT_EXEC)) return false;
-      // If exportable storage is unavailable, keep local sharing via memfd.
-      if (!make_exportable(p, n, mi.prot) && !vm::make_shareable(p, n, mi.prot)) return false;
+      if (!anonymous) return false;
+      // Executable dual-mappings (e.g. LiveExec32/Dynarmic JIT) must stay in an
+      // anonymous memfd so SELinux execmod denials on on-disk scratch files do not apply.
+      if (mi.prot & PROT_EXEC) {
+        if (!vm::make_shareable(p, n, mi.prot)) return false;
+      } else if (!make_exportable(p, n, mi.prot) && !vm::make_shareable(p, n, mi.prot)) {
+        return false;
+      }
     }
     if (!vm::share_at(p, n, dst + (p - start))) return false;
     p += n;

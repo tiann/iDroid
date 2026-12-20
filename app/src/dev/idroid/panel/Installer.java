@@ -144,7 +144,7 @@ final class Installer {
                 }
                 for (Map.Entry<InstallJobs.Job, Uri> item : queue.entrySet()) {
                     try {
-                        install(app, store, item.getKey(), item.getValue());
+                        install(app, device, store, item.getKey(), item.getValue());
                     } catch (IOException | RuntimeException e) {
                         Log.e(TAG, "Cannot save IPA result", e);
                         toast(app, app.getString(R.string.ipa_status_error));
@@ -159,7 +159,7 @@ final class Installer {
         InstallHistory.show(activity);
     }
 
-    private static void install(Context c, InstallJobs store, InstallJobs.Job job, Uri uri) throws IOException {
+    private static void install(Context c, Device device, InstallJobs store, InstallJobs.Job job, Uri uri) throws IOException {
         File inbox = store.inbox, part = new File(inbox, job.id + ".part");
         File staging = null;
         String failure = null;
@@ -176,6 +176,9 @@ final class Installer {
                 // The daemon would refuse this too, but only after copying it into the inbox.
                 failure = incomplete;
             } else {
+                failure = prepareLiveExec32IfEnabled(c, device, store.home, part);
+            }
+            if (failure == null) {
                 // 先记录等待状态再发布完整目录，避免覆盖客体刚写回的结果。
                 store.save(job, "waiting", "");
                 if (!part.renameTo(new File(inbox, job.id))) throw new IOException("Cannot publish IPA");
@@ -191,6 +194,39 @@ final class Installer {
         }
         if (failure != null) store.fail(job, staging, failure);
         else wake(new File(inbox, ".wake"));
+    }
+
+    private static String prepareLiveExec32IfEnabled(Context c, Device device, File home, File staging)
+            throws IOException {
+        if (device == null || !device.ios()) return null;
+        boolean enabled = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(LiveExec32Runtime.ENABLED + device.model, false);
+        if (!enabled || !LiveExec32Runtime.isAvailable(home)) return null;
+        File root = new File(home, "root");
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!LiveExec32Runtime.isInstalled(root)) {
+            File dl = LiveExec32Runtime.downloadsDir(home);
+            if (!LiveExec32Runtime.downloadsReady(dl)) return null;
+            LiveExec32Runtime.unpack(fwprep, dl, root);
+        }
+        File payload = new File(staging, "Payload");
+        File[] apps = payload.listFiles(f -> f.isDirectory() && f.getName().endsWith(".app"));
+        if (apps == null || apps.length != 1) return null;
+        LiveExec32Runtime.PrepareResult res = LiveExec32Runtime.prepareApp(fwprep, root, apps[0]);
+        switch (res.status) {
+            case ENCRYPTED:
+                return c.getString(R.string.ipa_store_encrypted);
+            case FAILED:
+                return c.getString(R.string.ipa_liveexec32_prepare_failed, res.detail);
+            default:
+                return null;
+        }
+    }
+
+    private static Device deviceForHome(Context c, File home) {
+        if (home.equals(c.getFilesDir())) return Device.PHONE;
+        if (home.equals(new File(c.getFilesDir(), "pad"))) return Device.PAD;
+        return Device.current(c);
     }
 
     static void manageHelper(Activity activity, Device device) {
@@ -277,7 +313,8 @@ final class Installer {
                 InstallJobs.Job job = store.resumeShare(key, file);
                 if (job != null) {
                     store.save(job, "queued", "");
-                    install(app, store, job, Uri.fromFile(file));
+                    Device device = deviceForHome(app, store.home);
+                    install(app, device, store, job, Uri.fromFile(file));
                 }
                 InstallJobs.deletePart(new File(store.pendingShares, key));
             } catch (IOException | RuntimeException e) {

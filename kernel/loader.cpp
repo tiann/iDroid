@@ -1295,6 +1295,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint32_t platform = 2;
   uint8_t cdhash[20] = {};
   bool has_cdhash = false;
+  bool is_lc32_shim = false;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
@@ -1438,6 +1439,31 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         vm::mark(vmaddr, vmsize, true);
         memobj::bump_maps_gen();
         if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
+        if (filetype == 2 && !is_lc32_shim && strncmp(name, "__TEXT", 16) == 0) {
+          static constexpr char kLc32Marker[] = "LiveExec32InjectedShim:1";
+          uint32_t nsects = rd<uint32_t>(c + 64);
+          if (nsects <= (size - 72) / 80) {
+            for (uint32_t s = 0; s < nsects; ++s) {
+              const uint8_t* sect = c + 72 + s * 80;
+              if (strncmp(reinterpret_cast<const char*>(sect), "__lc32shim", 16) != 0 ||
+                  strncmp(reinterpret_cast<const char*>(sect + 16), "__TEXT", 16) != 0)
+                continue;
+              uint64_t s_size = rd<uint64_t>(sect + 40);
+              uint32_t s_off = rd<uint32_t>(sect + 48);
+              if (s_size >= sizeof(kLc32Marker) - 1 && s_size <= 256 &&
+                  s_off <= limit && s_size <= limit - s_off) {
+                char buf[256] = {};
+                if (pread(fd, buf, s_size, static_cast<off_t>(base + s_off)) ==
+                    static_cast<ssize_t>(s_size)) {
+                  if (std::string_view(buf, s_size).find(kLc32Marker) != std::string_view::npos) {
+                    is_lc32_shim = true;
+                  }
+                }
+              }
+              break;
+            }
+          }
+        }
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -1450,6 +1476,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->entry = entry;
   out->platform = platform;
   out->has_cdhash = has_cdhash;
+  out->is_lc32_shim = is_lc32_shim;
   if (has_cdhash) memcpy(out->cdhash, cdhash, sizeof cdhash);
   else memset(out->cdhash, 0, sizeof out->cdhash);
   if (filetype == 2 && platform) g_platform = platform;

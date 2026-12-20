@@ -850,6 +850,26 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
   return ok;
 }
 
+bool memfd_exec_allowed() {
+  static std::atomic<int> cached{-1};
+  int v = cached.load(std::memory_order_acquire);
+  if (v >= 0) return v == 1;
+  int allowed = 0;
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-jit-probe", 1 /*MFD_CLOEXEC*/));
+  if (fd >= 0) {
+    if (ftruncate(fd, static_cast<off_t>(kPage)) == 0) {
+      void* p = mmap(nullptr, kPage, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+      if (p != MAP_FAILED) {
+        munmap(p, kPage);
+        allowed = 1;
+      }
+    }
+    close(fd);
+  }
+  cached.store(allowed, std::memory_order_release);
+  return allowed == 1;
+}
+
 bool write_held(uint64_t addr) {
   if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
   while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, 100 * 1000000ll);
