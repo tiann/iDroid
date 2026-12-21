@@ -75,7 +75,7 @@ index ec91414..921b935 100644
 +    switch(prop) {
 +        case kAudioFileGlobalInfo_TypesForExtension:
 +        case kAudioFileGlobalInfo_TypesForUTI:
-+        case kAudioFileGlobalInfo_TypesForMIME:
++        case kAudioFileGlobalInfo_TypesForMIMEType:
 +            return true;
 +        default:
 +            return false;
