@@ -283,6 +283,7 @@ int main(int argc, char** argv) {
   }
   if (device_model) {
     if (!identity::configure_device_model(device_model)) usage();
+    commpage::set_cpu_family(identity::get().cpu_family);
   }
   if (display) {
     if (!identity::configure_display(display)) usage();
@@ -330,36 +331,7 @@ int main(int argc, char** argv) {
     const auto& phone = identity::get();
     const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
     const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
-    char mode[96];
-    if (!identity::model_overridden()) {
-      snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
-               iokit::g_dynamic_island ? " island" : "");
-    } else {
-      snprintf(mode, sizeof mode, "%ux%u@%u%s|%s|v2\n", width, height, identity::display_scale(),
-               iokit::g_dynamic_island ? " island" : "", phone.machine);
-    }
-    std::string d(root);
-    while (d.size() > 1 && d.back() == '/') d.pop_back();
-    size_t slash = d.find_last_of('/');
-    if (slash != std::string::npos) d.resize(slash ? slash : 1);
-    else d = ".";
-    const std::string marker = (d == "/" ? "" : d) + "/display-mode";
-    char last[96] = {};
-    if (FILE* f = fopen(marker.c_str(), "r")) {
-      if (!fgets(last, sizeof last, f)) last[0] = 0;
-      fclose(f);
-    }
-    if (strcmp(last, mode) != 0) {
-      const std::string cache = std::string(root) +
-          "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
-          "/Library/Caches/com.apple.MobileGestalt.plist";
-      if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
-        if (FILE* f = fopen(marker.c_str(), "w")) {
-          fputs(mode, f);
-          fclose(f);
-        }
-      }
-    }
+    identity::sync_mobilegestalt_mode(root, width, height, iokit::g_dynamic_island);
   }
   {
     // A boot starts with no POSIX shared memory objects.

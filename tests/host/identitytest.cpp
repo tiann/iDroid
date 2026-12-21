@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../../kernel/identity.h"
@@ -81,6 +82,107 @@ int main() {
     fputs("machine=iPhone15,2\n", f);
     fclose(f);
   }
+  // Verify iPad MobileGestalt cache handling in an isolated child process before loading the phone root.
+  {
+    pid_t ipad_child = fork();
+    if (ipad_child == 0) {
+      int cfails = 0;
+      char pbuf[256];
+      snprintf(pbuf, sizeof pbuf, "%s/ipadtest.XXXXXX", tmp);
+      char* pbase = mkdtemp(pbuf);
+      if (!pbase) _exit(2);
+      const std::string proot = std::string(pbase) + "/root";
+      const std::string pcaches = proot + "/System/Library/Caches/idroid";
+      const std::string mgdir =
+          proot + "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches";
+      const std::string mgcache = mgdir + "/com.apple.MobileGestalt.plist";
+      const std::string marker = std::string(pbase) + "/display-mode";
+      std::error_code ec;
+      std::filesystem::create_directories(pcaches, ec);
+      std::filesystem::create_directories(mgdir, ec);
+      if (FILE* f = fopen((pcaches + "/identity").c_str(), "w")) {
+        fputs("machine=iPad14,1\nboard=J310AP\ntarget_type=J310\n", f);
+        fclose(f);
+      }
+      auto write_cache = [&] {
+        if (FILE* f = fopen(mgcache.c_str(), "w")) {
+          fputs("cache", f);
+          fclose(f);
+        }
+      };
+      auto exists = [](const std::string& p) { return access(p.c_str(), F_OK) == 0; };
+      path::set_root(proot.c_str());
+
+      // 1. Initial unmodified iPad boot leaves cache untouched and writes no marker.
+      write_cache();
+      if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+          !exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL initial unmodified iPad boot\n");
+        ++cfails;
+      }
+
+      // 2 & 3. Overridden iPad boot clears cache and writes marker; repeat boot keeps cache.
+      pid_t ov_child = fork();
+      if (ov_child == 0) {
+        int ofails = 0;
+        if (!identity::configure_device_model("iPad17,3")) ++ofails;
+        if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+            exists(mgcache) || !exists(marker)) {
+          fprintf(stderr, "FAIL overridden iPad boot cache invalidation\n");
+          ++ofails;
+        }
+        char buf[96] = {};
+        if (FILE* f = fopen(marker.c_str(), "r")) {
+          if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+          fclose(f);
+        }
+        if (!strstr(buf, "|iPad17,3|v2\n")) {
+          fprintf(stderr, "FAIL overridden iPad marker: %s\n", buf);
+          ++ofails;
+        }
+        write_cache();
+        if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+            !exists(mgcache)) {
+          fprintf(stderr, "FAIL repeated overridden iPad boot cleared cache\n");
+          ++ofails;
+        }
+        _exit(ofails ? 1 : 0);
+      }
+      int ov_status = -1;
+      if (ov_child <= 0 || waitpid(ov_child, &ov_status, 0) != ov_child ||
+          !WIFEXITED(ov_status) || WEXITSTATUS(ov_status) != 0) {
+        ++cfails;
+      }
+
+      // 4. Reverting to unmodified iPad boot clears cache and removes marker.
+      write_cache();
+      if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+          exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL revert unmodified iPad boot\n");
+        ++cfails;
+      }
+
+      // 5. Subsequent unmodified iPad boot keeps cache and writes no marker.
+      write_cache();
+      if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+          !exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL subsequent unmodified iPad boot\n");
+        ++cfails;
+      }
+
+      std::filesystem::remove_all(pbase, ec);
+      _exit(cfails ? 1 : 0);
+    }
+    int ipad_status = -1;
+    if (ipad_child <= 0 || waitpid(ipad_child, &ipad_status, 0) != ipad_child ||
+        !WIFEXITED(ipad_status) || WEXITSTATUS(ipad_status) != 0) {
+      fprintf(stderr, "FAIL iPad MobileGestalt cache lifecycle test\n");
+      ++failures;
+    } else {
+      printf("ok iPad MobileGestalt cache lifecycle\n");
+    }
+  }
+
   path::set_root(dir);
 
   // Every width at both backing scales: the stock aspect (no panel), the Galaxy A56's
@@ -150,8 +252,9 @@ int main() {
       {"iPad15,7", "iPad (A16)", "J481AP", "J481", "", 0x8765edeau},
       {"iPad16,8", "iPad Air 11-inch (M4)", "J707AP", "J707", "A3459", 0x6f5129acu},
       {"iPad17,3", "iPad Pro 13-inch (M5)", "J820AP", "J820", "A3360", 0x1d5a87e8u},
+      {"iPad12,1", "iPad 9", "D27AP", "D27", "", 0x462504d2u},
       {"iPad19,1", "iPad mini (A20 Pro)", "J510AP", "J510", "", 0xab345f09u},
-      {"iPod9,1", "iPod Touch 7", "D27AP", "D27", "", 0xda33d83du},
+      {"iPhone7,2", "iPhone7,2", "D27AP", "D27", "", 0xda33d83du},
       {"iPhone20,1", "iPhone20,1", "D27AP", "D27", "", 0xab345f09u},
   };
   for (const auto& c : kCases) {
@@ -175,16 +278,17 @@ int main() {
     }
   }
 
-  // Switching from an explicit-board model to a legacy model resets board/target to root fallback.
+  // Switching from an explicit-board model to a model without an explicit board resets
+  // board/target to the root fallback and clears the regulatory model.
   if (!identity::configure_device_model("iPhone19,2") ||
-      !identity::configure_device_model("iPhone7,2")) {
-    fprintf(stderr, "FAIL legacy model switch\n");
+      !identity::configure_device_model("iPad12,1")) {
+    fprintf(stderr, "FAIL fallback model switch\n");
     ++failures;
   } else {
     const auto& id = identity::get();
-    if (strcmp(id.product_name, "iPhone 6") != 0 || strcmp(id.board, "D27AP") != 0 ||
+    if (strcmp(id.product_name, "iPad 9") != 0 || strcmp(id.board, "D27AP") != 0 ||
         strcmp(id.target_type, "D27") != 0 || strcmp(id.regulatory_model, "") != 0) {
-      fprintf(stderr, "FAIL legacy reset: got pname='%s' board='%s' target='%s' reg='%s'\n",
+      fprintf(stderr, "FAIL fallback reset: got pname='%s' board='%s' target='%s' reg='%s'\n",
               id.product_name, id.board, id.target_type, id.regulatory_model);
       ++failures;
     }

@@ -29,6 +29,12 @@ extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_mode = 0;
 
 namespace idroid::commpage {
 namespace {
+// CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15), from XNU osfmk/mach/machine.h interface constants.
+uint32_t g_cpu_family = 0xda33d83du;
+}  // namespace
+
+void set_cpu_family(uint32_t family) { g_cpu_family = family; }
+namespace {
 
 template <typename T>
 void put(uint8_t* page, uint32_t off, T v) {
@@ -182,7 +188,7 @@ void install() {
     put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x037, 14);                        // kernel page shift
     put<uint64_t>(p, 0x038, mem);
-    put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
+    put<uint32_t>(p, 0x080, g_cpu_family);
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
     cpu_topo::fill_cpu_to_cluster(topo, p + 0x200, 256);  // _COMM_PAGE_CPU_TO_CLUSTER
   }
