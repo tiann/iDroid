@@ -1044,6 +1044,7 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   // Keep the diagnostic-only formatting buffer off the ordinary enqueue stack.
   if (!m->body || !m->body_len) return;
   char out[4200];
+  constexpr int kCap = static_cast<int>(sizeof out) - 1;
   int n = 0;
   uint32_t run = 0;
   const int kStop = getenv("IDROID_LONG_STRINGS") ? 4100 : 180;
@@ -1055,8 +1056,10 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
       uint32_t end = pr ? i + 1 : i;
       if (run >= 5) {
         uint32_t len = run < 60 ? run : 60;
-        n += snprintf(out + n, sizeof out - n, "%s%.*s", n ? "|" : "", static_cast<int>(len),
-                      reinterpret_cast<const char*>(m->body + end - run));
+        int wrote = snprintf(out + n, sizeof out - n, "%s%.*s", n ? "|" : "", static_cast<int>(len),
+                             reinterpret_cast<const char*>(m->body + end - run));
+        if (wrote < 0) break;
+        n = wrote >= kCap - n ? kCap : n + wrote;
         // An XPC dictionary key followed by an integer value (int64 0x3000, uint64
         // 0x4000): show the value, error codes travel this way.
         uint32_t v = (end + 4) & ~3u, type = 0;
@@ -1064,7 +1067,9 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
         if ((type == 0x3000 || type == 0x4000) && n < kStop) {
           int64_t val;
           memcpy(&val, m->body + v + 4, 8);
-          n += snprintf(out + n, sizeof out - n, "=%lld", static_cast<long long>(val));
+          wrote = snprintf(out + n, sizeof out - n, "=%lld", static_cast<long long>(val));
+          if (wrote < 0) break;
+          n = wrote >= kCap - n ? kCap : n + wrote;
         }
       }
       run = 0;
@@ -1902,7 +1907,12 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
         while (j < 40 && q[j] >= 0x20 && q[j] < 0x7f) h[k++] = static_cast<char>(q[j++]);
         h[k++] = ' ';
         j = (j + 4) & ~3u;
-        for (uint32_t z = 0; z < 16 && i + j + z < m->body_len; ++z) k += snprintf(h + k, sizeof h - k, "%02x", q[j + z]);
+        constexpr int kHCap = static_cast<int>(sizeof h) - 1;
+        for (uint32_t z = 0; z < 16 && i + j + z < m->body_len && k < kHCap; ++z) {
+          int wrote = snprintf(h + k, sizeof h - k, "%02x", q[j + z]);
+          if (wrote < 0) break;
+          k = wrote >= kHCap - k ? kHCap : k + wrote;
+        }
         h[k] = 0;
         logf("    xpc %s", h);
         i += 5;
