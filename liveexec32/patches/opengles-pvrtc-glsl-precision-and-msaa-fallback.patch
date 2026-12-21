@@ -1,0 +1,767 @@
+From 548a6a0907afb888708196d4493dcb109f5700e7 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:18:43 -0700
+Subject: [PATCH] OpenGLES: add PVRTC1 software decode, GLSL float precision
+ injection, and MSAA fallback
+
+---
+ HostFrameworks/OpenGLES/OpenGLES.mm | 721 +++++++++++++++++++++++++++-
+ 1 file changed, 717 insertions(+), 4 deletions(-)
+
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index 93fcbd8..9b620c1 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -2285,6 +2285,629 @@ size_t VertexAttribElementCount(GLenum pname) {
+     }
+ }
+ 
++// Drain any pending native GL errors and preserve the first non-zero error in
++// bridgeError so internal compatibility probes do not mask unrelated errors.
++void PreservePendingGLErrors() {
++    for(int i = 0; i < 16; ++i) {
++        const GLenum error = glGetError();
++        if(error == GL_NO_ERROR) break;
++        SetBridgeError(error);
++    }
++}
++
++// Clean-room PVRTC1 (GL_IMG_texture_compression_pvrtc) 2bpp/4bpp decoder.
++constexpr GLenum kCompressedRgbPvrtc4bppV1Img = 0x8C00u;
++constexpr GLenum kCompressedRgbPvrtc2bppV1Img = 0x8C01u;
++constexpr GLenum kCompressedRgbaPvrtc4bppV1Img = 0x8C02u;
++constexpr GLenum kCompressedRgbaPvrtc2bppV1Img = 0x8C03u;
++
++bool IsPvrtc1Format(GLenum format, bool &is2bpp, bool &hasAlpha) {
++    switch(format) {
++        case kCompressedRgbPvrtc4bppV1Img:
++            is2bpp = false;
++            hasAlpha = false;
++            return true;
++        case kCompressedRgbPvrtc2bppV1Img:
++            is2bpp = true;
++            hasAlpha = false;
++            return true;
++        case kCompressedRgbaPvrtc4bppV1Img:
++            is2bpp = false;
++            hasAlpha = true;
++            return true;
++        case kCompressedRgbaPvrtc2bppV1Img:
++            is2bpp = true;
++            hasAlpha = true;
++            return true;
++        default:
++            return false;
++    }
++}
++
++uint32_t ReadLE32(const uint8_t *bytes) {
++    return static_cast<uint32_t>(bytes[0]) |
++           (static_cast<uint32_t>(bytes[1]) << 8) |
++           (static_cast<uint32_t>(bytes[2]) << 16) |
++           (static_cast<uint32_t>(bytes[3]) << 24);
++}
++
++uint8_t Expand3To8(uint32_t value) {
++    return static_cast<uint8_t>((value << 5) | (value << 2) | (value >> 1));
++}
++
++uint8_t Expand4To8(uint32_t value) {
++    return static_cast<uint8_t>((value << 4) | value);
++}
++
++uint8_t Expand5To8(uint32_t value) {
++    return static_cast<uint8_t>((value << 3) | (value >> 2));
++}
++
++bool PvrtcRequiredBytes(GLsizei width, GLsizei height, bool is2bpp,
++                        size_t &blocksX, size_t &blocksY,
++                        size_t &requiredBytes) {
++    blocksX = 0;
++    blocksY = 0;
++    requiredBytes = 0;
++    if(width < 0 || height < 0) return false;
++    const size_t bw = is2bpp ? 8u : 4u;
++    const size_t bh = 4u;
++    const size_t w = static_cast<size_t>(width);
++    const size_t h = static_cast<size_t>(height);
++    if(w > std::numeric_limits<size_t>::max() - (bw - 1u) ||
++       h > std::numeric_limits<size_t>::max() - (bh - 1u)) {
++        return false;
++    }
++    blocksX = std::max<size_t>(2u, (w + bw - 1u) / bw);
++    blocksY = std::max<size_t>(2u, (h + bh - 1u) / bh);
++    size_t blockCount = 0;
++    if(!CheckedByteCount(blocksX, blocksY, blockCount)) return false;
++    return CheckedByteCount(blockCount, 8u, requiredBytes);
++}
++
++size_t PvrtcTwiddleIndex(size_t bx, size_t by, size_t blocksX, size_t blocksY) {
++    const bool potX = blocksX && (blocksX & (blocksX - 1u)) == 0;
++    const bool potY = blocksY && (blocksY & (blocksY - 1u)) == 0;
++    if(!potX || !potY) {
++        return std::min(by, blocksY - 1u) * blocksX +
++               std::min(bx, blocksX - 1u);
++    }
++    const size_t minDim = std::min(blocksX, blocksY);
++    const size_t mask = minDim - 1u;
++    const size_t lx = bx & mask;
++    const size_t ly = by & mask;
++    size_t twiddled = 0;
++    for(size_t shift = 0, bit = 1u; bit < minDim; ++shift, bit <<= 1) {
++        twiddled |= ((ly >> shift) & 1u) << (2u * shift);
++        twiddled |= ((lx >> shift) & 1u) << (2u * shift + 1u);
++    }
++    const size_t high = (blocksX > blocksY) ? (bx / minDim) : (by / minDim);
++    return twiddled + high * minDim * minDim;
++}
++
++struct PvrtcBlock {
++    uint8_t colorA[4];
++    uint8_t colorB[4];
++    uint32_t modData;
++    bool modMode;
++};
++
++void DecodePvrtcBlock(const uint8_t *data, size_t blocksX, size_t blocksY,
++                      size_t bx, size_t by, PvrtcBlock &out) {
++    const size_t blockIndex = PvrtcTwiddleIndex(bx, by, blocksX, blocksY);
++    const uint8_t *word = data + blockIndex * 8u;
++    out.modData = ReadLE32(word);
++    const uint32_t colorData = ReadLE32(word + 4u);
++    out.modMode = (colorData & 1u) != 0;
++
++    // Color A occupies bits 1..15 of colorData (bit 15 = opaque flag):
++    // opaque = RGB554, translucent = ARGB3443.
++    const uint32_t rawA = (colorData >> 1) & 0x7FFFu;
++    if(rawA & 0x4000u) {
++        out.colorA[0] = Expand5To8((rawA >> 9) & 0x1Fu);
++        out.colorA[1] = Expand5To8((rawA >> 4) & 0x1Fu);
++        out.colorA[2] = Expand4To8(rawA & 0x0Fu);
++        out.colorA[3] = 255u;
++    } else {
++        out.colorA[3] = Expand3To8((rawA >> 11) & 0x07u);
++        out.colorA[0] = Expand4To8((rawA >> 7) & 0x0Fu);
++        out.colorA[1] = Expand4To8((rawA >> 3) & 0x0Fu);
++        out.colorA[2] = Expand3To8(rawA & 0x07u);
++    }
++
++    // Color B occupies bits 16..31 of colorData (bit 31 = opaque flag):
++    // opaque = RGB555, translucent = ARGB3444.
++    const uint32_t rawB = (colorData >> 16) & 0xFFFFu;
++    if(rawB & 0x8000u) {
++        out.colorB[0] = Expand5To8((rawB >> 10) & 0x1Fu);
++        out.colorB[1] = Expand5To8((rawB >> 5) & 0x1Fu);
++        out.colorB[2] = Expand5To8(rawB & 0x1Fu);
++        out.colorB[3] = 255u;
++    } else {
++        out.colorB[3] = Expand3To8((rawB >> 12) & 0x07u);
++        out.colorB[0] = Expand4To8((rawB >> 8) & 0x0Fu);
++        out.colorB[1] = Expand4To8((rawB >> 4) & 0x0Fu);
++        out.colorB[2] = Expand4To8(rawB & 0x0Fu);
++    }
++}
++
++uint32_t Pvrtc2bppDirectWeight(const uint8_t *data, size_t blocksX,
++                               size_t blocksY, size_t x, size_t y) {
++    static constexpr uint32_t kWeights4[4] = { 0u, 3u, 5u, 8u };
++    const size_t bx = x / 8u;
++    const size_t by = y / 4u;
++    const size_t lx = x & 7u;
++    const size_t ly = y & 3u;
++    const size_t blockIndex = PvrtcTwiddleIndex(bx, by, blocksX, blocksY);
++    const uint8_t *word = data + blockIndex * 8u;
++    const uint32_t modData = ReadLE32(word);
++    const uint32_t colorData = ReadLE32(word + 4u);
++    if((colorData & 1u) == 0) {
++        return ((modData >> (ly * 8u + lx)) & 1u) ? 8u : 0u;
++    }
++    const uint32_t shift = static_cast<uint32_t>(
++        ly * 8u + (lx & ~static_cast<size_t>(1u)));
++    return kWeights4[(modData >> shift) & 3u];
++}
++
++bool DecodePvrtc1ToRGBA8(const uint8_t *data, size_t imageSize,
++                         GLsizei width, GLsizei height,
++                         bool is2bpp, bool hasAlpha,
++                         std::vector<uint8_t> &outRGBA) {
++    outRGBA.clear();
++    if(width < 0 || height < 0) return false;
++    if(width == 0 || height == 0) return true;
++
++    size_t blocksX = 0;
++    size_t blocksY = 0;
++    size_t requiredBytes = 0;
++    if(!PvrtcRequiredBytes(width, height, is2bpp, blocksX, blocksY,
++                           requiredBytes)) {
++        return false;
++    }
++    if(!data || imageSize < requiredBytes) return false;
++
++    const size_t w = static_cast<size_t>(width);
++    const size_t h = static_cast<size_t>(height);
++    size_t pixelCount = 0;
++    size_t rgbaBytes = 0;
++    if(!CheckedByteCount(w, h, pixelCount) ||
++       !CheckedByteCount(pixelCount, 4u, rgbaBytes)) {
++        return false;
++    }
++    try {
++        outRGBA.resize(rgbaBytes);
++    } catch(const std::bad_alloc &) {
++        return false;
++    }
++
++    const size_t bw = is2bpp ? 8u : 4u;
++    const size_t bh = 4u;
++    const size_t halfW = bw / 2u;
++    const size_t halfH = bh / 2u;
++    const size_t texW = blocksX * bw;
++    const size_t texH = blocksY * bh;
++    const uint32_t wSum = static_cast<uint32_t>(bw * bh);
++
++    static constexpr uint32_t kWeights4[4] = { 0u, 3u, 5u, 8u };
++    static constexpr uint32_t kWeights4PunchThrough[4] = { 0u, 4u, 4u, 8u };
++
++    for(size_t y = 0; y < h; ++y) {
++        const size_t yAdj = y + texH - halfH;
++        const size_t y0 = (yAdj / bh) % blocksY;
++        const size_t y1 = (y0 + 1u) % blocksY;
++        const uint32_t yr = static_cast<uint32_t>(yAdj % bh);
++        const size_t modBy = y / bh;
++        const size_t modLy = y & (bh - 1u);
++
++        for(size_t x = 0; x < w; ++x) {
++            const size_t xAdj = x + texW - halfW;
++            const size_t x0 = (xAdj / bw) % blocksX;
++            const size_t x1 = (x0 + 1u) % blocksX;
++            const uint32_t xr = static_cast<uint32_t>(xAdj % bw);
++
++            PvrtcBlock b00, b10, b01, b11;
++            DecodePvrtcBlock(data, blocksX, blocksY, x0, y0, b00);
++            DecodePvrtcBlock(data, blocksX, blocksY, x1, y0, b10);
++            DecodePvrtcBlock(data, blocksX, blocksY, x0, y1, b01);
++            DecodePvrtcBlock(data, blocksX, blocksY, x1, y1, b11);
++
++            const uint32_t w00 =
++                (static_cast<uint32_t>(bw) - xr) *
++                (static_cast<uint32_t>(bh) - yr);
++            const uint32_t w10 = xr * (static_cast<uint32_t>(bh) - yr);
++            const uint32_t w01 = (static_cast<uint32_t>(bw) - xr) * yr;
++            const uint32_t w11 = xr * yr;
++
++            uint32_t interpA[4];
++            uint32_t interpB[4];
++            for(int c = 0; c < 4; ++c) {
++                const uint32_t sumA =
++                    w00 * b00.colorA[c] + w10 * b10.colorA[c] +
++                    w01 * b01.colorA[c] + w11 * b11.colorA[c];
++                const uint32_t sumB =
++                    w00 * b00.colorB[c] + w10 * b10.colorB[c] +
++                    w01 * b01.colorB[c] + w11 * b11.colorB[c];
++                interpA[c] = (sumA + (wSum >> 1)) / wSum;
++                interpB[c] = (sumB + (wSum >> 1)) / wSum;
++            }
++
++            const size_t modBx = x / bw;
++            const size_t modLx = x & (bw - 1u);
++            const size_t modBlockIndex =
++                PvrtcTwiddleIndex(modBx, modBy, blocksX, blocksY);
++            const uint8_t *modWord = data + modBlockIndex * 8u;
++            const uint32_t modData = ReadLE32(modWord);
++            const bool modMode = (ReadLE32(modWord + 4u) & 1u) != 0;
++
++            uint32_t modWeight = 0u;
++            bool punchThrough = false;
++            if(!is2bpp) {
++                const uint32_t shift = static_cast<uint32_t>(
++                    2u * (modLy * 4u + modLx));
++                const uint32_t modVal = (modData >> shift) & 3u;
++                if(modMode) {
++                    modWeight = kWeights4PunchThrough[modVal];
++                    punchThrough = (modVal == 2u);
++                } else {
++                    modWeight = kWeights4[modVal];
++                }
++            } else if(!modMode) {
++                modWeight = ((modData >> (modLy * 8u + modLx)) & 1u) ? 8u : 0u;
++            } else if(((x + y) & 1u) == 0) {
++                const uint32_t shift = static_cast<uint32_t>(
++                    modLy * 8u + (modLx & ~static_cast<size_t>(1u)));
++                modWeight = kWeights4[(modData >> shift) & 3u];
++            } else {
++                const uint32_t wL = Pvrtc2bppDirectWeight(
++                    data, blocksX, blocksY, (x + texW - 1u) % texW, y);
++                const uint32_t wR = Pvrtc2bppDirectWeight(
++                    data, blocksX, blocksY, (x + 1u) % texW, y);
++                const uint32_t wU = Pvrtc2bppDirectWeight(
++                    data, blocksX, blocksY, x, (y + texH - 1u) % texH);
++                const uint32_t wD = Pvrtc2bppDirectWeight(
++                    data, blocksX, blocksY, x, (y + 1u) % texH);
++                modWeight = (wL + wR + wU + wD + 2u) / 4u;
++            }
++
++            uint8_t *dst = outRGBA.data() + (y * w + x) * 4u;
++            for(int c = 0; c < 3; ++c) {
++                dst[c] = static_cast<uint8_t>(
++                    (interpA[c] * (8u - modWeight) +
++                     interpB[c] * modWeight + 4u) / 8u);
++            }
++            if(!hasAlpha) {
++                dst[3] = 255u;
++            } else if(punchThrough) {
++                dst[3] = 0u;
++            } else {
++                dst[3] = static_cast<uint8_t>(
++                    (interpA[3] * (8u - modWeight) +
++                     interpB[3] * modWeight + 4u) / 8u);
++            }
++        }
++    }
++    return true;
++}
++
++bool ExtensionListContains(const char *extensions, const char *target) {
++    if(!extensions || !target) return false;
++    const size_t targetLen = strlen(target);
++    const char *cursor = extensions;
++    while(*cursor) {
++        while(*cursor == ' ') ++cursor;
++        if(!*cursor) break;
++        const char *start = cursor;
++        while(*cursor && *cursor != ' ') ++cursor;
++        const size_t tokenLen = static_cast<size_t>(cursor - start);
++        if(tokenLen == targetLen && memcmp(start, target, targetLen) == 0)
++            return true;
++    }
++    return false;
++}
++
++bool ContextSupportsPVRTC() {
++    static constexpr const char *kPvrtcExtension =
++        "GL_IMG_texture_compression_pvrtc";
++    if(!EAGLContext.currentContext) return false;
++    if(CurrentContextIsES3()) {
++        GLint count = 0;
++        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
++        for(GLint i = 0; i < count; ++i) {
++            const GLubyte *ext = glGetStringi(
++                GL_EXTENSIONS, static_cast<GLuint>(i));
++            if(ext && strcmp(reinterpret_cast<const char *>(ext),
++                             kPvrtcExtension) == 0) {
++                return true;
++            }
++        }
++        return false;
++    }
++    const GLubyte *extensions = glGetString(GL_EXTENSIONS);
++    return ExtensionListContains(
++        reinterpret_cast<const char *>(extensions), kPvrtcExtension);
++}
++
++void UploadRgba8WithTightUnpack(bool image, GLenum target, GLint level,
++                                GLint xoffset, GLint yoffset,
++                                GLsizei width, GLsizei height, GLint border,
++                                const uint8_t *rgbaData) {
++    GLint prevAlignment = 4;
++    GLint prevRowLength = 0;
++    GLint prevSkipPixels = 0;
++    GLint prevSkipRows = 0;
++    const bool es3 = CurrentContextIsES3();
++    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
++    if(es3) {
++        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLength);
++        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevSkipPixels);
++        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevSkipRows);
++    }
++    if(prevAlignment != 1) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    if(es3) {
++        if(prevRowLength != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++        if(prevSkipPixels != 0) glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++        if(prevSkipRows != 0) glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++    }
++    if(image) {
++        glTexImage2D(target, level, GL_RGBA, width, height, border,
++            GL_RGBA, GL_UNSIGNED_BYTE, rgbaData);
++    } else {
++        glTexSubImage2D(target, level, xoffset, yoffset, width, height,
++            GL_RGBA, GL_UNSIGNED_BYTE, rgbaData);
++    }
++    if(prevAlignment != 1) glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
++    if(es3) {
++        if(prevRowLength != 0)
++            glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLength);
++        if(prevSkipPixels != 0)
++            glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
++        if(prevSkipRows != 0)
++            glPixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
++    }
++}
++
++void UploadPvrtcFallback(bool image, GLenum target, GLint level,
++                         GLint xoffset, GLint yoffset,
++                         GLsizei width, GLsizei height, GLint border,
++                         bool is2bpp, bool hasAlpha,
++                         size_t imageSize, const void *data) {
++    if(width < 0 || height < 0 || (!image && (xoffset < 0 || yoffset < 0))) {
++        SetBridgeError(GL_INVALID_VALUE);
++        return;
++    }
++    if(width == 0 || height == 0) {
++        if(image) {
++            UploadRgba8WithTightUnpack(true, target, level, 0, 0,
++                width, height, border, nullptr);
++        }
++        return;
++    }
++    std::vector<uint8_t> rgba;
++    if(!DecodePvrtc1ToRGBA8(static_cast<const uint8_t *>(data), imageSize,
++                            width, height, is2bpp, hasAlpha, rgba)) {
++        SetBridgeError(GL_INVALID_VALUE);
++        return;
++    }
++    UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
++        width, height, border, rgba.data());
++}
++
++// GLSL ES 1.00 fragment shader default float precision injection helpers.
++bool IsGlslIdentStart(char ch) {
++    const unsigned char c = static_cast<unsigned char>(ch);
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
++}
++
++bool IsGlslIdentChar(char ch) {
++    const unsigned char c = static_cast<unsigned char>(ch);
++    return IsGlslIdentStart(ch) || (c >= '0' && c <= '9');
++}
++
++bool IsGlslWhitespace(char ch) {
++    return ch == ' ' || ch == '\t' || ch == '\r' ||
++           ch == '\n' || ch == '\v' || ch == '\f';
++}
++
++void SkipGlslPreprocessorLine(const std::string &src, size_t &pos) {
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(ch == '\\') {
++            if(pos + 1 < src.size() && src[pos + 1] == '\n') {
++                pos += 2;
++                continue;
++            }
++            if(pos + 2 < src.size() && src[pos + 1] == '\r' &&
++               src[pos + 2] == '\n') {
++                pos += 3;
++                continue;
++            }
++        } else if(ch == '\n') {
++            ++pos;
++            return;
++        } else if(ch == '/' && pos + 1 < src.size() && src[pos + 1] == '/') {
++            pos += 2;
++            while(pos < src.size() && src[pos] != '\n') ++pos;
++            if(pos < src.size()) ++pos;
++            return;
++        } else if(ch == '/' && pos + 1 < src.size() && src[pos + 1] == '*') {
++            pos += 2;
++            while(pos + 1 < src.size() &&
++                  !(src[pos] == '*' && src[pos + 1] == '/')) {
++                ++pos;
++            }
++            pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++            continue;
++        }
++        ++pos;
++    }
++}
++
++std::string ReadGlslPreprocessorDirective(const std::string &src,
++                                          size_t hashPos,
++                                          size_t &argStart) {
++    size_t pos = hashPos + 1;
++    while(pos < src.size() && (src[pos] == ' ' || src[pos] == '\t')) ++pos;
++    const size_t nameStart = pos;
++    while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
++    argStart = pos;
++    return src.substr(nameStart, pos - nameStart);
++}
++
++bool NextGlslToken(const std::string &src, size_t &pos, bool &atLineStart,
++                   std::string &token) {
++    token.clear();
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            SkipGlslPreprocessorLine(src, pos);
++            atLineStart = true;
++            continue;
++        }
++        atLineStart = false;
++        if(IsGlslIdentStart(ch)) {
++            const size_t start = pos++;
++            while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
++            token = src.substr(start, pos - start);
++            return true;
++        }
++        token.assign(1, ch);
++        ++pos;
++        return true;
++    }
++    return false;
++}
++
++bool PatchFragmentShaderPrecision(std::string &src) {
++    // Pass 1: find insertion point after leading whitespace, comments,
++    // #version, and leading #extension directives; also skip GLSL ES 3.00+.
++    size_t pos = 0;
++    size_t insertPos = 0;
++    bool atLineStart = true;
++    bool hasBody = false;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            insertPos = pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                insertPos = pos;
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                insertPos = pos;
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            if(directive == "version") {
++                size_t vpos = argStart;
++                while(vpos < src.size() &&
++                      (src[vpos] == ' ' || src[vpos] == '\t')) {
++                    ++vpos;
++                }
++                uint32_t version = 0;
++                bool hasDigits = false;
++                while(vpos < src.size() &&
++                      src[vpos] >= '0' && src[vpos] <= '9') {
++                    hasDigits = true;
++                    if(version < 100000u) {
++                        version = version * 10u +
++                            static_cast<uint32_t>(src[vpos] - '0');
++                    }
++                    ++vpos;
++                }
++                if(hasDigits && version >= 300u) return false;
++                SkipGlslPreprocessorLine(src, pos);
++                atLineStart = true;
++                insertPos = pos;
++                continue;
++            }
++            if(directive == "extension") {
++                SkipGlslPreprocessorLine(src, pos);
++                atLineStart = true;
++                insertPos = pos;
++                continue;
++            }
++            // Non-version/non-extension preprocessor directive ends prologue.
++            hasBody = true;
++            break;
++        }
++        hasBody = true;
++        break;
++    }
++    if(!hasBody) return false;
++
++    // Pass 2: check outside comments and preprocessor lines whether a
++    // precision <lowp|mediump|highp> float; statement is already declared.
++    size_t scanPos = 0;
++    bool scanLineStart = true;
++    std::string t0, t1, t2, t3;
++    std::string tok;
++    while(NextGlslToken(src, scanPos, scanLineStart, tok)) {
++        t0.swap(t1);
++        t1.swap(t2);
++        t2.swap(t3);
++        t3.swap(tok);
++        if(t0 == "precision" &&
++           (t1 == "lowp" || t1 == "mediump" || t1 == "highp") &&
++           t2 == "float" && t3 == ";") {
++            return false;
++        }
++    }
++
++    static constexpr const char kDefaultPrecision[] =
++        "\nprecision mediump float;\n";
++    src.insert(insertPos, kDefaultPrecision, sizeof(kDefaultPrecision) - 1);
++    return true;
++}
++
+ } // namespace
+ 
+ @implementation LC32EAGLContextStateLifetime
+@@ -2864,11 +3487,45 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             else
+                 glRenderbufferStorage(U(0), U(1), I(2), I(3));
+             return 0;
+-        case LC32OpenGLESOpRenderbufferStorageMultisampleAPPLE:
++        case LC32OpenGLESOpRenderbufferStorageMultisampleAPPLE: {
+             REQUIRE(5);
+-            ForgetBoundDrawableRenderbuffer(U(0));
+-            glRenderbufferStorageMultisampleAPPLE(U(0), I(1), U(2), I(3), I(4));
++            const GLenum target = U(0);
++            const GLsizei samples = I(1);
++            const GLenum internalformat = U(2);
++            const GLsizei width = I(3);
++            const GLsizei height = I(4);
++            ForgetBoundDrawableRenderbuffer(target);
++            if(samples > 0) {
++                PreservePendingGLErrors();
++                glRenderbufferStorageMultisampleAPPLE(target, samples,
++                    internalformat, width, height);
++                const GLenum msaaError = glGetError();
++                if(msaaError == GL_INVALID_ENUM ||
++                   msaaError == GL_INVALID_OPERATION ||
++                   msaaError == GL_INVALID_VALUE) {
++                    static std::once_flag msaaFallbackLogOnce;
++                    std::call_once(msaaFallbackLogOnce, [&]() {
++                        NSLog(@"[LC32 OpenGLES] glRenderbufferStorageMultisampleAPPLE "
++                              "failed (err=0x%x, samples=%d, format=0x%x, %dx%d); "
++                              "falling back to single-sample storage",
++                              msaaError, samples, internalformat, width, height);
++                    });
++                    if(CurrentContextIsES1()) {
++                        glRenderbufferStorageOES(target, internalformat,
++                            width, height);
++                    } else {
++                        glRenderbufferStorage(target, internalformat,
++                            width, height);
++                    }
++                } else if(msaaError != GL_NO_ERROR) {
++                    SetBridgeError(msaaError);
++                }
++            } else {
++                glRenderbufferStorageMultisampleAPPLE(target, samples,
++                    internalformat, width, height);
++            }
+             return 0;
++        }
+         case LC32OpenGLESOpResolveMultisampleFramebufferAPPLE: REQUIRE(0); glResolveMultisampleFramebufferAPPLE(); return 0;
+         case LC32OpenGLESOpResumeTransformFeedback:
+             REQUIRE(0); glResumeTransformFeedback(); return 0;
+@@ -3378,6 +4035,43 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 SetBridgeError(GL_INVALID_VALUE);
+                 return 0;
+             }
++            const GLenum format = image ? U(2) : U(6);
++            bool pvrtc2bpp = false;
++            bool pvrtcAlpha = false;
++            if(!unpackBuffer &&
++               IsPvrtc1Format(format, pvrtc2bpp, pvrtcAlpha)) {
++                const GLenum target = U(0);
++                const GLint level = I(1);
++                const GLint xoffset = image ? 0 : I(2);
++                const GLint yoffset = image ? 0 : I(3);
++                const GLsizei width = image ? I(3) : I(4);
++                const GLsizei height = image ? I(4) : I(5);
++                const GLint border = image ? I(5) : 0;
++                const size_t dataSize = static_cast<size_t>(signedSize);
++                if(!ContextSupportsPVRTC()) {
++                    UploadPvrtcFallback(image, target, level, xoffset, yoffset,
++                        width, height, border, pvrtc2bpp, pvrtcAlpha,
++                        dataSize, data);
++                    return 0;
++                }
++                PreservePendingGLErrors();
++                if(image) {
++                    glCompressedTexImage2D(target, level, format, width,
++                        height, border, signedSize, data);
++                } else {
++                    glCompressedTexSubImage2D(target, level, xoffset, yoffset,
++                        width, height, format, signedSize, data);
++                }
++                const GLenum error = glGetError();
++                if(error == GL_INVALID_ENUM) {
++                    UploadPvrtcFallback(image, target, level, xoffset, yoffset,
++                        width, height, border, pvrtc2bpp, pvrtcAlpha,
++                        dataSize, data);
++                } else if(error != GL_NO_ERROR) {
++                    SetBridgeError(error);
++                }
++                return 0;
++            }
+             if(image) {
+                 glCompressedTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5),
+                     signedSize, data);
+@@ -3871,7 +4565,26 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 if(total > kMaximumString) { SetBridgeError(GL_INVALID_VALUE); return 0; }
+                 strings[i] = storage[i].c_str();
+             }
+-            glShaderSource(U(0), signedCount, strings.data(),
++            const GLuint shader = U(0);
++            if(!CurrentContextIsES1() && glIsShader(shader)) {
++                GLint shaderType = 0;
++                glGetShaderiv(shader, GL_SHADER_TYPE, &shaderType);
++                if(shaderType == GL_FRAGMENT_SHADER) {
++                    std::string combined;
++                    combined.reserve(total);
++                    for(const std::string &part : storage) {
++                        combined.append(part);
++                    }
++                    if(PatchFragmentShaderPrecision(combined)) {
++                        const GLchar *patchedPtr = combined.c_str();
++                        const GLint patchedLen =
++                            static_cast<GLint>(combined.size());
++                        glShaderSource(shader, 1, &patchedPtr, &patchedLen);
++                        return 0;
++                    }
++                }
++            }
++            glShaderSource(shader, signedCount, strings.data(),
+                 U(3) ? lengths.data() : nullptr);
+             return 0;
+         }
+-- 
+2.53.0.windows.1

@@ -461,6 +461,15 @@ func assembleLiveExec32(bundleDir, img3DmgPath, destDir string) error {
 	); err != nil {
 		return err
 	}
+	ioKitDir := filepath.Join(rootFS, "System/Library/Frameworks/IOKit.framework")
+	if fi, err := os.Lstat(filepath.Join(ioKitDir, "Versions/A/IOKit")); err == nil && fi.Mode().IsRegular() {
+		if err := ensureCompatSymlink(filepath.Join(ioKitDir, "Versions/Current"), "A"); err != nil {
+			return err
+		}
+		if err := ensureCompatSymlink(filepath.Join(ioKitDir, "IOKit"), "Versions/A/IOKit"); err != nil {
+			return err
+		}
+	}
 
 	if _, _, err := validateLiveExec32Runtime(stage); err != nil {
 		return err

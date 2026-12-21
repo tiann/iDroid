@@ -12,3 +12,8 @@ coregraphics-mask-and-sequential-provider.patch
 foundation-legacy-nsstring-getcstring.patch
 audiotoolbox-bridge-audiofile-getglobalinfo.patch
 corefoundation-custom-cfdictionary-callbacks.patch
+opengles-pvrtc-glsl-precision-and-msaa-fallback.patch
+mediaplayer-movie-stall-watchdog.patch
+iokit-minimal-guest-framework.patch
+runtime-metal-and-main-runloop-stop-guards.patch
+uikit-register-legacy-nib-classes.patch

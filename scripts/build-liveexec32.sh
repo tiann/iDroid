@@ -72,12 +72,19 @@ for fw in $framework_names; do
     case "$fw" in
         FileProvider)
             rel="System/Library/PrivateFrameworks/FileProvider.framework"
+            bin_rel="$rel/$fw"
+            ;;
+        IOKit)
+            rel="System/Library/Frameworks/IOKit.framework"
+            bin_rel="$rel/Versions/A/$fw"
             ;;
         LC32)
             rel="System/Library/Frameworks/LC32.framework"
+            bin_rel="$rel/$fw"
             ;;
         *)
             rel="System/Library/Frameworks/$fw.framework"
+            bin_rel="$rel/$fw"
             ;;
     esac
     if [ "$fw" = "LC32" ]; then
@@ -98,13 +105,13 @@ for fw in $framework_names; do
         exit 1
     fi
     actual_id="$(otool -D "$source_binary" | tail -n 1)"
-    expected_id="/$rel/$fw"
+    expected_id="/$bin_rel"
     if [ "$actual_id" != "$expected_id" ]; then
         echo "build-liveexec32.sh: unexpected install name for $fw: $actual_id (expected $expected_id)" >&2
         exit 1
     fi
-    mkdir -p "$OUT/RootFS/$rel"
-    install -m 0755 "$source_binary" "$OUT/RootFS/$rel/$fw"
+    mkdir -p "$OUT/RootFS/$(dirname "$bin_rel")" "$OUT/RootFS/$rel"
+    install -m 0755 "$source_binary" "$OUT/RootFS/$bin_rel"
     install -m 0644 "$source_plist" "$OUT/RootFS/$rel/Info.plist"
 done
 

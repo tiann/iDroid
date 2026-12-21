@@ -1,0 +1,335 @@
+From 402f599df1ab3e63834420a92846e6addd922320 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:18:43 -0700
+Subject: [PATCH] MediaPlayer: add anti-stall FIFO watchdog and non-zero
+ naturalSize fallback (#85)
+
+---
+ .../MPMoviePlayerController+LC32Legacy.m      | 281 +++++++++++++++++-
+ 1 file changed, 277 insertions(+), 4 deletions(-)
+
+diff --git a/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m b/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m
+index 04c1110..8d4603e 100644
+--- a/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m
++++ b/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m
+@@ -1,8 +1,193 @@
++#import <CoreGraphics/CGGeometry.h>
+ #import <MediaPlayer/MediaPlayer.h>
+ #import <LC32/LC32.h>
+ #import <dispatch/dispatch.h>
+ #import <objc/runtime.h>
+ 
++#include <stdint.h>
++
++/*
++ * Keep notification names and load-state bits as ABI literals so this file
++ * compiles cleanly across older iOS SDKs, modern Xcode SDKs where legacy
++ * MPMovie* symbols are deprecated/unavailable, and the standalone host test
++ * stubs.
++ */
++static NSString *const LC32MovieLoadStateDidChangeNotification =
++    @"MPMoviePlayerLoadStateDidChangeNotification";
++static NSString *const LC32MovieReadyForDisplayDidChangeNotification =
++    @"MPMoviePlayerReadyForDisplayDidChangeNotification";
++static NSString *const LC32MovieContentPreloadDidFinishNotification =
++    @"MPMoviePlayerContentPreloadDidFinishNotification";
++
++enum {
++    LC32MovieLoadStatePlayable = 1u << 0,
++    LC32MovieLoadStatePlaythroughOK = 1u << 1,
++};
++
++typedef CGSize (*LC32MovieNaturalSizeIMP)(id, SEL);
++typedef void (*LC32MovieVoidIMP)(id, SEL);
++
++static LC32MovieNaturalSizeIMP LC32OrigNaturalSize;
++static LC32MovieVoidIMP LC32OrigPrepareToPlay;
++static LC32MovieVoidIMP LC32OrigPlay;
++static LC32MovieVoidIMP LC32OrigStop;
++
++static const void *kLC32MoviePlaybackStateKey = &kLC32MoviePlaybackStateKey;
++
++static NSUInteger LC32MovieCurrentLoadState(MPMoviePlayerController *player) {
++    SEL sel = @selector(loadState);
++    if(![player respondsToSelector:sel]) return 0;
++    IMP imp = [player methodForSelector:sel];
++    if(!imp) return 0;
++    return ((NSUInteger (*)(id, SEL))imp)(player, sel);
++}
++
++@interface LC32MoviePlaybackState : NSObject {
++@private
++    uint64_t _generation;
++    BOOL _finished;
++    BOOL _readyOrPlayable;
++    BOOL _watchdogFired;
++    BOOL _observing;
++}
++- (uint64_t)beginPlaySessionForPlayer:(MPMoviePlayerController *)player;
++- (uint64_t)cancelPlaySession;
++- (uint64_t)currentGeneration;
++- (BOOL)shouldFireForGeneration:(uint64_t)generation;
++- (BOOL)markTriggeredForGeneration:(uint64_t)generation;
++- (void)markReadyOrPlayable;
++- (void)lc32_movieDidFinish:(NSNotification *)notification;
++- (void)lc32_movieLoadStateDidChange:(NSNotification *)notification;
++@end
++
++@implementation LC32MoviePlaybackState
++
++- (uint64_t)beginPlaySessionForPlayer:(MPMoviePlayerController *)player {
++    @synchronized(self) {
++        if(!_observing) {
++            _observing = YES;
++            NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++            [center addObserver:self
++                       selector:@selector(lc32_movieDidFinish:)
++                           name:MPMoviePlayerPlaybackDidFinishNotification
++                         object:player];
++            [center addObserver:self
++                       selector:@selector(lc32_movieLoadStateDidChange:)
++                           name:LC32MovieLoadStateDidChangeNotification
++                         object:player];
++        }
++        _generation += 1;
++        _finished = NO;
++        _readyOrPlayable = NO;
++        _watchdogFired = NO;
++        return _generation;
++    }
++}
++
++- (uint64_t)cancelPlaySession {
++    @synchronized(self) {
++        _generation += 1;
++        return _generation;
++    }
++}
++
++- (uint64_t)currentGeneration {
++    @synchronized(self) {
++        return _generation;
++    }
++}
++
++- (BOOL)shouldFireForGeneration:(uint64_t)generation {
++    @synchronized(self) {
++        return _generation == generation &&
++               !_finished &&
++               !_readyOrPlayable &&
++               !_watchdogFired;
++    }
++}
++
++- (BOOL)markTriggeredForGeneration:(uint64_t)generation {
++    @synchronized(self) {
++        if(_generation != generation || _finished ||
++           _readyOrPlayable || _watchdogFired) {
++            return NO;
++        }
++        _watchdogFired = YES;
++        _finished = YES;
++        return YES;
++    }
++}
++
++- (void)markReadyOrPlayable {
++    @synchronized(self) {
++        _readyOrPlayable = YES;
++    }
++}
++
++- (void)lc32_movieDidFinish:(NSNotification *)notification {
++    (void)notification;
++    @synchronized(self) {
++        _finished = YES;
++    }
++}
++
++- (void)lc32_movieLoadStateDidChange:(NSNotification *)notification {
++    id object = notification.object;
++    if(!object) return;
++    NSUInteger loadState =
++        LC32MovieCurrentLoadState((MPMoviePlayerController *)object);
++    if((loadState & (LC32MovieLoadStatePlayable |
++                     LC32MovieLoadStatePlaythroughOK)) != 0) {
++        [self markReadyOrPlayable];
++    }
++}
++
++- (void)dealloc {
++    if(_observing) {
++        [[NSNotificationCenter defaultCenter] removeObserver:self];
++        _observing = NO;
++    }
++#if !__has_feature(objc_arc)
++    [super dealloc];
++#endif
++}
++
++@end
++
++static LC32MoviePlaybackState *LC32GetMoviePlaybackState(
++        MPMoviePlayerController *player, BOOL create) {
++    @synchronized(player) {
++        LC32MoviePlaybackState *state = objc_getAssociatedObject(
++            player, kLC32MoviePlaybackStateKey);
++        if(!state && create) {
++            state = [[LC32MoviePlaybackState alloc] init];
++            objc_setAssociatedObject(player, kLC32MoviePlaybackStateKey,
++                state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++#if !__has_feature(objc_arc)
++            [state release];
++#endif
++        }
++        return state;
++    }
++}
++
++static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
++                               IMP *outOrigIMP) {
++    Method origMethod = class_getInstanceMethod(cls, origSel);
++    Method swizMethod = class_getInstanceMethod(cls, swizSel);
++    if(!swizMethod) return;
++    IMP swizIMP = method_getImplementation(swizMethod);
++    const char *swizTypes = method_getTypeEncoding(swizMethod);
++    if(origMethod) {
++        if(outOrigIMP) *outOrigIMP = method_getImplementation(origMethod);
++        if(!class_addMethod(cls, origSel, swizIMP, swizTypes)) {
++            method_setImplementation(origMethod, swizIMP);
++        }
++    } else {
++        class_addMethod(cls, origSel, swizIMP, swizTypes);
++    }
++}
++
+ /*
+  * iPhone OS 2.x exposed this compatibility selector before controlStyle was
+  * public. The iOS 10 implementation treats mode 2 as hidden and every other
+@@ -16,6 +201,22 @@
+ @end
+ 
+ @implementation MPMoviePlayerController (LC32MovieControlMode)
++
+++ (void)load {
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        Class cls = self;
++        LC32InstallSwizzle(cls, @selector(naturalSize),
++            @selector(lc32_naturalSize), (IMP *)&LC32OrigNaturalSize);
++        LC32InstallSwizzle(cls, @selector(prepareToPlay),
++            @selector(lc32_prepareToPlay), (IMP *)&LC32OrigPrepareToPlay);
++        LC32InstallSwizzle(cls, @selector(play),
++            @selector(lc32_play), (IMP *)&LC32OrigPlay);
++        LC32InstallSwizzle(cls, @selector(stop),
++            @selector(lc32_stop), (IMP *)&LC32OrigStop);
++    });
++}
++
+ - (UIColor *)backgroundColor {
+     return self.backgroundView.backgroundColor;
+ }
+@@ -42,7 +243,70 @@
+         : MPMovieControlStyleDefault;
+ }
+ 
+-- (void)stop {
++- (CGSize)lc32_naturalSize {
++    CGSize size = LC32OrigNaturalSize
++        ? LC32OrigNaturalSize(self, @selector(naturalSize))
++        : CGSizeMake((CGFloat)0.0, (CGFloat)0.0);
++    if(!(size.width > (CGFloat)0.0 && size.height > (CGFloat)0.0)) {
++        return CGSizeMake((CGFloat)640.0, (CGFloat)480.0);
++    }
++    return size;
++}
++
++- (void)lc32_prepareToPlay {
++    if(LC32OrigPrepareToPlay) {
++        LC32OrigPrepareToPlay(self, @selector(prepareToPlay));
++    }
++}
++
++- (void)lc32_play {
++    LC32MoviePlaybackState *state = LC32GetMoviePlaybackState(self, YES);
++    const uint64_t generation = [state beginPlaySessionForPlayer:self];
++
++    if(LC32OrigPlay) {
++        LC32OrigPlay(self, @selector(play));
++    }
++
++    if(![state shouldFireForGeneration:generation]) return;
++
++    dispatch_after(
++        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
++        dispatch_get_main_queue(), ^{
++            if(![state shouldFireForGeneration:generation]) return;
++
++            NSUInteger loadState = LC32MovieCurrentLoadState(self);
++            if((loadState & (LC32MovieLoadStatePlayable |
++                             LC32MovieLoadStatePlaythroughOK)) != 0 ||
++               self.playbackState == MPMoviePlaybackStatePlaying) {
++                [state markReadyOrPlayable];
++                return;
++            }
++
++            if(![state markTriggeredForGeneration:generation]) return;
++
++            NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++            [center postNotificationName:LC32MovieLoadStateDidChangeNotification
++                                  object:self];
++            if([state currentGeneration] != generation) return;
++            [center postNotificationName:LC32MovieReadyForDisplayDidChangeNotification
++                                  object:self];
++            if([state currentGeneration] != generation) return;
++            [center postNotificationName:LC32MovieContentPreloadDidFinishNotification
++                                  object:self];
++            if([state currentGeneration] != generation) return;
++            [center postNotificationName:MPMoviePlayerPlaybackDidFinishNotification
++                                  object:self
++                                userInfo:@{MPMoviePlayerPlaybackDidFinishReasonUserInfoKey:
++                                    @(MPMovieFinishReasonPlaybackEnded)}];
++        });
++}
++
++- (void)lc32_stop {
++    LC32MoviePlaybackState *state = LC32GetMoviePlaybackState(self, NO);
++    if(state) {
++        [state cancelPlaySession];
++    }
++
+     // Current hosts discard the player on stop without finishing the legacy
+     // playback session. Guests that release their movie view from the finish
+     // notification otherwise leave an opaque, stopped view over their renderer.
+@@ -56,10 +320,16 @@
+             finished = YES;
+         }] : nil;
+ 
++#if !__has_feature(objc_arc)
+     [self retain]; // A native finish observer may release the guest's owner.
+-    static uint64_t hostCommand __attribute__((aligned(8)));
+-    uint64_t command = LC32CachedHostSelector(&hostCommand, _cmd, NO);
+-    LC32InvokeHostSelector(self.host_self, command, (uint64_t)0);
++#endif
++    if(LC32OrigStop) {
++        LC32OrigStop(self, @selector(stop));
++    } else {
++        static uint64_t hostCommand __attribute__((aligned(8)));
++        uint64_t command = LC32CachedHostSelector(&hostCommand, @selector(stop), NO);
++        LC32InvokeHostSelector(self.host_self, command, (uint64_t)0);
++    }
+     if(active) {
+         // Let native completion queued by stop win, and let the guest's stop
+         // stack unwind before observers are allowed to dispose of its owner.
+@@ -72,6 +342,9 @@
+             }
+         });
+     }
++#if !__has_feature(objc_arc)
+     [self release];
++#endif
+ }
++
+ @end
+-- 
+2.53.0.windows.1

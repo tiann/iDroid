@@ -1,0 +1,44 @@
+From c8e0f2f41f1398d55537756033ede6c9e023b6c7 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:18:43 -0700
+Subject: [PATCH] UIKit: register legacy UIThreePartButton, UIPushButton, and
+ UIScroller nib classes
+
+---
+ HostFrameworks/UIKit/LegacyNibClasses.mm | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/HostFrameworks/UIKit/LegacyNibClasses.mm b/HostFrameworks/UIKit/LegacyNibClasses.mm
+index 93778b0..4ce39fd 100644
+--- a/HostFrameworks/UIKit/LegacyNibClasses.mm
++++ b/HostFrameworks/UIKit/LegacyNibClasses.mm
+@@ -4,14 +4,21 @@
+ @interface LC32LegacyNibClasses : NSObject
+ @end
+ 
++static void LC32RegisterLegacyClass(const char *name, Class superclass) {
++    if (!name || !superclass || objc_lookUpClass(name)) return;
++    Class cls = objc_allocateClassPair(superclass, name, 0);
++    if (cls) objc_registerClassPair(cls);
++}
++
+ @implementation LC32LegacyNibClasses
+ + (void)load {
+-    // Older nibs name this removed UIButton subclass directly. UINibDecoder
++    // Older nibs name these removed UIKit subclasses directly. UINibDecoder
+     // resolves classes through the runtime, not NSKeyedUnarchiver's class map.
+-    // UIButton decodes the archived UIButtonType and stateful content itself;
+-    // only the old runtime name is missing. Preserve UIKit's class if present.
+-    if(objc_lookUpClass("UIRoundedRectButton")) return;
+-    Class button = objc_allocateClassPair(UIButton.class, "UIRoundedRectButton", 0);
+-    if(button) objc_registerClassPair(button);
++    // The modern superclasses decode archived properties themselves; only the
++    // old runtime names are missing. Preserve UIKit's classes if present.
++    LC32RegisterLegacyClass("UIRoundedRectButton", UIButton.class);
++    LC32RegisterLegacyClass("UIThreePartButton", UIButton.class);
++    LC32RegisterLegacyClass("UIPushButton", UIButton.class);
++    LC32RegisterLegacyClass("UIScroller", UIScrollView.class);
+ }
+ @end
+-- 
+2.53.0.windows.1
