@@ -168,6 +168,7 @@ func migrateRegistry(dir string) error {
 		platform.set("children", services)
 		singleFramebufferLayer(v)
 		addBacklightControl(v, next)
+		clampBacklightEDR(v)
 		removeDeviceTreeNodes(v)
 		wrapBlockStorageDevice(v, next)
 		return writeRegistryAndStamp(dir, v, registryVersion)
@@ -238,6 +239,27 @@ func addBacklightControl(v value, next *ids) {
 	}
 	for _, child := range children {
 		addBacklightControl(child, next)
+	}
+}
+
+// clampBacklightEDR clamps EDR headroom properties on the DeviceTree backlight node
+// in legacy registries migrated without a retained DeviceTree.
+func clampBacklightEDR(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if name, _ := node.get("name"); name == vStr("backlight") {
+		if props, i := node.get("props"); i >= 0 {
+			if d, ok := props.(vDict); ok {
+				clampBacklightEDRHeadroom(&d)
+				node[i].v = d
+			}
+		}
+		return
+	}
+	for _, child := range children {
+		clampBacklightEDR(child)
 	}
 }
 
