@@ -1,0 +1,13 @@
+# Files that are executed or applied as they are checked out keep LF, whatever a
+# Windows checkout's core.autocrlf says: a CR breaks a shebang line and a patch hunk.
+*.sh text eol=lf
+*.py text eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+gpu/patches/*/series text eol=lf
+Dockerfile text eol=lf
+docker/* text eol=lf
+
+# Records the ABI tests compare byte for byte.
+tests/abi/expected/* text eol=lf
+tests/abi/deviations.txt text eol=lf

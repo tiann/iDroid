@@ -25,6 +25,14 @@ Environment variables used by the scripts:
 | `ANDROID_NDK` | Path to Android NDK 29 |
 | `ANDROID_SERIAL` | Target `adb` device serial (default: `emulator-5554`) |
 
+## Checking out on Windows
+
+The repository carries a `.gitattributes` that keeps shell scripts, Python scripts, patches
+(`gpu/patches/`) and the ABI test records in LF, so a Windows checkout with the default
+`core.autocrlf=true` does not put a CR in a shebang line or a patch hunk. A clone made before
+that file existed may have CRLF in those files: set `git config core.autocrlf false`, then run
+`git add --renormalize .` and review `git status` and `git diff --cached` before you commit.
+
 ## Building the APK
 
 Build each component and pack the APK:
