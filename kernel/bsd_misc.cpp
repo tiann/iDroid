@@ -825,10 +825,12 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_setrlimit:
       *out = Sys::ok();
       return true;
-    case B_sigpending:
-      if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
+    case B_sigpending: {
+      const uint32_t pending = guest_sigpending(c.th);
+      if (!copy_out(a[0], &pending, sizeof pending)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
+    }
     case B_task_read_for_pid: {
       // sysmond needs task_info, not a task control port.
       auto fail = [&](int err) {

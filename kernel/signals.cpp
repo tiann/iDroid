@@ -42,6 +42,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "sigpending.h"
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
@@ -2270,6 +2271,18 @@ bool guest_signal_has_pending(ThreadHost* th) {
   uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
   uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   return ((th_pend | gl_pend) & ~mask) != 0;
+}
+
+uint32_t guest_sigpending(ThreadHost* th) {
+  sigset_t host;
+  sigemptyset(&host);
+  sigpending(&host);
+  const uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  const uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  const uint32_t mask = th ? th->guest_sigmask : read_host_sigmask_darwin();
+  return sigpending_set(th_pend, gl_pend, host, mask, [](int dsig) {
+    return is_deliverable_darwin_sig(dsig) ? proc::darwin_signal_to_linux(dsig) : 0;
+  });
 }
 
 bool guest_sigchld_autoreap() {

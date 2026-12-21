@@ -51,6 +51,7 @@ EXPECTED_HOST_ORDER = [
     "iokittest",
     "scalertest",
     "signtest",
+    "sigpendingtest",
     "semtest",
     "codesigntest",
     "vmforktest",

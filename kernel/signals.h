@@ -188,6 +188,8 @@ int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
+// The signals pending for the thread and blocked (sigpending), as a Darwin 32-bit mask.
+uint32_t guest_sigpending(ThreadHost* th);
 bool guest_sigchld_autoreap();
 void guest_signals_set_mask(ThreadHost* th, uint32_t dmask);
 void guest_signals_reset_default(uint32_t dmask);
