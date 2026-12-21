@@ -1432,6 +1432,73 @@ void configure_platform() {
       }
     }
   }
+
+  if (identity::model_overridden()) {
+    const auto& id = identity::get();
+    Value model_data;
+    model_data.t = Value::kData;
+    model_data.s = std::string(id.machine);
+    model_data.s.push_back('\0');
+    Value compat_data;
+    compat_data.t = Value::kData;
+    compat_data.s = std::string(id.board);
+    compat_data.s.push_back('\0');
+    compat_data.s += id.machine;
+    compat_data.s.push_back('\0');
+    compat_data.s += "AppleARM";
+    compat_data.s.push_back('\0');
+    Value target_data;
+    target_data.t = Value::kData;
+    target_data.s = std::string(id.target_type);
+    target_data.s.push_back('\0');
+    Value model_num_data;
+    model_num_data.t = Value::kData;
+    if (id.model_number[0]) {
+      model_num_data.s = std::string(id.model_number);
+      model_num_data.s.push_back('\0');
+    }
+    Value reg_model_data;
+    reg_model_data.t = Value::kData;
+    if (id.regulatory_model[0]) {
+      reg_model_data.s = std::string(id.regulatory_model);
+      reg_model_data.s.push_back('\0');
+    }
+    if (platform >= 0) {
+      if (id.board[0] && g_nodes[platform].cls == "AppleARMPE") {
+        g_nodes[platform].name = id.board;
+      }
+      set_prop(g_nodes[platform].props, "model", model_data);
+      set_prop(g_nodes[platform].props, "compatible", compat_data);
+      if (id.target_type[0]) set_prop(g_nodes[platform].props, "target-type", target_data);
+      if (!model_num_data.s.empty()) set_prop(g_nodes[platform].props, "model-number", model_num_data);
+      if (!reg_model_data.s.empty()) set_prop(g_nodes[platform].props, "regulatory-model-number", reg_model_data);
+    }
+    if (g_dt_root >= 0) {
+      set_prop(g_nodes[g_dt_root].props, "model", model_data);
+      set_prop(g_nodes[g_dt_root].props, "compatible", compat_data);
+      if (id.target_type[0]) set_prop(g_nodes[g_dt_root].props, "target-type", target_data);
+      if (!model_num_data.s.empty()) set_prop(g_nodes[g_dt_root].props, "model-number", model_num_data);
+      if (!reg_model_data.s.empty()) set_prop(g_nodes[g_dt_root].props, "regulatory-model-number", reg_model_data);
+    }
+    if (identity::ios()) {
+      Value product_name_data;
+      product_name_data.t = Value::kData;
+      product_name_data.s = std::string(id.product_name);
+      product_name_data.s.push_back('\0');
+      Value marketing_name_data;
+      marketing_name_data.t = Value::kData;
+      marketing_name_data.s = std::string(id.marketing_name);
+      marketing_name_data.s.push_back('\0');
+      for (auto& n : g_nodes) {
+        if (n.name != "product") continue;
+        set_prop(n.props, "product-name", product_name_data);
+        set_prop(n.props, "product-description", product_name_data);
+        set_prop(n.props, "marketing-name", marketing_name_data);
+        set_prop(n.props, "sub-product-type", model_data);
+        set_prop(n.props, "fdr-product-type", model_data);
+      }
+    }
+  }
 }
 
 void load() {

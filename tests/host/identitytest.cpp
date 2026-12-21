@@ -110,6 +110,92 @@ int main() {
   expect("1080x2526@3", false);   // longer than 21:9
   expect("1080x02340@3", false);  // not written as PhoneDisplay writes it
 
+  // Device model override validation and mapping table checks.
+  auto expect_model_refused = [&](const char* model) {
+    if (identity::configure_device_model(model)) {
+      fprintf(stderr, "FAIL model %s: accepted, want refused\n", model ? model : "(null)");
+      ++failures;
+    } else {
+      printf("ok model %s refused\n", model ? model : "(null)");
+    }
+  };
+  expect_model_refused(nullptr);
+  expect_model_refused("");
+  expect_model_refused("MacBookAir10,1");
+  expect_model_refused("Watch7,1");
+  expect_model_refused("iPhone19");
+  expect_model_refused("iPhone01,2");
+  expect_model_refused("iPhone0,1");
+  expect_model_refused("iPhone100,1");
+  expect_model_refused("iPhone19,2 ");
+
+  struct ModelCase {
+    const char* machine;
+    const char* pname;
+    const char* board;
+    const char* target;
+    const char* reg;
+    uint32_t cpu_family;
+  };
+  const ModelCase kCases[] = {
+      {"iPhone14,7", "iPhone 14", "D27AP", "D27", "A2649", 0xda33d83du},
+      {"iPhone16,2", "iPhone 15 Pro Max", "D84AP", "D84", "A2849", 0x2876f5b5u},
+      {"iPhone17,1", "iPhone 16 Pro", "D93AP", "D93", "A3083", 0x75d4acb9u},
+      {"iPhone17,3", "iPhone 16", "D47AP", "D47", "A3081", 0x204526d0u},
+      {"iPhone18,5", "iPhone 17e", "V159AP", "V159", "A3575", 0x01d7a72bu},
+      {"iPhone19,2", "iPhone 18 Pro", "V63AP", "V63", "A3472", 0xab345f09u},
+      {"iPhone19,3", "iPhone 18 Pro Max", "V64AP", "V64", "A3473", 0xab345f09u},
+      {"iPhone19,4", "iPhone Duo", "V68AP", "V68", "A3447", 0xab345f09u},
+      {"iPhone19,7", "iPhone 18 Pro Max", "V64sAP", "V64s", "A3717", 0xab345f09u},
+      {"iPad15,7", "iPad (A16)", "J481AP", "J481", "", 0x8765edeau},
+      {"iPad16,8", "iPad Air 11-inch (M4)", "J707AP", "J707", "A3459", 0x6f5129acu},
+      {"iPad17,3", "iPad Pro 13-inch (M5)", "J820AP", "J820", "A3360", 0x1d5a87e8u},
+      {"iPad19,1", "iPad mini (A20 Pro)", "J510AP", "J510", "", 0xab345f09u},
+      {"iPod9,1", "iPod Touch 7", "D27AP", "D27", "", 0xda33d83du},
+      {"iPhone20,1", "iPhone20,1", "D27AP", "D27", "", 0xab345f09u},
+  };
+  for (const auto& c : kCases) {
+    if (!identity::configure_device_model(c.machine)) {
+      fprintf(stderr, "FAIL model %s: refused\n", c.machine);
+      ++failures;
+      continue;
+    }
+    const auto& id = identity::get();
+    if (strcmp(id.machine, c.machine) != 0 || strcmp(id.product_name, c.pname) != 0 ||
+        strcmp(id.marketing_name, c.pname) != 0 || strcmp(id.board, c.board) != 0 ||
+        strcmp(id.target_type, c.target) != 0 || strcmp(id.regulatory_model, c.reg) != 0 ||
+        id.cpu_family != c.cpu_family || !identity::model_overridden()) {
+      fprintf(stderr,
+              "FAIL model %s: got pname='%s' board='%s' target='%s' reg='%s' cpu=0x%08x\n",
+              c.machine, id.product_name, id.board, id.target_type, id.regulatory_model,
+              id.cpu_family);
+      ++failures;
+    } else {
+      printf("ok model %s -> %s (%s)\n", c.machine, id.product_name, id.board);
+    }
+  }
+
+  // Switching from an explicit-board model to a legacy model resets board/target to root fallback.
+  if (!identity::configure_device_model("iPhone19,2") ||
+      !identity::configure_device_model("iPhone7,2")) {
+    fprintf(stderr, "FAIL legacy model switch\n");
+    ++failures;
+  } else {
+    const auto& id = identity::get();
+    if (strcmp(id.product_name, "iPhone 6") != 0 || strcmp(id.board, "D27AP") != 0 ||
+        strcmp(id.target_type, "D27") != 0 || strcmp(id.regulatory_model, "") != 0) {
+      fprintf(stderr, "FAIL legacy reset: got pname='%s' board='%s' target='%s' reg='%s'\n",
+              id.product_name, id.board, id.target_type, id.regulatory_model);
+      ++failures;
+    }
+  }
+
+  // Spoofing an iPhone root as an iPad keeps root-firmware phone() classification true.
+  if (!identity::configure_device_model("iPad17,3") || !identity::phone() || !identity::ios()) {
+    fprintf(stderr, "FAIL root classification after iPad override\n");
+    ++failures;
+  }
+
   std::error_code error;
   std::filesystem::remove_all(dir, error);
   if (failures) {

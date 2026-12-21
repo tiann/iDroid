@@ -14,13 +14,21 @@ struct Identity {
   char board[32] = "D27AP";             // hw.model, hw.target
   char target_type[32] = "D27";         // hw.targettype
   char hostname[32] = "iPhone";
+  char product_name[48] = "iPhone 14";
+  char marketing_name[48] = "iPhone 14";
+  char model_number[16] = "";
+  char regulatory_model[16] = "";
   char os_build[32] = "24B156";         // kern.osversion
   char os_version[32] = "27.2.1";       // kern.osproductversion
   char kern_version[192] =
       "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110";
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
+  uint32_t cpu_family = 0xda33d83du;
 };
 
+// Optional simulated iOS device identifier override (e.g. "iPhone16,2", "iPad16,6") for this boot.
+bool configure_device_model(const char* model);
+bool model_overridden();
 // Optional phone display for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
 unsigned display_scale();
