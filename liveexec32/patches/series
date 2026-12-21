@@ -9,3 +9,6 @@ corefoundation-export-nsarray0-singleton.patch
 corefoundation-cfurl-create-data-and-properties.patch
 coremidi-guest-client-port-stubs.patch
 coregraphics-mask-and-sequential-provider.patch
+foundation-legacy-nsstring-getcstring.patch
+audiotoolbox-bridge-audiofile-getglobalinfo.patch
+corefoundation-custom-cfdictionary-callbacks.patch

@@ -1,0 +1,77 @@
+From 871ae12b7d06485edfe7b951862c2283894cfb25 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:54:09 -0700
+Subject: [PATCH] Foundation: add legacy NSString getCString: selectors (fixes
+ #41)
+
+Implement deprecated cStringLength, getCString:, getCString:maxLength:, and getCString:maxLength:range:remainingRange: on NSString so legacy apps such as Crash Bandicoot Nitro Kart 2 / iFuse do not crash with unrecognized selector. Fixes LiveContainer/LiveExec32#41.
+---
+ .../Foundation/NSString+LC32CString.m         | 55 +++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/GuestFrameworks/Foundation/NSString+LC32CString.m b/GuestFrameworks/Foundation/NSString+LC32CString.m
+index f9e8315..e424ab7 100644
+--- a/GuestFrameworks/Foundation/NSString+LC32CString.m
++++ b/GuestFrameworks/Foundation/NSString+LC32CString.m
+@@ -50,6 +50,61 @@
+     return [self cStringUsingEncoding:[NSString defaultCStringEncoding]];
+ }
+ 
++- (NSUInteger)cStringLength {
++    const char *bytes = [self cString];
++    return bytes ? strlen(bytes) : 0;
++}
++
++- (void)getCString:(char *)bytes {
++    if(!bytes) return;
++    const char *source = [self cString];
++    if(!source) {
++        bytes[0] = '\0';
++        return;
++    }
++    strcpy(bytes, source);
++}
++
++- (void)getCString:(char *)bytes maxLength:(NSUInteger)maxLength {
++    if(!bytes) return;
++    const char *source = [self cString];
++    if(!source) {
++        bytes[0] = '\0';
++        return;
++    }
++    const size_t len = strlen(source);
++    const size_t copyLen = len < maxLength ? len : maxLength;
++    if(copyLen) memcpy(bytes, source, copyLen);
++    bytes[copyLen] = '\0';
++}
++
++- (void)getCString:(char *)bytes
++         maxLength:(NSUInteger)maxLength
++             range:(NSRange)aRange
++    remainingRange:(NSRangePointer)leftoverRange {
++    if(!bytes) return;
++    NSString *sub = [self substringWithRange:aRange];
++    const char *source = [sub cString];
++    if(!source) {
++        bytes[0] = '\0';
++        if(leftoverRange) *leftoverRange = NSMakeRange(aRange.location, aRange.length);
++        return;
++    }
++    const size_t len = strlen(source);
++    const size_t copyLen = len < maxLength ? len : maxLength;
++    if(copyLen) memcpy(bytes, source, copyLen);
++    bytes[copyLen] = '\0';
++    if(leftoverRange) {
++        if(len <= maxLength) {
++            *leftoverRange = NSMakeRange(NSMaxRange(aRange), 0);
++        } else {
++            const NSUInteger consumed = copyLen < aRange.length ? copyLen : aRange.length;
++            *leftoverRange = NSMakeRange(aRange.location + consumed,
++                                         aRange.length - consumed);
++        }
++    }
++}
++
+ - (const char *)fileSystemRepresentation {
+     /* Darwin paths are UTF-8.  Keep the bytes in guest-owned associated
+      * storage so POSIX calls can safely consume the returned pointer. */

@@ -1,0 +1,405 @@
+From 14f55b49ce938d2f1c14335dd9e4f5b7185aaf49 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:54:46 -0700
+Subject: [PATCH] CoreFoundation: support custom CFDictionary callbacks in
+ guest memory (fixes #98)
+
+Back dictionaries with custom ARM32 callbacks via LC32CustomCFDictionary instead of halting in CFDictionaryCreateMutable. Fixes LiveContainer/LiveExec32#98.
+---
+ GuestFrameworks/CoreFoundation/CFDictionary.m | 280 +++++++++++++++++-
+ 1 file changed, 270 insertions(+), 10 deletions(-)
+
+diff --git a/GuestFrameworks/CoreFoundation/CFDictionary.m b/GuestFrameworks/CoreFoundation/CFDictionary.m
+index c8a1fbe..085f055 100644
+--- a/GuestFrameworks/CoreFoundation/CFDictionary.m
++++ b/GuestFrameworks/CoreFoundation/CFDictionary.m
+@@ -19,6 +19,178 @@ enum {
+ @implementation LC32CFDictionaryCallbackModes
+ @end
+ 
++/*
++ * Guest-side backing for dictionaries created with custom retain/release/equal/hash
++ * callbacks whose ARM32 function pointers cannot run inside the native host CF.
++ */
++@interface LC32CustomCFDictionary : NSObject {
++@public
++    CFDictionaryKeyCallBacks keyCallbacks;
++    CFDictionaryValueCallBacks valueCallbacks;
++    Boolean mutableFlag;
++    size_t count;
++    size_t capacity;
++    const void **keys;
++    const void **values;
++}
++@end
++
++static Boolean LC32CustomDictionaryKeysEqual(
++        LC32CustomCFDictionary *d, const void *a, const void *b) {
++    if(a == b) return true;
++    return d->keyCallbacks.equal ? d->keyCallbacks.equal(a, b) != 0 : false;
++}
++
++static Boolean LC32CustomDictionaryValuesEqual(
++        LC32CustomCFDictionary *d, const void *a, const void *b) {
++    if(a == b) return true;
++    return d->valueCallbacks.equal ? d->valueCallbacks.equal(a, b) != 0 : false;
++}
++
++static CFIndex LC32CustomDictionaryFindIndex(
++        LC32CustomCFDictionary *d, const void *key) {
++    for(size_t i = 0; i < d->count; ++i) {
++        if(LC32CustomDictionaryKeysEqual(d, d->keys[i], key))
++            return (CFIndex)i;
++    }
++    return -1;
++}
++
++static Boolean LC32CustomDictionaryReserve(
++        LC32CustomCFDictionary *d, size_t needed) {
++    if(needed <= d->capacity) return true;
++    size_t nextCap = d->capacity ? d->capacity * 2 : 8;
++    while(nextCap < needed) {
++        if(nextCap > SIZE_MAX / 2) {
++            nextCap = needed;
++            break;
++        }
++        nextCap *= 2;
++    }
++    if(nextCap > SIZE_MAX / sizeof(void *)) return false;
++    const void **newKeys = realloc(d->keys, nextCap * sizeof(void *));
++    if(!newKeys) return false;
++    d->keys = newKeys;
++    const void **newValues = realloc(d->values, nextCap * sizeof(void *));
++    if(!newValues) return false;
++    d->values = newValues;
++    d->capacity = nextCap;
++    return true;
++}
++
++static void LC32CustomDictionarySet(
++        LC32CustomCFDictionary *d, const void *key, const void *value) {
++    if(!d->mutableFlag) return;
++    const CFIndex existing = LC32CustomDictionaryFindIndex(d, key);
++    const void *retainedVal = (value && d->valueCallbacks.retain)
++        ? d->valueCallbacks.retain(NULL, value) : value;
++    if(existing >= 0) {
++        const void *oldVal = d->values[existing];
++        d->values[existing] = retainedVal;
++        if(oldVal && d->valueCallbacks.release)
++            d->valueCallbacks.release(NULL, oldVal);
++        return;
++    }
++    if(!LC32CustomDictionaryReserve(d, d->count + 1)) {
++        if(retainedVal && d->valueCallbacks.release)
++            d->valueCallbacks.release(NULL, retainedVal);
++        return;
++    }
++    const void *retainedKey = (key && d->keyCallbacks.retain)
++        ? d->keyCallbacks.retain(NULL, key) : key;
++    d->keys[d->count] = retainedKey;
++    d->values[d->count] = retainedVal;
++    ++d->count;
++}
++
++static void LC32CustomDictionaryRemove(
++        LC32CustomCFDictionary *d, const void *key) {
++    if(!d->mutableFlag) return;
++    const CFIndex idx = LC32CustomDictionaryFindIndex(d, key);
++    if(idx < 0) return;
++    const void *oldKey = d->keys[idx];
++    const void *oldVal = d->values[idx];
++    const size_t last = d->count - 1;
++    if((size_t)idx != last) {
++        d->keys[idx] = d->keys[last];
++        d->values[idx] = d->values[last];
++    }
++    --d->count;
++    if(oldKey && d->keyCallbacks.release)
++        d->keyCallbacks.release(NULL, oldKey);
++    if(oldVal && d->valueCallbacks.release)
++        d->valueCallbacks.release(NULL, oldVal);
++}
++
++static void LC32CustomDictionaryRemoveAll(LC32CustomCFDictionary *d) {
++    const size_t n = d->count;
++    d->count = 0;
++    for(size_t i = 0; i < n; ++i) {
++        if(d->keys[i] && d->keyCallbacks.release)
++            d->keyCallbacks.release(NULL, d->keys[i]);
++        if(d->values[i] && d->valueCallbacks.release)
++            d->valueCallbacks.release(NULL, d->values[i]);
++    }
++}
++
++static LC32CustomCFDictionary *LC32CustomDictionaryCreate(
++        CFIndex capacity,
++        const CFDictionaryKeyCallBacks *keyCallbacks,
++        const CFDictionaryValueCallBacks *valueCallbacks,
++        Boolean isMutable) {
++    LC32CustomCFDictionary *d = [LC32CustomCFDictionary new];
++    if(!d) return nil;
++    if(keyCallbacks) d->keyCallbacks = *keyCallbacks;
++    if(valueCallbacks) d->valueCallbacks = *valueCallbacks;
++    d->mutableFlag = isMutable;
++    if(capacity > 0) (void)LC32CustomDictionaryReserve(d, (size_t)capacity);
++    return d;
++}
++
++static LC32CustomCFDictionary *LC32CustomDictionaryClone(
++        LC32CustomCFDictionary *src, CFIndex capacity, Boolean isMutable) {
++    const size_t cap = capacity > (CFIndex)src->count
++        ? (size_t)capacity : src->count;
++    LC32CustomCFDictionary *dst = LC32CustomDictionaryCreate(
++        (CFIndex)cap, &src->keyCallbacks, &src->valueCallbacks, true);
++    if(!dst) return nil;
++    for(size_t i = 0; i < src->count; ++i) {
++        LC32CustomDictionarySet(dst, src->keys[i], src->values[i]);
++    }
++    dst->mutableFlag = isMutable;
++    return dst;
++}
++
++static LC32CustomCFDictionary *LC32AsCustomDictionary(CFDictionaryRef dict) {
++    if(!dict) return nil;
++    return [(id)dict isKindOfClass:[LC32CustomCFDictionary class]]
++        ? (LC32CustomCFDictionary *)dict : nil;
++}
++
++@implementation LC32CustomCFDictionary
++
++- (id)copyWithZone:(NSZone *)zone {
++    (void)zone;
++    if(!self->mutableFlag) return [self retain];
++    return LC32CustomDictionaryClone(self, (CFIndex)self->count, false);
++}
++
++- (id)mutableCopyWithZone:(NSZone *)zone {
++    (void)zone;
++    return LC32CustomDictionaryClone(self, (CFIndex)self->count, true);
++}
++
++- (void)dealloc {
++    LC32CustomDictionaryRemoveAll(self);
++    free(self->keys);
++    free(self->values);
++    self->keys = NULL;
++    self->values = NULL;
++    [super dealloc];
++}
++
++@end
++
+ static char LC32DictionaryCallbackModesAssociationKey;
+ 
+ static void LC32SetDictionaryCallbackModes(
+@@ -148,14 +320,20 @@ CFDictionaryRef CFDictionaryCreate(
+     CFMutableDictionaryRef mutableDictionary = CFDictionaryCreateMutable(
+         allocator, numValues, keyCallbacks, valueCallbacks);
+     if(!mutableDictionary) return NULL;
++    const Boolean isCustom = LC32AsCustomDictionary(mutableDictionary) != nil;
+     for(CFIndex index = 0; index < numValues; ++index) {
+-        if(!keys[index] || !values[index]) {
++        if(!isCustom && (!keys[index] || !values[index])) {
+             CFRelease(mutableDictionary);
+             return NULL;
+         }
+         CFDictionarySetValue(mutableDictionary, keys[index], values[index]);
+     }
+ 
++    if(isCustom) {
++        LC32CustomCFDictionary *custom = LC32AsCustomDictionary(mutableDictionary);
++        custom->mutableFlag = false;
++        return (CFDictionaryRef)custom;
++    }
+     CFDictionaryRef dictionary =
+         (CFDictionaryRef)[(NSDictionary *)mutableDictionary copy];
+     LC32SetDictionaryCallbackModes(dictionary,
+@@ -214,9 +392,8 @@ CFMutableDictionaryRef CFDictionaryCreateMutable(
+         LC32DictionaryValueCallbacksMode(valueCallbacks);
+     if(keyMode == LC32CoreFoundationCallbacksInvalid ||
+        valueMode == LC32CoreFoundationCallbacksInvalid) {
+-        CRSetCrashLogMessage(
+-            "LC32: CFDictionaryCreateMutable called with custom callbacks");
+-        HALT;
++        return (CFMutableDictionaryRef)LC32CustomDictionaryCreate(
++            capacity, keyCallbacks, valueCallbacks, true);
+     }
+     CFMutableDictionaryRef dictionary =
+         (CFMutableDictionaryRef)LC32_CF_CALL(
+@@ -231,6 +408,8 @@ CFDictionaryRef CFDictionaryCreateCopy(CFAllocatorRef allocator,
+                                        CFDictionaryRef dictionary) {
+     (void)allocator;
+     if(!dictionary) return NULL;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) return (CFDictionaryRef)[custom copy];
+     CFDictionaryRef copy =
+         (CFDictionaryRef)[(NSDictionary *)dictionary copy];
+     LC32SetDictionaryCallbackModes(copy,
+@@ -244,6 +423,11 @@ CFMutableDictionaryRef CFDictionaryCreateMutableCopy(
+         CFDictionaryRef dictionary) {
+     (void)allocator;
+     if(capacity < 0 || !dictionary) return NULL;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        return (CFMutableDictionaryRef)LC32CustomDictionaryClone(
++            custom, capacity, true);
++    }
+     CFMutableDictionaryRef copy = (CFMutableDictionaryRef)
+         [(NSDictionary *)dictionary mutableCopy];
+     LC32SetDictionaryCallbackModes(copy,
+@@ -253,6 +437,8 @@ CFMutableDictionaryRef CFDictionaryCreateMutableCopy(
+ }
+ 
+ CFIndex CFDictionaryGetCount(CFDictionaryRef dictionary) {
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) return (CFIndex)custom->count;
+     return dictionary ? (CFIndex)LC32_CF_CALL(
+         LC32CoreFoundationOpDictionaryGetCount,
+         LC32_CF_HOST(dictionary)) : 0;
+@@ -265,7 +451,10 @@ CFIndex CFDictionaryGetCountOfKey(CFDictionaryRef dictionary,
+ 
+ Boolean CFDictionaryContainsKey(CFDictionaryRef dictionary,
+                                 const void *key) {
+-    if(!dictionary || !key) return false;
++    if(!dictionary) return false;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) return LC32CustomDictionaryFindIndex(custom, key) >= 0;
++    if(!key) return false;
+     const LC32CoreFoundationCallbacksMode keyMode =
+         LC32DictionaryKeyMode(dictionary);
+     return LC32_CF_CALL(LC32CoreFoundationOpDictionaryContainsKey,
+@@ -310,7 +499,17 @@ static void LC32CountMatchingDictionaryValue(
+ 
+ CFIndex CFDictionaryGetCountOfValue(CFDictionaryRef dictionary,
+                                     const void *value) {
+-    if(!dictionary || !value) return 0;
++    if(!dictionary) return 0;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        CFIndex matches = 0;
++        for(size_t i = 0; i < custom->count; ++i) {
++            if(LC32CustomDictionaryValuesEqual(custom, custom->values[i], value))
++                ++matches;
++        }
++        return matches;
++    }
++    if(!value) return 0;
+     LC32CFDictionaryValueCountContext context = {
+         .candidate = value,
+         .mode = LC32DictionaryValueMode(dictionary),
+@@ -328,7 +527,13 @@ Boolean CFDictionaryContainsValue(CFDictionaryRef dictionary,
+ 
+ const void *CFDictionaryGetValue(CFDictionaryRef dictionary,
+                                  const void *key) {
+-    if(!dictionary || !key) return NULL;
++    if(!dictionary) return NULL;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        const CFIndex idx = LC32CustomDictionaryFindIndex(custom, key);
++        return idx >= 0 ? custom->values[idx] : NULL;
++    }
++    if(!key) return NULL;
+     const LC32CoreFoundationCallbacksMode keyMode =
+         LC32DictionaryKeyMode(dictionary);
+     const LC32CoreFoundationCallbacksMode valueMode =
+@@ -342,6 +547,13 @@ const void *CFDictionaryGetValue(CFDictionaryRef dictionary,
+ Boolean CFDictionaryGetValueIfPresent(CFDictionaryRef dictionary,
+                                       const void *key,
+                                       const void **value) {
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        const CFIndex idx = LC32CustomDictionaryFindIndex(custom, key);
++        if(idx < 0) return false;
++        if(value) *value = custom->values[idx];
++        return true;
++    }
+     const void *result = CFDictionaryGetValue(dictionary, key);
+     if(!result) return false;
+     if(value) *value = result;
+@@ -352,6 +564,14 @@ void CFDictionaryGetKeysAndValues(CFDictionaryRef dictionary,
+                                   const void **keys,
+                                   const void **values) {
+     if(!dictionary || (!keys && !values)) return;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        if(keys && custom->count)
++            memcpy(keys, custom->keys, custom->count * sizeof(void *));
++        if(values && custom->count)
++            memcpy(values, custom->values, custom->count * sizeof(void *));
++        return;
++    }
+     LC32_CF_CALL(LC32CoreFoundationOpDictionaryGetKeysAndValues,
+         LC32_CF_HOST(dictionary), LC32_CF_U32((uintptr_t)keys),
+         LC32_CF_U32((uintptr_t)values),
+@@ -364,6 +584,28 @@ void CFDictionaryApplyFunction(CFDictionaryRef dictionary,
+                                void *context) {
+     if(!dictionary || !applier) return;
+ 
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        const size_t n = custom->count;
++        if(!n) return;
++        const size_t bytes = n * sizeof(void *);
++        const void **snapshot = calloc(2, bytes);
++        if(!snapshot) {
++            CRSetCrashLogMessage(
++                "LC32: CFDictionaryApplyFunction allocation failed");
++            HALT;
++        }
++        const void **keys = snapshot;
++        const void **values = (const void **)((uint8_t *)snapshot + bytes);
++        memcpy(keys, custom->keys, bytes);
++        memcpy(values, custom->values, bytes);
++        CFRetain(dictionary);
++        for(size_t i = 0; i < n; ++i) applier(keys[i], values[i], context);
++        CFRelease(dictionary);
++        free(snapshot);
++        return;
++    }
++
+     const CFIndex count = CFDictionaryGetCount(dictionary);
+     if(count <= 0) return;
+     if((uint64_t)count > LC32MaximumDictionaryApplyEntries ||
+@@ -416,7 +658,13 @@ void CFDictionaryAddValue(CFMutableDictionaryRef dictionary,
+ 
+ void CFDictionarySetValue(CFMutableDictionaryRef dictionary,
+                           const void *key, const void *value) {
+-    if(!dictionary || !key || !value) return;
++    if(!dictionary) return;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        LC32CustomDictionarySet(custom, key, value);
++        return;
++    }
++    if(!key || !value) return;
+     const LC32CoreFoundationCallbacksMode keyMode =
+         LC32DictionaryKeyMode(dictionary);
+     const LC32CoreFoundationCallbacksMode valueMode =
+@@ -435,7 +683,13 @@ void CFDictionaryReplaceValue(CFMutableDictionaryRef dictionary,
+ 
+ void CFDictionaryRemoveValue(CFMutableDictionaryRef dictionary,
+                              const void *key) {
+-    if(!dictionary || !key) return;
++    if(!dictionary) return;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        LC32CustomDictionaryRemove(custom, key);
++        return;
++    }
++    if(!key) return;
+     const LC32CoreFoundationCallbacksMode keyMode =
+         LC32DictionaryKeyMode(dictionary);
+     LC32_CF_CALL(LC32CoreFoundationOpDictionaryRemoveValue,
+@@ -444,5 +698,11 @@ void CFDictionaryRemoveValue(CFMutableDictionaryRef dictionary,
+ }
+ 
+ void CFDictionaryRemoveAllValues(CFMutableDictionaryRef dictionary) {
+-    if(dictionary) [(NSMutableDictionary *)dictionary removeAllObjects];
++    if(!dictionary) return;
++    LC32CustomCFDictionary *custom = LC32AsCustomDictionary(dictionary);
++    if(custom) {
++        if(custom->mutableFlag) LC32CustomDictionaryRemoveAll(custom);
++        return;
++    }
++    [(NSMutableDictionary *)dictionary removeAllObjects];
+ }
