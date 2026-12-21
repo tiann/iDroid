@@ -1,15 +1,13 @@
-From bdd7409e14014a5ecc93dc9d53ec22e3901b9597 Mon Sep 17 00:00:00 2001
+From bdd7409000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bomchii <bomchii@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 18:28:13 -0700
+Date: Sun, 20 Dec 2026 18:27:00 -0700
 Subject: [PATCH] OpenAL: bridge alcMacOSXMixerOutputRate helpers (fixes #100)
 
-Export and dispatch alcMacOSXMixerOutputRate and alcMacOSXGetMixerOutputRate with a 44.1 kHz fallback when the host lacks the extension proc or uses the silent simulator context. Fixes LiveContainer/LiveExec32#100.
+Export and dispatch alcMacOSXMixerOutputRate and alcMacOSXGetMixerOutputRate
+with a 44.1 kHz fallback when the host lacks the extension proc or uses the
+silent simulator context, and update LC32_OPENAL_OP_COUNT assertions to 96.
+Fixes LiveContainer/LiveExec32#100.
 ---
- GuestFrameworks/OpenAL/OpenAL.m   | 23 ++++++++++++++++
- HostFrameworks/OpenAL/OpenAL.mm   | 44 +++++++++++++++++++++++++++++++
- OpenALBridge/LC32OpenALProtocol.h |  2 ++
- 3 files changed, 69 insertions(+)
-
 diff --git a/GuestFrameworks/OpenAL/OpenAL.m b/GuestFrameworks/OpenAL/OpenAL.m
 index e571d09..35ece14 100644
 --- a/GuestFrameworks/OpenAL/OpenAL.m
@@ -121,7 +119,7 @@ index d0a5acf..2599a84 100644
              return 0;
      }
 diff --git a/OpenALBridge/LC32OpenALProtocol.h b/OpenALBridge/LC32OpenALProtocol.h
-index 2de0117..bf43641 100644
+index 2de0117..334ec92 100644
 --- a/OpenALBridge/LC32OpenALProtocol.h
 +++ b/OpenALBridge/LC32OpenALProtocol.h
 @@ -116,6 +116,8 @@ enum {
@@ -133,3 +131,22 @@ index 2de0117..bf43641 100644
  
      LC32_OPENAL_OP_COUNT
  };
+@@ -136,15 +138,15 @@ enum {
+ #if defined(__cplusplus)
+ static_assert(sizeof(uint32_t) == 4, "OpenAL protocol requires 32-bit words");
+ static_assert(sizeof(LC32OpenALPacket) == 32, "OpenAL packet layout changed");
+-static_assert(LC32_OPENAL_OP_COUNT == 94, "OpenAL opcode table changed");
++static_assert(LC32_OPENAL_OP_COUNT == 96, "OpenAL opcode table changed");
+ #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+ _Static_assert(sizeof(uint32_t) == 4, "OpenAL protocol requires 32-bit words");
+ _Static_assert(sizeof(LC32OpenALPacket) == 32, "OpenAL packet layout changed");
+-_Static_assert(LC32_OPENAL_OP_COUNT == 94, "OpenAL opcode table changed");
++_Static_assert(LC32_OPENAL_OP_COUNT == 96, "OpenAL opcode table changed");
+ #else
+ typedef char LC32OpenALUInt32MustBeFourBytes[(sizeof(uint32_t) == 4) ? 1 : -1];
+ typedef char LC32OpenALPacketMustBe32Bytes[(sizeof(LC32OpenALPacket) == 32) ? 1 : -1];
+-typedef char LC32OpenALMustHave93Opcodes[(LC32_OPENAL_OP_COUNT == 94) ? 1 : -1];
++typedef char LC32OpenALMustHave95Opcodes[(LC32_OPENAL_OP_COUNT == 96) ? 1 : -1];
+ #endif
+ 
+ #endif /* LC32_OPENAL_PROTOCOL_H */
