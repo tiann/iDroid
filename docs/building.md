@@ -34,8 +34,9 @@ The repository carries a `.gitattributes` that keeps shell scripts, Python scrip
 A clone made before that file existed may still have CRLF in those files, and
 `git add --renormalize .` does not fix that: it only re-applies the conversion to the index and
 leaves the working-tree files as they are. After pulling the attributes, save any local work,
-then make a fresh clone or add a new worktree (`git worktree add ../idroid-lf <branch>`), and
-check with `git ls-files --eol` that the covered files show `w/lf`. No configuration change or
+then make a fresh clone or add a new worktree (`git worktree add --detach ../idroid-lf HEAD`,
+which works even when the branch is already checked out), and check with `git ls-files --eol`
+that the covered files show `w/lf`. No configuration change or
 normalization commit is needed.
 
 ## Building the APK
