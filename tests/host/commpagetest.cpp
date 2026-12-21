@@ -3,6 +3,7 @@
 // The commpage's CPU quiescent counter (kernel/commpage.cpp): it moves on traps, not faster
 // than once in 4 ms however many threads and forked processes trap, a token as dispatch_once
 // keeps it becomes "done for everybody", and the guest cannot write the page.
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -142,6 +143,47 @@ bool cluster_pages_match(const cpu_topo::Info& topo) {
   return true;
 }
 
+void on_wake(int) {}
+
+// mach_wait_until: an absolute deadline in absolute_time() ticks. Bounds are wide on purpose.
+void test_wait_until() {
+  const uint64_t second = commpage::kFrequency;
+  auto timed = [](uint64_t deadline, uint64_t* result) {
+    const double t0 = ms();
+    *result = commpage::wait_until(deadline);
+    return (ms() - t0) / 1000;
+  };
+  uint64_t r = 99;
+  double took = timed(commpage::absolute_time() - 1, &r);
+  check(r == 0 && took < 2, "a deadline just past returns success at once");
+  took = timed(1, &r);
+  check(r == 0 && took < 2, "a deadline of 1 returns success at once");
+  took = timed(0, &r);
+  check(r == 0 && took < 2, "a deadline of 0 returns success at once");
+  took = timed(commpage::absolute_time() + second / 10, &r);
+  check(r == 0 && took >= 0.05 && took < 10, "a short wait returns success after the time");
+
+  // A signal with a handler and no SA_RESTART ends the sleep, as it does a guest's.
+  struct sigaction sa {};
+  sa.sa_handler = on_wake;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGUSR1, &sa, nullptr);
+  const uint64_t cases[] = {commpage::absolute_time() + 60 * second, UINT64_MAX};
+  const char* names[] = {"a deadline a minute away", "a deadline of UINT64_MAX"};
+  for (int i = 0; i < 2; ++i) {
+    pthread_t self = pthread_self();
+    std::thread kicker([self] {
+      usleep(200000);
+      pthread_kill(self, SIGUSR1);
+    });
+    took = timed(cases[i], &r);
+    kicker.join();
+    char what[96];
+    snprintf(what, sizeof what, "%s is ended early by a signal with 14", names[i]);
+    check(r == 14 && took >= 0.1 && took < 30, what);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -255,6 +297,8 @@ int main() {
     check(commpage::ticks_to_ns_saturating(t) == UINT64_MAX, "a far count holds at the maximum");
   check(commpage::ticks_to_ns_saturating(1ull << 59) > 1000000000ull * 3600 * 24 * 365 * 100,
         "a count that wrapped in 64 bits to a short sleep does not");
+
+  test_wait_until();
 
   printf(g_fails ? "%d failures\n" : "done\n", g_fails);
   return g_fails != 0;
