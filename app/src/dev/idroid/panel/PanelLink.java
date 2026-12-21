@@ -50,7 +50,6 @@ final class PanelLink {
     private static final int GAMEPAD_TOUCH = 0x54474449;  // 'IDGT'
     private static final int GAMEPAD_COLOR = 0x43474449;  // 'IDGC'
     private static final int GAMEPAD_ENABLE = 0x45474449; // 'IDGE'
-    volatile int panelOrientation = 1;
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
@@ -213,7 +212,6 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
-        if (sensor == MotionSensors.ORIENTATION && x >= 1 && x <= 4) panelOrientation = (int) x;
         if (!running || socket == null) return;
         if (outbox.isEmpty()) notifyAll();
         outbox.reading(nanos, sensor, x, y, z);

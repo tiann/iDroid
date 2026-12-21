@@ -36,16 +36,16 @@ final class Mouse {
 
     /** Do not sum a batch. Each hardware sample has its own time and axes, including
      * relative axes that some hosts provide along with an absolute cursor position. */
-    static void samples(MouseState state, int slot, MotionEvent e, boolean captured, int orientation) {
+    static void samples(MouseState state, int slot, MotionEvent e, boolean captured) {
         boolean relative = captured || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
         int action = e.getActionMasked(), button = e.getActionButton(), buttons = e.getButtonState();
         for (int h = 0; h < e.getHistorySize(); h++) {
-            state.sample(PanelView.timeOf(e, h), slot, action, button, buttons, orientation, relative,
+            state.sample(PanelView.timeOf(e, h), slot, action, button, buttons, relative,
                     e.getHistoricalX(h), e.getHistoricalY(h), e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, h),
                     e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, h),
                     e.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, h), e.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, h));
         }
-        state.sample(PanelView.timeOf(e), slot, action, button, buttons, orientation, relative,
+        state.sample(PanelView.timeOf(e), slot, action, button, buttons, relative,
                 e.getX(), e.getY(), e.getAxisValue(MotionEvent.AXIS_RELATIVE_X), e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y),
                 e.getAxisValue(MotionEvent.AXIS_HSCROLL), e.getAxisValue(MotionEvent.AXIS_VSCROLL));
     }

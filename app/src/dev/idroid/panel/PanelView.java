@@ -2265,7 +2265,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean mouseEvent(MotionEvent e, boolean captured) {
         if (!mice.active()) return true;
         int slot = mouseSlot(e.getDeviceId());
-        if (slot >= 0) Mouse.samples(mice, slot, e, captured, link.panelOrientation);
+        if (slot >= 0) Mouse.samples(mice, slot, e, captured);
         return true;
     }
 
