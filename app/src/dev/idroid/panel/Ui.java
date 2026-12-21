@@ -540,8 +540,9 @@ final class Ui {
         choices.addView(list, new FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
         if (labels.length > 8) {
+            // Let the list shrink in short windows, keeping the title and Cancel visible.
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(54 * 8));
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(54 * 8), 1);
             sheet.addView(choices, clp);
         } else {
             sheet.addView(choices, new LinearLayout.LayoutParams(
