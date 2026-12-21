@@ -214,7 +214,8 @@ struct Reply {
   uint64_t client;
   uint64_t key;
   // A block of the region the client now holds, to map at its window's base + the offset;
-  // a size of 0 is none.
+  // a size of 0 is none. A kMethod reply with map_size != 0 may also carry a backing fd via
+  // SCM_RIGHTS, which is mapped from offset 0 instead of the shared region fd at map_offset.
   uint64_t map_offset;
   uint64_t map_size;
   uint64_t out[kScalars];

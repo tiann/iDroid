@@ -55,6 +55,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -363,6 +364,24 @@ struct SurfaceBlock {
 // display's event made of it.
 
 
+struct DmaHeapAllocationData {
+  uint64_t len;
+  uint32_t fd;
+  uint32_t fd_flags;
+  uint64_t heap_flags;
+};
+constexpr unsigned long kDmaHeapIoctlAlloc = _IOWR('H', 0x0, DmaHeapAllocationData);
+
+int alloc_dma_heap(int heap_fd, uint64_t bytes) {
+  DmaHeapAllocationData data = {};
+  data.len = bytes;
+  data.fd_flags = O_RDWR | O_CLOEXEC;
+  int r;
+  do r = ioctl(heap_fd, kDmaHeapIoctlAlloc, &data);
+  while (r < 0 && errno == EINTR);
+  return r < 0 ? -1 : static_cast<int>(data.fd);
+}
+
 // A guest process's client: its context, its blocks and its queues.
 struct Client {
   uint64_t id = 0;
@@ -378,6 +397,7 @@ struct Client {
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   // Under blocks_lock_. A guest can retry a failed allocation thousands of times a second.
   uint64_t block_misses = 0, last_miss_log_ns = 0;
+  std::map<uint64_t, int> block_fds;    // region offset -> owned /dev/dma_heap/system fd
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
@@ -512,6 +532,24 @@ class Host {
       say("the region's file is not among this process's");
       return false;
     }
+    const uint64_t probe_backing = rvg_graphics_device_dma_buf_backing_size(device_, kPage);
+    if (probe_backing > 0) {
+      const int hfd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+      if (hfd >= 0) {
+        const int test_fd = alloc_dma_heap(hfd, probe_backing);
+        if (test_fd >= 0) {
+          close(test_fd);
+          dma_heap_fd_ = hfd;
+          say("region blocks: /dev/dma_heap/system dma-bufs (%llu KiB -> %llu bytes)",
+              (unsigned long long)(kPage >> 10), (unsigned long long)probe_backing);
+        } else {
+          say("region blocks: /dev/dma_heap/system alloc failed (%s), using memfd", strerror(errno));
+          close(hfd);
+        }
+      } else {
+        say("region blocks: /dev/dma_heap/system unavailable (%s), using memfd", strerror(errno));
+      }
+    }
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
@@ -582,6 +620,7 @@ class Host {
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
+      bool close_pass_fd = false;
       switch (rq.op) {
         case gpulink::kHello: {
           Record r = {};
@@ -807,7 +846,8 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out,
+                           &pass_fd, &close_pass_fd);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -816,7 +856,9 @@ class Host {
           rp.result = kIOReturnUnsupported;
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      const bool sent = send_packet(fd, rp, struct_out, pass_fd);
+      if (close_pass_fd && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;
     }
     if (peer) {
       {
@@ -1614,15 +1656,21 @@ class Host {
   void close_context(Client& c) {
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
+    std::map<uint64_t, int> block_fds;
     bool had;
     {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
+      block_fds.swap(c.block_fds);
       if (!queues.empty()) queue_waiters_.removed();
       had = c.has_context;
     }
-    if (!had) return;
+    if (!had) {
+      for (const auto& [offset, bfd] : block_fds)
+        if (bfd >= 0) close(bfd);
+      return;
+    }
     surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
@@ -1656,10 +1704,16 @@ class Host {
         reclaiming_ += static_cast<uint32_t>(blocks.size());
       }
       for (const auto& [offset, bytes] : blocks) {
-        zero_block(offset, bytes);
+        auto fdit = block_fds.find(offset);
+        bool restored = true;
+        if (fdit != block_fds.end()) {
+          restored = release_dma_buf_block(offset, bytes, fdit->second);
+        } else {
+          zero_block(offset, bytes);
+        }
         {
           std::lock_guard<std::mutex> reclaim(blocks_lock_);
-          give_block(offset, bytes);
+          if (restored) give_block(offset, bytes);
           --reclaiming_;
         }
         blocks_changed_.notify_all();
@@ -1675,6 +1729,7 @@ class Host {
   struct BlockReturn {
     Client* owner;
     uint64_t seqno, offset, bytes;
+    int dmabuf_fd = -1;
   };
 
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
@@ -1701,15 +1756,20 @@ class Host {
     });
     const auto status = status_of(reply);
     if (status == RGFX_STATUS_OK) {
-      reclaim_block(block.offset, block.bytes);
+      reclaim_block(block.offset, block.bytes, block.dmabuf_fd);
     } else {
       say("context %u: the release of the block at %#llx was answered %u; it stays held",
           block.owner->context, (unsigned long long)block.offset, status);
+      if (block.dmabuf_fd >= 0) {
+        std::lock_guard<std::mutex> hold(lock_);
+        held_block_fds_.push_back(block.dmabuf_fd);
+      }
     }
   }
 
-  void return_block(Client& c, const RgfxBlockRelease& release, bool had_queue) {
-    BlockReturn block{&c, 0, release.offset, release.size};
+  void return_block(Client& c, const RgfxBlockRelease& release, bool had_queue,
+                    int dmabuf_fd = -1) {
+    BlockReturn block{&c, 0, release.offset, release.size, dmabuf_fd};
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
@@ -1864,15 +1924,16 @@ class Host {
   }
 
   // Zeroes detached pages off blocks_lock_, then returns the range to free_ and wakes waiters.
-  void reclaim_block(uint64_t offset, uint64_t bytes) {
+  void reclaim_block(uint64_t offset, uint64_t bytes, int dmabuf_fd = -1) {
     {
       std::lock_guard<std::mutex> hold(blocks_lock_);
       ++reclaiming_;
     }
-    zero_block(offset, bytes);
+    const bool restored = dmabuf_fd >= 0 ? release_dma_buf_block(offset, bytes, dmabuf_fd)
+                                         : (zero_block(offset, bytes), true);
     {
       std::lock_guard<std::mutex> hold(blocks_lock_);
-      give_block(offset, bytes);
+      if (restored) give_block(offset, bytes);
       --reclaiming_;
     }
     blocks_changed_.notify_all();
@@ -1903,6 +1964,24 @@ class Host {
     return offset - it->first <= it->second && length <= it->second - (offset - it->first);
   }
 
+  bool restore_region_memfd(uint64_t offset, uint64_t bytes) {
+    uint8_t* at = const_cast<uint8_t*>(region_) + offset;
+    if (mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, region_fd_,
+             static_cast<off_t>(offset)) == MAP_FAILED) {
+      say("remap region block at %#llx (%llu bytes) back to memfd failed: %s",
+          (unsigned long long)offset, (unsigned long long)bytes, strerror(errno));
+      return false;
+    }
+    return true;
+  }
+
+  bool release_dma_buf_block(uint64_t offset, uint64_t bytes, int dmabuf_fd) {
+    rvg_graphics_device_unregister_region_dma_buf(device_, offset, bytes);
+    const bool restored = restore_region_memfd(offset, bytes);
+    if (dmabuf_fd >= 0) close(dmabuf_fd);
+    return restored;
+  }
+
   // ---- a client's calls ----------------------------------------------------------------------
 
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
@@ -1924,14 +2003,15 @@ class Host {
   }
 
   int32_t call(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+               int* pass_fd, bool* close_pass_fd) {
     {
       std::lock_guard<std::mutex> hold(lock_);
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
+    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd, close_pass_fd);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -1988,7 +2068,8 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+                   int* pass_fd, bool* close_pass_fd) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -2124,6 +2205,57 @@ class Host {
             if (is_gone) return kIOReturnAborted;
           }
         }
+        int dmabuf_fd = -1;
+        if (dma_heap_fd_ >= 0) {
+          const uint64_t backing = rvg_graphics_device_dma_buf_backing_size(device_, bytes);
+          if (backing > 0) {
+            dmabuf_fd = alloc_dma_heap(dma_heap_fd_, backing);
+            if (dmabuf_fd >= 0) {
+              const int dup_fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 3);
+              if (dup_fd < 0) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true))
+                  say("region dma-buf dup failed (%s), falling back to memfd", strerror(errno));
+                close(dmabuf_fd);
+                dmabuf_fd = -1;
+              } else {
+                uint8_t* at = const_cast<uint8_t*>(region_) + offset;
+                if (mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dmabuf_fd, 0) ==
+                    MAP_FAILED) {
+                  static std::atomic<bool> logged{false};
+                  if (!logged.exchange(true))
+                    say("region dma-buf mmap failed (%llu bytes: %s), falling back to memfd",
+                        (unsigned long long)bytes, strerror(errno));
+                  close(dup_fd);
+                  if (!restore_region_memfd(offset, bytes)) {
+                    close(dmabuf_fd);
+                    std::lock_guard<std::mutex> hold(lock_);
+                    c.blocks.erase(offset);
+                    return kIOReturnNoResources;
+                  }
+                  close(dmabuf_fd);
+                  dmabuf_fd = -1;
+                } else if (rvg_graphics_device_register_region_dma_buf(device_, offset, bytes,
+                                                                         dmabuf_fd) != RVG_OK) {
+                  close(dup_fd);
+                  if (!restore_region_memfd(offset, bytes)) {
+                    close(dmabuf_fd);
+                    std::lock_guard<std::mutex> hold(lock_);
+                    c.blocks.erase(offset);
+                    return kIOReturnNoResources;
+                  }
+                  close(dmabuf_fd);
+                  dmabuf_fd = -1;
+                } else {
+                  *pass_fd = dup_fd;
+                  *close_pass_fd = true;
+                  std::lock_guard<std::mutex> hold(lock_);
+                  c.block_fds[offset] = dmabuf_fd;
+                }
+              }
+            }
+          }
+        }
         // Its grant is on the control ring before the process learns of the block.
         RgfxBlockGrant grant = {};
         grant.header.type = RGFX_CMD_BLOCK_GRANT;
@@ -2140,6 +2272,7 @@ class Host {
         if (n_in != 1) return kIOReturnBadArgument;
         uint64_t bytes = 0;
         bool had_queue = false;
+        int dmabuf_fd = -1;
         {
           std::lock_guard<std::mutex> hold(lock_);
           auto it = c.blocks.find(in[0]);
@@ -2148,6 +2281,11 @@ class Host {
           // No longer the client's to name. A queue whose ring lies in it is the client's to
           // destroy first; one left is no longer watched.
           c.blocks.erase(it);
+          auto fdit = c.block_fds.find(in[0]);
+          if (fdit != c.block_fds.end()) {
+            dmabuf_fd = fdit->second;
+            c.block_fds.erase(fdit);
+          }
           auto in_block = [&](uint64_t at) { return at >= in[0] && at - in[0] < bytes; };
           auto rm = std::remove_if(c.queues.begin(), c.queues.end(), [&](const Queue& q) {
             return in_block(q.create.submit_offset) || in_block(q.create.complete_offset);
@@ -2164,7 +2302,7 @@ class Host {
         release.context = c.context;
         release.offset = in[0];
         release.size = bytes;
-        return_block(c, release, had_queue);
+        return_block(c, release, had_queue, dmabuf_fd);
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodQueueCreate: {
@@ -4052,6 +4190,8 @@ class Host {
   volatile uint8_t* region_ = nullptr;
   uint64_t size_ = 0;
   int region_fd_ = -1;
+  int dma_heap_fd_ = -1;
+  std::vector<int> held_block_fds_;  // dma-buf fds kept alive after refused BLOCK_RELEASE (lock_)
   uint64_t features_ = 0, taken_ = 0;
   uint32_t features_ext_ = 0;
 

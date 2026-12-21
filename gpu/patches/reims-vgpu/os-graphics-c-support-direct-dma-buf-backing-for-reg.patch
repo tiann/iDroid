@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hiviki <burugou05@gmail.com>
+Date: Sun, 20 Dec 2026 22:03:44 +0900
+Subject: [PATCH] os,graphics,c: support direct dma-buf backing for region
+ blocks
+
+Allow hosts on platforms where VK_EXT_external_memory_host and /dev/udmabuf are unavailable (e.g. Android Adreno) to register per-block dma-buf descriptors over region sub-ranges and bypass /dev/udmabuf in dma_buf_of_host.
+
+Adds:
+- os::files::register_dma_buf / unregister_dma_buf / dma_buf_covering (outside VMA budget accounting)
+- dma_buf_of_host fast path returning a cloned registered dma-buf fd and adjusted offsets for single-run queries
+- rvg_graphics_device_dma_buf_backing_size, rvg_graphics_device_register_region_dma_buf, and rvg_graphics_device_unregister_region_dma_buf C APIs
+
+Upstream-Status: Pending
+Signed-off-by: hiviki <burugou05@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      | 16 ++++
+ crates/reims-vgpu-c/src/graphics.rs           | 93 +++++++++++++++++++
+ crates/reims-vgpu-vulkan/src/os.rs            |  2 +
+ crates/reims-vgpu-vulkan/src/os/files.rs      | 51 ++++++++++
+ .../src/os/linux/device_lend.rs               | 49 +++++++++-
+ .../src/rt_platform/device.rs                 | 11 +++
+ crates/reims-vgpu/src/graphics.rs             | 54 +++++++++++
+ crates/reims-vgpu/src/platform.rs             |  7 ++
+ crates/reims-vgpu/src/platform/rt.rs          |  7 ++
+ 9 files changed, 289 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 3d52d34f09f116afa4a9e452d2c4045f94aeb423..c732b2ff717856af62ffad566386ad53a34e4383 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -981,6 +981,22 @@ void rvg_write_counts(void);
+ // `device` is a live graphics device handle; `size` is NULL or writable.
+ void *rvg_graphics_device_region(const RvgGraphicsDevice *device, uint64_t *size);
+ 
++// Backing size in bytes required for a direct Linux dma-buf of `len` logical bytes on a device
++// that cannot import host memory by pointer; 0 if host-pointer imports are supported or direct
++// dma-buf imports are unavailable. Calls back: never.
++uint64_t rvg_graphics_device_dma_buf_backing_size(const RvgGraphicsDevice *device, uint64_t len);
++
++// Registers `[offset, offset + len)` of the device's region as backed directly by a dma-buf
++// descriptor `fd` (from offset 0). The library duplicates `fd` and does not take ownership of
++// the caller's descriptor. Calls back: never.
++RvgStatus rvg_graphics_device_register_region_dma_buf(RvgGraphicsDevice *device, uint64_t offset,
++                                                      uint64_t len, int fd);
++
++// Unregisters `[offset, offset + len)` of the device's region from direct dma-buf lookup.
++// Calls back: never.
++RvgStatus rvg_graphics_device_unregister_region_dma_buf(RvgGraphicsDevice *device, uint64_t offset,
++                                                        uint64_t len);
++
+ // The device's scanouts, those of displays 1 and up on a device whose displays have a connected
+ // state (RvgGraphicsDeviceConfig's `connected_displays`): their first byte, page-aligned, right
+ // past the region's last (rvg_graphics_device_region), and, through `size` where it is not NULL,
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 6a3b1899aeaad2a86a2634c676ed950ee166b8a1..098b86984878781d04163fb1862e1a086738a2e0 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1026,6 +1026,99 @@ pub extern "C" fn rvg_write_counts() {
+     })
+ }
+ 
++/// Backing size in bytes required for a direct Linux dma-buf of `len` logical bytes on a device
++/// that cannot import host memory by pointer; 0 if host-pointer imports are supported or direct
++/// dma-buf imports are unavailable. Calls back: never.
++///
++/// # Safety
++/// `device` is a live graphics device handle.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_dma_buf_backing_size(
++    device: *const RvgGraphicsDevice,
++    len: u64,
++) -> u64 {
++    ffi::export(|| {
++        if device.is_null() {
++            return 0;
++        }
++        // SAFETY: the caller's contract.
++        let d = unsafe { live(device, "rvg_graphics_device_dma_buf_backing_size") };
++        d.device.dma_buf_backing_size(len)
++    })
++}
++
++/// Registers `[offset, offset + len)` of the device's region as backed directly by a dma-buf
++/// descriptor `fd` (from offset 0). The library duplicates `fd` and does not take ownership of
++/// the caller's descriptor. Calls back: never.
++///
++/// # Safety
++/// `device` is a live graphics device handle; `fd` is an open dma-buf descriptor.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_register_region_dma_buf(
++    device: *mut RvgGraphicsDevice,
++    offset: u64,
++    len: u64,
++    fd: i32,
++) -> RvgStatus {
++    ffi::export(|| {
++        if device.is_null() || fd < 0 {
++            return RVG_ERR_INVALID_ARGUMENT;
++        }
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        {
++            use std::os::fd::BorrowedFd;
++            // SAFETY: the caller's contract.
++            let d = unsafe { live(device, "rvg_graphics_device_register_region_dma_buf") };
++            // SAFETY: `fd >= 0` is an open descriptor for the duration of this call.
++            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
++            let Ok(owned) = borrowed.try_clone_to_owned() else {
++                return crate::status::RVG_ERR_HOST_RESOURCES;
++            };
++            match d.device.register_region_dma_buf(offset, len, owned) {
++                Ok(()) => RVG_OK,
++                Err(e) => status(e),
++            }
++        }
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        {
++            let _ = (offset, len);
++            RVG_ERR_INVALID_ARGUMENT
++        }
++    })
++}
++
++/// Unregisters `[offset, offset + len)` of the device's region from direct dma-buf lookup.
++/// Calls back: never.
++///
++/// # Safety
++/// `device` is a live graphics device handle.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_unregister_region_dma_buf(
++    device: *mut RvgGraphicsDevice,
++    offset: u64,
++    len: u64,
++) -> RvgStatus {
++    ffi::export(|| {
++        if device.is_null() {
++            return RVG_ERR_INVALID_ARGUMENT;
++        }
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        {
++            // SAFETY: the caller's contract.
++            let d = unsafe { live(device, "rvg_graphics_device_unregister_region_dma_buf") };
++            match d.device.unregister_region_dma_buf(offset, len) {
++                Ok(()) => RVG_OK,
++                Err(e) => status(e),
++            }
++        }
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        {
++            let _ = (offset, len);
++            RVG_ERR_INVALID_ARGUMENT
++        }
++    })
++}
++
+ /// The device's region: its first byte, page-aligned, and, through `size` where it is not NULL,
+ /// its size, a power of two. The host maps it into the guest as BAR 2, once; it is memory of the
+ /// host's process (on Linux a shared mapping of a memfd of the library's, on macOS private
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 5c18c27f10b760f1170b5d75e31abcaf26f80ca3..f3bd4de3798c73e5ee0cb9e4350dcc93fd6ce449 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -117,6 +117,8 @@ pub use host_os::{
+ /// files for one that pins a pointer's pages, held so while it does, on Linux
+ /// (`os/linux/device_lend.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
++pub use files::{register_dma_buf, unregister_dma_buf};
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub use host_os::{
+     LendRefusal, LentDmaBuf, MappingsHeld, dma_buf_of_host, hold_mappings, map_for_pointer,
+     mappings_held,
+diff --git a/crates/reims-vgpu-vulkan/src/os/files.rs b/crates/reims-vgpu-vulkan/src/os/files.rs
+index f3f802315ac6e25858c9d5d211b670d977271206..5956a78ab7660afc69430a8b4a174033471c52ff 100644
+--- a/crates/reims-vgpu-vulkan/src/os/files.rs
++++ b/crates/reims-vgpu-vulkan/src/os/files.rs
+@@ -759,6 +759,57 @@ impl Drop for Registration {
+     }
+ }
+ 
++/// A host VA range backed directly by a dma-buf descriptor (for example a region block allocated
++/// from `/dev/dma_heap/system`), kept outside `TABLE`'s VMA accounting.
++#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
++#[derive(Debug)]
++struct DmaBufRange {
++    end: u64,
++    file: Arc<HostFile>,
++}
++
++#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
++static DMA_BUFS: Mutex<BTreeMap<u64, DmaBufRange>> = Mutex::new(BTreeMap::new());
++
++/// Registers `length` bytes from `first` as backed directly by the dma-buf `file` (from offset 0).
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub fn register_dma_buf(first: u64, length: u64, file: Arc<HostFile>) {
++    let Some(end) = first.checked_add(length) else {
++        return;
++    };
++    if first >= end {
++        return;
++    }
++    let mut map = DMA_BUFS.lock();
++    map.insert(first, DmaBufRange { end, file });
++}
++
++/// Unregisters the direct dma-buf mapping at `first` for `length` bytes.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub fn unregister_dma_buf(first: u64, length: u64) {
++    let Some(end) = first.checked_add(length) else {
++        return;
++    };
++    let mut map = DMA_BUFS.lock();
++    if map.get(&first).is_some_and(|r| r.end == end) {
++        map.remove(&first);
++    }
++}
++
++/// If `first..first+length` lies completely inside a registered direct dma-buf range, returns
++/// `(file, total_len, offset_in_buf)`.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub(crate) fn dma_buf_covering(first: u64, length: u64) -> Option<(Arc<HostFile>, u64, u64)> {
++    let end = first.checked_add(length)?;
++    let map = DMA_BUFS.lock();
++    let (&start, range) = map.range(..=first).next_back()?;
++    if end <= range.end {
++        Some((Arc::clone(&range.file), range.end - start, first - start))
++    } else {
++        None
++    }
++}
++
+ #[cfg(test)]
+ pub(crate) mod tests {
+     use super::*;
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+index 2a56f8f94778ed5406a8b5664a607dc548cdf056..c22353187fc6be03f032447e579739f6aafd9444 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+@@ -65,8 +65,26 @@ pub fn dma_buf_of_host(
+     ranges: &[(u64, u64)],
+ ) -> Result<LentDmaBuf, LendRefusal> {
+     let first = first.as_ptr().addr().to_u64();
+-    let (pages, offsets) = pages_of(first, length, vm::page_size(), ranges)
++    let (pages, mut offsets) = pages_of(first, length, vm::page_size(), ranges)
+         .map_err(|why| LendRefusal::Refused(why.to_owned()))?;
++    if pages.len() == 1 {
++        let (page_start, page_len) = pages[0];
++        if let Some((file, total_len, offset_in_buf)) =
++            crate::os::files::dma_buf_covering(page_start, page_len)
++        {
++            let fd = file
++                .try_clone()
++                .map_err(|e| LendRefusal::Refused(format!("a dma-buf not cloned: {e}")))?;
++            for off in &mut offsets {
++                *off = off.saturating_add(offset_in_buf);
++            }
++            return Ok(LentDmaBuf {
++                fd,
++                size: total_len,
++                offsets,
++            });
++        }
++    }
+     let size = pages.iter().map(|&(_, length)| length).sum();
+     match dma_buf::of_ranges(&pages) {
+         Ok(fd) => Ok(LentDmaBuf { fd, size, offsets }),
+@@ -500,4 +518,33 @@ mod tests {
+             assert!(pages_of(first, 0x8000, page, bad).is_err(), "{bad:?}");
+         }
+     }
++
++    #[test]
++    fn registered_dma_buf_bypasses_udmabuf_for_whole_and_sub_ranges() {
++        use std::sync::Arc;
++        let page = vm::page_size();
++        let len = 4 * page;
++        let file = vm::memfd(len).expect("memfd");
++        let base = 0x7000_0000_0000u64;
++        crate::os::files::register_dma_buf(base, len, Arc::clone(&file));
++
++        let ptr = |addr: u64| {
++            NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(addr.to_usize())).unwrap()
++        };
++
++        // Whole range
++        let whole = dma_buf_of_host(ptr(base), len, &[(0, len)]).expect("whole dma-buf");
++        assert_eq!(whole.size, len);
++        assert_eq!(whole.offsets, [0]);
++
++        // Sub-range with non-zero page + byte offset
++        let sub = dma_buf_of_host(ptr(base + page + 0x80), page, &[(0, 0x200)])
++            .expect("sub-range dma-buf");
++        assert_eq!(sub.size, len);
++        assert_eq!(sub.offsets, [page + 0x80]);
++
++        // Unregistered range no longer hits the fast path
++        crate::os::files::unregister_dma_buf(base, len);
++        assert!(crate::os::files::dma_buf_covering(base, len).is_none());
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 6b5a706dd6b836ee33ce73ded6064054e57921bc..f73b7047868d5f0bb84c3179fc7f08356af56602 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2509,6 +2509,17 @@ impl RtDevice {
+     pub fn host_gpu(&self) -> HostGpu {
+         self.host_gpu
+     }
++
++    /// Backing size in bytes required for a direct Linux dma-buf of `len` logical bytes on a
++    /// device that cannot import host memory by pointer; `None` if host-pointer imports are
++    /// supported or dma-buf imports are unavailable.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub fn dma_buf_backing_size(&self, len: u64) -> Option<u64> {
++        if self.rt.imports_host_memory() {
++            return None;
++        }
++        self.rt.dma_buf_backing_size(len)
++    }
+ }
+ 
+ /// Why the platform has no device.
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 56cda1d1360742cad94f1854b7f517c72789569d..33e7298c89e3fa46969e7896e70dccaa3c3a9616 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1879,6 +1879,60 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+         self.device.region_size()
+     }
+ 
++    /// Backing size in bytes required for a direct Linux dma-buf of `len` logical bytes on a
++    /// device that cannot import host memory by pointer; `0` if not needed or unavailable.
++    pub fn dma_buf_backing_size(&self, len: u64) -> u64 {
++        let Some(control) = self.ending.upgrade() else {
++            return 0;
++        };
++        control
++            .platform
++            .dma_buf_backing_size(&control.device, len)
++            .unwrap_or(0)
++    }
++
++    /// Registers `[offset, offset + len)` of the device's region as backed directly by the
++    /// duplicated dma-buf descriptor `fd` (from offset 0).
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub fn register_region_dma_buf(
++        &self,
++        offset: u64,
++        len: u64,
++        fd: std::os::fd::OwnedFd,
++    ) -> Result<(), Error> {
++        let size = self.device.region_size();
++        let page = 4096u64;
++        if len == 0
++            || offset % page != 0
++            || len % page != 0
++            || offset > size
++            || len > size - offset
++        {
++            return Err(Error::InvalidArgument);
++        }
++        let first = (self.device.region_base() as usize as u64).wrapping_add(offset);
++        reims_vgpu_vulkan::os::register_dma_buf(first, len, Arc::new(fd));
++        Ok(())
++    }
++
++    /// Unregisters `[offset, offset + len)` of the device's region from direct dma-buf lookup.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub fn unregister_region_dma_buf(&self, offset: u64, len: u64) -> Result<(), Error> {
++        let size = self.device.region_size();
++        let page = 4096u64;
++        if len == 0
++            || offset % page != 0
++            || len % page != 0
++            || offset > size
++            || len > size - offset
++        {
++            return Err(Error::InvalidArgument);
++        }
++        let first = (self.device.region_base() as usize as u64).wrapping_add(offset);
++        reims_vgpu_vulkan::os::unregister_dma_buf(first, len);
++        Ok(())
++    }
++
+     /// What the display shows now, read back (`read`'s module doc): the guest's scanout, or the
+     /// IOSurface its display pipe presents, through the display's colour, as the window draws it
+     /// into a drawable of the display's mode, written into `dst` as rows of `width * 4` bytes,
+diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+index c40f30cda40a158a176db8509c91929edaa30528..680a5ee0d7607131814fa8e37aa12c9f6bdf7d3d 100644
+--- a/crates/reims-vgpu/src/platform.rs
++++ b/crates/reims-vgpu/src/platform.rs
+@@ -333,6 +333,13 @@ pub trait ApiPlatform: Platform {
+         None
+     }
+ 
++    /// Backing size in bytes required for a direct Linux dma-buf of `len` logical bytes on a
++    /// device that cannot import host memory by pointer; `None` by default.
++    fn dma_buf_backing_size(&self, device: &Self::Device, len: u64) -> Option<u64> {
++        let _ = (device, len);
++        None
++    }
++
+     /// The host's hardware video for a graphics device on `device`, the guest's video driver's
+     /// (`crate::GraphicsVideo`), whose host APIs' threads and waits are `runtime`'s; `None` where
+     /// the platform has none, and by default.
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index d49e792ae247040391bb2d4cbb7dbadf45f7649f..a77917cdc9c7a1ae6186b90b4e401d2288d268f3 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -154,6 +154,13 @@ impl ApiPlatform for RtPlatform {
+         }
+     }
+ 
++    /// Backing size in bytes required for a direct Linux dma-buf of `len` logical bytes when
++    /// host-pointer imports are unavailable.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    fn dma_buf_backing_size(&self, device: &<Self as Platform>::Device, len: u64) -> Option<u64> {
++        device.dma_buf_backing_size(len)
++    }
++
+     /// The whole texture, through rt's `getBytes:` (`RtTexture::read_pixels`); `dst` is left as
+     /// it was where rt refuses it, counted.
+     fn read_pixels(

@@ -63,6 +63,8 @@ struct Host {
     assert(answered == posted);
     cleared = offset;
   }
+  std::vector<int> held_block_fds_;
+  bool release_dma_buf_block(uint64_t, uint64_t, int) { return true; }
 ''' + methods('  struct BlockReturn {', '  void release_loop()') + r'''
   std::array<BlockReturn, kReturnSlots> returns_{};
 ''' + methods('  struct BlockDeadline', '  // Reclaim detached pages') + methods(

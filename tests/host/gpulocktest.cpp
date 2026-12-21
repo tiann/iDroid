@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -142,6 +143,7 @@ static_assert(sizeof(Record) == 48);
 struct MockHost {
   int listen_fd = -1;
   int region_fd = -1;
+  int block_fd = -1;
   std::string name;
   std::atomic<bool> open_seen{false};
   std::atomic<bool> registering{false}, complete{false}, drained{false};
@@ -201,14 +203,24 @@ struct MockHost {
           if (rq.scalars_in == 3 && rq.in[1] != 17) rp.result = -1;
           if (rq.in[0] == 99) rp.scalars_out = 0;
           break;
-        case gpulink::kMethod:
+        case gpulink::kMethod: {
           if (rq.selector == 0x109 && rq.scalars_in == 8 && rq.in[4] == 11) {
             registering = true;
             const auto deadline = now_ms() + 3000;
             while (!complete && !stop && now_ms() < deadline) usleep(1000);
             drained = true;
+          } else if (rq.selector == 0x100 /* OpenContext */) {
+            rp.scalars_out = 5;
+            rp.out[0] = 1;
+          } else if (rq.selector == 0x101 /* Alloc */ && block_fd >= 0) {
+            rp.scalars_out = 1;
+            rp.out[0] = 0x10000;
+            rp.map_offset = 0x10000;
+            rp.map_size = 0x4000;
+            pass_fd = block_fd;
           }
           break;
+        }
         case gpulink::kSurfaceClientGone:
           rp.scalars_out = 1;
           if (rq.in[0] == 1 && drained) rp.out[0] = 1;
@@ -384,6 +396,86 @@ int main() {
   };
   check_bad_arch("metal_apple", "malformed non-vulkan architecture_name yields no pci_ids");
   check_bad_arch("vulkan_0_1234", "zero vendor in architecture_name yields no pci_ids");
+
+  // Verify SCM_RIGHTS block fd mapping uses the passed fd at offset 0 (not region_fd at
+  // map_offset), and that MSG_CTRUNC on descriptor exhaustion rejects the alloc reply instead
+  // of silently falling back to region_fd.
+  {
+    pid_t pid = fork();
+    if (pid == 0) {
+      MockHost h;
+      h.region_fd = memfd_create("gpulocktest-reg2", MFD_CLOEXEC);
+      h.block_fd = memfd_create("gpulocktest-blk2", MFD_CLOEXEC);
+      if (h.region_fd < 0 || h.block_fd < 0 || ftruncate(h.region_fd, 4ull << 20) != 0 ||
+          ftruncate(h.block_fd, 0x4000) != 0)
+        _exit(2);
+      const uint32_t reg_magic = 0x11111111u, blk_magic = 0x22222222u;
+      pwrite(h.region_fd, &reg_magic, sizeof reg_magic, 0x10000);
+      pwrite(h.block_fd, &blk_magic, sizeof blk_magic, 0);
+      h.release_open.store(true, std::memory_order_release);
+      h.listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+      char nm[64];
+      snprintf(nm, sizeof nm, "@yd7-gpulocktest-fd-%d", static_cast<int>(getpid()));
+      h.name = nm;
+      sockaddr_un addr{};
+      addr.sun_family = AF_UNIX;
+      memcpy(addr.sun_path, nm, strlen(nm));
+      addr.sun_path[0] = 0;
+      const socklen_t len = offsetof(sockaddr_un, sun_path) + strlen(nm);
+      if (h.listen_fd < 0 || bind(h.listen_fd, reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
+          listen(h.listen_fd, 8) != 0)
+        _exit(3);
+      h.thread = std::thread([&] { h.serve(); });
+
+      bool ok = gpu::use_host(h.name.c_str()) && gpu::open(gpu::kBundleClient) == 0;
+      std::vector<uint64_t> out(5, 0);
+      std::vector<uint8_t> struct_out;
+      ok = ok && gpu::method(gpu::kBundleClient, 0x100, {}, "", 0, out, struct_out) == 0;
+      const uint64_t win = out[3];
+      ok = ok && win != 0;
+
+      // Normal SCM_RIGHTS alloc maps block_fd at offset 0.
+      const uint64_t alloc_in[] = {0x4000, 0x4000};
+      out.assign(1, 0);
+      ok = ok && gpu::method(gpu::kBundleClient, 0x101, alloc_in, "", 0, out, struct_out) == 0;
+      uint32_t seen = 0;
+      if (ok) memcpy(&seen, reinterpret_cast<const void*>(win + 0x10000), sizeof seen);
+      ok = ok && seen == blk_magic;
+
+      // Exhaust fd slots so recvmsg delivers MSG_CTRUNC and discards the SCM_RIGHTS fd.
+      struct rlimit orig_rl{};
+      bool rl_ok = getrlimit(RLIMIT_NOFILE, &orig_rl) == 0;
+      std::vector<int> fillers;
+      if (rl_ok) {
+        struct rlimit tight = orig_rl;
+        tight.rlim_cur = std::min<rlim_t>(orig_rl.rlim_cur, 128);
+        setrlimit(RLIMIT_NOFILE, &tight);
+        while (true) {
+          int d = dup(h.region_fd);
+          if (d < 0) break;
+          fillers.push_back(d);
+        }
+      }
+      out.assign(1, 0);
+      const int32_t ctrunc_res =
+          gpu::method(gpu::kBundleClient, 0x101, alloc_in, "", 0, out, struct_out);
+      for (int d : fillers) close(d);
+      if (rl_ok) setrlimit(RLIMIT_NOFILE, &orig_rl);
+      ok = ok && rl_ok && ctrunc_res != 0;
+
+      gpu::close(gpu::kBundleClient);
+      h.stop.store(true, std::memory_order_release);
+      h.thread.join();
+      for (auto& w : h.workers) w.join();
+      close(h.listen_fd);
+      close(h.region_fd);
+      close(h.block_fd);
+      _exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0,
+          "alloc maps SCM_RIGHTS block fd and rejects MSG_CTRUNC without region fallback");
+  }
   printf("gpulocktest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

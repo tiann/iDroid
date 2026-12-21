@@ -112,3 +112,4 @@ Runtime-keep-queued-index-releases-ahead-of-views.patch
 Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-cache-permanent-graphics-pipeline-creation-f.patch
 Runtime-disable-optimal-color-AFBC-on-PanVK.patch
+Runtime-query-external-buffer-requirements-via-vkCre.patch

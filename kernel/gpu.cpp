@@ -385,7 +385,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
@@ -677,7 +677,14 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
   gpulink::Reply rp{};
   bool submitted = false;
-  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out, nullptr, &submitted);
+  int block_fd = -1;
+  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out, &block_fd, &submitted);
+  struct CloseBlockFd {
+    int* fd;
+    ~CloseBlockFd() {
+      if (*fd >= 0) ::close(*fd);
+    }
+  } close_block_fd{&block_fd};
   // Closing the accelerator shuts down the socket even if the host has
   // not yet entered surface_block. Remember this connection's client id,
   // not the possibly reopened client. A failed send cannot have queued a packet.
@@ -705,10 +712,12 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     }
   }
   if (rp.map_size != 0) {
+    const int map_fd = block_fd >= 0 ? block_fd : g_region_fd;
+    const off_t map_off = block_fd >= 0 ? 0 : static_cast<off_t>(rp.map_offset);
     if (!g_window || rp.map_offset > g_record.region_size ||
         rp.map_size > g_record.region_size - rp.map_offset ||
         mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+             MAP_SHARED | MAP_FIXED, map_fd, map_off) == MAP_FAILED) {
       logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;

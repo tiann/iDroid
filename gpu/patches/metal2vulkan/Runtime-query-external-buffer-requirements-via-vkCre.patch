@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hiviki <burugou05@gmail.com>
+Date: Sun, 20 Dec 2026 21:59:50 +0900
+Subject: [PATCH] Runtime: query external buffer requirements via
+ vkCreateBuffer and allow padded dma-buf imports
+
+Qualcomm Adreno Vulkan drivers ignore VkExternalMemoryBufferCreateInfo in pCreateInfo->pNext on vkGetDeviceBufferMemoryRequirements, reporting non-external memoryTypeBits and size that do not overlap vkGetMemoryFdPropertiesKHR(DMA_BUF_BIT_EXT). Query via vkCreateBuffer + vkGetBufferMemoryRequirements instead (falling back to the device query on error).
+
+Also add Device::imports_host_memory() and Device::dma_buf_backing_size(), and allow Device::import_dma_buf() to import a dma-buf whose backing size (via lseek SEEK_END) covers VkMemoryRequirements::size when a driver reports needs.size > len, binding a VkBuffer of the logical len. Bump RUNTIME_VERSION from 2640 to 2641 because padded dma-bufs that previously returned ImportAlignment can now import successfully (and oversized backing returns BlockLen).
+
+Upstream-Status: Pending
+Signed-off-by: hiviki <burugou05@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/import.rs | 142 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/memory.rs |  23 +++-
+ crates/metal2vulkan/src/cache/mod.rs      |   2 +-
+ 3 files changed, 155 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..f2f8c1f0becc248daaa75eba4f12b58c561fdeae 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -536,6 +536,15 @@ fn requirements(
+     let mut needs = vk::MemoryRequirements2::default();
+     // SAFETY: the device is live and the create info valid: its buffers import `handle`, and a
+     // sparse one is asked only of a device made with `sparseBinding` ([`binds_dma_bufs`]).
++    // Query via `vkCreateBuffer` + `vkGetBufferMemoryRequirements` first because some drivers
++    // (Adreno) ignore `VkExternalMemoryBufferCreateInfo` on `vkGetDeviceBufferMemoryRequirements`.
++    if let Ok(created) = unsafe { device.create_buffer(&buffer, None) } {
++        // SAFETY: `created` is valid and just created on `device`.
++        let reqs = unsafe { device.get_buffer_memory_requirements(created) };
++        // SAFETY: `created` is unused and never bound.
++        unsafe { device.destroy_buffer(created, None) };
++        return reqs;
++    }
+     unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
+     needs.memory_requirements
+ }
+@@ -622,6 +631,40 @@ pub(crate) fn host_type_for(
+ }
+ 
+ impl Device {
++    /// Whether the device imports host memory by pointer (`VK_EXT_external_memory_host`).
++    pub fn imports_host_memory(&self) -> bool {
++        self.core().imports.host.is_some()
++    }
++
++    /// The page-aligned backing size in bytes a Linux dma-buf needs in order to be imported as a
++    /// block of `len` logical bytes via [`Device::import_dma_buf`].
++    ///
++    /// On some drivers (for example Qualcomm Adreno), a buffer created for `DMA_BUF_EXT` reports
++    /// `VkMemoryRequirements::size` larger than its logical `len`. Returns `None` if the device is
++    /// closed, does not import dma-bufs, has non-coherent Shared memory, or `len` is invalid.
++    #[cfg(unix)]
++    pub fn dma_buf_backing_size(&self, len: u64) -> Option<u64> {
++        let core = self.core();
++        if core.closed()
++            || core.imports.dma_buf.is_none()
++            || core.coherence.is_some()
++            || len == 0
++            || len > core.max_block_len
++        {
++            return None;
++        }
++        let needs = memory::import_requirements(
++            core,
++            len,
++            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++        );
++        // SAFETY: querying the host OS page size is always safe.
++        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++        let page = if page > 0 { page as u64 } else { 4096 };
++        let required = needs.size.max(len).checked_next_multiple_of(page)?;
++        (required <= core.max_block_len).then_some(required)
++    }
++
+     /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
+     /// block over the first `len` bytes of the dma-buf `fd`, for the consumer to place buffers in
+     /// ([`Device::new_buffer`]) as in a block it took. Shared, as Metal's no-copy buffers are:
+@@ -670,9 +713,10 @@ impl Device {
+     /// Err: [`Limit::NoImport`] where the device does not import a dma-buf;
+     /// [`Limit::ImportCoherence`] where the device's Shared memory type is not host-coherent;
+     /// [`Limit::ImportType`] where the rule takes no type;
+-    /// [`Limit::ImportAlignment`] for a length of 0 or one below
+-    /// the buffer's memory requirements; [`Limit::BlockLen`] past the
+-    /// device's longest allocation or buffer;
++    /// [`Limit::ImportAlignment`] for a length of 0 or when the buffer's memory requirements
++    /// exceed `len` and the dma-buf's backing size is below them or cannot be queried;
++    /// [`Limit::BlockLen`] when `len` or the required backing allocation exceeds the device's
++    /// longest allocation or buffer;
+     /// [`Limit::MemoryAllocations`];
+     /// [`Error::Vulkan`] where the query or the
+     /// import fails (the fd is no dma-buf of `len` bytes or more, or the device is out of memory
+@@ -710,7 +754,8 @@ impl Device {
+             &core.imports.dma_buf_types,
+         )
+         .map_err(Error::Limit)?;
+-        check_size(handle, len, &needs)?;
++        let fd_size = (needs.size > len).then(|| dma_buf_fd_size(fd.as_raw_fd())).flatten();
++        let alloc_size = dma_buf_alloc_size(handle, len, &needs, fd_size, core.max_block_len)?;
+         // On a device that may lay a texture over the import as an explicit
+         // `DRM_FORMAT_MOD_LINEAR` image, the block's own duplicate of the fd, from which each such
+         // texture's own import is made (`memory::Block::dma_buf`); where the process has no fd to
+@@ -727,7 +772,7 @@ impl Device {
+         let mut flags =
+             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+         let info = vk::MemoryAllocateInfo::default()
+-            .allocation_size(len)
++            .allocation_size(alloc_size)
+             .memory_type_index(index)
+             .push_next(&mut import)
+             .push_next(&mut flags);
+@@ -737,7 +782,7 @@ impl Device {
+             memory_type: index,
+             vk_mapped: false,
+         };
+-        match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
++        match unsafe { memory::import(core, &info, len, handle.vk(), None, own) } {
+             Ok(memory) => {
+                 let info = memory.info();
+                 let block = memory::Block::imported(memory, Arc::clone(core), release)
+@@ -1095,6 +1140,7 @@ impl Device {
+             memory::import(
+                 core,
+                 &info,
++                len,
+                 handle.vk(),
+                 Some(Mapping::new(pointer)),
+                 Own::Import {
+@@ -1164,7 +1210,7 @@ pub(crate) fn surface_import(
+     };
+     // SAFETY: an import of the dma-buf into a type its query offered, its buffers list and its
+     // planes' imports took, of at least the buffer's size.
+-    match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
++    match unsafe { memory::import(core, &info, len, handle.vk(), None, own) } {
+         Ok(memory) => Ok(memory::Block::new(memory, Arc::clone(core))),
+         Err(ImportFailed::Before(error)) => {
+             // Nothing was imported, so the duplicate is still ours: closed, where it is still
+@@ -1209,6 +1255,88 @@ fn check_size(handle: ImportHandle, len: u64, needs: &vk::MemoryRequirements) ->
+     Ok(())
+ }
+ 
++/// The `allocation_size` for a dma-buf import of logical length `len`. When `needs.size <= len`,
++/// uses `len`. When a driver reports `needs.size > len` (e.g. Qualcomm Adreno), allows importing
++/// if the dma-buf's actual backing size (`fd_size`) covers `needs.size` and fits within `max_len`.
++#[cfg(unix)]
++fn dma_buf_alloc_size(
++    handle: ImportHandle,
++    len: u64,
++    needs: &vk::MemoryRequirements,
++    fd_size: Option<u64>,
++    max_len: u64,
++) -> Result<u64, Error> {
++    if needs.size <= len {
++        return Ok(len);
++    }
++    if let Some(size) = fd_size {
++        if size >= needs.size {
++            if size > max_len {
++                return Err(Error::Limit(Limit::BlockLen {
++                    len: size,
++                    max: max_len,
++                }));
++            }
++            return Ok(size);
++        }
++    }
++    check_size(handle, len, needs)?;
++    Ok(len)
++}
++
++/// Queries a dma-buf descriptor's backing size via `lseek(fd, 0, SEEK_END)`.
++#[cfg(unix)]
++fn dma_buf_fd_size(fd: std::os::fd::RawFd) -> Option<u64> {
++    // SAFETY: `fd` is an open descriptor whose seek position is restored below.
++    let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
++    if end <= 0 {
++        return None;
++    }
++    // SAFETY: reset offset to 0.
++    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
++    u64::try_from(end).ok()
++}
++
++#[cfg(all(test, unix))]
++mod dma_buf_size_tests {
++    use super::*;
++
++    #[test]
++    fn dma_buf_alloc_size_handles_exact_padded_and_short() {
++        let exact = vk::MemoryRequirements {
++            size: 4096,
++            alignment: 256,
++            memory_type_bits: 0x13,
++        };
++        assert_eq!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &exact, None, 1 << 30).unwrap(),
++            4096
++        );
++
++        let padded = vk::MemoryRequirements {
++            size: 4096 + 5300,
++            alignment: 256,
++            memory_type_bits: 0x13,
++        };
++        assert_eq!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(12288), 1 << 30).unwrap(),
++            12288
++        );
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(8192), 1 << 30),
++            Err(Error::Limit(Limit::ImportAlignment { .. }))
++        ));
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, None, 1 << 30),
++            Err(Error::Limit(Limit::ImportAlignment { .. }))
++        ));
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(16384), 12288),
++            Err(Error::Limit(Limit::BlockLen { .. }))
++        ));
++    }
++}
++
+ /// The consumer's handle of an imported block.
+ fn claim(core: &Arc<Core>, memory: memory::Memory, release: Option<Release>) -> Block {
+     let info = memory.info();
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9f225d7d69b28e24fb6c682ccb4042f32b5cd2c0..9baa13b2a8e3693496abe2d0abd82e8188a5f1d1 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4072,21 +4072,35 @@ fn make_allocation(
+ }
+ 
+ /// The memory requirements of an import's buffer of `len` bytes for `handle`.
++///
++/// Queries via `vkCreateBuffer` + `vkGetBufferMemoryRequirements` rather than
++/// `vkGetDeviceBufferMemoryRequirements` because Qualcomm Adreno Vulkan drivers
++/// ignore `VkExternalMemoryBufferCreateInfo` in `pCreateInfo->pNext` on
++/// `vkGetDeviceBufferMemoryRequirements` and report non-external `memoryTypeBits`
++/// and `size`.
+ pub(crate) fn import_requirements(
+     core: &Core,
+     len: u64,
+     handle: vk::ExternalMemoryHandleTypeFlags,
+ ) -> vk::MemoryRequirements {
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+-    let buffer = vk::BufferCreateInfo::default()
++    let buffer_info = vk::BufferCreateInfo::default()
+         .size(len)
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE)
+         .push_next(&mut external);
+-    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+-    let mut needs = vk::MemoryRequirements2::default();
+     // SAFETY: the device is live, and the create info valid: `len` is at most its
+     // `maxBufferSize`, and its buffers import `handle` ([`crate::import`]).
++    if let Ok(buffer) = unsafe { core.device.create_buffer(&buffer_info, None) } {
++        // SAFETY: `buffer` is valid and just created on `core.device`.
++        let needs = unsafe { core.device.get_buffer_memory_requirements(buffer) };
++        // SAFETY: `buffer` is unused and never bound.
++        unsafe { core.device.destroy_buffer(buffer, None) };
++        return needs;
++    }
++    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer_info);
++    let mut needs = vk::MemoryRequirements2::default();
++    // SAFETY: fallback to the device query if temporary buffer creation failed.
+     unsafe {
+         core.device
+             .get_device_buffer_memory_requirements(&of, &mut needs)
+@@ -4126,12 +4140,13 @@ impl ImportFailed {
+ pub(crate) unsafe fn import(
+     core: &Core,
+     info: &vk::MemoryAllocateInfo<'_>,
++    buffer_len: u64,
+     handle: vk::ExternalMemoryHandleTypeFlags,
+     mapping: Option<Mapping>,
+     own: Own,
+ ) -> Result<Memory, ImportFailed> {
+     let device = &core.device;
+-    let len = info.allocation_size;
++    let len = buffer_len;
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+     let buffer = vk::BufferCreateInfo::default()
+         .size(len)
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6d0adbb8dba1c88068ce948e216ca34d554ba9ee..681b622ddaf4531bb4655c1521bd0ba3bd3c1523 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2640;
++pub const RUNTIME_VERSION: u32 = 2641;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
