@@ -85,6 +85,7 @@ EXPECTED_HOST_ORDER = [
     "commpagetest",
     "aiotest",
     "shareabletest",
+    "jitremaptest",
     "threadinfotest",
     "tsdtest",
     "pacgatest",

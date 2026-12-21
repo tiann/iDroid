@@ -9,4 +9,3 @@ corefoundation-export-nsarray0-singleton.patch
 corefoundation-cfurl-create-data-and-properties.patch
 coremidi-guest-client-port-stubs.patch
 coregraphics-mask-and-sequential-provider.patch
-foundation-export-nslayoutconstraint.patch

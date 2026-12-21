@@ -67,7 +67,6 @@ const (
 	cpuSubArmV7S      uint32 = 11
 	mhExecute         uint32 = 2
 	platformIOS       uint32 = 2
-	lcSegment64       uint32 = 0x19
 	lcCodeSignature   uint32 = 0x1D
 	lcEncryptionInfo  uint32 = 0x21
 	lcVersionMinIOS   uint32 = 0x25
