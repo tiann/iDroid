@@ -71,6 +71,7 @@ public final class SettingsActivity extends Activity {
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
     private android.graphics.drawable.Drawable revealRestoreBg;
+    private android.widget.Switch rebuildIcons;
     private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private String lastMacDisplayDesc = "";
     private ImageView back;
@@ -87,6 +88,8 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
+                if (rebuildIcons != null && (IconCache.REBUILD + Device.current(this).model).equals(key)
+                        && rebuildIcons.isChecked() != prefs.getBoolean(key, false)) render();
                 if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
@@ -144,6 +147,8 @@ public final class SettingsActivity extends Activity {
             recreate();
             return;
         }
+        if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
+                IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
@@ -386,6 +391,7 @@ public final class SettingsActivity extends Activity {
         if (back != null) back.setVisibility(page == Page.MAIN ? View.INVISIBLE : View.VISIBLE);
         locationDetail = lanDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
+        rebuildIcons = null;
         padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
@@ -1164,6 +1170,9 @@ public final class SettingsActivity extends Activity {
                 "text logs preview 文本 日志 预览", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
         if (ios) {
+            indexSetting(R.string.rebuild_icons,
+                    "rebuild repair icons cache wrong placeholders 重建 修复 图标 缓存", Page.SUPPORT,
+                    R.drawable.ic_ui_home_diagnostics, cyan);
             indexSetting(R.string.net_check,
                     "network check connectivity 网络 检查 联网", Page.SUPPORT,
                     R.drawable.ic_ui_home_diagnostics, cyan);
@@ -1712,9 +1721,15 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(getString(R.string.settings_developer_diagnostics));
-        if (current.ios())
+        if (current.ios()) {
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String key = IconCache.REBUILD + current.model;
+            rebuildIcons = ui.switchRow(g, getString(R.string.rebuild_icons), getString(R.string.rebuild_icons_detail),
+                    prefs.getBoolean(key, false),
+                    (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+        }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())

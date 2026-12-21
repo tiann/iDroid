@@ -115,4 +115,5 @@ Runtime-store-explicit-YCbCr-render-targets.patch
 Runtime-disable-optimal-color-AFBC-on-PanVK.patch
 Pull-scaled-vertex-attributes-missing-fixed-function.patch
 Runtime-avoid-multisample-tile-reads-on-PowerVR-buil.patch
+Runtime-keep-XR10-surface-alpha-in-views-and-feedbac.patch
 Runtime-avoid-feedback-loops-on-PowerVR-build-696760.patch

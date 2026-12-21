@@ -141,6 +141,12 @@ vertex Vertex tiles_vertex(uint id [[vertex_id]], constant uint2& tiles [[buffer
   return out;
 }
 
+// metalxr reads through a second XR10 view while its storage writer is live.
+kernel void xr_alpha(texture2d<float, access::read> image [[texture(0)]],
+                     device uchar* alpha [[buffer(0)]], uint2 pos [[thread_position_in_grid]]) {
+  alpha[pos.y * image.get_width() + pos.x] = uchar(image.read(pos).a * 255.0f);
+}
+
 kernel void triple_plus_one(const device uint* in [[buffer(0)]], device uint* out [[buffer(1)]],
                             uint id [[thread_position_in_grid]]) {
   out[id] = in[id] * 3 + 1;
