@@ -1,0 +1,707 @@
+From bcb73f78d0747f3b779ce93c9c5b2f3f432c2859 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:29:04 -0700
+Subject: [PATCH] LC32/CFNetwork/SystemConfiguration: add NEON software
+ fallback for 8 A32 instructions, complete offline mode, sysctl overrides, and
+ expanded bundle quirks
+
+---
+ .../SystemConfiguration/SystemConfiguration.m |   5 +
+ HostFrameworks/CFNetwork/CFNetwork.mm         |  11 +
+ HostFrameworks/LC32/LiveExec32Shared.cpp      |  59 ++-
+ HostFrameworks/LC32/dynarmic_callbacks.cpp    | 398 ++++++++++++++++++
+ HostFrameworks/LC32/dynarmic_syscalls.cpp     |  99 ++++-
+ 5 files changed, 547 insertions(+), 25 deletions(-)
+
+diff --git a/GuestFrameworks/SystemConfiguration/SystemConfiguration.m b/GuestFrameworks/SystemConfiguration/SystemConfiguration.m
+index 7d7923d..e9d2df3 100644
+--- a/GuestFrameworks/SystemConfiguration/SystemConfiguration.m
++++ b/GuestFrameworks/SystemConfiguration/SystemConfiguration.m
+@@ -254,6 +254,11 @@ Boolean SCNetworkReachabilityGetFlags(
+         SCNetworkReachabilityRef target,
+         SCNetworkReachabilityFlags *flags) {
+     if(!target || !flags) return invalidArgument();
++    const char *offline = getenv("LC32_OFFLINE_MODE");
++    if(offline && offline[0] != '\0' && strcmp(offline, "0") != 0) {
++        *flags = 0;
++        return true;
++    }
+     *flags = LC32ReachableFlags;
+     return true;
+ }
+diff --git a/HostFrameworks/CFNetwork/CFNetwork.mm b/HostFrameworks/CFNetwork/CFNetwork.mm
+index d72dfec..51d1643 100644
+--- a/HostFrameworks/CFNetwork/CFNetwork.mm
++++ b/HostFrameworks/CFNetwork/CFNetwork.mm
+@@ -8,6 +8,7 @@
+ #include <cstdlib>
+ #include <cstdint>
+ #include <cstring>
++#include <netdb.h>
+ #include <strings.h>
+ #include <vector>
+ 
+@@ -466,6 +467,16 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
+             const u32 guestError = SlotU32(call, 2);
+             CFStreamError error = {};
+             if(!host || !ReadGuestCFStreamError(guestError, error)) return 0;
++            const char *offlineEnv = getenv("LC32_OFFLINE_MODE");
++            if(offlineEnv != nullptr && offlineEnv[0] != '\0' &&
++               strcmp(offlineEnv, "0") != 0) {
++                if(guestError) {
++                    error.domain = kCFStreamErrorDomainNetDB;
++                    error.error = EAI_NONAME;
++                    (void)WriteGuestCFStreamError(guestError, error);
++                }
++                return 0;
++            }
+             // CFHost performs a synchronous lookup when no client is set.
+             // Stage the error: CFIndex is 64-bit on the host, 32-bit in ARM.
+             Boolean result;
+diff --git a/HostFrameworks/LC32/LiveExec32Shared.cpp b/HostFrameworks/LC32/LiveExec32Shared.cpp
+index e53001f..40773b3 100644
+--- a/HostFrameworks/LC32/LiveExec32Shared.cpp
++++ b/HostFrameworks/LC32/LiveExec32Shared.cpp
+@@ -1224,10 +1224,57 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
+             bundleID.compare(0, prefixLen, prefix) == 0;
+     };
+ 
+-    if (hasPrefix("com.pangeasoft.")) {
++    if (hasPrefix("com.pangea.") ||
++            hasPrefix("com.pangeasoft.") ||
++            bundleID == "com.indiagames.brucelee" ||
++            bundleID == "com.2k.bioshock") {
+         applyQuirk("LC32_IGNORE_GL_ERRORS", "1");
+     }
+ 
++    if (bundleID == "com.lego.NinjagoSpinjitzuScavengerHunt" ||
++            bundleID == "com.lego.riseofthesnakes" ||
++            bundleID == "com.lego.ninjago.thefinalbattle") {
++        applyQuirk("LC32_FIX_TEXTURE_MIN_FILTER", "1");
++    }
++
++    if (bundleID == "fi.twomenandadog.zombiecatchers") {
++        applyQuirk("LC32_IGNORE_MAIN_RUNLOOP_STOP", "1");
++        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
++    }
++
++    if (bundleID == "com.squareenix.dxm") {
++        applyQuirk("LC32_MACH_SEMAPHORE_WAKE_MS", "100");
++    }
++
++    if (bundleID == "com.nexonmobile.dnfswordman") {
++        applyQuirk("LC32_LIMIT_FPS", "30");
++    }
++
++    if (bundleID == "com.rockstargames.gta3vc" ||
++            bundleID == "jp.co.capcom.mhp2gjp" ||
++            bundleID == "jp.co.capcom.mhp2gwd") {
++        applyQuirk("LC32_IOS_VERSION", "7.0");
++    }
++
++    if (bundleID == "com.dodreams.crashonwheels" ||
++            bundleID == "com.wb.GreenLantern" ||
++            bundleID == "com.telltalegames.MC100") {
++        applyQuirk("LC32_PREFER_GLES2_CONTEXT", "1");
++    }
++
++    if (bundleID == "com.2k.bioshock") {
++        applyQuirk("LC32_HW_MACHINE", "iPhone5,3");
++    } else if (bundleID == "jp.co.capcom.deadrisingus") {
++        applyQuirk("LC32_HW_MACHINE", "iPhone3,1");
++    } else if (bundleID == "com.rockstargames.gta3vc") {
++        applyQuirk("LC32_HW_MACHINE", "iPhone4,1");
++    }
++
++    if (bundleID == "com.ea.simcitybv" ||
++            bundleID == "com.ea.simcityinc") {
++        applyQuirk("LC32_PREFERRED_LANGUAGES", "en");
++    }
++
+     if (bundleID == "com.glu.ewarriors2" ||
+             bundleID == "com.turner.timetangle" ||
+             bundleID == "com.turner.mixels" ||
+@@ -1536,8 +1583,16 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+             "LC32_DISABLE_LEGACY_ADS",
+             "LC32_DISABLE_METAL",
+             "LC32_IGNORE_GL_ERRORS",
++            "LC32_IGNORE_MAIN_RUNLOOP_STOP",
+             "LC32_MEMORY_LIMIT_MB",
+-            "LC32_OFFLINE_MODE" }) {
++            "LC32_OFFLINE_MODE",
++            "LC32_IOS_VERSION",
++            "LC32_PREFER_GLES2_CONTEXT",
++            "LC32_PREFERRED_LANGUAGES",
++            "LC32_HW_MACHINE",
++            "LC32_FIX_TEXTURE_MIN_FILTER",
++            "LC32_LIMIT_FPS",
++            "LC32_REVERSE_ATTRIB_LOCATIONS" }) {
+         forwardHostVarToGuest(name);
+     }
+ 
+diff --git a/HostFrameworks/LC32/dynarmic_callbacks.cpp b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+index ba84a0d..dbf9243 100644
+--- a/HostFrameworks/LC32/dynarmic_callbacks.cpp
++++ b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+@@ -498,12 +498,410 @@ public:
+         DumpCrashReport(SIGILL);
+     }
+ 
++    bool TryEmulateUnimplementedNeon(u32 pc, bool isThumb,
++                                     Dynarmic::A32::Jit *cpu) {
++        if (cpu == nullptr) {
++            return false;
++        }
++        // Advanced SIMD instructions are undefined inside a Thumb IT block.
++        if (isThumb && (cpu->Cpsr() & 0x0600FC00u) != 0) {
++            return false;
++        }
++
++        u32 insn = 0;
++        if (isThumb) {
++            u16 hw1 = 0;
++            u16 hw2 = 0;
++            if (!read_guest_memory_with_permissions(
++                    pc, &hw1, sizeof(hw1), PROT_EXEC) ||
++                (hw1 & 0xEF00u) != 0xEF00u ||
++                !read_guest_memory_with_permissions(
++                    pc + 2u, &hw2, sizeof(hw2), PROT_EXEC)) {
++                return false;
++            }
++            insn = 0xF2000000u |
++                   (((static_cast<u32>(hw1) >> 12) & 1u) << 24) |
++                   ((static_cast<u32>(hw1) & 0x00FFu) << 16) |
++                   static_cast<u32>(hw2);
++        } else {
++            const std::optional<u32> word = MemoryReadCode(pc);
++            if (!word.has_value() || (*word & 0xFE000000u) != 0xF2000000u) {
++                return false;
++            }
++            insn = *word;
++        }
++
++        enum NeonEmulGroup : uint32_t {
++            kNeonVqdmlal = 1u << 0,
++            kNeonVqdmlsl = 1u << 1,
++            kNeonVqdmull = 1u << 2,
++            kNeonVaddhn  = 1u << 3,
++            kNeonVraddhn = 1u << 4,
++            kNeonVsubhn  = 1u << 5,
++            kNeonVrsubhn = 1u << 6,
++            kNeonVqrshl  = 1u << 7,
++        };
++        auto logOnce = [&](uint32_t bit, const char *name) {
++            static std::atomic<uint32_t> loggedMask{0};
++            if ((loggedMask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
++                fprintf(stderr,
++                    "[LC32] Emulating unimplemented NEON %s at pc=0x%08x "
++                    "(%s, insn=0x%08x)\n",
++                    name, pc, isThumb ? "Thumb-2" : "ARM32", insn);
++                fflush(stderr);
++            }
++        };
++
++        auto &ext = cpu->ExtRegs();
++        auto readD = [&](u32 reg) -> u64 {
++            return static_cast<u64>(ext[2u * reg]) |
++                   (static_cast<u64>(ext[2u * reg + 1u]) << 32);
++        };
++        auto writeD = [&](u32 reg, u64 value) {
++            ext[2u * reg] = static_cast<u32>(value);
++            ext[2u * reg + 1u] = static_cast<u32>(value >> 32);
++        };
++        auto setQCIfNeeded = [&](bool qc) {
++            if (qc) {
++                cpu->SetFpscr(cpu->Fpscr() | (1u << 27));
++            }
++        };
++        auto signedSat32 = [](int64_t val, bool &qc) -> int32_t {
++            if (val > INT32_MAX) {
++                qc = true;
++                return INT32_MAX;
++            }
++            if (val < INT32_MIN) {
++                qc = true;
++                return INT32_MIN;
++            }
++            return static_cast<int32_t>(val);
++        };
++        auto signedSat64 = [](__int128 val, bool &qc) -> int64_t {
++            constexpr __int128 kMax = static_cast<__int128>(INT64_MAX);
++            constexpr __int128 kMin = static_cast<__int128>(INT64_MIN);
++            if (val > kMax) {
++                qc = true;
++                return INT64_MAX;
++            }
++            if (val < kMin) {
++                qc = true;
++                return INT64_MIN;
++            }
++            return static_cast<int64_t>(val);
++        };
++
++        const u32 D = (insn >> 22) & 1u;
++        const u32 size = (insn >> 20) & 3u;
++        const u32 Vn = (insn >> 16) & 0xFu;
++        const u32 Vd = (insn >> 12) & 0xFu;
++        const u32 N = (insn >> 7) & 1u;
++        const u32 Q = (insn >> 6) & 1u;
++        const u32 M = (insn >> 5) & 1u;
++        const u32 Vm = insn & 0xFu;
++        const u32 d = (D << 4) | Vd;
++        const u32 n = (N << 4) | Vn;
++
++        // Group 1: VADDHN, VRADDHN, VSUBHN, VRSUBHN (3-reg different lengths)
++        // ARMv7-A/R: 1111 001 U 1 D size Vn | Vd 01x0 N 0 M 0 Vm
++        const u32 hnKey = insn & 0xFF800F50u;
++        if (hnKey == 0xF2800400u || hnKey == 0xF3800400u ||
++            hnKey == 0xF2800600u || hnKey == 0xF3800600u) {
++            const u32 m = (M << 4) | Vm;
++            if (size >= 3u || (n & 1u) != 0 || (m & 1u) != 0) {
++                return false;
++            }
++            const bool isSub = (hnKey & 0x00000200u) != 0;
++            const bool isRound = (hnKey & 0x01000000u) != 0;
++            const u32 outBits = 8u << size;
++            const u32 lanes = 64u / outBits;
++            const u32 inBits = outBits * 2u;
++            const u64 inMask = (inBits == 64u)
++                ? ~u64{0}
++                : ((u64{1} << inBits) - 1u);
++            const u64 outMask = (u64{1} << outBits) - 1u;
++            const unsigned __int128 roundConst =
++                isRound ? (static_cast<unsigned __int128>(1) << (outBits - 1u))
++                        : 0u;
++            const u64 vnPair[2] = { readD(n), readD(n + 1u) };
++            const u64 vmPair[2] = { readD(m), readD(m + 1u) };
++            u64 outVal = 0;
++            for (u32 i = 0; i < lanes; ++i) {
++                const u32 half = (i * inBits) / 64u;
++                const u32 shift = (i * inBits) % 64u;
++                const unsigned __int128 a = (vnPair[half] >> shift) & inMask;
++                const unsigned __int128 b = (vmPair[half] >> shift) & inMask;
++                const unsigned __int128 tmp = isSub
++                    ? (a - b + roundConst)
++                    : (a + b + roundConst);
++                const u64 lane = static_cast<u64>(tmp >> outBits) & outMask;
++                outVal |= lane << (i * outBits);
++            }
++            writeD(d, outVal);
++            if (!isSub && !isRound) logOnce(kNeonVaddhn, "VADDHN");
++            else if (!isSub && isRound) logOnce(kNeonVraddhn, "VRADDHN");
++            else if (isSub && !isRound) logOnce(kNeonVsubhn, "VSUBHN");
++            else logOnce(kNeonVrsubhn, "VRSUBHN");
++            cpu->Regs()[Reg::PC] = pc + 4u;
++            return true;
++        }
++
++        // Group 2: VQDMLAL, VQDMLSL, VQDMULL (3-reg different lengths & scalar)
++        // 3-reg:  1111 001 0 1 D size Vn | Vd {1001,1011,1101} N 0 M 0 Vm
++        // Scalar: 1111 001 0 1 D size Vn | Vd {0011,0111,1011} N 1 M 0 Vm
++        enum QdOp { kQdNone, kQdMlal, kQdMlsl, kQdMull };
++        QdOp qdOp = kQdNone;
++        bool isScalar = false;
++        if (hnKey == 0xF2800900u) { qdOp = kQdMlal; }
++        else if (hnKey == 0xF2800B00u) { qdOp = kQdMlsl; }
++        else if (hnKey == 0xF2800D00u) { qdOp = kQdMull; }
++        else if (hnKey == 0xF2800340u) { qdOp = kQdMlal; isScalar = true; }
++        else if (hnKey == 0xF2800740u) { qdOp = kQdMlsl; isScalar = true; }
++        else if (hnKey == 0xF2800B40u) { qdOp = kQdMull; isScalar = true; }
++
++        if (qdOp != kQdNone) {
++            if ((size != 1u && size != 2u) || (d & 1u) != 0) {
++                return false;
++            }
++            u32 m = 0;
++            u32 scalarIndex = 0;
++            if (isScalar) {
++                if (size == 1u) {
++                    m = Vm & 0x7u;
++                    scalarIndex = (M << 1) | ((Vm >> 3) & 1u);
++                } else {
++                    m = Vm;
++                    scalarIndex = M;
++                }
++            } else {
++                m = (M << 4) | Vm;
++            }
++
++            const u64 accPair[2] = { readD(d), readD(d + 1u) };
++            const u64 vnVal = readD(n);
++            const u64 vmVal = readD(m);
++            u64 outPair[2] = { 0, 0 };
++            bool qc = false;
++
++            if (size == 1u) {
++                for (u32 i = 0; i < 4u; ++i) {
++                    const int16_t a = static_cast<int16_t>(
++                        (vnVal >> (i * 16u)) & 0xFFFFu);
++                    const u32 bi = isScalar ? scalarIndex : i;
++                    const int16_t b = static_cast<int16_t>(
++                        (vmVal >> (bi * 16u)) & 0xFFFFu);
++                    const int64_t prod =
++                        static_cast<int64_t>(2) *
++                        static_cast<int64_t>(a) *
++                        static_cast<int64_t>(b);
++                    const int32_t satProd = signedSat32(prod, qc);
++                    int32_t lane = satProd;
++                    if (qdOp != kQdMull) {
++                        const u32 half = i / 2u;
++                        const u32 shift = (i % 2u) * 32u;
++                        const int32_t acc = static_cast<int32_t>(
++                            (accPair[half] >> shift) & 0xFFFFFFFFu);
++                        const int64_t combined = (qdOp == kQdMlal)
++                            ? (static_cast<int64_t>(acc) +
++                               static_cast<int64_t>(satProd))
++                            : (static_cast<int64_t>(acc) -
++                               static_cast<int64_t>(satProd));
++                        lane = signedSat32(combined, qc);
++                    }
++                    outPair[i / 2u] |=
++                        static_cast<u64>(static_cast<u32>(lane)) <<
++                        ((i % 2u) * 32u);
++                }
++            } else {
++                for (u32 i = 0; i < 2u; ++i) {
++                    const int32_t a = static_cast<int32_t>(
++                        (vnVal >> (i * 32u)) & 0xFFFFFFFFu);
++                    const u32 bi = isScalar ? scalarIndex : i;
++                    const int32_t b = static_cast<int32_t>(
++                        (vmVal >> (bi * 32u)) & 0xFFFFFFFFu);
++                    const __int128 prod =
++                        static_cast<__int128>(2) *
++                        static_cast<__int128>(a) *
++                        static_cast<__int128>(b);
++                    const int64_t satProd = signedSat64(prod, qc);
++                    int64_t lane = satProd;
++                    if (qdOp != kQdMull) {
++                        const int64_t acc = static_cast<int64_t>(accPair[i]);
++                        const __int128 combined = (qdOp == kQdMlal)
++                            ? (static_cast<__int128>(acc) +
++                               static_cast<__int128>(satProd))
++                            : (static_cast<__int128>(acc) -
++                               static_cast<__int128>(satProd));
++                        lane = signedSat64(combined, qc);
++                    }
++                    outPair[i] = static_cast<u64>(lane);
++                }
++            }
++
++            writeD(d, outPair[0]);
++            writeD(d + 1u, outPair[1]);
++            setQCIfNeeded(qc);
++            if (qdOp == kQdMlal) logOnce(kNeonVqdmlal, "VQDMLAL");
++            else if (qdOp == kQdMlsl) logOnce(kNeonVqdmlsl, "VQDMLSL");
++            else logOnce(kNeonVqdmull, "VQDMULL");
++            cpu->Regs()[Reg::PC] = pc + 4u;
++            return true;
++        }
++
++        // Group 3: VQRSHL (3-reg same length, signed & unsigned, Q=0/1)
++        // ARMv7-A/R: 1111 001 U 0 D size Vn | Vd 0101 N Q M 1 Vm
++        if ((insn & 0xFE800F10u) == 0xF2000510u) {
++            const u32 m = (M << 4) | Vm;
++            if (Q != 0 && ((d & 1u) != 0 || (n & 1u) != 0 || (m & 1u) != 0)) {
++                return false;
++            }
++            const bool isUnsigned = ((insn >> 24) & 1u) != 0;
++            const u32 esize = 8u << size;
++            const u32 lanesPerD = 64u / esize;
++            const u32 regCount = Q ? 2u : 1u;
++            const u64 umask = (esize == 64u)
++                ? ~u64{0}
++                : ((u64{1} << esize) - 1u);
++            const unsigned __int128 umax = static_cast<unsigned __int128>(umask);
++            const __int128 smax =
++                static_cast<__int128>((u64{1} << (esize - 1u)) - 1u);
++            const __int128 smin = -smax - 1;
++
++            u64 vnRegs[2] = { readD(n), Q ? readD(n + 1u) : 0 };
++            u64 vmRegs[2] = { readD(m), Q ? readD(m + 1u) : 0 };
++            u64 outRegs[2] = { 0, 0 };
++            bool qc = false;
++
++            for (u32 r = 0; r < regCount; ++r) {
++                for (u32 i = 0; i < lanesPerD; ++i) {
++                    const u32 bitOff = i * esize;
++                    const u64 rawVal = (vmRegs[r] >> bitOff) & umask;
++                    const int shift = static_cast<int8_t>(
++                        (vnRegs[r] >> bitOff) & 0xFFu);
++                    u64 outLane = 0;
++                    if (isUnsigned) {
++                        if (shift == 0) {
++                            outLane = rawVal;
++                        } else if (shift > 0) {
++                            if (rawVal == 0) {
++                                outLane = 0;
++                            } else if (static_cast<u32>(shift) >= esize) {
++                                qc = true;
++                                outLane = umask;
++                            } else {
++                                const unsigned __int128 shifted =
++                                    static_cast<unsigned __int128>(rawVal) <<
++                                    static_cast<u32>(shift);
++                                if (shifted > umax) {
++                                    qc = true;
++                                    outLane = umask;
++                                } else {
++                                    outLane = static_cast<u64>(shifted);
++                                }
++                            }
++                        } else {
++                            const u32 rshift = static_cast<u32>(-shift);
++                            if (rshift > esize) {
++                                outLane = 0;
++                            } else if (rshift == esize) {
++                                outLane = (rawVal >> (esize - 1u)) & 1u;
++                            } else {
++                                const unsigned __int128 round =
++                                    static_cast<unsigned __int128>(1) <<
++                                    (rshift - 1u);
++                                outLane = static_cast<u64>(
++                                    (static_cast<unsigned __int128>(rawVal) +
++                                     round) >> rshift);
++                            }
++                        }
++                    } else {
++                        int64_t sVal = 0;
++                        if (esize == 8u) sVal = static_cast<int8_t>(rawVal);
++                        else if (esize == 16u) sVal = static_cast<int16_t>(rawVal);
++                        else if (esize == 32u) sVal = static_cast<int32_t>(rawVal);
++                        else sVal = static_cast<int64_t>(rawVal);
++
++                        if (shift == 0) {
++                            outLane = static_cast<u64>(sVal) & umask;
++                        } else if (shift > 0) {
++                            if (sVal == 0) {
++                                outLane = 0;
++                            } else if (static_cast<u32>(shift) >= esize) {
++                                qc = true;
++                                outLane = static_cast<u64>(sVal > 0 ? smax : smin) &
++                                          umask;
++                            } else {
++                                const __int128 scale =
++                                    static_cast<__int128>(
++                                        static_cast<unsigned __int128>(1) <<
++                                        static_cast<u32>(shift));
++                                __int128 scaled =
++                                    static_cast<__int128>(sVal) * scale;
++                                if (scaled > smax) {
++                                    qc = true;
++                                    scaled = smax;
++                                } else if (scaled < smin) {
++                                    qc = true;
++                                    scaled = smin;
++                                }
++                                outLane = static_cast<u64>(scaled) & umask;
++                            }
++                        } else {
++                            const u32 rshift = static_cast<u32>(-shift);
++                            if (rshift >= esize) {
++                                outLane = 0;
++                            } else {
++                                const __int128 round =
++                                    static_cast<__int128>(
++                                        static_cast<unsigned __int128>(1) <<
++                                        (rshift - 1u));
++                                const __int128 biased =
++                                    static_cast<__int128>(sVal) + round;
++                                __int128 rounded = 0;
++                                if (biased >= 0) {
++                                    rounded = static_cast<__int128>(
++                                        static_cast<unsigned __int128>(biased) >>
++                                        rshift);
++                                } else {
++                                    const unsigned __int128 mag =
++                                        static_cast<unsigned __int128>(-biased);
++                                    const unsigned __int128 add =
++                                        (static_cast<unsigned __int128>(1) <<
++                                         rshift) - 1u;
++                                    rounded = -static_cast<__int128>(
++                                        (mag + add) >> rshift);
++                                }
++                                outLane = static_cast<u64>(rounded) & umask;
++                            }
++                        }
++                    }
++                    outRegs[r] |= outLane << bitOff;
++                }
++            }
++
++            for (u32 r = 0; r < regCount; ++r) {
++                writeD(d + r, outRegs[r]);
++            }
++            setQCIfNeeded(qc);
++            logOnce(kNeonVqrshl, "VQRSHL");
++            cpu->Regs()[Reg::PC] = pc + 4u;
++            return true;
++        }
++
++        return false;
++    }
++
+     void ExceptionRaised(u32 pc, Dynarmic::A32::Exception exception) override {
+         const bool isBkpt =
+             exception == Dynarmic::A32::Exception::Breakpoint;
+         if (isBkpt && ConsumeGuestSoftwareTracepoint(pc, cpu)) {
+             return;
+         }
++        if ((exception == Dynarmic::A32::Exception::UndefinedInstruction ||
++             exception == Dynarmic::A32::Exception::DecodeError) &&
++            TryEmulateUnimplementedNeon(pc, cpsr->isThumb(), cpu)) {
++            return;
++        }
+         const bool isDebuggerBreakpoint =
+             isBkpt && Dynarmic_debugger_has_breakpoint(pc);
+         const bool inspectInstruction =
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.cpp b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+index e558239..bd39abf 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.cpp
++++ b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+@@ -309,11 +309,34 @@ static bool HandleGuestSysctlByName(
+     }
+ 
+     if (strcmp(name, "hw.machine") == 0) {
+-        const char *value = LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2";
++        const char *overrideMachine = getenv("LC32_HW_MACHINE");
++        const char *value = (overrideMachine != nullptr &&
++                overrideMachine[0] != '\0')
++            ? overrideMachine
++            : (LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2");
+         *outResult = WriteGuestSysctlValue(
+             value, strlen(value) + 1, guest_oldp, guest_oldlenp);
+         return true;
+     }
++    if (strcmp(name, "sysctl.proc_native") == 0) {
++        const int32_t value = 1;
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.activecpu") == 0 ||
++            strcmp(name, "hw.ncpu") == 0) {
++        const int32_t value = 2;
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.cachelinesize") == 0) {
++        const int32_t value = 64;
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
+     if (strcmp(name, "hw.model") == 0) {
+         const char *value = LC32IsHostIPad() ? "P101AP" : "N42AP";
+         *outResult = WriteGuestSysctlValue(
+@@ -389,6 +412,13 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+         } else if(host_name[0] == CTL_HW) {
+             if(host_name[1] == HW_MACHINE) mappedName = "hw.machine";
+             else if(host_name[1] == HW_MODEL) mappedName = "hw.model";
++            else if(host_name[1] == HW_NCPU) mappedName = "hw.ncpu";
++#ifdef HW_AVAILCPU
++            else if(host_name[1] == HW_AVAILCPU) mappedName = "hw.activecpu";
++#endif
++#ifdef HW_CACHELINE
++            else if(host_name[1] == HW_CACHELINE) mappedName = "hw.cachelinesize";
++#endif
+             else if(host_name[1] == HW_PHYSMEM) mappedName = "hw.physmem";
+             else if(host_name[1] == HW_USERMEM) mappedName = "hw.usermem";
+             else if(host_name[1] == HW_MEMSIZE) mappedName = "hw.memsize";
+@@ -3733,6 +3763,38 @@ static bool LC32OfflineModeEnabled() {
+     return enabled;
+ }
+ 
++static int CheckOfflineDestination(
++        const void *addrBytes, socklen_t addrLen) {
++    if (!LC32OfflineModeEnabled() || addrBytes == nullptr ||
++            addrLen < sizeof(__sockaddr_header)) {
++        return 0;
++    }
++    const sa_family_t family =
++        reinterpret_cast<const sockaddr *>(addrBytes)->sa_family;
++    if (family == AF_INET) {
++        if (addrLen < sizeof(sockaddr_in)) {
++            return EINVAL;
++        }
++        sockaddr_in sin = {};
++        memcpy(&sin, addrBytes, sizeof(sin));
++        const auto *octets =
++            reinterpret_cast<const uint8_t *>(&sin.sin_addr.s_addr);
++        if (octets[0] != 127) {
++            return ENETUNREACH;
++        }
++    } else if (family == AF_INET6) {
++        if (addrLen < sizeof(sockaddr_in6)) {
++            return EINVAL;
++        }
++        sockaddr_in6 sin6 = {};
++        memcpy(&sin6, addrBytes, sizeof(sin6));
++        if (!IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
++            return ENETUNREACH;
++        }
++    }
++    return 0;
++}
++
+ int guest_connect(int NR, int socket, u32 guest_address,
+         socklen_t address_len) {
+     // See https://developer.apple.com/forums/thread/756756?answerId=790507022#790507022
+@@ -3754,28 +3816,9 @@ int guest_connect(int NR, int socket, u32 guest_address,
+     const sa_family_t family =
+         reinterpret_cast<const sockaddr *>(
+             host_address.data())->sa_family;
+-    if (LC32OfflineModeEnabled()) {
+-        if (family == AF_INET) {
+-            if (address_len < sizeof(sockaddr_in)) {
+-                return return_with_carry_direct(EINVAL, true);
+-            }
+-            sockaddr_in sin = {};
+-            memcpy(&sin, host_address.data(), sizeof(sin));
+-            const auto *octets =
+-                reinterpret_cast<const uint8_t *>(&sin.sin_addr.s_addr);
+-            if (octets[0] != 127) {
+-                return return_with_carry_direct(ENETUNREACH, true);
+-            }
+-        } else if (family == AF_INET6) {
+-            if (address_len < sizeof(sockaddr_in6)) {
+-                return return_with_carry_direct(EINVAL, true);
+-            }
+-            sockaddr_in6 sin6 = {};
+-            memcpy(&sin6, host_address.data(), sizeof(sin6));
+-            if (!IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+-                return return_with_carry_direct(ENETUNREACH, true);
+-            }
+-        }
++    if (const int offlineError = CheckOfflineDestination(
++            host_address.data(), address_len)) {
++        return return_with_carry_direct(offlineError, true);
+     }
+ 
+     constexpr size_t path_offset =
+@@ -3925,6 +3968,11 @@ ssize_t guest_sendto(int NR, int socket, u32 guest_buffer,
+             return static_cast<ssize_t>(
+                 return_with_carry_direct(EFAULT, true));
+         }
++        if (const int offlineError = CheckOfflineDestination(
++                host_dest.data(), dest_len)) {
++            return static_cast<ssize_t>(
++                return_with_carry_direct(offlineError, true));
++        }
+         host_dest_pointer = reinterpret_cast<const sockaddr *>(
+             host_dest.data());
+ 
+@@ -4097,6 +4145,11 @@ ssize_t guest_sendmsg(int NR, int socket,
+             return static_cast<ssize_t>(
+                 return_with_carry_direct(EFAULT, true));
+         }
++        if (const int offlineError = CheckOfflineDestination(
++                host_name.data(), host_name_length)) {
++            return static_cast<ssize_t>(
++                return_with_carry_direct(offlineError, true));
++        }
+         host_name_pointer = reinterpret_cast<sockaddr *>(
+             host_name.data());
+ 
+-- 
+2.53.0.windows.1

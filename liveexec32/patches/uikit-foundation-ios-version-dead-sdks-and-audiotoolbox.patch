@@ -1,0 +1,519 @@
+From f472802447286979ea2c4c2467de93f246c85c59 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:29:04 -0700
+Subject: [PATCH] UIKit/Foundation/AudioToolbox: spoof iOS 10.3.3 version,
+ expand dead SDK stubs, add terminate, VoiceProcessingIO, ducking, and RE4
+ buffer floor
+
+---
+ GuestFrameworks/AudioToolbox/AudioToolbox.m |  21 ++-
+ GuestFrameworks/UIKit/UIKit.m               | 169 ++++++++++++++++++++
+ HostFrameworks/AudioToolbox/AudioToolbox.mm |  17 ++
+ HostFrameworks/Foundation/Foundation.mm     | 160 ++++++++++++++++++
+ 4 files changed, 364 insertions(+), 3 deletions(-)
+
+diff --git a/GuestFrameworks/AudioToolbox/AudioToolbox.m b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+index 7b32d51..20cc7ed 100644
+--- a/GuestFrameworks/AudioToolbox/AudioToolbox.m
++++ b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+@@ -380,6 +380,7 @@ enum {
+ };
+ 
+ static uint8_t LC32SilentRemoteIOComponent;
++static uint8_t LC32SilentVoiceProcessingIOComponent;
+ static uint8_t LC32SilentSpatialMixerComponent;
+ static uint8_t LC32SilentAUConverterComponent;
+ static uint8_t LC32SilentMultiChannelMixerComponent;
+@@ -759,11 +760,22 @@ static LC32SilentAudioPump *LC32SilentAudioCreatePump(
+     }
+     const size_t bytes = (size_t)pump->numberFrames *
+         pump->format.mBytesPerFrame;
+-    if(bytes > SIZE_MAX - 15u) {
++    size_t strideBytes = bytes;
++    if(pump->numberBuffers > 1) {
++        /* Some legacy titles (e.g. Resident Evil 4) write interleaved stereo
++         * into buffer 0 despite requesting a non-interleaved format. Give
++         * each planar buffer at least 2x slack so that write stays in bounds. */
++        if(strideBytes > SIZE_MAX / 2u) {
++            LC32SilentAudioDestroyPump(pump);
++            return NULL;
++        }
++        strideBytes *= 2u;
++    }
++    if(strideBytes > SIZE_MAX - 15u) {
+         LC32SilentAudioDestroyPump(pump);
+         return NULL;
+     }
+-    pump->audioBufferStride = (bytes + 15u) & ~(size_t)15u;
++    pump->audioBufferStride = (strideBytes + 15u) & ~(size_t)15u;
+     if(pump->numberBuffers >
+        LC32SilentAudioMaximumBufferBytes / pump->audioBufferStride) {
+         LC32SilentAudioDestroyPump(pump);
+@@ -981,6 +993,8 @@ AudioComponent AudioComponentFindNext(
+     } candidates[] = {
+         {(AudioComponent)&LC32SilentRemoteIOComponent,
+             kAudioUnitType_Output, kAudioUnitSubType_RemoteIO},
++        {(AudioComponent)&LC32SilentVoiceProcessingIOComponent,
++            kAudioUnitType_Output, kAudioUnitSubType_VoiceProcessingIO},
+         {(AudioComponent)&LC32SilentSpatialMixerComponent,
+             kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer},
+         {(AudioComponent)&LC32SilentAUConverterComponent,
+@@ -1028,7 +1042,8 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
+     if(!outInstance) return kAudio_ParamError;
+ 
+     LC32SilentAudioUnitKind kind;
+-    if(inComponent == (AudioComponent)&LC32SilentRemoteIOComponent) {
++    if(inComponent == (AudioComponent)&LC32SilentRemoteIOComponent ||
++       inComponent == (AudioComponent)&LC32SilentVoiceProcessingIOComponent) {
+         kind = LC32SilentAudioUnitKindRemoteIO;
+     } else if(inComponent == (AudioComponent)&LC32SilentSpatialMixerComponent) {
+         kind = LC32SilentAudioUnitKindSpatialMixer;
+diff --git a/GuestFrameworks/UIKit/UIKit.m b/GuestFrameworks/UIKit/UIKit.m
+index b183171..e21dbc0 100644
+--- a/GuestFrameworks/UIKit/UIKit.m
++++ b/GuestFrameworks/UIKit/UIKit.m
+@@ -6,10 +6,12 @@
+ #include "LC32LegacyCanvas.h"
+ #include "LC32UIKitCompatibility.h"
+ 
++#include <errno.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ const NSString *UIApplicationStatusBarHeightChangedNotification = @"UIApplicationStatusBarHeightChangedNotification";
+ UIAccessibilityTraits UIAccessibilityTraitNone = 0;
+@@ -344,6 +346,47 @@ static uint64_t LC32NoopLegacyAdZero64(id self, SEL _cmd) {
+     return 0;
+ }
+ 
++static BOOL LC32NoopLegacyAdYes(id self, SEL _cmd) {
++    (void)self;
++    (void)_cmd;
++    return YES;
++}
++
++static void LC32StubLegacyAdMethodYes(const char *className,
++                                      const char *selectorName,
++                                      BOOL isClassMethod) {
++    Class cls = objc_getClass(className);
++    if(!cls) return;
++
++    SEL selector = sel_getUid(selectorName);
++    if(!selector) return;
++
++    Method method = isClassMethod
++        ? class_getClassMethod(cls, selector)
++        : class_getInstanceMethod(cls, selector);
++    if(!method) return;
++
++    char *returnType = method_copyReturnType(method);
++    if(!returnType) return;
++
++    const char *enc = returnType;
++    while(*enc == 'r' || *enc == 'n' || *enc == 'N' ||
++          *enc == 'o' || *enc == 'O' || *enc == 'R' ||
++          *enc == 'V') {
++        enc++;
++    }
++
++    const BOOL isBoolLike =
++        (*enc == 'c' || *enc == 'C' || *enc == 'B' ||
++         *enc == 'i' || *enc == 'I');
++    free(returnType);
++
++    if(!isBoolLike) return;
++    method_setImplementation(method, (IMP)LC32NoopLegacyAdYes);
++    printf("LC32: stubbed legacy ad SDK method %c[%s %s] -> YES\n",
++           isClassMethod ? '+' : '-', className, selectorName);
++}
++
+ static void LC32StubLegacyAdMethod(const char *className,
+                                    const char *selectorName,
+                                    BOOL isClassMethod) {
+@@ -456,6 +499,42 @@ static void LC32DisableLegacyAdMobNetworking(void) {
+         { "Tapjoy", "connect:", YES },
+         { "TapjoyConnect", "requestTapjoyConnect:", YES },
+         { "TapjoyConnect", "connect:", YES },
++        { "OpenFeint", "hasUserApprovedFeint", YES },
++        { "OpenFeint", "isOnline", YES },
++        { "OpenFeint", "hasUserLoggedIn", YES },
++        { "OpenFeint", "initializeWithProductKey:andSecret:andDisplayName:andSettings:andDelegates:", YES },
++        { "OpenFeint", "launchDashboard", YES },
++        { "OpenFeint", "launchDashboardWithHighScorePage:", YES },
++        { "OpenFeint", "launchDashboardWithListLeaderboardsPage", YES },
++        { "OpenFeint", "launchDashboardWithAchievementsPage", YES },
++        { "OpenFeint", "launchDashboardWithDelegate:", YES },
++        { "VGVunglePub", "startWithPubAppID:", YES },
++        { "VGVunglePub", "startWithPubAppID:userData:", YES },
++        { "VGVunglePub", "playModalAd:animated:", YES },
++        { "VungleManager", "startWithAppId:", NO },
++        { "AdMobView", "requestAdWithDelegate:", YES },
++        { "GADInterstitial", "loadRequest:", NO },
++        { "GADInterstitial", "presentFromRootViewController:", NO },
++        { "GADRequest", "loadRequest:", NO },
++        { "GADRequest", "presentFromRootViewController:", NO },
++        { "AdWhirlView", "requestAdWhirlViewWithDelegate:", YES },
++        { "AdWhirlView", "requestFreshAd", NO },
++        { "BurstlyAnchor", "showAd", NO },
++        { "BurstlyAnchor", "requestAd", NO },
++        { "BurstlyAdWrapperView", "showAd", NO },
++        { "BurstlyAdWrapperView", "requestAd", NO },
++        { "AS_AdView", "showAd", NO },
++        { "AS_AdView", "requestAd", NO },
++        { "PHPublisherContentRequest", "send", NO },
++        { "PHPublisherContentRequest", "preload", NO },
++        { "PHPublisherOpenRequest", "send", NO },
++        { "PHPublisherOpenRequest", "preload", NO },
++        { "Crittercism", "enableWithAppID:", YES },
++        { "Crittercism", "enableWithAppID:andDelegate:", YES },
++        { "MCConfig", "start", NO },
++        { "MCSession", "start", NO },
++        { "MCSessionTracking", "start", NO },
++        { "MCCrashReportController", "start", NO },
+     };
+ 
+     const size_t targetCount =
+@@ -466,6 +545,7 @@ static void LC32DisableLegacyAdMobNetworking(void) {
+             kLegacyAdTargets[i].selectorName,
+             kLegacyAdTargets[i].isClassMethod);
+     }
++    LC32StubLegacyAdMethodYes("OpenFeint", "hasUserSetFeintAccess", YES);
+ }
+ 
+ /*
+@@ -821,8 +901,97 @@ compatibleWithTraitCollection:nil];
+ 
+ @end
+ 
++static NSString *(*LC32OriginalUIDeviceSystemVersion)(id, SEL);
++static NSString *LC32SpoofedUIDeviceSystemVersionValue;
++
++static BOOL LC32IsValidIOSVersionString(const char *raw) {
++    if(!raw || raw[0] == '\0') return NO;
++    const char *cursor = raw;
++    for(int part = 0; part < 3; part++) {
++        if(*cursor < '0' || *cursor > '9') return NO;
++        errno = 0;
++        char *end = NULL;
++        const long value = strtol(cursor, &end, 10);
++        if(errno != 0 || end == cursor || value < 0 || value > 999) {
++            return NO;
++        }
++        if(part == 0 && value < 1) return NO;
++        cursor = end;
++        if(*cursor == '\0') return YES;
++        if(*cursor != '.') return NO;
++        cursor++;
++    }
++    return NO;
++}
++
++static NSString *LC32SpoofedUIDeviceSystemVersion(id self, SEL _cmd) {
++    if(LC32SpoofedUIDeviceSystemVersionValue) {
++        return LC32SpoofedUIDeviceSystemVersionValue;
++    }
++    return LC32OriginalUIDeviceSystemVersion
++        ? LC32OriginalUIDeviceSystemVersion(self, _cmd)
++        : @"10.3.3";
++}
++
++static void LC32UIApplicationTerminate(id self, SEL _cmd) {
++    (void)self;
++    (void)_cmd;
++    _exit(0);
++}
++
++@implementation UIApplication (LC32Terminate)
++
+++ (void)load {
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        const SEL selectors[] = {
++            @selector(terminate),
++            @selector(terminateWithSuccess),
++        };
++        for(size_t i = 0;
++                i < sizeof(selectors) / sizeof(selectors[0]); i++) {
++            if(!class_addMethod(self, selectors[i],
++                    (IMP)LC32UIApplicationTerminate, "v@:")) {
++                Method method = class_getInstanceMethod(self, selectors[i]);
++                if(method) {
++                    method_setImplementation(
++                        method, (IMP)LC32UIApplicationTerminate);
++                }
++            }
++        }
++    });
++}
++
++@end
++
+ @implementation UIDevice (LC32LegacyUniqueIdentifier)
+ 
+++ (void)load {
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        const char *env = getenv("LC32_IOS_VERSION");
++        if(env && strcmp(env, "host") == 0) {
++            return;
++        }
++        NSString *spoofed = @"10.3.3";
++        if(env && env[0] != '\0' && LC32IsValidIOSVersionString(env)) {
++            NSString *parsed = [NSString stringWithUTF8String:env];
++            if(parsed.length > 0) {
++                spoofed = parsed;
++            }
++        }
++        LC32SpoofedUIDeviceSystemVersionValue = [spoofed copy];
++        Method method = class_getInstanceMethod(
++            self, @selector(systemVersion));
++        if(method) {
++            LC32OriginalUIDeviceSystemVersion =
++                (NSString *(*)(id, SEL))method_getImplementation(method);
++            method_setImplementation(
++                method, (IMP)LC32SpoofedUIDeviceSystemVersion);
++        }
++    });
++}
++
+ - (UIUserInterfaceIdiom)userInterfaceIdiom {
+ #if LC32_UIKIT_COMPATIBILITY
+     if(LC32RequiresLegacyIPadCanvas()) {
+diff --git a/HostFrameworks/AudioToolbox/AudioToolbox.mm b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+index 971661c..7211d93 100644
+--- a/HostFrameworks/AudioToolbox/AudioToolbox.mm
++++ b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+@@ -1229,6 +1229,7 @@ bool IsAudioSessionObjectProperty(AudioSessionPropertyID property) {
+ std::once_flag nativeAudioSessionInitializationOnce;
+ OSStatus nativeAudioSessionInitializationStatus =
+     kAudioSessionInitializationError;
++std::atomic<u32> otherMixableAudioShouldDuck{0};
+ 
+ OSStatus EnsureNativeAudioSessionInitialized() {
+     std::call_once(nativeAudioSessionInitializationOnce, [] {
+@@ -1311,6 +1312,16 @@ OSStatus DispatchAudioSessionSetProperty(
+             ? noErr : kAudio_ParamError;
+     }
+ 
++    if(property == kAudioSessionProperty_OtherMixableAudioShouldDuck) {
++        if(dataSize != sizeof(UInt32))
++            return kAudioSessionBadPropertySizeError;
++        UInt32 duck = 0;
++        memcpy(&duck, bytes.data(), sizeof(duck));
++        otherMixableAudioShouldDuck.store(duck ? 1u : 0u,
++            std::memory_order_relaxed);
++        return noErr;
++    }
++
+     const OSStatus initializationStatus =
+         EnsureNativeAudioSessionInitialized();
+     if(initializationStatus != noErr) return initializationStatus;
+@@ -1364,6 +1375,12 @@ NSString *LegacyAudioRouteFromAVAudioSession(id session) {
+ OSStatus DispatchObservedAudioSessionProperty(
+         const LC32AudioToolboxCall &call, bool &handled) {
+     handled = true;
++    if(SlotU32(call, 0) ==
++            kAudioSessionProperty_OtherMixableAudioShouldDuck) {
++        const u32 value = otherMixableAudioShouldDuck.load(
++            std::memory_order_relaxed);
++        return WriteAudioSessionValue(call, &value, sizeof(value));
++    }
+     id session = SharedAVAudioSession();
+     if(!session) {
+         handled = false;
+diff --git a/HostFrameworks/Foundation/Foundation.mm b/HostFrameworks/Foundation/Foundation.mm
+index 170be30..b7daa7d 100644
+--- a/HostFrameworks/Foundation/Foundation.mm
++++ b/HostFrameworks/Foundation/Foundation.mm
+@@ -1,10 +1,12 @@
+ @import Foundation;
+ #import <objc/runtime.h>
+ #import "bridge.h"
++#import "../LC32/host_selector_hooks.h"
+ #import "MachPort.h"
+ #include "filesystem.h"
+ #include "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
+ 
++#include <cerrno>
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+@@ -69,6 +71,13 @@ BOOL LC32ShouldSubstituteMissingArchivedClass(NSString *className) {
+         "GAD",
+         "AdMob",
+         "PlayHaven",
++        "AdWhirl",
++        "Burstly",
++        "AS_",
++        "AltAds",
++        "VGVungle",
++        "FLStat",
++        "Crittercism",
+     };
+     for(size_t i = 0; i < sizeof(kDeadSDKPrefixes) / sizeof(kDeadSDKPrefixes[0]); ++i) {
+         const char *prefix = kDeadSDKPrefixes[i];
+@@ -92,8 +101,159 @@ void LC32LogMissingArchivedClassOnce(NSString *className) {
+     }
+ }
+ 
++bool LC32ParseIOSVersion(const char *raw,
++                         NSOperatingSystemVersion *outVersion) {
++    if(!raw || !raw[0] || !outVersion) return false;
++    NSInteger parts[3] = {0, 0, 0};
++    const char *cursor = raw;
++    for(int index = 0; index < 3; ++index) {
++        if(*cursor < '0' || *cursor > '9') return false;
++        errno = 0;
++        char *end = nullptr;
++        const long value = strtol(cursor, &end, 10);
++        if(errno != 0 || end == cursor || value < 0 || value > 999) {
++            return false;
++        }
++        if(index == 0 && value < 1) return false;
++        parts[index] = static_cast<NSInteger>(value);
++        cursor = end;
++        if(*cursor == '\0') {
++            outVersion->majorVersion = parts[0];
++            outVersion->minorVersion = parts[1];
++            outVersion->patchVersion = parts[2];
++            return true;
++        }
++        if(*cursor != '.') return false;
++        ++cursor;
++    }
++    return false;
++}
++
++bool LC32GetSpoofedOSVersion(NSOperatingSystemVersion *outVersion) {
++    // Do not latch in +load: LC32RunGuest applies bundle quirks / env files
++    // after dyld finishes loading host frameworks.
++    const char *env = getenv("LC32_IOS_VERSION");
++    if(env && strcmp(env, "host") == 0) {
++        return false;
++    }
++    NSOperatingSystemVersion version = {10, 3, 3};
++    if(env && env[0]) {
++        NSOperatingSystemVersion parsed = {0, 0, 0};
++        if(LC32ParseIOSVersion(env, &parsed)) {
++            version = parsed;
++        }
++    }
++    if(outVersion) {
++        *outVersion = version;
++    }
++    return true;
++}
++
++NSArray<NSString *> *LC32GetSpoofedPreferredLanguages() {
++    const char *env = getenv("LC32_PREFERRED_LANGUAGES");
++    if(!env || !env[0]) return nil;
++    NSString *raw = [NSString stringWithUTF8String:env];
++    if(!raw || raw.length == 0) return nil;
++    NSArray<NSString *> *components =
++        [raw componentsSeparatedByString:@","];
++    NSMutableArray<NSString *> *result = [NSMutableArray array];
++    NSCharacterSet *whitespace =
++        [NSCharacterSet whitespaceAndNewlineCharacterSet];
++    for(NSString *item in components) {
++        NSString *trimmed =
++            [item stringByTrimmingCharactersInSet:whitespace];
++        if(trimmed.length > 0) {
++            [result addObject:trimmed];
++        }
++    }
++    return result.count > 0 ? result : nil;
++}
++
+ } // namespace
+ 
++@interface NSProcessInfo (LC32SpoofedOSVersion)
++- (NSOperatingSystemVersion)lc32_guestOperatingSystemVersion;
++- (NSString *)lc32_guestOperatingSystemVersionString;
++- (BOOL)lc32_guestIsOperatingSystemAtLeastVersion:
++    (NSOperatingSystemVersion)version;
++@end
++
++@implementation NSProcessInfo (LC32SpoofedOSVersion)
++
+++ (void)load {
++    LC32RegisterHostSelectorHook(
++        self, @selector(operatingSystemVersion),
++        {@selector(lc32_guestOperatingSystemVersion), nullptr});
++    LC32RegisterHostSelectorHook(
++        self, @selector(operatingSystemVersionString),
++        {@selector(lc32_guestOperatingSystemVersionString), nullptr});
++    LC32RegisterHostSelectorHook(
++        self, @selector(isOperatingSystemAtLeastVersion:),
++        {@selector(lc32_guestIsOperatingSystemAtLeastVersion:), nullptr});
++}
++
++- (NSOperatingSystemVersion)lc32_guestOperatingSystemVersion {
++    NSOperatingSystemVersion version = {10, 3, 3};
++    if(LC32GetSpoofedOSVersion(&version)) return version;
++    const SEL selector = @selector(operatingSystemVersion);
++    return ((NSOperatingSystemVersion (*)(id, SEL))LC32NativeHostMethod(
++        self, selector))(self, selector);
++}
++
++- (NSString *)lc32_guestOperatingSystemVersionString {
++    NSOperatingSystemVersion version = {10, 3, 3};
++    if(LC32GetSpoofedOSVersion(&version)) {
++        return [NSString stringWithFormat:@"Version %ld.%ld.%ld (Build 14G60)",
++            static_cast<long>(version.majorVersion),
++            static_cast<long>(version.minorVersion),
++            static_cast<long>(version.patchVersion)];
++    }
++    const SEL selector = @selector(operatingSystemVersionString);
++    return ((NSString *(*)(id, SEL))LC32NativeHostMethod(
++        self, selector))(self, selector);
++}
++
++- (BOOL)lc32_guestIsOperatingSystemAtLeastVersion:
++        (NSOperatingSystemVersion)version {
++    NSOperatingSystemVersion spoofed = {10, 3, 3};
++    if(!LC32GetSpoofedOSVersion(&spoofed)) {
++        const SEL selector = @selector(isOperatingSystemAtLeastVersion:);
++        return ((BOOL (*)(id, SEL, NSOperatingSystemVersion))
++            LC32NativeHostMethod(self, selector))(self, selector, version);
++    }
++    if(spoofed.majorVersion != version.majorVersion) {
++        return spoofed.majorVersion > version.majorVersion;
++    }
++    if(spoofed.minorVersion != version.minorVersion) {
++        return spoofed.minorVersion > version.minorVersion;
++    }
++    return spoofed.patchVersion >= version.patchVersion;
++}
++
++@end
++
++@interface NSLocale (LC32PreferredLanguages)
+++ (NSArray<NSString *> *)lc32_guestPreferredLanguages;
++@end
++
++@implementation NSLocale (LC32PreferredLanguages)
++
+++ (void)load {
++    LC32RegisterHostSelectorHook(
++        object_getClass(self), @selector(preferredLanguages),
++        {@selector(lc32_guestPreferredLanguages), nullptr});
++}
++
+++ (NSArray<NSString *> *)lc32_guestPreferredLanguages {
++    NSArray<NSString *> *overrideLanguages = LC32GetSpoofedPreferredLanguages();
++    if(overrideLanguages) return overrideLanguages;
++    const SEL selector = @selector(preferredLanguages);
++    return ((NSArray<NSString *> *(*)(id, SEL))LC32NativeHostMethod(
++        self, selector))(self, selector);
++}
++
++@end
++
+ @interface LC32MissingArchivedObject : NSObject <NSCoding>
+ @end
+ 
+-- 
+2.53.0.windows.1

@@ -1,0 +1,1430 @@
+From 2289a38d2bcc11fe0743c20c930ecc23bdbc23e8 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:29:03 -0700
+Subject: [PATCH] OpenGLES: normalize BGRA internalformat, auto-pack
+ depth+stencil, support PVRTC TexStorage2D, PowerVR shader fixes, and GLES2
+ preference
+
+---
+ HostFrameworks/OpenGLES/OpenGLES.mm | 1166 +++++++++++++++++++++++++--
+ 1 file changed, 1104 insertions(+), 62 deletions(-)
+
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index 8189f4a..588709f 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -34,6 +34,9 @@
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ 
+ @interface EAGLContext (LC32EAGLCompatibility)
++- (instancetype)lc32_initWithAPI:(EAGLRenderingAPI)api;
++- (instancetype)lc32_initWithAPI:(EAGLRenderingAPI)api
++                      sharegroup:(EAGLSharegroup *)sharegroup;
+ - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
+                     fromDrawable:(id<EAGLDrawable>)drawable;
+ - (BOOL)lc32_presentRenderbuffer:(NSUInteger)target;
+@@ -1013,6 +1016,35 @@ std::unordered_map<uintptr_t, ClientArrayContextState> clientArrayStates;
+ std::mutex singleSampleMsaaMutex;
+ std::unordered_map<uintptr_t, std::unordered_set<GLuint>>
+     singleSampleMsaaRenderbuffers;
++
++struct TrackedRenderbufferDims {
++    GLsizei width = 0;
++    GLsizei height = 0;
++};
++
++struct RenderbufferFormatContextState {
++    std::unordered_map<GLuint, TrackedRenderbufferDims> stencilRbs;
++    std::unordered_map<GLuint, TrackedRenderbufferDims> depthRbs;
++};
++
++std::mutex renderbufferFormatStateMutex;
++std::unordered_map<uintptr_t, RenderbufferFormatContextState>
++    renderbufferFormatStates;
++
++struct PvrtcTexStorageInfo {
++    GLenum target = 0;
++    GLsizei levels = 0;
++    GLsizei width = 0;
++    GLsizei height = 0;
++    bool is2bpp = false;
++    bool hasAlpha = false;
++    uint64_t materializedLevels[6] = {};
++};
++
++std::mutex pvrtcTexStorageMutex;
++std::unordered_map<uintptr_t, std::unordered_map<GLuint, PvrtcTexStorageInfo>>
++    pvrtcTexStorageStates;
++
+ static const void *clientArrayStateLifetimeKey =
+     &clientArrayStateLifetimeKey;
+ static const void *auxiliarySharegroupStateLifetimeKey =
+@@ -1029,6 +1061,16 @@ void RemoveSingleSampleMsaaState(uintptr_t contextKey) {
+     singleSampleMsaaRenderbuffers.erase(contextKey);
+ }
+ 
++void RemoveRenderbufferFormatState(uintptr_t contextKey) {
++    std::lock_guard<std::mutex> lock(renderbufferFormatStateMutex);
++    renderbufferFormatStates.erase(contextKey);
++}
++
++void RemovePvrtcTexStorageState(uintptr_t contextKey) {
++    std::lock_guard<std::mutex> lock(pvrtcTexStorageMutex);
++    pvrtcTexStorageStates.erase(contextKey);
++}
++
+ bool IgnoreGLErrorsEnabled() {
+     static const bool enabled = []() {
+         const char *value = getenv("LC32_IGNORE_GL_ERRORS");
+@@ -1045,6 +1087,30 @@ bool FixTextureMinFilterEnabled() {
+     return enabled;
+ }
+ 
++bool DiscardFramebufferEnabled() {
++    static const bool enabled = []() {
++        const char *value = getenv("LC32_ENABLE_DISCARD_FRAMEBUFFER");
++        return value && *value && strcmp(value, "0") != 0;
++    }();
++    return enabled;
++}
++
++bool ReverseAttribLocationsEnabled() {
++    static const bool enabled = []() {
++        const char *value = getenv("LC32_REVERSE_ATTRIB_LOCATIONS");
++        return value && strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++bool PreferGLES2ContextEnabled() {
++    static const bool enabled = []() {
++        const char *value = getenv("LC32_PREFER_GLES2_CONTEXT");
++        return value && strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
+ int ConfiguredLimitFps() {
+     static const int fps = []() -> int {
+         const char *value = getenv("LC32_LIMIT_FPS");
+@@ -1189,6 +1255,191 @@ bool IsRenderbufferSingleSampleMsaa(GLuint rb) {
+            it->second.find(rb) != it->second.end();
+ }
+ 
++constexpr GLenum kGlDepthComponent16 = 0x81A5u;
++constexpr GLenum kGlDepthComponent24Oes = 0x81A6u;
++constexpr GLenum kGlDepthComponent32Oes = 0x81A7u;
++constexpr GLenum kGlDepth24Stencil8Oes = 0x88F0u;
++constexpr GLenum kGlStencilIndex8 = 0x8D48u;
++constexpr GLenum kGlDepthAttachment = 0x8D00u;
++constexpr GLenum kGlStencilAttachment = 0x8D20u;
++constexpr GLenum kGlRenderbufferTarget = 0x8D41u;
++constexpr GLenum kGlRenderbufferBindingPname = 0x8CA7u;
++constexpr GLenum kGlFramebufferAttachmentObjectType = 0x8CD0u;
++constexpr GLenum kGlFramebufferAttachmentObjectName = 0x8CD1u;
++
++bool IsStandaloneDepthFormat(GLenum internalformat) {
++    return internalformat == kGlDepthComponent16 ||
++           internalformat == kGlDepthComponent24Oes ||
++           internalformat == kGlDepthComponent32Oes;
++}
++
++void ClearTrackedRenderbuffers(GLsizei count, const GLuint *names) {
++    if(count <= 0 || !names || !EAGLContext.currentContext) return;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(renderbufferFormatStateMutex);
++    auto it = renderbufferFormatStates.find(contextKey);
++    if(it == renderbufferFormatStates.end()) return;
++    for(GLsizei i = 0; i < count; ++i) {
++        it->second.stencilRbs.erase(names[i]);
++        it->second.depthRbs.erase(names[i]);
++    }
++    if(it->second.stencilRbs.empty() && it->second.depthRbs.empty()) {
++        renderbufferFormatStates.erase(it);
++    }
++}
++
++void ClearBoundRenderbufferStorageFormat(GLenum target) {
++    if(target != kGlRenderbufferTarget || !EAGLContext.currentContext) return;
++    GLint rb = 0;
++    glGetIntegerv(kGlRenderbufferBindingPname, &rb);
++    if(rb <= 0) return;
++    const GLuint name = static_cast<GLuint>(rb);
++    ClearTrackedRenderbuffers(1, &name);
++}
++
++void RecordBoundRenderbufferStorageFormat(GLenum target, GLenum internalformat,
++                                          GLsizei width, GLsizei height) {
++    if(target != kGlRenderbufferTarget || !EAGLContext.currentContext) return;
++    GLint rb = 0;
++    glGetIntegerv(kGlRenderbufferBindingPname, &rb);
++    if(rb <= 0) return;
++    const GLuint name = static_cast<GLuint>(rb);
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(renderbufferFormatStateMutex);
++    if(width > 0 && height > 0 && internalformat == kGlStencilIndex8) {
++        auto &state = renderbufferFormatStates[contextKey];
++        state.stencilRbs[name] = {width, height};
++        state.depthRbs.erase(name);
++    } else if(width > 0 && height > 0 &&
++              IsStandaloneDepthFormat(internalformat)) {
++        auto &state = renderbufferFormatStates[contextKey];
++        state.depthRbs[name] = {width, height};
++        state.stencilRbs.erase(name);
++    } else {
++        auto it = renderbufferFormatStates.find(contextKey);
++        if(it != renderbufferFormatStates.end()) {
++            it->second.stencilRbs.erase(name);
++            it->second.depthRbs.erase(name);
++            if(it->second.stencilRbs.empty() && it->second.depthRbs.empty()) {
++                renderbufferFormatStates.erase(it);
++            }
++        }
++    }
++}
++
++GLenum TextureBindingPnameForTarget(GLenum target) {
++    if(target == GL_TEXTURE_2D) return GL_TEXTURE_BINDING_2D;
++    if(target == GL_TEXTURE_CUBE_MAP ||
++       (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
++        target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)) {
++        return GL_TEXTURE_BINDING_CUBE_MAP;
++    }
++    return 0;
++}
++
++int CubeFaceIndexForTarget(GLenum target) {
++    if(target == GL_TEXTURE_2D) return 0;
++    if(target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
++       target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
++        return static_cast<int>(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X);
++    }
++    return -1;
++}
++
++void ClearPvrtcTexStorageTextures(GLsizei count, const GLuint *names) {
++    if(count <= 0 || !names || !EAGLContext.currentContext) return;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(pvrtcTexStorageMutex);
++    auto it = pvrtcTexStorageStates.find(contextKey);
++    if(it == pvrtcTexStorageStates.end()) return;
++    for(GLsizei i = 0; i < count; ++i) {
++        it->second.erase(names[i]);
++    }
++    if(it->second.empty()) {
++        pvrtcTexStorageStates.erase(it);
++    }
++}
++
++void ClearPvrtcTexStorageForBoundTexture(GLenum target) {
++    const GLenum bindingPname = TextureBindingPnameForTarget(target);
++    if(!bindingPname || !EAGLContext.currentContext) return;
++    GLint texId = 0;
++    glGetIntegerv(bindingPname, &texId);
++    if(texId <= 0) return;
++    const GLuint name = static_cast<GLuint>(texId);
++    ClearPvrtcTexStorageTextures(1, &name);
++}
++
++bool RecordPvrtcTexStorageForBoundTexture(GLenum target, GLsizei levels,
++                                          GLsizei width, GLsizei height,
++                                          bool is2bpp, bool hasAlpha) {
++    const GLenum bindingPname = TextureBindingPnameForTarget(target);
++    if(!bindingPname || !EAGLContext.currentContext) return false;
++    GLint texId = 0;
++    glGetIntegerv(bindingPname, &texId);
++    if(texId <= 0) return false;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    PvrtcTexStorageInfo info = {};
++    info.target = target;
++    info.levels = levels;
++    info.width = width;
++    info.height = height;
++    info.is2bpp = is2bpp;
++    info.hasAlpha = hasAlpha;
++    std::lock_guard<std::mutex> lock(pvrtcTexStorageMutex);
++    pvrtcTexStorageStates[contextKey][static_cast<GLuint>(texId)] = info;
++    return true;
++}
++
++bool LookupPendingPvrtcTexStorage(GLenum target, GLint level, int face,
++                                  GLuint &texIdOut,
++                                  PvrtcTexStorageInfo &metaOut) {
++    texIdOut = 0;
++    metaOut = {};
++    if(face < 0 || face >= 6 || level < 0 || level >= 64 ||
++       !EAGLContext.currentContext) {
++        return false;
++    }
++    const GLenum bindingPname = TextureBindingPnameForTarget(target);
++    if(!bindingPname) return false;
++    GLint texId = 0;
++    glGetIntegerv(bindingPname, &texId);
++    if(texId <= 0) return false;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(pvrtcTexStorageMutex);
++    auto ctxIt = pvrtcTexStorageStates.find(contextKey);
++    if(ctxIt == pvrtcTexStorageStates.end()) return false;
++    auto texIt = ctxIt->second.find(static_cast<GLuint>(texId));
++    if(texIt == ctxIt->second.end()) return false;
++    const PvrtcTexStorageInfo &info = texIt->second;
++    const bool targetCompatible =
++        (info.target == target) ||
++        (info.target == GL_TEXTURE_CUBE_MAP &&
++         target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
++         target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z);
++    if(!targetCompatible || level >= info.levels) return false;
++    if((info.materializedLevels[face] & (uint64_t{1} << level)) != 0) {
++        return false;
++    }
++    texIdOut = static_cast<GLuint>(texId);
++    metaOut = info;
++    return true;
++}
++
++void MarkPvrtcTexStorageLevelMaterialized(GLuint texId, int face, GLint level) {
++    if(!texId || face < 0 || face >= 6 || level < 0 || level >= 64 ||
++       !EAGLContext.currentContext) {
++        return;
++    }
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(pvrtcTexStorageMutex);
++    auto ctxIt = pvrtcTexStorageStates.find(contextKey);
++    if(ctxIt == pvrtcTexStorageStates.end()) return;
++    auto texIt = ctxIt->second.find(texId);
++    if(texIt == ctxIt->second.end()) return;
++    texIt->second.materializedLevels[face] |= (uint64_t{1} << level);
++}
++
+ void ClearFreshDrawableRenderbuffer(GLuint rb) {
+     if(!rb || !EAGLContext.currentContext) return;
+     for(int i = 0; i < 16; ++i) {
+@@ -2851,6 +3102,9 @@ std::vector<const char *> MissingAdvertisedExtensions() {
+     if(!EAGLContext.currentContext) return missing;
+     if(!ContextSupportsPVRTC()) missing.push_back(kPvrtcExtension);
+     if(!ContextSupportsPaletted()) missing.push_back(kPalettedExtension);
++    if(!CurrentContextIsES1() && !ContextSupportsShadowSamplers()) {
++        missing.push_back(kShadowSamplersExtension);
++    }
+     return missing;
+ }
+ 
+@@ -2865,6 +3119,153 @@ bool BuildAugmentedExtensionsString(std::string &out) {
+             out.append(ext);
+         }
+     }
++    if(!CurrentContextIsES1() &&
++       !ExtensionListContains(out.c_str(), kShadowSamplersExtension)) {
++        if(!out.empty() && out.back() != ' ') out.push_back(' ');
++        out.append(kShadowSamplersExtension);
++    }
++    return true;
++}
++
++bool MaybeAutoPackDepthStencil(GLenum fbTarget, GLenum attachment,
++                               GLenum renderbuffertarget, GLuint renderbuffer) {
++    if(!EAGLContext.currentContext ||
++       renderbuffertarget != kGlRenderbufferTarget || renderbuffer == 0 ||
++       (attachment != kGlDepthAttachment &&
++        attachment != kGlStencilAttachment)) {
++        return false;
++    }
++    const bool es1 = CurrentContextIsES1();
++    if(es1 && !ContextSupportsExtension("GL_OES_packed_depth_stencil")) {
++        return false;
++    }
++    const uintptr_t contextKey = CurrentGLContextKey();
++    {
++        std::lock_guard<std::mutex> lock(renderbufferFormatStateMutex);
++        auto it = renderbufferFormatStates.find(contextKey);
++        if(it == renderbufferFormatStates.end()) return false;
++        if(attachment == kGlStencilAttachment) {
++            if(it->second.stencilRbs.find(renderbuffer) ==
++               it->second.stencilRbs.end()) {
++                return false;
++            }
++        } else {
++            if(it->second.depthRbs.find(renderbuffer) ==
++               it->second.depthRbs.end()) {
++                return false;
++            }
++        }
++    }
++
++    auto drainProbeErrors = []() {
++        for(int i = 0; i < 16; ++i) {
++            if(glGetError() == GL_NO_ERROR) break;
++        }
++    };
++    const GLenum otherAttachment = (attachment == kGlStencilAttachment)
++        ? kGlDepthAttachment
++        : kGlStencilAttachment;
++    PreservePendingGLErrors();
++    GLint attachType = GL_NONE;
++    if(es1) {
++        glGetFramebufferAttachmentParameterivOES(fbTarget, otherAttachment,
++            kGlFramebufferAttachmentObjectType, &attachType);
++    } else {
++        glGetFramebufferAttachmentParameteriv(fbTarget, otherAttachment,
++            kGlFramebufferAttachmentObjectType, &attachType);
++    }
++    if(attachType != static_cast<GLint>(kGlRenderbufferTarget)) {
++        drainProbeErrors();
++        return false;
++    }
++    GLint attachName = 0;
++    if(es1) {
++        glGetFramebufferAttachmentParameterivOES(fbTarget, otherAttachment,
++            kGlFramebufferAttachmentObjectName, &attachName);
++    } else {
++        glGetFramebufferAttachmentParameteriv(fbTarget, otherAttachment,
++            kGlFramebufferAttachmentObjectName, &attachName);
++    }
++    drainProbeErrors();
++    if(attachName <= 0 || static_cast<GLuint>(attachName) == renderbuffer) {
++        return false;
++    }
++    const GLuint otherRb = static_cast<GLuint>(attachName);
++
++    GLuint depthRb = 0;
++    TrackedRenderbufferDims depthDims = {};
++    {
++        std::lock_guard<std::mutex> lock(renderbufferFormatStateMutex);
++        auto it = renderbufferFormatStates.find(contextKey);
++        if(it == renderbufferFormatStates.end()) return false;
++        if(attachment == kGlStencilAttachment) {
++            auto dit = it->second.depthRbs.find(otherRb);
++            if(dit == it->second.depthRbs.end()) return false;
++            depthRb = otherRb;
++            depthDims = dit->second;
++        } else {
++            if(it->second.stencilRbs.find(otherRb) ==
++               it->second.stencilRbs.end()) {
++                return false;
++            }
++            auto dit = it->second.depthRbs.find(renderbuffer);
++            if(dit == it->second.depthRbs.end()) return false;
++            depthRb = renderbuffer;
++            depthDims = dit->second;
++        }
++    }
++    if(!depthRb || depthDims.width <= 0 || depthDims.height <= 0) {
++        return false;
++    }
++
++    PreservePendingGLErrors();
++    GLint prevRb = 0;
++    glGetIntegerv(kGlRenderbufferBindingPname, &prevRb);
++    if(es1) glBindRenderbufferOES(kGlRenderbufferTarget, depthRb);
++    else glBindRenderbuffer(kGlRenderbufferTarget, depthRb);
++    if(es1) {
++        glRenderbufferStorageOES(kGlRenderbufferTarget, kGlDepth24Stencil8Oes,
++            depthDims.width, depthDims.height);
++    } else {
++        glRenderbufferStorage(kGlRenderbufferTarget, kGlDepth24Stencil8Oes,
++            depthDims.width, depthDims.height);
++    }
++    const GLenum storageErr = glGetError();
++    if(static_cast<GLuint>(prevRb) != depthRb) {
++        if(es1) {
++            glBindRenderbufferOES(kGlRenderbufferTarget,
++                static_cast<GLuint>(prevRb));
++        } else {
++            glBindRenderbuffer(kGlRenderbufferTarget,
++                static_cast<GLuint>(prevRb));
++        }
++    }
++    if(storageErr != GL_NO_ERROR) {
++        drainProbeErrors();
++        return false;
++    }
++    if(es1) {
++        glFramebufferRenderbufferOES(fbTarget, kGlDepthAttachment,
++            kGlRenderbufferTarget, depthRb);
++        glFramebufferRenderbufferOES(fbTarget, kGlStencilAttachment,
++            kGlRenderbufferTarget, depthRb);
++    } else {
++        glFramebufferRenderbuffer(fbTarget, kGlDepthAttachment,
++            kGlRenderbufferTarget, depthRb);
++        glFramebufferRenderbuffer(fbTarget, kGlStencilAttachment,
++            kGlRenderbufferTarget, depthRb);
++    }
++    drainProbeErrors();
++    {
++        std::lock_guard<std::mutex> lock(renderbufferFormatStateMutex);
++        auto it = renderbufferFormatStates.find(contextKey);
++        if(it != renderbufferFormatStates.end()) {
++            it->second.depthRbs.erase(depthRb);
++            if(it->second.stencilRbs.empty() && it->second.depthRbs.empty()) {
++                renderbufferFormatStates.erase(it);
++            }
++        }
++    }
+     return true;
+ }
+ 
+@@ -3196,6 +3597,29 @@ void UploadPvrtcFallback(bool image, GLenum target, GLint level,
+         SetBridgeError(GL_INVALID_VALUE);
+         return;
+     }
++    if(!image) {
++        PvrtcTexStorageInfo meta = {};
++        const int face = CubeFaceIndexForTarget(target);
++        GLuint texId = 0;
++        if(LookupPendingPvrtcTexStorage(target, level, face, texId, meta)) {
++            const GLsizei mipW =
++                (level < 31) ? std::max<GLsizei>(1, meta.width >> level) : 1;
++            const GLsizei mipH =
++                (level < 31) ? std::max<GLsizei>(1, meta.height >> level) : 1;
++            if(xoffset == 0 && yoffset == 0 &&
++               width == mipW && height == mipH) {
++                UploadRgba8WithTightUnpack(true, target, level, 0, 0,
++                    width, height, 0, rgba.data());
++            } else {
++                UploadRgba8WithTightUnpack(true, target, level, 0, 0,
++                    mipW, mipH, 0, nullptr);
++                UploadRgba8WithTightUnpack(false, target, level, xoffset,
++                    yoffset, width, height, 0, rgba.data());
++            }
++            MarkPvrtcTexStorageLevelMaterialized(texId, face, level);
++            return;
++        }
++    }
+     UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
+         width, height, border, rgba.data());
+ }
+@@ -3640,18 +4064,9 @@ size_t FindGlslShadowHelperInsertPos(const std::string &src) {
+     return insertPos;
+ }
+ 
+-bool PatchFragmentShaderShadowSamplers(std::string &src) {
+-    if(src.find(kShadowSamplersExtension) == std::string::npos &&
+-       src.find("sampler2DShadow") == std::string::npos &&
+-       src.find("shadow2DEXT") == std::string::npos &&
+-       src.find("shadow2DProjEXT") == std::string::npos) {
+-        return false;
+-    }
+-
+-    // Pass 1: skip empty/comment-only shaders and GLSL ES 3.00+.
++bool IsGlslES300OrHigher(const std::string &src) {
+     size_t pos = 0;
+     bool atLineStart = true;
+-    bool hasBody = false;
+     while(pos < src.size()) {
+         const char ch = src[pos];
+         if(IsGlslWhitespace(ch)) {
+@@ -3701,37 +4116,82 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+                     }
+                     ++vpos;
+                 }
+-                if(hasDigits && version >= 300u) return false;
+-                SkipGlslPreprocessorLine(src, pos);
+-                atLineStart = true;
++                return hasDigits && version >= 300u;
++            }
++            SkipGlslPreprocessorLine(src, pos);
++            atLineStart = true;
++            continue;
++        }
++        break;
++    }
++    return false;
++}
++
++size_t FindGlslExtensionInsertPos(const std::string &src) {
++    size_t pos = 0;
++    bool atLineStart = true;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
+                 continue;
+             }
+-            if(directive == "extension") {
+-                SkipGlslPreprocessorLine(src, pos);
+-                atLineStart = true;
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
+                 continue;
+             }
+-            hasBody = true;
+-            break;
+         }
+-        hasBody = true;
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            if(directive == "version") {
++                SkipGlslPreprocessorLine(src, pos);
++                return pos;
++            }
++        }
+         break;
+     }
+-    if(!hasBody) return false;
++    return 0;
++}
+ 
+-    // Pass 2: rewrite GL_EXT_shadow_samplers directives and tokens outside
+-    // comments.
+-    std::string out;
+-    out.reserve(src.size() + 192);
+-    pos = 0;
+-    atLineStart = true;
+-    bool modified = false;
+-    bool usedShadow2D = false;
+-    bool usedShadow2DProj = false;
++bool HoistGlslExtensions(std::string &src) {
++    if(src.find("#extension") == std::string::npos &&
++       src.find("extension") == std::string::npos) {
++        return false;
++    }
++    if(IsGlslES300OrHigher(src)) return false;
++
++    const size_t versionEnd = FindGlslExtensionInsertPos(src);
++    std::string hoisted;
++    std::string body;
++    body.reserve(src.size() - versionEnd);
++
++    size_t pos = versionEnd;
++    bool atLineStart = true;
++    bool seenNonPrologue = false;
++    int condDepth = 0;
+     while(pos < src.size()) {
+         const char ch = src[pos];
+         if(IsGlslWhitespace(ch)) {
+-            out.push_back(ch);
++            body.push_back(ch);
+             if(ch == '\n') atLineStart = true;
+             ++pos;
+             continue;
+@@ -3745,7 +4205,7 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+                     ++pos;
+                     atLineStart = true;
+                 }
+-                out.append(src, start, pos - start);
++                body.append(src, start, pos - start);
+                 continue;
+             }
+             if(src[pos + 1] == '*') {
+@@ -3757,7 +4217,7 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+                     ++pos;
+                 }
+                 pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
+-                out.append(src, start, pos - start);
++                body.append(src, start, pos - start);
+                 continue;
+             }
+         }
+@@ -3765,24 +4225,171 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+             size_t argStart = 0;
+             const std::string directive =
+                 ReadGlslPreprocessorDirective(src, pos, argStart);
+-            if(directive == "define") {
+-                out.push_back(ch);
+-                atLineStart = false;
+-                ++pos;
+-                continue;
+-            }
+             size_t lineEnd = pos;
+             SkipGlslPreprocessorLine(src, lineEnd);
+-            if(directive == "extension" &&
+-               GlslRangeContainsIdent(src, argStart, lineEnd,
+-                                      kShadowSamplersExtension)) {
+-                out.append("// ");
+-                modified = true;
+-            }
+-            out.append(src, pos, lineEnd - pos);
+-            if(lineEnd > pos && src[lineEnd - 1] == '\n') {
+-                atLineStart = true;
++            if(directive == "if" || directive == "ifdef" ||
++               directive == "ifndef") {
++                ++condDepth;
++                seenNonPrologue = true;
++                body.append(src, pos, lineEnd - pos);
++            } else if(directive == "endif") {
++                if(condDepth > 0) --condDepth;
++                seenNonPrologue = true;
++                body.append(src, pos, lineEnd - pos);
++            } else if(directive == "extension" && condDepth == 0 &&
++                      seenNonPrologue) {
++                hoisted.append(src, pos, lineEnd - pos);
++                if(!hoisted.empty() && hoisted.back() != '\n') {
++                    hoisted.push_back('\n');
++                }
++                for(size_t k = pos; k < lineEnd; ++k) {
++                    if(src[k] == '\n') body.push_back('\n');
++                }
++            } else {
++                if(directive != "extension" && directive != "version") {
++                    seenNonPrologue = true;
++                }
++                body.append(src, pos, lineEnd - pos);
+             }
++            atLineStart = (lineEnd > pos && src[lineEnd - 1] == '\n');
++            pos = lineEnd;
++            continue;
++        }
++        seenNonPrologue = true;
++        body.push_back(ch);
++        atLineStart = false;
++        ++pos;
++    }
++
++    if(hoisted.empty()) return false;
++    std::string out;
++    out.reserve(versionEnd + hoisted.size() + body.size() + 2);
++    out.append(src, 0, versionEnd);
++    if(!out.empty() && out.back() != '\n') out.push_back('\n');
++    out.append(hoisted);
++    out.append(body);
++    src.swap(out);
++    return true;
++}
++
++bool GlslSourceHasExtensionDirective(const std::string &src,
++                                     const char *extName) {
++    size_t pos = 0;
++    bool atLineStart = true;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            size_t lineEnd = pos;
++            SkipGlslPreprocessorLine(src, lineEnd);
++            if(directive == "extension" &&
++               GlslRangeContainsIdent(src, argStart, lineEnd, extName)) {
++                return true;
++            }
++            atLineStart = (lineEnd > pos && src[lineEnd - 1] == '\n');
++            pos = lineEnd;
++            continue;
++        }
++        atLineStart = false;
++        ++pos;
++    }
++    return false;
++}
++
++bool PatchGlslTextureLodAnd3D(std::string &src, bool isFragment) {
++    const bool maybeLod = isFragment &&
++        (src.find("texture2DLod") != std::string::npos ||
++         src.find("textureCubeLod") != std::string::npos);
++    const bool maybe3D =
++        src.find("sampler3D") != std::string::npos ||
++        src.find("texture3D") != std::string::npos;
++    if(!maybeLod && !maybe3D) return false;
++    if(IsGlslES300OrHigher(src)) return false;
++
++    const bool hasLodExtDirective = maybeLod &&
++        GlslSourceHasExtensionDirective(src, "GL_EXT_shader_texture_lod");
++    const bool supportsLodExt = maybeLod &&
++        ContextSupportsExtension("GL_EXT_shader_texture_lod");
++    const bool has3DExtDirective = maybe3D &&
++        GlslSourceHasExtensionDirective(src, "GL_OES_texture_3D");
++    const bool supports3DExt = maybe3D &&
++        ContextSupportsExtension("GL_OES_texture_3D");
++
++    std::string out;
++    out.reserve(src.size() + 256);
++    size_t pos = 0;
++    bool atLineStart = true;
++    bool modified = false;
++    bool usedTex2DLod = false;
++    bool usedTexCubeLod = false;
++    bool used3D = false;
++
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            out.push_back(ch);
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                const size_t start = pos;
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                out.append(src, start, pos - start);
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                const size_t start = pos;
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                out.append(src, start, pos - start);
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t lineEnd = pos;
++            SkipGlslPreprocessorLine(src, lineEnd);
++            out.append(src, pos, lineEnd - pos);
++            atLineStart = (lineEnd > pos && src[lineEnd - 1] == '\n');
+             pos = lineEnd;
+             continue;
+         }
+@@ -3795,6 +4402,323 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+             const bool nextOk =
+                 (pos == src.size()) || !IsGlslIdentChar(src[pos]);
+             if(prevOk && nextOk) {
++                if(isFragment && len == 12 &&
++                   src.compare(start, len, "texture2DLod") == 0) {
++                    if(supportsLodExt) {
++                        out.append("texture2DLodEXT");
++                    } else {
++                        out.append("lc32_texture2DLod");
++                    }
++                    usedTex2DLod = true;
++                    modified = true;
++                } else if(isFragment && len == 14 &&
++                          src.compare(start, len, "textureCubeLod") == 0) {
++                    if(supportsLodExt) {
++                        out.append("textureCubeLodEXT");
++                    } else {
++                        out.append("lc32_textureCubeLod");
++                    }
++                    usedTexCubeLod = true;
++                    modified = true;
++                } else {
++                    if(maybe3D &&
++                       ((len == 9 &&
++                         src.compare(start, len, "sampler3D") == 0) ||
++                        (len == 9 &&
++                         src.compare(start, len, "texture3D") == 0))) {
++                        used3D = true;
++                    }
++                    out.append(src, start, len);
++                }
++            } else {
++                out.append(src, start, len);
++            }
++            atLineStart = false;
++            continue;
++        }
++        out.push_back(ch);
++        atLineStart = false;
++        ++pos;
++    }
++
++    const bool needLodExt =
++        (usedTex2DLod || usedTexCubeLod) && supportsLodExt &&
++        !hasLodExtDirective;
++    const bool need3DExt = used3D && supports3DExt && !has3DExtDirective;
++    const bool needLodWrappers =
++        (usedTex2DLod || usedTexCubeLod) && !supportsLodExt;
++    if(!modified && !needLodExt && !need3DExt && !needLodWrappers) {
++        return false;
++    }
++
++    if(needLodWrappers) {
++        const size_t insertPos = FindGlslShadowHelperInsertPos(out);
++        std::string helpers;
++        if(insertPos > 0 && out[insertPos - 1] != '\n') {
++            helpers.push_back('\n');
++        }
++        if(usedTex2DLod) {
++            helpers.append(
++                "vec4 lc32_texture2DLod(sampler2D s, vec2 uv, float lod) "
++                "{ return texture2D(s, uv); }\n");
++        }
++        if(usedTexCubeLod) {
++            helpers.append(
++                "vec4 lc32_textureCubeLod(samplerCube s, vec3 dir, float lod) "
++                "{ return textureCube(s, dir); }\n");
++        }
++        out.insert(insertPos, helpers);
++        modified = true;
++    }
++
++    if(needLodExt || need3DExt) {
++        const size_t extPos = FindGlslExtensionInsertPos(out);
++        std::string exts;
++        if(extPos > 0 && out[extPos - 1] != '\n') exts.push_back('\n');
++        if(needLodExt) {
++            exts.append("#extension GL_EXT_shader_texture_lod : enable\n");
++        }
++        if(need3DExt) {
++            exts.append("#extension GL_OES_texture_3D : enable\n");
++        }
++        out.insert(extPos, exts);
++        modified = true;
++    }
++
++    if(!modified) return false;
++    src.swap(out);
++    return true;
++}
++
++GLuint AttribSlotCount(GLenum type, GLint size) {
++    GLuint perElem = 1;
++    switch(type) {
++        case GL_FLOAT_MAT2: perElem = 2; break;
++        case GL_FLOAT_MAT3: perElem = 3; break;
++        case GL_FLOAT_MAT4: perElem = 4; break;
++        default: perElem = 1; break;
++    }
++    return perElem * static_cast<GLuint>(std::max<GLint>(1, size));
++}
++
++void LinkProgramWithOptionalReverseAttribs(GLuint program) {
++    glLinkProgram(program);
++    if(!ReverseAttribLocationsEnabled() || !program ||
++       CurrentContextIsES1() || !glIsProgram(program)) {
++        return;
++    }
++    GLint linkStatus = GL_FALSE;
++    glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
++    if(linkStatus == GL_FALSE) return;
++    GLint activeCount = 0;
++    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTES, &activeCount);
++    if(activeCount <= 1) return;
++    GLint maxNameLen = 0;
++    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxNameLen);
++    if(maxNameLen <= 0) return;
++    GLint maxAttribs = 0;
++    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &maxAttribs);
++
++    struct AttribEntry {
++        std::string name;
++        GLuint slots;
++    };
++    std::vector<GLchar> nameBuf(static_cast<size_t>(maxNameLen) + 1);
++    std::vector<AttribEntry> otherAttribs;
++    AttribEntry posAttrib = {};
++    GLuint totalSlots = 0;
++    for(GLint i = 0; i < activeCount; ++i) {
++        GLsizei len = 0;
++        GLint size = 0;
++        GLenum type = 0;
++        glGetActiveAttrib(program, static_cast<GLuint>(i),
++            static_cast<GLsizei>(nameBuf.size()), &len, &size, &type,
++            nameBuf.data());
++        if(len <= 0) continue;
++        std::string name(nameBuf.data(), static_cast<size_t>(len));
++        if(name.compare(0, 3, "gl_") == 0) continue;
++        const GLuint slots = AttribSlotCount(type, size);
++        totalSlots += slots;
++        if(posAttrib.name.empty() &&
++           (name == "position" || name == "a_position" ||
++            name == "vPosition")) {
++            posAttrib = {std::move(name), slots};
++        } else {
++            otherAttribs.push_back({std::move(name), slots});
++        }
++    }
++    if(posAttrib.name.empty() || otherAttribs.empty()) return;
++    if(maxAttribs > 0 && totalSlots > static_cast<GLuint>(maxAttribs)) return;
++
++    GLuint nextLoc = 0;
++    for(const AttribEntry &entry : otherAttribs) {
++        glBindAttribLocation(program, nextLoc, entry.name.c_str());
++        nextLoc += entry.slots;
++    }
++    glBindAttribLocation(program, nextLoc, posAttrib.name.c_str());
++    glLinkProgram(program);
++}
++
++bool PatchFragmentShaderShadowSamplers(std::string &src,
++                                       bool isFragment = true) {
++    if(isFragment) {
++        if(src.find(kShadowSamplersExtension) == std::string::npos &&
++           src.find("sampler2DShadow") == std::string::npos &&
++           src.find("shadow2DEXT") == std::string::npos &&
++           src.find("shadow2DProjEXT") == std::string::npos) {
++            return false;
++        }
++    } else if(src.find(kShadowSamplersExtension) == std::string::npos) {
++        return false;
++    }
++
++    // Pass 1: skip empty/comment-only shaders and GLSL ES 3.00+.
++    size_t pos = 0;
++    bool atLineStart = true;
++    bool hasBody = false;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            if(directive == "version") {
++                size_t vpos = argStart;
++                while(vpos < src.size() &&
++                      (src[vpos] == ' ' || src[vpos] == '\t')) {
++                    ++vpos;
++                }
++                uint32_t version = 0;
++                bool hasDigits = false;
++                while(vpos < src.size() &&
++                      src[vpos] >= '0' && src[vpos] <= '9') {
++                    hasDigits = true;
++                    if(version < 100000u) {
++                        version = version * 10u +
++                            static_cast<uint32_t>(src[vpos] - '0');
++                    }
++                    ++vpos;
++                }
++                if(hasDigits && version >= 300u) return false;
++                SkipGlslPreprocessorLine(src, pos);
++                atLineStart = true;
++                continue;
++            }
++            if(directive == "extension") {
++                SkipGlslPreprocessorLine(src, pos);
++                atLineStart = true;
++                continue;
++            }
++            hasBody = true;
++            break;
++        }
++        hasBody = true;
++        break;
++    }
++    if(!hasBody) return false;
++
++    // Pass 2: rewrite GL_EXT_shadow_samplers directives and tokens outside
++    // comments.
++    std::string out;
++    out.reserve(src.size() + 192);
++    pos = 0;
++    atLineStart = true;
++    bool modified = false;
++    bool usedShadow2D = false;
++    bool usedShadow2DProj = false;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            out.push_back(ch);
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                const size_t start = pos;
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                out.append(src, start, pos - start);
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                const size_t start = pos;
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                out.append(src, start, pos - start);
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            if(directive == "define") {
++                out.push_back(ch);
++                atLineStart = false;
++                ++pos;
++                continue;
++            }
++            size_t lineEnd = pos;
++            SkipGlslPreprocessorLine(src, lineEnd);
++            if(directive == "extension" &&
++               GlslRangeContainsIdent(src, argStart, lineEnd,
++                                      kShadowSamplersExtension)) {
++                out.append("// ");
++                modified = true;
++            }
++            out.append(src, pos, lineEnd - pos);
++            if(lineEnd > pos && src[lineEnd - 1] == '\n') {
++                atLineStart = true;
++            }
++            pos = lineEnd;
++            continue;
++        }
++        if(IsGlslIdentStart(ch)) {
++            const size_t start = pos++;
++            while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
++            const size_t len = pos - start;
++            const bool prevOk =
++                (start == 0) || !IsGlslIdentChar(src[start - 1]);
++            const bool nextOk =
++                (pos == src.size()) || !IsGlslIdentChar(src[pos]);
++            if(isFragment && prevOk && nextOk) {
+                 if(len == 15 &&
+                    src.compare(start, len, "sampler2DShadow") == 0) {
+                     out.append("sampler2D");
+@@ -3855,6 +4779,8 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+ - (void)dealloc {
+     RemoveClientArrayState(_contextKey);
+     RemoveSingleSampleMsaaState(_contextKey);
++    RemoveRenderbufferFormatState(_contextKey);
++    RemovePvrtcTexStorageState(_contextKey);
+     [super dealloc];
+ }
+ 
+@@ -3873,6 +4799,20 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+ 
+ + (void)load {
+     Class contextClass = self;
++    Method initApi = class_getInstanceMethod(
++        contextClass, @selector(initWithAPI:));
++    Method upgradedInitApi = class_getInstanceMethod(
++        contextClass, @selector(lc32_initWithAPI:));
++    if(initApi && upgradedInitApi) {
++        method_exchangeImplementations(initApi, upgradedInitApi);
++    }
++    Method initApiShare = class_getInstanceMethod(
++        contextClass, @selector(initWithAPI:sharegroup:));
++    Method upgradedInitApiShare = class_getInstanceMethod(
++        contextClass, @selector(lc32_initWithAPI:sharegroup:));
++    if(initApiShare && upgradedInitApiShare) {
++        method_exchangeImplementations(initApiShare, upgradedInitApiShare);
++    }
+     Method storage = class_getInstanceMethod(
+         contextClass, @selector(renderbufferStorage:fromDrawable:));
+     Method normalizedStorage = class_getInstanceMethod(
+@@ -3889,6 +4829,21 @@ bool PatchFragmentShaderShadowSamplers(std::string &src) {
+     }
+ }
+ 
++- (instancetype)lc32_initWithAPI:(EAGLRenderingAPI)api {
++    if(PreferGLES2ContextEnabled() && api == kEAGLRenderingAPIOpenGLES1) {
++        api = kEAGLRenderingAPIOpenGLES2;
++    }
++    return [self lc32_initWithAPI:api];
++}
++
++- (instancetype)lc32_initWithAPI:(EAGLRenderingAPI)api
++                      sharegroup:(EAGLSharegroup *)sharegroup {
++    if(PreferGLES2ContextEnabled() && api == kEAGLRenderingAPIOpenGLES1) {
++        api = kEAGLRenderingAPIOpenGLES2;
++    }
++    return [self lc32_initWithAPI:api sharegroup:sharegroup];
++}
++
+ - (BOOL)lc32_presentRenderbuffer:(NSUInteger)target {
+     const int limitFps = ConfiguredLimitFps();
+     if(limitFps > 0 && self.guest_selfOrNull) {
+@@ -4237,11 +5192,16 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 [](GLsizei n, const GLuint *v) {
+                     ForgetDrawableRenderbuffers(n, v);
+                     ClearSingleSampleMsaaRenderbuffers(n, v);
++                    ClearTrackedRenderbuffers(n, v);
+                     if(CurrentContextIsES1()) glDeleteRenderbuffersOES(n, v);
+                     else glDeleteRenderbuffers(n, v);
+                 });
+         case LC32OpenGLESOpDeleteTextures:
+-            return DispatchObjectInputArray(call, [](GLsizei n, const GLuint *v) { glDeleteTextures(n, v); });
++            return DispatchObjectInputArray(call,
++                [](GLsizei n, const GLuint *v) {
++                    ClearPvrtcTexStorageTextures(n, v);
++                    glDeleteTextures(n, v);
++                });
+         case LC32OpenGLESOpDeleteProgramPipelinesEXT:
+             return DispatchObjectInputArray(call,
+                 [](GLsizei n, const GLuint *v) {
+@@ -4280,7 +5240,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpDepthMask: REQUIRE(1); glDepthMask(U(0)); return 0;
+         case LC32OpenGLESOpDepthRangef: REQUIRE(2); glDepthRangef(F(0), F(1)); return 0;
+         case LC32OpenGLESOpDetachShader: REQUIRE(2); glDetachShader(U(0), U(1)); return 0;
+-        case LC32OpenGLESOpDisable: REQUIRE(1); glDisable(U(0)); return 0;
++        case LC32OpenGLESOpDisable: {
++            REQUIRE(1);
++            const GLenum cap = U(0);
++            if(cap == 0x1D00u || cap == 0x1D01u || cap == 0x0C50u) return 0;
++            glDisable(cap);
++            return 0;
++        }
+         case LC32OpenGLESOpDisableVertexAttribArray:
+             REQUIRE(1);
+             glDisableVertexAttribArray(U(0));
+@@ -4327,7 +5293,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             glDrawArraysInstancedEXT(U(0), first, count, instanceCount);
+             return 0;
+         }
+-        case LC32OpenGLESOpEnable: REQUIRE(1); glEnable(U(0)); return 0;
++        case LC32OpenGLESOpEnable: {
++            REQUIRE(1);
++            const GLenum cap = U(0);
++            if(cap == 0x1D00u || cap == 0x1D01u || cap == 0x0C50u) return 0;
++            glEnable(cap);
++            return 0;
++        }
+         case LC32OpenGLESOpEnableVertexAttribArray:
+             REQUIRE(1);
+             glEnableVertexAttribArray(U(0));
+@@ -4353,6 +5325,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpFlush: REQUIRE(0); glFlush(); return 0;
+         case LC32OpenGLESOpFramebufferRenderbuffer:
+             REQUIRE(4);
++            if(MaybeAutoPackDepthStencil(U(0), U(1), U(2), U(3))) return 0;
+             if(CurrentContextIsES1())
+                 glFramebufferRenderbufferOES(
+                     U(0), U(1), U(2), U(3));
+@@ -4445,7 +5418,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             return sync ? glIsSyncAPPLE(sync) : GL_FALSE;
+         }
+         case LC32OpenGLESOpLineWidth: REQUIRE(1); glLineWidth(F(0)); return 0;
+-        case LC32OpenGLESOpLinkProgram: REQUIRE(1); glLinkProgram(U(0)); return 0;
++        case LC32OpenGLESOpLinkProgram:
++            REQUIRE(1);
++            LinkProgramWithOptionalReverseAttribs(U(0));
++            return 0;
+         case LC32OpenGLESOpPixelStorei: REQUIRE(2); glPixelStorei(U(0), I(1)); return 0;
+         case LC32OpenGLESOpPauseTransformFeedback:
+             REQUIRE(0); glPauseTransformFeedback(); return 0;
+@@ -4489,6 +5465,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 glRenderbufferStorageOES(U(0), U(1), I(2), I(3));
+             else
+                 glRenderbufferStorage(U(0), U(1), I(2), I(3));
++            RecordBoundRenderbufferStorageFormat(U(0), U(1), I(2), I(3));
+             return 0;
+         case LC32OpenGLESOpRenderbufferStorageMultisampleAPPLE: {
+             REQUIRE(5);
+@@ -4498,6 +5475,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             const GLsizei width = I(3);
+             const GLsizei height = I(4);
+             ForgetBoundDrawableRenderbuffer(target);
++            ClearBoundRenderbufferStorageFormat(target);
+             if(samples > 0) {
+                 PreservePendingGLErrors();
+                 glRenderbufferStorageMultisampleAPPLE(target, samples,
+@@ -4609,8 +5587,31 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             glTexParameteri(U(0), U(1), param);
+             return 0;
+         }
+-        case LC32OpenGLESOpTexStorage2DEXT:
+-            REQUIRE(5); glTexStorage2DEXT(U(0), I(1), U(2), I(3), I(4)); return 0;
++        case LC32OpenGLESOpTexStorage2DEXT: {
++            REQUIRE(5);
++            const GLenum target = U(0);
++            const GLsizei levels = I(1);
++            const GLenum internalformat = U(2);
++            const GLsizei width = I(3);
++            const GLsizei height = I(4);
++            bool pvrtc2bpp = false;
++            bool pvrtcAlpha = false;
++            if(!ContextSupportsPVRTC() &&
++               IsPvrtc1Format(internalformat, pvrtc2bpp, pvrtcAlpha)) {
++                if(levels <= 0 || width <= 0 || height <= 0) {
++                    SetBridgeError(GL_INVALID_VALUE);
++                    return 0;
++                }
++                if(RecordPvrtcTexStorageForBoundTexture(target, levels, width,
++                                                         height, pvrtc2bpp,
++                                                         pvrtcAlpha)) {
++                    return 0;
++                }
++            }
++            ClearPvrtcTexStorageForBoundTexture(target);
++            glTexStorage2DEXT(target, levels, internalformat, width, height);
++            return 0;
++        }
+         case LC32OpenGLESOpTexStorage3D:
+             REQUIRE(6); glTexStorage3D(U(0), I(1), U(2), I(3), I(4), I(5)); return 0;
+         case LC32OpenGLESOpUniform1f: REQUIRE(2); glUniform1f(I(0), F(1)); return 0;
+@@ -4693,7 +5694,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpLogicOp: REQUIRE(1); glLogicOp(U(0)); return 0;
+         case LC32OpenGLESOpMaterialf: REQUIRE(3); glMaterialf(U(0), U(1), F(2)); return 0;
+         case LC32OpenGLESOpMaterialx: REQUIRE(3); glMaterialx(U(0), U(1), I(2)); return 0;
+-        case LC32OpenGLESOpMatrixMode: REQUIRE(1); glMatrixMode(U(0)); return 0;
++        case LC32OpenGLESOpMatrixMode: {
++            REQUIRE(1);
++            GLenum mode = U(0);
++            if(mode == 0x0BA6u) mode = 0x1700u;
++            glMatrixMode(mode);
++            return 0;
++        }
+         case LC32OpenGLESOpMultiTexCoord4f: REQUIRE(5); glMultiTexCoord4f(U(0), F(1), F(2), F(3), F(4)); return 0;
+         case LC32OpenGLESOpMultiTexCoord4x: REQUIRE(5); glMultiTexCoord4x(U(0), I(1), I(2), I(3), I(4)); return 0;
+         case LC32OpenGLESOpNormal3f: REQUIRE(3); glNormal3f(F(0), F(1), F(2)); return 0;
+@@ -4738,7 +5745,11 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpDrawTexxOES:
+             REQUIRE(5); glDrawTexxOES(I(0), I(1), I(2), I(3), I(4)); return 0;
+         case LC32OpenGLESOpBindRenderbufferOES: REQUIRE(2); glBindRenderbufferOES(U(0), U(1)); return 0;
+-        case LC32OpenGLESOpFramebufferRenderbufferOES: REQUIRE(4); glFramebufferRenderbufferOES(U(0), U(1), U(2), U(3)); return 0;
++        case LC32OpenGLESOpFramebufferRenderbufferOES:
++            REQUIRE(4);
++            if(MaybeAutoPackDepthStencil(U(0), U(1), U(2), U(3))) return 0;
++            glFramebufferRenderbufferOES(U(0), U(1), U(2), U(3));
++            return 0;
+         case LC32OpenGLESOpGenRenderbuffersOES:
+             return DispatchObjectOutputArray(call, [](GLsizei n, GLuint *v) { glGenRenderbuffersOES(n, v); });
+         case LC32OpenGLESOpRenderbufferStorageOES:
+@@ -4746,6 +5757,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             ForgetBoundDrawableRenderbuffer(U(0));
+             ClearBoundRenderbufferSingleSampleMsaa(U(0));
+             glRenderbufferStorageOES(U(0), U(1), I(2), I(3));
++            RecordBoundRenderbufferStorageFormat(U(0), U(1), I(2), I(3));
+             return 0;
+         default:
+             break;
+@@ -5685,16 +6697,27 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             if(!CurrentContextIsES1() && glIsShader(shader)) {
+                 GLint shaderType = 0;
+                 glGetShaderiv(shader, GL_SHADER_TYPE, &shaderType);
+-                if(shaderType == GL_FRAGMENT_SHADER) {
++                if(shaderType == GL_VERTEX_SHADER ||
++                   shaderType == GL_FRAGMENT_SHADER) {
++                    const bool isFragment = (shaderType == GL_FRAGMENT_SHADER);
+                     std::string combined;
+                     combined.reserve(total);
+                     for(const std::string &part : storage) {
+                         combined.append(part);
+                     }
+-                    bool modified = PatchFragmentShaderPrecision(combined);
++                    bool modified = HoistGlslExtensions(combined);
++                    if(isFragment) {
++                        modified =
++                            PatchFragmentShaderPrecision(combined) || modified;
++                    }
+                     if(!ContextSupportsShadowSamplers()) {
+-                        modified = PatchFragmentShaderShadowSamplers(combined) || modified;
++                        modified =
++                            PatchFragmentShaderShadowSamplers(
++                                combined, isFragment) || modified;
+                     }
++                    modified =
++                        PatchGlslTextureLodAnd3D(combined, isFragment) ||
++                        modified;
+                     if(modified) {
+                         const GLchar *patchedPtr = combined.c_str();
+                         const GLint patchedLen =
+@@ -5840,13 +6863,31 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                         return 0;
+                     data = pixels.data();
+                 }
+-            } else if(!image && I(widthSlot) > 0 && I(heightSlot) > 0) {
+-                SetBridgeError(GL_INVALID_VALUE);
++            } else if(!image) {
+                 return 0;
+             }
+             if(image) {
+-                glTexImage2D(U(0), I(1), I(2), I(3), I(4), I(5),
+-                    U(6), U(7), data);
++                const GLenum target = U(0);
++                const GLint level = I(1);
++                GLint internalformat = I(2);
++                const GLenum format = U(6);
++                if(static_cast<GLenum>(internalformat) == 0x80E1u &&
++                   format == 0x80E1u) {
++                    internalformat = GL_RGBA;
++                }
++                ClearPvrtcTexStorageForBoundTexture(target);
++                glTexImage2D(target, level, internalformat, I(3), I(4), I(5),
++                    format, U(7), data);
++                if(FixTextureMinFilterEnabled() && level == 0) {
++                    if(target == GL_TEXTURE_2D) {
++                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
++                            GL_LINEAR);
++                    } else if(target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
++                              target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
++                        glTexParameteri(GL_TEXTURE_CUBE_MAP,
++                            GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++                    }
++                }
+             } else {
+                 glTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5),
+                     U(6), U(7), data);
+@@ -6910,6 +7951,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpDiscardFramebufferEXT: {
+             REQUIRE(3);
++            if(!DiscardFramebufferEnabled()) return 0;
+             size_t count;
+             if(!ReadCount(I(1), 1, count)) return 0;
+             std::vector<GLenum> attachments;
+-- 
+2.53.0.windows.1

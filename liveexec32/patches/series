@@ -28,3 +28,7 @@ foundation-stret-forwarding-and-foreign-selector-relay.patch
 uikit-avplayer-overlay-for-mpmovieplayer.patch
 audiotoolbox-planar-converter-and-foundation-invocation-unarchiver.patch
 opengles-shadow-samplers-and-benign-pthread-kill.patch
+opengles-bgra-stencil-pack-texstorage-pvrtc-shaders.patch
+lc32-neon-fallback-sysctl-offline-and-expanded-quirks.patch
+uikit-foundation-ios-version-dead-sdks-and-audiotoolbox.patch
+uikit-avplayer-overlay-v2-controls-passthrough-repeat-state.patch

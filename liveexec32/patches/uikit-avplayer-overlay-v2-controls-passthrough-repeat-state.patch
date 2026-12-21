@@ -1,0 +1,388 @@
+From 3584e5ce3146479670327708c13cbd4ebfc5bd2d Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:29:04 -0700
+Subject: [PATCH] UIKit: add AVPlayer overlay close button, touch passthrough,
+ repeatMode looping, and playback state/time hooks
+
+---
+ HostFrameworks/UIKit/LegacyMoviePlayer.mm | 237 ++++++++++++++++++----
+ 1 file changed, 196 insertions(+), 41 deletions(-)
+
+diff --git a/HostFrameworks/UIKit/LegacyMoviePlayer.mm b/HostFrameworks/UIKit/LegacyMoviePlayer.mm
+index 0c258c4..3b66839 100644
+--- a/HostFrameworks/UIKit/LegacyMoviePlayer.mm
++++ b/HostFrameworks/UIKit/LegacyMoviePlayer.mm
+@@ -1,3 +1,4 @@
++#import <CoreMedia/CMTime.h>
+ #import <UIKit/UIKit.h>
+ #import <objc/message.h>
+ #import <objc/runtime.h>
+@@ -21,12 +22,20 @@ NSString *const kMPPlaybackDidFinishNotification = @"MPMoviePlayerPlaybackDidFin
+ NSString *const kMPPlaybackDidFinishReasonKey = @"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey";
+ 
+ using VoidMethodIMP = void (*)(id, SEL);
++using DoubleMethodIMP = double (*)(id, SEL);
++using IntegerMethodIMP = NSInteger (*)(id, SEL);
++using UIntegerMethodIMP = NSUInteger (*)(id, SEL);
++using CMTimeMethodIMP = CMTime (*)(id, SEL);
++using SeekToTimeIMP = void (*)(id, SEL, CMTime);
+ using FactoryWithObjectIMP = id (*)(id, SEL, id);
+ 
+ VoidMethodIMP sOrigPlay = nullptr;
+ VoidMethodIMP sOrigPause = nullptr;
+ VoidMethodIMP sOrigStop = nullptr;
+ VoidMethodIMP sOrigPrepareToPlay = nullptr;
++DoubleMethodIMP sOrigCurrentPlaybackTime = nullptr;
++IntegerMethodIMP sOrigPlaybackState = nullptr;
++UIntegerMethodIMP sOrigLoadState = nullptr;
+ 
+ BOOL LC32LegacyAVPlayerOverlayEnabled(void) {
+     const char *disable = getenv("LC32_DISABLE_AVPLAYER_OVERLAY");
+@@ -86,30 +95,56 @@ UIWindow *LC32FindCurrentKeyWindow(UIWindowScene *scene) {
+     return nil;
+ }
+ 
+-void LC32InstallVoidHook(Class cls, const char *selectorName,
+-                         IMP replacement, VoidMethodIMP *outOriginal) {
+-    if (!cls || !selectorName || !replacement || !outOriginal) return;
++IMP LC32ReplaceNullaryMethod(Class cls, const char *selectorName,
++                             const char *expectedReturnType,
++                             IMP replacement) {
++    if (!cls || !selectorName || !expectedReturnType || !replacement) return nullptr;
+     SEL selector = sel_registerName(selectorName);
+     Method method = class_getInstanceMethod(cls, selector);
+-    if (!method || method_getNumberOfArguments(method) != 2) return;
++    if (!method || method_getNumberOfArguments(method) != 2) return nullptr;
+     char returnType[16] = {};
+     method_getReturnType(method, returnType, sizeof(returnType));
+-    if (strcmp(returnType, "v") != 0) return;
+-    *outOriginal = (VoidMethodIMP)method_getImplementation(method);
++    if (strcmp(returnType, expectedReturnType) != 0) return nullptr;
++    IMP original = method_getImplementation(method);
+     class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
++    return original;
+ }
+ 
+ } // namespace
+ 
++@interface LC32MovieOverlayWindow : UIWindow
++@property(nonatomic, assign) BOOL passThroughTouches;
++@property(nonatomic, weak) UIButton *closeButton;
++@end
++
++@implementation LC32MovieOverlayWindow
++
++- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
++    if (self.passThroughTouches) {
++        UIButton *closeButton = self.closeButton;
++        if (closeButton && !closeButton.hidden && closeButton.userInteractionEnabled) {
++            CGPoint localPoint = [self convertPoint:point toView:closeButton];
++            if (CGRectContainsPoint(closeButton.bounds, localPoint)) {
++                return closeButton;
++            }
++        }
++        return nil;
++    }
++    return [super hitTest:point withEvent:event];
++}
++
++@end
++
+ @interface LC32AVPlayerOverlaySession : NSObject
+ @property(nonatomic, weak) id moviePlayer;
+ @property(nonatomic, strong) NSURL *contentURL;
+ @property(nonatomic, strong) id playerItem;
+-@property(nonatomic, strong) id player;
++@property(atomic, strong) id player;
+ @property(nonatomic, strong) UIViewController *playerViewController;
+-@property(nonatomic, strong) UIWindow *overlayWindow;
++@property(nonatomic, strong) LC32MovieOverlayWindow *overlayWindow;
+ @property(nonatomic, weak) UIWindow *previousKeyWindow;
+-@property(nonatomic, strong) UITapGestureRecognizer *skipDoubleTapRecognizer;
++@property(nonatomic, strong) UIButton *closeButton;
++@property(atomic, assign, getter=isPaused) BOOL paused;
+ @property(atomic, assign, getter=isFinished) BOOL finished;
+ 
+ - (instancetype)initWithMoviePlayer:(id)moviePlayer contentURL:(NSURL *)contentURL;
+@@ -133,14 +168,17 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+ 
+ - (void)dealloc {
+     [NSNotificationCenter.defaultCenter removeObserver:self];
+-    UIWindow *window = _overlayWindow;
++    LC32MovieOverlayWindow *window = _overlayWindow;
+     id player = _player;
+     UIViewController *playerVC = _playerViewController;
+-    UITapGestureRecognizer *recognizer = _skipDoubleTapRecognizer;
+-    if (window || player || playerVC || recognizer) {
++    UIButton *closeButton = _closeButton;
++    if (window || player || playerVC || closeButton) {
+         dispatch_block_t cleanup = ^{
+-            if (recognizer && window) {
+-                [window removeGestureRecognizer:recognizer];
++            if (closeButton) {
++                [closeButton removeTarget:nil
++                                   action:NULL
++                         forControlEvents:UIControlEventAllEvents];
++                [closeButton removeFromSuperview];
+             }
+             if (player) {
+                 SEL pauseSel = @selector(pause);
+@@ -155,6 +193,7 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+                 }
+             }
+             if (window) {
++                window.closeButton = nil;
+                 window.hidden = YES;
+                 window.rootViewController = nil;
+             }
+@@ -229,28 +268,55 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+         }
+ 
+         UIWindowScene *targetScene = LC32FindTargetWindowScene();
+-        self.previousKeyWindow = LC32FindCurrentKeyWindow(targetScene);
++        UIWindow *currentKeyWindow = LC32FindCurrentKeyWindow(targetScene);
++        self.previousKeyWindow = showControls ? currentKeyWindow : nil;
+ 
+-        UIWindow *overlayWindow = targetScene
+-            ? [[UIWindow alloc] initWithWindowScene:targetScene]
+-            : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++        LC32MovieOverlayWindow *overlayWindow = targetScene
++            ? [[LC32MovieOverlayWindow alloc] initWithWindowScene:targetScene]
++            : [[LC32MovieOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+         overlayWindow.windowLevel = UIWindowLevelNormal + 1.0;
+         overlayWindow.backgroundColor = UIColor.blackColor;
++        overlayWindow.passThroughTouches = !showControls;
+         overlayWindow.rootViewController = playerVC;
+ 
++        UIButton *closeButton = nil;
+         if (!showControls) {
+-            UITapGestureRecognizer *doubleTap =
+-                [[UITapGestureRecognizer alloc] initWithTarget:self
+-                                                        action:@selector(handleSkipDoubleTap:)];
+-            doubleTap.numberOfTapsRequired = 2;
+-            [overlayWindow addGestureRecognizer:doubleTap];
+-            self.skipDoubleTapRecognizer = doubleTap;
++            UIEdgeInsets safeInsets = overlayWindow.safeAreaInsets;
++            if (safeInsets.top <= 0.0 && safeInsets.right <= 0.0 && currentKeyWindow) {
++                safeInsets = currentKeyWindow.safeAreaInsets;
++            }
++            const CGFloat kCloseButtonSize = 44.0;
++            CGFloat topMargin = safeInsets.top > 0.0 ? safeInsets.top + 8.0 : 16.0;
++            CGFloat rightMargin = safeInsets.right > 0.0 ? safeInsets.right + 8.0 : 16.0;
++            CGFloat x = CGRectGetWidth(overlayWindow.bounds) - kCloseButtonSize - rightMargin;
++            if (x < 0.0) x = 0.0;
++
++            closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
++            closeButton.frame = CGRectMake(x, topMargin, kCloseButtonSize, kCloseButtonSize);
++            closeButton.autoresizingMask =
++                UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
++            closeButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
++            closeButton.layer.cornerRadius = 22.0;
++            closeButton.clipsToBounds = YES;
++            closeButton.titleLabel.font =
++                [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
++            [closeButton setTitle:@"\u2715" forState:UIControlStateNormal];
++            [closeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
++            closeButton.accessibilityLabel = @"Close";
++            [closeButton addTarget:self
++                            action:@selector(handleCloseButtonTap:)
++                  forControlEvents:UIControlEventTouchUpInside];
++            [overlayWindow addSubview:closeButton];
++            [overlayWindow bringSubviewToFront:closeButton];
++            overlayWindow.closeButton = closeButton;
+         }
+ 
+         self.playerItem = playerItem;
+         self.player = player;
+         self.playerViewController = playerVC;
+         self.overlayWindow = overlayWindow;
++        self.closeButton = closeButton;
++        self.paused = NO;
+ 
+         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+         [center addObserver:self
+@@ -262,7 +328,14 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+                        name:kAVItemFailedToPlayToEndNotification
+                      object:playerItem];
+ 
+-        [overlayWindow makeKeyAndVisible];
++        if (showControls) {
++            [overlayWindow makeKeyAndVisible];
++        } else {
++            overlayWindow.hidden = NO;
++            if (closeButton) {
++                [overlayWindow bringSubviewToFront:closeButton];
++            }
++        }
+ 
+         SEL playSel = @selector(play);
+         if ([player respondsToSelector:playSel]) {
+@@ -275,6 +348,8 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+ }
+ 
+ - (void)pause {
++    if (self.isFinished) return;
++    self.paused = YES;
+     LC32RunOnMainThread(^{
+         if (self.isFinished) return;
+         id player = self.player;
+@@ -286,8 +361,44 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+ }
+ 
+ - (void)handlePlayerItemDidFinish:(NSNotification *)notification {
+-    (void)notification;
+-    [self finishWithReason:0 postNotification:YES];
++    LC32RunOnMainThread(^{
++        if (self.isFinished) return;
++        id currentItem = self.playerItem;
++        if (!currentItem || (notification.object && notification.object != currentItem)) {
++            return;
++        }
++
++        NSInteger repeatMode = 0;
++        id moviePlayer = self.moviePlayer;
++        if (moviePlayer) {
++            @try {
++                id value = [moviePlayer valueForKey:@"repeatMode"];
++                if ([value respondsToSelector:@selector(integerValue)]) {
++                    repeatMode = [value integerValue];
++                }
++            } @catch (NSException *) {
++                repeatMode = 0;
++            }
++        }
++
++        if (repeatMode == 1) { // MPMovieRepeatModeOne
++            id player = self.player;
++            if (player) {
++                SEL seekSel = @selector(seekToTime:);
++                if ([player respondsToSelector:seekSel]) {
++                    ((SeekToTimeIMP)objc_msgSend)(player, seekSel, CMTimeMake(0, 1));
++                }
++                self.paused = NO;
++                SEL playSel = @selector(play);
++                if ([player respondsToSelector:playSel]) {
++                    ((VoidMethodIMP)objc_msgSend)(player, playSel);
++                }
++                return;
++            }
++        }
++
++        [self finishWithReason:0 postNotification:YES];
++    });
+ }
+ 
+ - (void)handlePlayerItemDidFail:(NSNotification *)notification {
+@@ -295,10 +406,9 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+     [self finishWithReason:1 postNotification:YES];
+ }
+ 
+-- (void)handleSkipDoubleTap:(UITapGestureRecognizer *)recognizer {
+-    if (recognizer.state == UIGestureRecognizerStateEnded) {
+-        [self finishWithReason:2 postNotification:YES];
+-    }
++- (void)handleCloseButtonTap:(UIButton *)sender {
++    (void)sender;
++    [self finishWithReason:2 postNotification:YES];
+ }
+ 
+ - (void)finishWithReason:(NSInteger)reason postNotification:(BOOL)postNotification {
+@@ -326,14 +436,18 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+             }
+         }
+ 
+-        UIWindow *overlayWindow = self.overlayWindow;
+-        UITapGestureRecognizer *doubleTap = self.skipDoubleTapRecognizer;
++        LC32MovieOverlayWindow *overlayWindow = self.overlayWindow;
++        UIButton *closeButton = self.closeButton;
+         UIWindow *previousKeyWindow = self.previousKeyWindow;
+         BOOL wasKeyWindow = overlayWindow.isKeyWindow;
+-        if (doubleTap && overlayWindow) {
+-            [overlayWindow removeGestureRecognizer:doubleTap];
++        if (closeButton) {
++            [closeButton removeTarget:self
++                               action:NULL
++                     forControlEvents:UIControlEventAllEvents];
++            [closeButton removeFromSuperview];
+         }
+         if (overlayWindow) {
++            overlayWindow.closeButton = nil;
+             overlayWindow.hidden = YES;
+             overlayWindow.rootViewController = nil;
+         }
+@@ -342,7 +456,7 @@ void LC32InstallVoidHook(Class cls, const char *selectorName,
+             [previousKeyWindow makeKeyWindow];
+         }
+ 
+-        self.skipDoubleTapRecognizer = nil;
++        self.closeButton = nil;
+         self.overlayWindow = nil;
+         self.previousKeyWindow = nil;
+         self.playerViewController = nil;
+@@ -435,6 +549,35 @@ void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
+     if (sOrigPrepareToPlay) sOrigPrepareToPlay(self, _cmd);
+ }
+ 
++NSTimeInterval LC32MoviePlayerCurrentPlaybackTime(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        id player = session.player;
++        if (!player) return 0.0;
++        SEL currentTimeSel = @selector(currentTime);
++        if (![player respondsToSelector:currentTimeSel]) return 0.0;
++        CMTime time = ((CMTimeMethodIMP)objc_msgSend)(player, currentTimeSel);
++        return CMTIME_IS_NUMERIC(time) ? CMTimeGetSeconds(time) : 0.0;
++    }
++    return sOrigCurrentPlaybackTime ? sOrigCurrentPlaybackTime(self, _cmd) : 0.0;
++}
++
++NSInteger LC32MoviePlayerPlaybackState(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        return session.isPaused ? 2 : 1; // MPMoviePlaybackStatePaused : Playing
++    }
++    return sOrigPlaybackState ? sOrigPlaybackState(self, _cmd) : 0;
++}
++
++NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        return 3; // MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK
++    }
++    return sOrigLoadState ? sOrigLoadState(self, _cmd) : 0;
++}
++
+ } // namespace
+ 
+ @interface LC32LegacyMoviePlayerHooks : NSObject
+@@ -448,11 +591,23 @@ void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
+         if (!LC32LegacyAVPlayerOverlayEnabled()) return;
+         Class mpClass = NSClassFromString(@"MPMoviePlayerController");
+         if (!mpClass) return;
+-        LC32InstallVoidHook(mpClass, "play", (IMP)LC32MoviePlayerPlay, &sOrigPlay);
+-        LC32InstallVoidHook(mpClass, "pause", (IMP)LC32MoviePlayerPause, &sOrigPause);
+-        LC32InstallVoidHook(mpClass, "stop", (IMP)LC32MoviePlayerStop, &sOrigStop);
+-        LC32InstallVoidHook(mpClass, "prepareToPlay", (IMP)LC32MoviePlayerPrepareToPlay,
+-            &sOrigPrepareToPlay);
++        sOrigPlay = (VoidMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "play", @encode(void), (IMP)LC32MoviePlayerPlay);
++        sOrigPause = (VoidMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "pause", @encode(void), (IMP)LC32MoviePlayerPause);
++        sOrigStop = (VoidMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "stop", @encode(void), (IMP)LC32MoviePlayerStop);
++        sOrigPrepareToPlay = (VoidMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "prepareToPlay", @encode(void), (IMP)LC32MoviePlayerPrepareToPlay);
++        sOrigCurrentPlaybackTime = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "currentPlaybackTime", @encode(double),
++            (IMP)LC32MoviePlayerCurrentPlaybackTime);
++        sOrigPlaybackState = (IntegerMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "playbackState", @encode(NSInteger),
++            (IMP)LC32MoviePlayerPlaybackState);
++        sOrigLoadState = (UIntegerMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "loadState", @encode(NSUInteger),
++            (IMP)LC32MoviePlayerLoadState);
+     });
+ }
+ 
+-- 
+2.53.0.windows.1
