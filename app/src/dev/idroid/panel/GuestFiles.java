@@ -92,16 +92,54 @@ final class GuestFiles {
         }
         boolean enableLiveExec32 = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(LiveExec32Runtime.ENABLED + device.model, false);
-        File lc32Downloads = LiveExec32Runtime.downloadsDir(root.getParentFile());
+        File home = root.getParentFile();
         if (enableLiveExec32 && !LiveExec32Runtime.isInstalled(root)
-                && LiveExec32Runtime.downloadsReady(lc32Downloads)) {
+                && hasBundledLiveExec32(c) && LiveExec32Runtime.ramdiskReady(home)) {
+            File stage = LiveExec32Runtime.bundleStageDir(home);
             try {
+                extractBundledLiveExec32(c, stage);
                 File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-                LiveExec32Runtime.unpack(fwprep, lc32Downloads, root);
+                LiveExec32Runtime.assemble(fwprep, stage, LiveExec32Runtime.ramdiskFile(home), root);
             } catch (IOException e) {
-                Log.w(TAG, "cannot unpack LiveExec32 runtime", e);
-                LiveExec32Runtime.reject(lc32Downloads);
+                Log.w(TAG, "cannot assemble LiveExec32 runtime", e);
+            } finally {
+                LiveExec32Runtime.deleteRecursively(stage);
             }
+        }
+    }
+
+    static boolean hasBundledLiveExec32(Context c) {
+        try (InputStream in = c.getAssets().open("liveexec32/LiveExec32")) {
+            return in != null;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static void extractBundledLiveExec32(Context c, File destDir) throws IOException {
+        LiveExec32Runtime.deleteRecursively(destDir);
+        if (!destDir.mkdirs()) throw new IOException("cannot create " + destDir);
+        copyAssetTree(c.getAssets(), "liveexec32", destDir);
+    }
+
+    private static void copyAssetTree(android.content.res.AssetManager assets,
+            String assetPath, File dest) throws IOException {
+        String[] children = assets.list(assetPath);
+        if (children == null || children.length == 0) {
+            File parent = dest.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                throw new IOException("cannot create " + parent);
+            }
+            try (InputStream in = assets.open(assetPath);
+                 java.io.OutputStream out = new java.io.FileOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) != -1; ) out.write(buf, 0, n);
+            }
+            return;
+        }
+        if (!dest.isDirectory() && !dest.mkdirs()) throw new IOException("cannot create " + dest);
+        for (String child : children) {
+            copyAssetTree(assets, assetPath + "/" + child, new File(dest, child));
         }
     }
 

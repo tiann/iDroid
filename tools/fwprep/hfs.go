@@ -711,6 +711,10 @@ func checkSpace(dest string, need int64) error {
 }
 
 func (v *hfsVolume) extract(dest string, q []byte) error {
+	return v.extractFiltered(dest, q, nil)
+}
+
+func (v *hfsVolume) extractFiltered(dest string, q []byte, skipRel func(rel string) bool) error {
 	be := binary.BigEndian
 	u := &hfsUnpack{v: v, quarantine: q, children: map[uint32][]*hfsEntry{}, inodes: map[uint32]*hfsEntry{},
 		dirs: map[uint32]*hfsEntry{}}
@@ -827,8 +831,8 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 	}
 	// onPath: the folders being walked (a folder hard link to one of them would loop).
 	onPath := map[uint32]bool{}
-	var walk func(id uint32, dir string)
-	walk = func(id uint32, dir string) {
+	var walk func(id uint32, dir, relDir string)
+	walk = func(id uint32, dir, relDir string) {
 		onPath[id] = true
 		defer delete(onPath, id)
 		for _, e := range u.children[id] {
@@ -838,6 +842,13 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 			if e.name == "" || e.name == "." || e.name == ".." {
 				continue
 			}
+			rel := e.name
+			if relDir != "" {
+				rel = relDir + "/" + e.name
+			}
+			if skipRel != nil && skipRel(rel) {
+				continue
+			}
 			p := filepath.Join(dir, e.name)
 			switch {
 			case e.folder:
@@ -845,7 +856,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 					fail(err)
 					continue
 				}
-				walk(e.id, p)
+				walk(e.id, p, rel)
 				dirs = append(dirs, job{e, p})
 			case e.kind == "slnkrhap":
 				var target []byte
@@ -874,7 +885,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 					fail(err)
 					continue
 				}
-				walk(target.id, p)
+				walk(target.id, p, rel)
 				cp := *target
 				cp.name, cp.parent = e.name, e.parent
 				dirs = append(dirs, job{&cp, p})
@@ -883,7 +894,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 			}
 		}
 	}
-	walk(hfsRootID, dest)
+	walk(hfsRootID, dest, "")
 	// File hard links: the first of each inode's links gets its file, the others link to it
 	// (or, where the host refuses a link, get a copy).
 	var again []job

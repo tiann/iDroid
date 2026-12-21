@@ -1,13 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="settings_liveexec32">Apps de 32 bits (LiveExec32)</string>
-    <string name="settings_liveexec32_detail">Descargar LiveExec32 para ejecutar apps iOS de 32 bits descifradas</string>
+    <string name="settings_liveexec32_detail">Activar LiveExec32 integrado para ejecutar apps iOS de 32 bits descifradas</string>
     <string name="settings_liveexec32_detail_on">Activado · Las IPAs de 32 bits descifradas se preparan al instalar</string>
     <string name="settings_liveexec32_confirm">¿Activar apps de 32 bits?</string>
     <string name="settings_liveexec32_enable">Activar</string>
-    <string name="settings_liveexec32_warning">Desactivado por defecto. LiveExec32 no forma parte de iDroid: al activarlo se descarga (unos 15 MB) desde github.com/LiveContainer/LiveExec32 bajo la licencia Apache 2.0 y se verifica su suma SHA-256. Con esta opción activa, las IPAs de 32 bits descifradas se preparan con LiveExec32 antes de instalarse. Las apps nativas de 64 bits no se modifican. Las apps cifradas del App Store no pueden ejecutarse.</string>
-    <string name="settings_liveexec32_downloading">Descargando LiveExec32… %1$d%%</string>
-    <string name="settings_liveexec32_unpacking">Instalando el entorno LiveExec32…</string>
+    <string name="settings_liveexec32_warning">Desactivado por defecto. LiveExec32 (Apache 2.0, parcheado localmente) viene integrado en iDroid sin descargas de GitHub. Al activarlo solo se descarga la base del sistema de 32 bits de iOS 10.3.3 sin modificar (unos 24 MB) desde appldnld.apple.com y se verifica su suma SHA-256. Las IPAs de 32 bits descifradas se preparan antes de instalarse. Las apps nativas de 64 bits no se modifican. Las apps cifradas del App Store no pueden ejecutarse.</string>
+    <string name="settings_liveexec32_downloading">Descargando base de 32 bits iOS 10.3.3… %1$d%%</string>
+    <string name="settings_liveexec32_unpacking">Ensamblando el entorno LiveExec32…</string>
     <string name="settings_liveexec32_download_failed">No se pudo configurar LiveExec32. El soporte de 32 bits sigue desactivado.\n\n%1$s</string>
+    <string name="settings_liveexec32_not_bundled">Este APK se compiló sin el entorno LiveExec32 integrado.</string>
     <string name="ipa_liveexec32_prepare_failed">LiveExec32 no pudo preparar esta app de 32 bits: %1$s</string>
 </resources>

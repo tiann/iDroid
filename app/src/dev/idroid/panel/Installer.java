@@ -201,13 +201,20 @@ final class Installer {
         if (device == null || !device.ios()) return null;
         boolean enabled = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(LiveExec32Runtime.ENABLED + device.model, false);
-        if (!enabled || !LiveExec32Runtime.isAvailable(home)) return null;
+        if (!enabled) return null;
         File root = new File(home, "root");
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (!LiveExec32Runtime.isInstalled(root)) {
-            File dl = LiveExec32Runtime.downloadsDir(home);
-            if (!LiveExec32Runtime.downloadsReady(dl)) return null;
-            LiveExec32Runtime.unpack(fwprep, dl, root);
+            if (!GuestFiles.hasBundledLiveExec32(c) || !LiveExec32Runtime.ramdiskReady(home)) {
+                return null;
+            }
+            File stage = LiveExec32Runtime.bundleStageDir(home);
+            try {
+                GuestFiles.extractBundledLiveExec32(c, stage);
+                LiveExec32Runtime.assemble(fwprep, stage, LiveExec32Runtime.ramdiskFile(home), root);
+            } finally {
+                LiveExec32Runtime.deleteRecursively(stage);
+            }
         }
         File payload = new File(staging, "Payload");
         File[] apps = payload.listFiles(f -> f.isDirectory() && f.getName().endsWith(".app"));

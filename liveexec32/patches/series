@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Applied in order onto LiveContainer/LiveExec32 at the pinned commit.
+fix-mach-port-guard-on-native-thread-exit.patch
+audiotoolbox-bridge-audioconverterreset.patch
+opengles-accept-gl-bgra-ext.patch
+openal-bridge-macosx-mixer-output-rate.patch
+coretext-bridge-ctfontmanager-graphics-font.patch
+corefoundation-export-nsarray0-singleton.patch
+corefoundation-cfurl-create-data-and-properties.patch
+coremidi-guest-client-port-stubs.patch
+coregraphics-mask-and-sequential-provider.patch
+foundation-export-nslayoutconstraint.patch

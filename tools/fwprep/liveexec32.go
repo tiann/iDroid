@@ -111,6 +111,19 @@ func liveExec32Cmd(args []string) error {
 			fmt.Printf("%s\t%d\t%s\t%s\n", in.name, in.size, in.sha256, in.url)
 		}
 		return nil
+	case "ramdisk-info":
+		if len(args) != 1 {
+			usage()
+		}
+		fmt.Printf("%s\t%s\t%s\t%s\n",
+			lc32RamdiskComponent, lc32RamdiskComponentSHA256,
+			lc32RamdiskPayloadSHA256, lc32RamdiskIPSWURL)
+		return nil
+	case "assemble":
+		if len(args) != 4 {
+			usage()
+		}
+		return assembleLiveExec32(args[1], args[2], args[3])
 	case "unpack":
 		fs := flag.NewFlagSet("liveexec32 unpack", flag.ContinueOnError)
 		skipVerify := fs.Bool("skip-verify", false, "skip pinned size and SHA-256 verification (tests only)")

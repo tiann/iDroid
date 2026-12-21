@@ -96,6 +96,8 @@ func usage() {
        fwprep sileo list
        fwprep sileo tar DOWNLOADS > JB.tar
        fwprep liveexec32 list
+       fwprep liveexec32 ramdisk-info
+       fwprep liveexec32 assemble BUNDLE_DIR RAMDISK_DMG DEST
        fwprep liveexec32 unpack [-skip-verify] DOWNLOADS DEST
        fwprep liveexec32 prepare -runtime RUNTIME_DIR -app APP_DIR`)
 	os.Exit(2)

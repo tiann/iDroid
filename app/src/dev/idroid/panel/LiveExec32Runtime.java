@@ -5,43 +5,55 @@ package dev.idroid.panel;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.CRC32;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
 /**
- * Opt-in LiveContainer/LiveExec32 runtime download, verification, unpacking, and ARM32 app
- * preparation helper. Mirrors SileoDownload/SileoBootstrap: no third-party binaries are
- * bundled in iDroid or its APK, and every download is verified by exact size and SHA-256
- * named by {@code fwprep liveexec32 list} (tools/fwprep/liveexec32.go).
+ * Opt-in LiveExec32 runtime helper. The open-source LiveExec32 runtime is built from
+ * pinned upstream sources plus {@code liveexec32/patches/} and bundled in iDroid's APK
+ * under {@code assets/liveexec32/} (zero GitHub download at runtime). Because iDroid
+ * never ships Apple binaries, only Apple's unmodified ~24 MB iOS 10.3.3 32-bit restore
+ * ramdisk ({@code 058-75249-062.dmg}) is fetched on-device via partial-ZIP HTTP Range
+ * requests directly from Apple's servers and combined by {@code fwprep liveexec32 assemble}.
+ *
+ * <p>Kept pure JDK (no {@code android.*} imports) so host unit tests compile directly.
  */
 final class LiveExec32Runtime {
     static final String ENABLED = "liveexec32_enabled_";
     static final String RUNTIME_REL_PATH = "private/var/idroid/LiveExec32.app";
     static final String DOWNLOADS_DIR_NAME = "liveexec32-downloads";
+    static final String BUNDLE_STAGE_DIR_NAME = "liveexec32-bundle";
     static final String INSTALLING_MARKER = ".liveexec32-installing";
 
-    static final class Item {
-        final String name, sha256, url;
-        final long size;
+    static final String RAMDISK_IPSW_URL =
+            "http://appldnld.apple.com/ios10.3.3/091-23384-20170719-CA966D80-6977-11E7-9F96-3E9100BA0AE3/iPhone_4.0_32bit_10.3.3_14G60_Restore.ipsw";
+    static final String RAMDISK_MEMBER = "058-75249-062.dmg";
+    static final String RAMDISK_SHA256 =
+            "d50dff8eae1a17cc91369929fdea4dc0cdf815c6b8e11f5809cc16629f3f1a44";
 
-        Item(String name, long size, String sha256, String url) {
-            this.name = name;
-            this.size = size;
+    static final class RamdiskInfo {
+        final String member, sha256, payloadSha256, url;
+
+        RamdiskInfo(String member, String sha256, String payloadSha256, String url) {
+            this.member = member;
             this.sha256 = sha256;
+            this.payloadSha256 = payloadSha256;
             this.url = url;
         }
     }
@@ -62,10 +74,6 @@ final class LiveExec32Runtime {
         void at(long done, long total);
     }
 
-    interface Fetcher {
-        InputStream open(String url) throws IOException;
-    }
-
     private LiveExec32Runtime() { }
 
     static File runtimeDir(File root) {
@@ -76,12 +84,26 @@ final class LiveExec32Runtime {
         return new File(home, DOWNLOADS_DIR_NAME);
     }
 
+    static File ramdiskFile(File home) {
+        return new File(new File(home, "firmware"), RAMDISK_MEMBER);
+    }
+
+    static File bundleStageDir(File home) {
+        return new File(home, BUNDLE_STAGE_DIR_NAME);
+    }
+
     private static File installingMarker(File root) {
         return new File(root.getParentFile(), INSTALLING_MARKER);
     }
 
-    static boolean downloadsReady(File dir) {
-        return new File(dir, "ready").isFile();
+    static boolean ramdiskReady(File home) {
+        File dmg = ramdiskFile(home);
+        if (!dmg.isFile()) return false;
+        try {
+            return RAMDISK_SHA256.equalsIgnoreCase(sha256File(dmg));
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     static boolean isInstalled(File root) {
@@ -95,110 +117,337 @@ final class LiveExec32Runtime {
     }
 
     static boolean isAvailable(File home) {
-        return isInstalled(new File(home, "root")) || downloadsReady(downloadsDir(home));
+        return isInstalled(new File(home, "root"));
     }
 
-    static void reject(File dir) {
-        new File(dir, "ready").delete();
-    }
-
-    static void clear(File dir) {
-        File[] files = dir.listFiles();
-        if (files != null) for (File f : files) f.delete();
-        dir.delete();
-    }
-
-    static List<Item> parse(String listing) throws IOException {
-        List<Item> items = new ArrayList<>();
-        for (String line : listing.split("\n")) {
-            if (line.isEmpty()) continue;
-            String[] f = line.split("\t");
-            try {
-                if (f.length != 4 || f[0].isEmpty() || f[0].contains("/") || f[0].startsWith(".")
-                        || f[2].length() != 64 || !f[2].matches("[0-9a-fA-F]{64}")
-                        || !f[3].startsWith("https://")) {
-                    throw new IOException("unexpected line from fwprep: " + line);
-                }
-                long size = Long.parseLong(f[1]);
-                if (size < 0) throw new IOException("unexpected line from fwprep: " + line);
-                items.add(new Item(f[0], size, f[2], f[3]));
-            } catch (NumberFormatException e) {
-                throw new IOException("unexpected line from fwprep: " + line);
+    static void deleteRecursively(File f) {
+        if (f == null || !Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS)) return;
+        if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File child : children) deleteRecursively(child);
             }
         }
-        if (items.isEmpty()) throw new IOException("fwprep names no LiveExec32 files");
-        return items;
+        f.delete();
     }
 
-    static List<Item> items(File fwprep) throws IOException {
-        Process p = new ProcessBuilder(fwprep.getPath(), "liveexec32", "list").start();
+    static RamdiskInfo parseRamdiskInfo(String line) throws IOException {
+        String trimmed = line == null ? "" : line.trim();
+        String[] f = trimmed.split("\t");
+        if (f.length != 4 || f[0].isEmpty() || !f[1].matches("[0-9a-fA-F]{64}")
+                || !f[2].matches("[0-9a-fA-F]{64}")
+                || (!f[3].startsWith("http://") && !f[3].startsWith("https://"))) {
+            throw new IOException("unexpected ramdisk-info from fwprep: " + trimmed);
+        }
+        return new RamdiskInfo(f[0], f[1], f[2], f[3]);
+    }
+
+    static RamdiskInfo ramdiskInfo(File fwprep) throws IOException {
+        Process p = new ProcessBuilder(fwprep.getPath(), "liveexec32", "ramdisk-info").start();
         try (InputStream in = p.getInputStream()) {
-            return parse(readAllUtf8(in));
+            return parseRamdiskInfo(readAllUtf8(in));
         } finally {
             p.destroy();
         }
     }
 
-    static Fetcher https(String userAgent) {
-        return url -> {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", userAgent);
+    /**
+     * Fetches a single member from a remote ZIP archive using HTTP Range requests,
+     * verifies its CRC-32 and SHA-256, and atomically writes it to {@code dest}.
+     * Reuses {@code dest} immediately with zero network requests if it already matches.
+     */
+    static void downloadRamdisk(String ipswUrl, String memberName, String expectedSha256,
+            File dest, String userAgent, Progress progress, AtomicBoolean cancelled)
+            throws IOException {
+        if (dest.isFile() && expectedSha256.equalsIgnoreCase(sha256File(dest))) {
+            long len = dest.length();
+            if (progress != null) progress.at(len, len);
+            return;
+        }
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("cannot create " + parent);
+        }
+
+        long archiveSize = probeContentLength(ipswUrl, userAgent);
+        if (archiveSize < 22) throw new IOException("invalid remote IPSW size: " + archiveSize);
+
+        long tailLen = Math.min(archiveSize, 65557L);
+        long tailStart = archiveSize - tailLen;
+        byte[] tail = fetchRange(ipswUrl, tailStart, archiveSize - 1, userAgent, cancelled, null, 0, 0);
+        int eocd = findEocd(tail);
+        if (eocd < 0) throw new IOException("missing ZIP end-of-central-directory");
+
+        ByteBuffer tb = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
+        long cdSize = tb.getInt(eocd + 12) & 0xffffffffL;
+        long cdOffset = tb.getInt(eocd + 16) & 0xffffffffL;
+        if (cdOffset == 0xffffffffL || cdSize == 0xffffffffL) {
+            int locPos = eocd - 20;
+            if (locPos < 0 || tb.getInt(locPos) != 0x07064b50) {
+                throw new IOException("missing ZIP64 end-of-central-directory locator");
+            }
+            long z64Off = tb.getLong(locPos + 8);
+            byte[] z64 = fetchRange(ipswUrl, z64Off, z64Off + 55, userAgent, cancelled, null, 0, 0);
+            ByteBuffer zb = ByteBuffer.wrap(z64).order(ByteOrder.LITTLE_ENDIAN);
+            if (zb.getInt(0) != 0x06064b50) throw new IOException("invalid ZIP64 EOCD signature");
+            cdSize = zb.getLong(40);
+            cdOffset = zb.getLong(48);
+        }
+        if (cdSize <= 0 || cdSize > (64L << 20) || cdOffset + cdSize > archiveSize) {
+            throw new IOException("invalid ZIP central directory bounds");
+        }
+
+        byte[] cd = fetchRange(ipswUrl, cdOffset, cdOffset + cdSize - 1, userAgent, cancelled, null, 0, 0);
+        ZipEntryMeta meta = findCentralEntry(cd, memberName);
+        if (meta == null) throw new IOException(memberName + " not found in remote IPSW");
+        if (meta.method != 0 && meta.method != 8) {
+            throw new IOException("unsupported ZIP compression method " + meta.method);
+        }
+
+        byte[] lfh = fetchRange(ipswUrl, meta.localHeaderOffset,
+                Math.min(archiveSize - 1, meta.localHeaderOffset + 29), userAgent, cancelled, null, 0, 0);
+        ByteBuffer lb = ByteBuffer.wrap(lfh).order(ByteOrder.LITTLE_ENDIAN);
+        if (lfh.length < 30 || lb.getInt(0) != 0x04034b50) {
+            throw new IOException("invalid ZIP local file header");
+        }
+        int lfhNameLen = lb.getShort(26) & 0xffff;
+        int lfhExtraLen = lb.getShort(28) & 0xffff;
+        long dataStart = meta.localHeaderOffset + 30L + lfhNameLen + lfhExtraLen;
+        long dataEnd = dataStart + meta.compressedSize - 1;
+        if (meta.compressedSize <= 0 || dataEnd >= archiveSize) {
+            throw new IOException("invalid compressed member range");
+        }
+
+        File part = new File(dest.getPath() + ".part");
+        File comp = new File(dest.getPath() + ".zipdata");
+        try {
+            downloadRangeToFile(ipswUrl, dataStart, dataEnd, meta.compressedSize, comp,
+                    userAgent, cancelled, progress);
+            inflateAndVerify(comp, part, meta, expectedSha256, cancelled);
+            Files.move(part.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            part.delete();
+            throw e;
+        } finally {
+            comp.delete();
+        }
+    }
+
+    private static final class ZipEntryMeta {
+        final int method;
+        final long crc32;
+        final long compressedSize;
+        final long uncompressedSize;
+        final long localHeaderOffset;
+
+        ZipEntryMeta(int method, long crc32, long compressedSize,
+                long uncompressedSize, long localHeaderOffset) {
+            this.method = method;
+            this.crc32 = crc32;
+            this.compressedSize = compressedSize;
+            this.uncompressedSize = uncompressedSize;
+            this.localHeaderOffset = localHeaderOffset;
+        }
+    }
+
+    private static int findEocd(byte[] tail) {
+        for (int i = tail.length - 22; i >= 0; i--) {
+            if (tail[i] == 0x50 && tail[i + 1] == 0x4b
+                    && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+                int commentLen = (tail[i + 20] & 0xff) | ((tail[i + 21] & 0xff) << 8);
+                if (i + 22 + commentLen == tail.length) return i;
+            }
+        }
+        return -1;
+    }
+
+    private static ZipEntryMeta findCentralEntry(byte[] cd, String target) {
+        ByteBuffer b = ByteBuffer.wrap(cd).order(ByteOrder.LITTLE_ENDIAN);
+        int pos = 0;
+        while (pos + 46 <= cd.length) {
+            if (b.getInt(pos) != 0x02014b50) break;
+            int method = b.getShort(pos + 10) & 0xffff;
+            long crc = b.getInt(pos + 16) & 0xffffffffL;
+            long comp = b.getInt(pos + 20) & 0xffffffffL;
+            long uncomp = b.getInt(pos + 24) & 0xffffffffL;
+            int nameLen = b.getShort(pos + 28) & 0xffff;
+            int extraLen = b.getShort(pos + 30) & 0xffff;
+            int commentLen = b.getShort(pos + 32) & 0xffff;
+            long lfhOff = b.getInt(pos + 42) & 0xffffffffL;
+            if (pos + 46 + nameLen + extraLen + commentLen > cd.length) break;
+            String name = new String(cd, pos + 46, nameLen, StandardCharsets.UTF_8);
+            if (name.equals(target)) {
+                int exPos = pos + 46 + nameLen;
+                int exEnd = exPos + extraLen;
+                while (exPos + 4 <= exEnd) {
+                    int id = b.getShort(exPos) & 0xffff;
+                    int sz = b.getShort(exPos + 2) & 0xffff;
+                    int dp = exPos + 4;
+                    if (dp + sz > exEnd) break;
+                    if (id == 0x0001) {
+                        if (uncomp == 0xffffffffL && dp + 8 <= dp + sz) {
+                            uncomp = b.getLong(dp);
+                            dp += 8;
+                        }
+                        if (comp == 0xffffffffL && dp + 8 <= exPos + 4 + sz) {
+                            comp = b.getLong(dp);
+                            dp += 8;
+                        }
+                        if (lfhOff == 0xffffffffL && dp + 8 <= exPos + 4 + sz) {
+                            lfhOff = b.getLong(dp);
+                        }
+                    }
+                    exPos += 4 + sz;
+                }
+                return new ZipEntryMeta(method, crc, comp, uncomp, lfhOff);
+            }
+            pos += 46 + nameLen + extraLen + commentLen;
+        }
+        return null;
+    }
+
+    private static long probeContentLength(String url, String userAgent) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod("HEAD");
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", userAgent);
+        try {
             int code = c.getResponseCode();
-            if (code != 200) {
-                c.disconnect();
+            if (code == 200 || code == 206) {
+                long len = c.getContentLengthLong();
+                if (len > 0) return len;
+            }
+        } finally {
+            c.disconnect();
+        }
+        // Fallback: GET bytes=0-0 and parse Content-Range total size.
+        HttpURLConnection r = (HttpURLConnection) new URL(url).openConnection();
+        r.setConnectTimeout(20000);
+        r.setReadTimeout(30000);
+        r.setRequestProperty("User-Agent", userAgent);
+        r.setRequestProperty("Range", "bytes=0-0");
+        try {
+            int code = r.getResponseCode();
+            String cr = r.getHeaderField("Content-Range");
+            if (code == 206 && cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash > 0) return Long.parseLong(cr.substring(slash + 1).trim());
+            }
+            throw new IOException("server did not report Content-Range (HTTP " + code + ")");
+        } catch (NumberFormatException e) {
+            throw new IOException("invalid Content-Range header", e);
+        } finally {
+            r.disconnect();
+        }
+    }
+
+    private static byte[] fetchRange(String url, long start, long end, String userAgent,
+            AtomicBoolean cancelled, Progress progress, long before, long total) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", userAgent);
+        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+        try {
+            int code = c.getResponseCode();
+            if (code != 206 && !(code == 200 && start == 0)) {
                 throw new IOException(new URL(url).getHost() + " answered " + code);
             }
-            return new FilterInputStream(c.getInputStream()) {
-                @Override public void close() throws IOException {
-                    try {
-                        super.close();
-                    } finally {
-                        c.disconnect();
-                    }
-                }
-            };
-        };
-    }
-
-    static void fetch(List<Item> items, File dir, Fetcher fetcher, Progress progress, AtomicBoolean cancelled)
-            throws IOException {
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
-        File ready = new File(dir, "ready");
-        Files.deleteIfExists(ready.toPath());
-        long total = 0, done = 0;
-        for (Item item : items) total += item.size;
-        byte[] buf = new byte[65536];
-        for (Item item : items) {
-            File file = new File(dir, item.name);
-            if (file.isFile() && file.length() == item.size) {
-                try (InputStream in = Files.newInputStream(file.toPath())) {
-                    if (item.sha256.equalsIgnoreCase(sha256(in, null, item.size, buf, cancelled, null, 0, 0))) {
-                        done += item.size;
-                        progress.at(done, total);
-                        continue;
-                    }
+            ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(end - start + 1, 1 << 20));
+            byte[] buf = new byte[16384];
+            long want = end - start + 1;
+            long got = 0;
+            try (InputStream in = c.getInputStream()) {
+                while (got < want) {
+                    if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+                    int toRead = (int) Math.min(buf.length, want - got);
+                    int n = in.read(buf, 0, toRead);
+                    if (n < 0) break;
+                    out.write(buf, 0, n);
+                    got += n;
+                    if (progress != null) progress.at(before + got, total);
                 }
             }
-            File part = new File(dir, item.name + ".part");
-            try (InputStream in = fetcher.open(item.url); OutputStream out = new FileOutputStream(part)) {
-                String got = sha256(in, out, item.size, buf, cancelled, progress, done, total);
-                if (!item.sha256.equalsIgnoreCase(got)) {
-                    throw new IOException(item.name + " is not the expected file (SHA-256 differs)");
-                }
-            } catch (IOException e) {
-                part.delete();
-                throw e;
-            }
-            Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            done += item.size;
+            if (got != want) throw new IOException("short HTTP range read: " + got + " of " + want);
+            return out.toByteArray();
+        } finally {
+            c.disconnect();
         }
-        if (!ready.createNewFile()) throw new IOException("cannot create " + ready);
     }
 
-    static void unpack(File fwprep, File downloadsDir, File root) throws IOException {
-        if (!downloadsReady(downloadsDir)) throw new IOException("LiveExec32 download is not ready");
+    private static void downloadRangeToFile(String url, long start, long end, long want, File outFile,
+            String userAgent, AtomicBoolean cancelled, Progress progress) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", userAgent);
+        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+        try {
+            int code = c.getResponseCode();
+            if (code != 206) {
+                throw new IOException(new URL(url).getHost() + " answered " + code + " for range request");
+            }
+            byte[] buf = new byte[65536];
+            long got = 0;
+            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(outFile)) {
+                while (got < want) {
+                    if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+                    int toRead = (int) Math.min(buf.length, want - got);
+                    int n = in.read(buf, 0, toRead);
+                    if (n < 0) break;
+                    out.write(buf, 0, n);
+                    got += n;
+                    if (progress != null) progress.at(got, want);
+                }
+            }
+            if (got != want) throw new IOException("short ramdisk download: " + got + " of " + want);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static void inflateAndVerify(File compFile, File destFile, ZipEntryMeta meta,
+            String expectedSha256, AtomicBoolean cancelled) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
+        CRC32 crc = new CRC32();
+        Inflater inflater = meta.method == 8 ? new Inflater(true) : null;
+        try (InputStream raw = Files.newInputStream(compFile.toPath());
+             InputStream in = inflater != null ? new InflaterInputStream(raw, inflater, 65536) : raw;
+             OutputStream out = new FileOutputStream(destFile)) {
+            byte[] buf = new byte[65536];
+            long written = 0;
+            for (int n; (n = in.read(buf)) != -1; ) {
+                if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+                written += n;
+                if (meta.uncompressedSize > 0 && written > meta.uncompressedSize) {
+                    throw new IOException("decompressed ramdisk exceeds declared ZIP size");
+                }
+                crc.update(buf, 0, n);
+                digest.update(buf, 0, n);
+                out.write(buf, 0, n);
+            }
+            if (meta.uncompressedSize > 0 && written != meta.uncompressedSize) {
+                throw new IOException("decompressed ramdisk size mismatch");
+            }
+        } finally {
+            if (inflater != null) inflater.end();
+        }
+        if (crc.getValue() != meta.crc32) {
+            throw new IOException("ramdisk CRC-32 mismatch");
+        }
+        String gotSha = toHex(digest.digest());
+        if (!expectedSha256.equalsIgnoreCase(gotSha)) {
+            throw new IOException("ramdisk SHA-256 mismatch: got " + gotSha);
+        }
+    }
+
+    static void assemble(File fwprep, File bundleDir, File ramdiskDmg, File root) throws IOException {
         File marker = installingMarker(root);
         File dest = runtimeDir(root);
         File parent = marker.getParentFile();
@@ -206,8 +455,9 @@ final class LiveExec32Runtime {
             throw new IOException("cannot create " + parent);
         }
         if (!marker.isFile()) marker.createNewFile();
-        Process p = new ProcessBuilder(fwprep.getPath(), "liveexec32", "unpack",
-                downloadsDir.getPath(), dest.getPath()).redirectErrorStream(true).start();
+        Process p = new ProcessBuilder(fwprep.getPath(), "liveexec32", "assemble",
+                bundleDir.getPath(), ramdiskDmg.getPath(), dest.getPath())
+                .redirectErrorStream(true).start();
         String out;
         try (InputStream in = p.getInputStream()) {
             out = readAllUtf8(in).trim();
@@ -221,13 +471,12 @@ final class LiveExec32Runtime {
             throw new InterruptedIOException("cancelled");
         }
         if (code != 0) {
-            throw new IOException(out.isEmpty() ? "fwprep liveexec32 unpack failed" : out);
+            throw new IOException(out.isEmpty() ? "fwprep liveexec32 assemble failed" : out);
         }
         Files.deleteIfExists(marker.toPath());
         if (!isInstalled(root)) {
-            throw new IOException("LiveExec32 runtime incomplete after unpack");
+            throw new IOException("LiveExec32 runtime incomplete after assemble");
         }
-        clear(downloadsDir);
     }
 
     static PrepareResult parsePrepareOutput(int exitCode, String stdout, String stderr) {
@@ -273,26 +522,25 @@ final class LiveExec32Runtime {
         return parsePrepareOutput(code, stdout, stderr);
     }
 
-    private static String sha256(InputStream in, OutputStream out, long size, byte[] buf,
-            AtomicBoolean cancelled, Progress progress, long before, long total) throws IOException {
+    static String sha256File(File file) throws IOException {
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new IOException(e);
         }
-        long got = 0;
-        for (int n; (n = in.read(buf)) != -1; ) {
-            if (cancelled.get()) throw new InterruptedIOException("cancelled");
-            got += n;
-            if (got > size) throw new IOException("more data than expected");
-            digest.update(buf, 0, n);
-            if (out != null) out.write(buf, 0, n);
-            if (progress != null) progress.at(before + got, total);
+        byte[] buf = new byte[65536];
+        try (InputStream in = Files.newInputStream(file.toPath())) {
+            for (int n; (n = in.read(buf)) != -1; ) {
+                digest.update(buf, 0, n);
+            }
         }
-        if (got != size) throw new IOException("less data than expected");
-        StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest.digest()) hex.append(String.format("%02x", b & 0xff));
+        return toHex(digest.digest());
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder hex = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) hex.append(String.format("%02x", b & 0xff));
         return hex.toString();
     }
 

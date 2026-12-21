@@ -70,7 +70,8 @@ jobs:
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
+            liveexec32/sources.lock liveexec32/patches scripts/build-liveexec32.sh)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -119,6 +120,41 @@ jobs:
           scripts/gpu-sources.sh reims-vgpu
           JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
 
+      # Open-source LiveExec32 runtime (Apache-2.0 / 0BSD / MIT / LGPL-2.1), cached
+      # independently so guest/ or gpu/ edits never rebuild it.
+      - uses: actions/cache@v6
+        id: liveexec32
+        with:
+          path: build/liveexec32
+          key: liveexec32-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('liveexec32/sources.lock', 'liveexec32/patches/**', 'scripts/build-liveexec32.sh') }}
+
+      - name: LiveExec32 32-bit runtime
+        if: steps.liveexec32.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          brew list make >/dev/null 2>&1 || brew install make
+          brew list boost >/dev/null 2>&1 || brew install boost
+          brew list ldid >/dev/null 2>&1 || brew install ldid
+          theos="$RUNNER_TEMP/theos"
+          theos_commit=5280bd038207e14f8bd76f5417aa2fe641c03228
+          if [ ! -d "$theos/sdks/iPhoneOS16.5.sdk" ]; then
+            rm -rf "$theos"
+            git init "$theos"
+            git -C "$theos" remote add origin https://github.com/theos/theos.git
+            git -C "$theos" fetch --depth 1 origin "$theos_commit"
+            git -C "$theos" checkout --detach FETCH_HEAD
+            git -C "$theos" submodule update --init --recursive --depth 1
+            sdk_archive="$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
+            curl --fail --location --retry 3 --output "$sdk_archive" \
+              https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+            echo "5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb  $sdk_archive" \
+              | shasum -a 256 -c -
+            mkdir -p "$theos/sdks"
+            tar -xJf "$sdk_archive" -C "$theos/sdks"
+          fi
+          THEOS="$theos" scripts/liveexec32-sources.sh
+          THEOS="$theos" scripts/build-liveexec32.sh
+
       # One archive, which keeps the files' modes as they are: an artifact's files lose them.
       - name: Pack
         run: |
@@ -126,7 +162,7 @@ jobs:
           tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
             guest-location \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
-            gpu/bundle-mac/reims-graphics.bundle
+            gpu/bundle-mac/reims-graphics.bundle liveexec32
           ls -l build/ios
       - uses: actions/upload-artifact@v7
         with:

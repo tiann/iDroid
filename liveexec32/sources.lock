@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Upstream LiveContainer/LiveExec32 commit pinned for the bundled 32-bit runtime.
+# Local compatibility fixes live in liveexec32/patches/ (listed in series).
+liveexec32 https://github.com/LiveContainer/LiveExec32.git d38512922fee7f32e8b98327ac9f971f557b780d

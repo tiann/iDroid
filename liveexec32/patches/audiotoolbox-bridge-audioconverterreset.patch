@@ -1,0 +1,75 @@
+From b5a751145dcd927761da9c221b5393a508dfa0be Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:01 -0700
+Subject: [PATCH] AudioToolbox: bridge AudioConverterReset (fixes #69)
+
+Add LC32AudioToolboxOpAudioConverterReset and matching guest/host shims so 32-bit apps calling AudioConverterReset resolve and execute on iOS 27+. Fixes LiveContainer/LiveExec32#69.
+---
+ GuestFrameworks/AudioToolbox/AudioToolbox.m       |  7 +++++++
+ .../AudioToolbox/LC32AudioToolboxBridge.h         |  1 +
+ HostFrameworks/AudioToolbox/AudioToolbox.mm       | 15 +++++++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/GuestFrameworks/AudioToolbox/AudioToolbox.m b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+index ff6117e..bfe949b 100644
+--- a/GuestFrameworks/AudioToolbox/AudioToolbox.m
++++ b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+@@ -1649,6 +1649,13 @@ OSStatus AudioConverterDispose(AudioConverterRef inAudioConverter) {
+         LC32_AUDIO_U32((uintptr_t)inAudioConverter));
+ }
+ 
++OSStatus AudioConverterReset(AudioConverterRef inAudioConverter) {
++    if(!inAudioConverter) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterReset,
++        LC32_AUDIO_U32((uintptr_t)inAudioConverter));
++}
++
+ OSStatus AudioConverterFillComplexBuffer(
+         AudioConverterRef inAudioConverter,
+         AudioConverterComplexInputDataProc inInputDataProc,
+diff --git a/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h b/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
+index c3e6f1b..8cf317f 100644
+--- a/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
++++ b/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
+@@ -102,6 +102,7 @@ typedef enum : uint32_t {
+     LC32AudioToolboxOpAudioQueueEnqueueBufferWithParameters = 61,
+     LC32AudioToolboxOpAudioQueueSetOfflineRenderFormat = 62,
+     LC32AudioToolboxOpAudioQueueOfflineRender = 63,
++    LC32AudioToolboxOpAudioConverterReset = 64,
+ } LC32AudioToolboxOpcode;
+ 
+ #endif
+diff --git a/HostFrameworks/AudioToolbox/AudioToolbox.mm b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+index fd08eda..ec91414 100644
+--- a/HostFrameworks/AudioToolbox/AudioToolbox.mm
++++ b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+@@ -2029,6 +2029,18 @@ OSStatus DispatchAudioConverterDispose(
+     return status;
+ }
+ 
++OSStatus DispatchAudioConverterReset(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 1)) return kAudio_ParamError;
++    auto entry = FindAudioConverter(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++
++    std::lock_guard<std::mutex> lock(entry->mutex);
++    if(!entry->converter) return kAudio_ParamError;
++    AudioToolboxGuestHostCallQuiescence quiescence;
++    return AudioConverterReset(entry->converter);
++}
++
+ OSStatus DispatchAudioConverterFillComplexBuffer(
+         const LC32AudioToolboxCall &call) {
+     if(!RequireSlots(call, 6) || !SlotU32(call, 1) ||
+@@ -4062,6 +4074,9 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
+         case LC32AudioToolboxOpAudioConverterDispose:
+             return static_cast<u32>(
+                 DispatchAudioConverterDispose(call));
++        case LC32AudioToolboxOpAudioConverterReset:
++            return static_cast<u32>(
++                DispatchAudioConverterReset(call));
+         case LC32AudioToolboxOpAudioConverterFillComplexBuffer:
+             return static_cast<u32>(
+                 DispatchAudioConverterFillComplexBuffer(call));

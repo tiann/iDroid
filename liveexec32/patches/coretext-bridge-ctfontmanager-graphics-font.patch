@@ -1,0 +1,94 @@
+From 92ff8f083cad99b8452a2b385642d37456172bd6 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:44 -0700
+Subject: [PATCH] CoreText: bridge CTFontManager(Un)RegisterGraphicsFont (fixes
+ #106)
+
+Add opcodes 55 and 56 with guest/host shims and owned CFErrorRef out-parameter transfer. Fixes LiveContainer/LiveExec32#106.
+---
+ GuestFrameworks/CoreText/CoreText.m           | 24 ++++++++++++++++++
+ GuestFrameworks/CoreText/LC32CoreTextBridge.h |  2 ++
+ HostFrameworks/CoreText/CoreText.mm           | 25 +++++++++++++++++++
+ 3 files changed, 51 insertions(+)
+
+diff --git a/GuestFrameworks/CoreText/CoreText.m b/GuestFrameworks/CoreText/CoreText.m
+index 22a61ec..dd17430 100644
+--- a/GuestFrameworks/CoreText/CoreText.m
++++ b/GuestFrameworks/CoreText/CoreText.m
+@@ -571,3 +571,27 @@ double CTRunGetTypographicBounds(CTRunRef run, CFRange range,
+     if(leading) *leading = LC32CoreTextResultFloat(response.leading);
+     return LC32CoreTextResultDouble(&response);
+ }
++
++bool CTFontManagerRegisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
++    if(error) *error = NULL;
++    if(!font) return false;
++    uint64_t hostError = 0;
++    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterGraphicsFont,
++        LC32_CT_HOST(font),
++        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
++    if(error && hostError)
++        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
++    return ok;
++}
++
++bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
++    if(error) *error = NULL;
++    if(!font) return false;
++    uint64_t hostError = 0;
++    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerUnregisterGraphicsFont,
++        LC32_CT_HOST(font),
++        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
++    if(error && hostError)
++        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
++    return ok;
++}
+diff --git a/GuestFrameworks/CoreText/LC32CoreTextBridge.h b/GuestFrameworks/CoreText/LC32CoreTextBridge.h
+index 70c49a3..1f67ac4 100644
+--- a/GuestFrameworks/CoreText/LC32CoreTextBridge.h
++++ b/GuestFrameworks/CoreText/LC32CoreTextBridge.h
+@@ -103,6 +103,8 @@ typedef enum : uint32_t {
+     LC32CoreTextOpRunGetAdvances = 52,
+     LC32CoreTextOpRunGetStringIndices = 53,
+     LC32CoreTextOpTypesetterSuggestLineBreak = 54,
++    LC32CoreTextOpFontManagerRegisterGraphicsFont = 55,
++    LC32CoreTextOpFontManagerUnregisterGraphicsFont = 56,
+ } LC32CoreTextOpcode;
+ 
+ #endif
+diff --git a/HostFrameworks/CoreText/CoreText.mm b/HostFrameworks/CoreText/CoreText.mm
+index 9e3b082..109d953 100644
+--- a/HostFrameworks/CoreText/CoreText.mm
++++ b/HostFrameworks/CoreText/CoreText.mm
+@@ -796,6 +796,31 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
+             return WriteTypographicBounds(
+                 SlotU32(call, 3), width, ascent, descent, leading);
+         }
++
++        case LC32CoreTextOpFontManagerRegisterGraphicsFont:
++        case LC32CoreTextOpFontManagerUnregisterGraphicsFont: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CGFontRef font = SlotHostObject<CGFontRef>(call, 0);
++            if(!font) return 0;
++            const u32 guestError = SlotU32(call, 1);
++            CFErrorRef nativeError = nullptr;
++            const bool registerFont =
++                static_cast<LC32CoreTextOpcode>(opcode) ==
++                LC32CoreTextOpFontManagerRegisterGraphicsFont;
++            const bool ok = registerFont
++                ? CTFontManagerRegisterGraphicsFont(
++                    font, guestError ? &nativeError : nullptr)
++                : CTFontManagerUnregisterGraphicsFont(
++                    font, guestError ? &nativeError : nullptr);
++            if(guestError && nativeError) {
++                const uint64_t hostError =
++                    reinterpret_cast<uintptr_t>(nativeError);
++                if(!WriteGuestValue(guestError, hostError)) {
++                    CFRelease(nativeError);
++                }
++            }
++            return ok ? 1u : 0u;
++        }
+     }
+     return 0;
+ }

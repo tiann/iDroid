@@ -5,7 +5,9 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -370,5 +372,131 @@ func TestLiveExec32PrepareSkipsEncryptedAndCollisions(t *testing.T) {
 	}
 	if _, _, err := liveExec32Prepare(rt, col); err == nil {
 		t.Fatal("expected framework collision error")
+	}
+}
+
+func buildTestImg3(payload []byte, encrypted bool) []byte {
+	var tags bytes.Buffer
+	writeTag := func(magic string, body []byte) {
+		pad := (4 - (len(body) % 4)) % 4
+		tagSize := uint32(12 + len(body) + pad)
+		var th [12]byte
+		copy(th[0:4], magic)
+		binary.LittleEndian.PutUint32(th[4:8], tagSize)
+		binary.LittleEndian.PutUint32(th[8:12], uint32(len(body)))
+		tags.Write(th[:])
+		tags.Write(body)
+		for i := 0; i < pad; i++ {
+			tags.WriteByte(0)
+		}
+	}
+	writeTag("EPYT", []byte("rdsk"))
+	writeTag("ATAD", payload)
+	if encrypted {
+		writeTag("GABK", []byte{1, 2, 3, 4})
+	}
+	var hdr [20]byte
+	copy(hdr[0:4], "3gmI")
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(20+tags.Len()))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(tags.Len()))
+	return append(hdr[:], tags.Bytes()...)
+}
+
+func TestExtractImg3Data(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("hello-ios-10-3-3-ramdisk!")
+	sum := sha256.Sum256(payload)
+	want := hex.EncodeToString(sum[:])
+
+	valid := filepath.Join(dir, "valid.dmg")
+	out := filepath.Join(dir, "out.dmg")
+	if err := os.WriteFile(valid, buildTestImg3(payload, false), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := extractImg3Data(valid, out)
+	if err != nil {
+		t.Fatalf("extractImg3Data failed: %v", err)
+	}
+	if got != want {
+		t.Fatalf("sha256 mismatch: got %s, want %s", got, want)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil || !bytes.Equal(raw, payload) {
+		t.Fatalf("payload mismatch: %q %v", raw, err)
+	}
+
+	enc := filepath.Join(dir, "enc.dmg")
+	if err := os.WriteFile(enc, buildTestImg3(payload, true), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractImg3Data(enc, filepath.Join(dir, "enc.out")); err == nil {
+		t.Fatal("expected error for encrypted Img3")
+	}
+
+	bad := filepath.Join(dir, "bad.dmg")
+	if err := os.WriteFile(bad, []byte("not-an-img3-container-at-all"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractImg3Data(bad, filepath.Join(dir, "bad.out")); err == nil {
+		t.Fatal("expected error for non-Img3 input")
+	}
+}
+
+func TestShouldExcludeRamdiskPath(t *testing.T) {
+	excluded := []string{
+		".Trashes",
+		"System/Library/Frameworks/UIKit.framework/UIKit",
+		"System/Library/PrivateFrameworks/Foo.framework",
+		"usr/bin/ls",
+		"usr/lib/libTelephonyUtilDynamic.dylib",
+		"mnt1",
+	}
+	for _, p := range excluded {
+		if !shouldExcludeRamdiskPath(p) {
+			t.Errorf("expected excluded: %s", p)
+		}
+	}
+	kept := []string{
+		"usr/lib/dyld",
+		"usr/lib/libSystem.B.dylib",
+		"usr/lib/libc++.1.dylib",
+		"System/Library/CoreServices/SystemVersion.plist",
+	}
+	for _, p := range kept {
+		if shouldExcludeRamdiskPath(p) {
+			t.Errorf("expected kept: %s", p)
+		}
+	}
+}
+
+func TestApplyLiveExec32Manifest(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	dest := filepath.Join(t.TempDir(), "dest")
+	if err := os.MkdirAll(filepath.Join(bundle, "RootFS/usr/lib"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "LiveExec32"), []byte("bin"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "Info.plist"), []byte("<plist/>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "LICENSES.txt"), []byte("Apache-2.0"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "manifest.txt"), []byte("0755 LiveExec32\n0644 Info.plist\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyLiveExec32Manifest(bundle, dest); err != nil {
+		t.Fatalf("applyLiveExec32Manifest failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "LICENSES.txt")); err == nil {
+		t.Fatal("LICENSES.txt should not be copied into runtime bundle")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "manifest.txt")); err == nil {
+		t.Fatal("manifest.txt should not be copied into runtime bundle")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "LiveExec32")); err != nil {
+		t.Fatalf("missing LiveExec32: %v", err)
 	}
 }

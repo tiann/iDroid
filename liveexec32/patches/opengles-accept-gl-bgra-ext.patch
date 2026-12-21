@@ -1,0 +1,26 @@
+From f0cca822bae60a60823a3405e1c20eac257c7bcc Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:13 -0700
+Subject: [PATCH] OpenGLES: accept GL_BGRA_EXT in PixelBytesPerPixel (refs #63)
+
+Allow 4-byte GL_BGRA_EXT client-memory texture uploads in glTexImage2D/glTexSubImage2D instead of rejecting them with GL_INVALID_ENUM. Addresses the BGRA upload failure reported in LiveContainer/LiveExec32#63.
+---
+ HostFrameworks/OpenGLES/OpenGLES.mm | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index 203e794..93fcbd8 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -791,6 +791,11 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
+         case GL_RGBA:
+ #ifdef GL_RGBA_INTEGER
+         case GL_RGBA_INTEGER:
++#endif
++#ifdef GL_BGRA_EXT
++        case GL_BGRA_EXT:
++#else
++        case 0x80E1:
+ #endif
+             components = 4;
+             break;

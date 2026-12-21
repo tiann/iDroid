@@ -1,0 +1,210 @@
+From 5a853450feec12ab9d9139721e6213c6f1c62460 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:44 -0700
+Subject: [PATCH] CoreFoundation: implement
+ CFURLCreateDataAndPropertiesFromResource (fixes #84)
+
+Implement POSIX file/directory data and property reading for file URLs in CoreFoundation. Fixes LiveContainer/LiveExec32#84.
+---
+ .../CoreFoundation/CoreFoundation.m           | 182 ++++++++++++++++++
+ 1 file changed, 182 insertions(+)
+
+diff --git a/GuestFrameworks/CoreFoundation/CoreFoundation.m b/GuestFrameworks/CoreFoundation/CoreFoundation.m
+index 0a1f165..c2c6715 100644
+--- a/GuestFrameworks/CoreFoundation/CoreFoundation.m
++++ b/GuestFrameworks/CoreFoundation/CoreFoundation.m
+@@ -1,5 +1,12 @@
+ #import <LC32/LC32.h>
+ #import <CoreFoundation/CoreFoundation+LC32.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ const CFAllocatorRef kCFAllocatorDefault = NULL;
+ 
+@@ -514,6 +521,181 @@ void CFURLStopAccessingSecurityScopedResource(CFURLRef url) {
+     }
+ }
+ 
++static Boolean LC32URLDesiredProperty(CFArrayRef desiredProperties,
++                                      CFStringRef key) {
++    if(!desiredProperties) return true;
++    const CFIndex count = CFArrayGetCount(desiredProperties);
++    for(CFIndex index = 0; index < count; ++index) {
++        const void *candidate = CFArrayGetValueAtIndex(desiredProperties, index);
++        if(candidate == key || (candidate && CFEqual((CFTypeRef)candidate, key)))
++            return true;
++    }
++    return false;
++}
++
++Boolean CFURLCreateDataAndPropertiesFromResource(
++        CFAllocatorRef alloc,
++        CFURLRef url,
++        CFDataRef *resourceData,
++        CFDictionaryRef *properties,
++        CFArrayRef desiredProperties,
++        SInt32 *errorCode) {
++    if(resourceData) *resourceData = NULL;
++    if(properties) *properties = NULL;
++    if(errorCode) *errorCode = 0;
++    if(!url) {
++        if(errorCode) *errorCode = kCFURLImproperArgumentsError;
++        return false;
++    }
++
++    CFStringRef pathString = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
++    if(!pathString) {
++        if(errorCode) *errorCode = kCFURLImproperArgumentsError;
++        return false;
++    }
++    char pathBuffer[PATH_MAX];
++    const Boolean gotPath = CFStringGetCString(
++        pathString, pathBuffer, (CFIndex)sizeof(pathBuffer),
++        kCFStringEncodingUTF8);
++    CFRelease(pathString);
++    if(!gotPath || !pathBuffer[0]) {
++        if(errorCode) *errorCode = kCFURLImproperArgumentsError;
++        return false;
++    }
++
++    struct stat info;
++    if(stat(pathBuffer, &info) != 0) {
++        if(errorCode) {
++            *errorCode = (errno == EACCES || errno == EPERM)
++                ? kCFURLResourceAccessViolationError
++                : kCFURLResourceNotFoundError;
++        }
++        return false;
++    }
++
++    Boolean succeeded = true;
++    if(resourceData) {
++        if(S_ISDIR(info.st_mode)) {
++            if(errorCode) *errorCode = kCFURLImproperArgumentsError;
++            succeeded = false;
++        } else {
++            const int fd = open(pathBuffer, O_RDONLY);
++            if(fd < 0) {
++                if(errorCode) {
++                    *errorCode = (errno == EACCES || errno == EPERM)
++                        ? kCFURLResourceAccessViolationError
++                        : kCFURLResourceNotFoundError;
++                }
++                succeeded = false;
++            } else {
++                size_t capacity = info.st_size > 0
++                    ? (size_t)info.st_size : 0;
++                if(info.st_size < 0 || (uint64_t)info.st_size > (256u * 1024u * 1024u)) {
++                    close(fd);
++                    if(errorCode) *errorCode = kCFURLUnknownError;
++                    return false;
++                }
++                UInt8 *bytes = capacity ? malloc(capacity) : NULL;
++                if(capacity && !bytes) {
++                    close(fd);
++                    if(errorCode) *errorCode = kCFURLUnknownError;
++                    return false;
++                }
++                size_t total = 0;
++                while(total < capacity) {
++                    const ssize_t n = read(fd, bytes + total, capacity - total);
++                    if(n < 0) {
++                        if(errno == EINTR) continue;
++                        succeeded = false;
++                        break;
++                    }
++                    if(n == 0) break;
++                    total += (size_t)n;
++                }
++                close(fd);
++                if(succeeded) {
++                    *resourceData = CFDataCreate(alloc, bytes, (CFIndex)total);
++                    if(!*resourceData) {
++                        succeeded = false;
++                        if(errorCode) *errorCode = kCFURLUnknownError;
++                    }
++                } else if(errorCode) {
++                    *errorCode = kCFURLUnknownError;
++                }
++                free(bytes);
++            }
++        }
++    }
++
++    if(succeeded && properties) {
++        CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
++            alloc, 0, &kCFTypeDictionaryKeyCallBacks,
++            &kCFTypeDictionaryValueCallBacks);
++        if(dict) {
++            if(LC32URLDesiredProperty(desiredProperties, kCFURLFileExists)) {
++                CFDictionarySetValue(dict, kCFURLFileExists, kCFBooleanTrue);
++            }
++            if(LC32URLDesiredProperty(desiredProperties, kCFURLFileLength)) {
++                SInt64 length = (SInt64)info.st_size;
++                CFNumberRef num = CFNumberCreate(alloc, kCFNumberSInt64Type, &length);
++                if(num) {
++                    CFDictionarySetValue(dict, kCFURLFileLength, num);
++                    CFRelease(num);
++                }
++            }
++            if(LC32URLDesiredProperty(desiredProperties, kCFURLFilePOSIXMode)) {
++                SInt32 mode = (SInt32)(info.st_mode & 07777);
++                CFNumberRef num = CFNumberCreate(alloc, kCFNumberSInt32Type, &mode);
++                if(num) {
++                    CFDictionarySetValue(dict, kCFURLFilePOSIXMode, num);
++                    CFRelease(num);
++                }
++            }
++            if(LC32URLDesiredProperty(desiredProperties, kCFURLFileOwnerID)) {
++                SInt32 uid = (SInt32)info.st_uid;
++                CFNumberRef num = CFNumberCreate(alloc, kCFNumberSInt32Type, &uid);
++                if(num) {
++                    CFDictionarySetValue(dict, kCFURLFileOwnerID, num);
++                    CFRelease(num);
++                }
++            }
++            if(LC32URLDesiredProperty(desiredProperties, kCFURLFileLastModificationTime)) {
++                const CFAbsoluteTime absTime =
++                    (CFAbsoluteTime)info.st_mtime - kCFAbsoluteTimeIntervalSince1970;
++                CFDateRef date = CFDateCreate(alloc, absTime);
++                if(date) {
++                    CFDictionarySetValue(dict, kCFURLFileLastModificationTime, date);
++                    CFRelease(date);
++                }
++            }
++            if(S_ISDIR(info.st_mode) &&
++               LC32URLDesiredProperty(desiredProperties, kCFURLFileDirectoryContents)) {
++                CFMutableArrayRef contents = CFArrayCreateMutable(
++                    alloc, 0, &kCFTypeArrayCallBacks);
++                DIR *dir = contents ? opendir(pathBuffer) : NULL;
++                if(dir) {
++                    struct dirent *entry;
++                    while((entry = readdir(dir)) != NULL) {
++                        if(strcmp(entry->d_name, ".") == 0 ||
++                           strcmp(entry->d_name, "..") == 0) continue;
++                        CFStringRef name = CFStringCreateWithCString(
++                            alloc, entry->d_name, kCFStringEncodingUTF8);
++                        if(name) {
++                            CFArrayAppendValue(contents, name);
++                            CFRelease(name);
++                        }
++                    }
++                    closedir(dir);
++                    CFDictionarySetValue(dict, kCFURLFileDirectoryContents, contents);
++                }
++                if(contents) CFRelease(contents);
++            }
++            *properties = dict;
++        }
++    }
++    return succeeded;
++}
++
+ void CFRelease(CFTypeRef ref) {
+     [(id)ref release];
+ }

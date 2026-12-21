@@ -1691,12 +1691,21 @@ public final class SettingsActivity extends Activity {
                 });
     }
 
-    /** Downloads, verifies, and unpacks LiveExec32; activates the toggle once ready. */
+    /** Extracts bundled LiveExec32, fetches only Apple's ~24 MB iOS 10.3.3 ramdisk if needed, and assembles. */
     private void downloadAndInstallLiveExec32(java.io.File home, java.io.File root,
             android.content.SharedPreferences prefs, String key) {
+        if (!GuestFiles.hasBundledLiveExec32(this)) {
+            Dialogs.builder(this)
+                    .setTitle(R.string.settings_liveexec32)
+                    .setMessage(getString(R.string.settings_liveexec32_download_failed,
+                            getString(R.string.settings_liveexec32_not_bundled)))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
         java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
-        java.io.File dlDir = LiveExec32Runtime.downloadsDir(home);
-        boolean needDownload = !LiveExec32Runtime.downloadsReady(dlDir);
+        java.io.File ramdisk = LiveExec32Runtime.ramdiskFile(home);
+        boolean needDownload = !LiveExec32Runtime.ramdiskReady(home);
         Dialogs.Modal progress = Dialogs.builder(this)
                 .setTitle(R.string.settings_liveexec32)
                 .setMessage(needDownload
@@ -1706,14 +1715,17 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelled.set(true))
                 .show();
         java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        java.io.File bundleStage = LiveExec32Runtime.bundleStageDir(home);
         String agent = "iDroid/" + UpdateCheck.currentVersion(this);
         new Thread(() -> {
             String error = null;
             try {
                 if (needDownload) {
+                    LiveExec32Runtime.RamdiskInfo info = LiveExec32Runtime.ramdiskInfo(fwprep);
                     int[] shown = {0};
-                    LiveExec32Runtime.fetch(LiveExec32Runtime.items(fwprep), dlDir,
-                            LiveExec32Runtime.https(agent), (done, total) -> {
+                    LiveExec32Runtime.downloadRamdisk(info.url, info.member, info.sha256,
+                            ramdisk, agent, (done, total) -> {
+                                if (total <= 0) return;
                                 int percent = (int) (done * 100 / total);
                                 if (percent == shown[0]) return;
                                 shown[0] = percent;
@@ -1722,12 +1734,15 @@ public final class SettingsActivity extends Activity {
                             }, cancelled);
                 }
                 if (cancelled.get()) throw new java.io.InterruptedIOException("cancelled");
+                runOnUiThread(() -> progress.setMessage(getString(R.string.settings_liveexec32_unpacking)));
+                GuestFiles.extractBundledLiveExec32(this, bundleStage);
                 if (new java.io.File(root, "sbin/launchd").exists()) {
-                    runOnUiThread(() -> progress.setMessage(getString(R.string.settings_liveexec32_unpacking)));
-                    LiveExec32Runtime.unpack(fwprep, dlDir, root);
+                    LiveExec32Runtime.assemble(fwprep, bundleStage, ramdisk, root);
                 }
             } catch (java.io.IOException e) {
                 error = e.getMessage() != null ? e.getMessage() : e.toString();
+            } finally {
+                LiveExec32Runtime.deleteRecursively(bundleStage);
             }
             String failure = error;
             runOnUiThread(() -> {
@@ -1744,7 +1759,7 @@ public final class SettingsActivity extends Activity {
                             .show();
                 }
             });
-        }, "liveexec32-download").start();
+        }, "liveexec32-assemble").start();
     }
 
     private void hardware() {

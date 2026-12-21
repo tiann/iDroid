@@ -1,0 +1,274 @@
+From 9a3ee0fd9a59e9390c3d0f799459f81c043e1637 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:29:03 -0700
+Subject: [PATCH] Foundation: export NSLayoutConstraint and re-export from
+ UIKit (fixes #77, #80)
+
+Move NSLayoutConstraint from UIKit to Foundation in generated.plist and re-export Foundation from UIKit so both legacy iOS 6-10 and newer apps resolve _OBJC_CLASS_\ with no duplicate class. Fixes LiveContainer/LiveExec32#77 and LiveContainer/LiveExec32#80.
+---
+ Generator/templates/generated.plist | 230 ++++++++++++++--------------
+ GuestMakefile/Makefile              |   3 +-
+ 2 files changed, 117 insertions(+), 116 deletions(-)
+
+diff --git a/Generator/templates/generated.plist b/Generator/templates/generated.plist
+index c3932a8..f0094fd 100644
+--- a/Generator/templates/generated.plist
++++ b/Generator/templates/generated.plist
+@@ -42576,6 +42576,121 @@
+ 				<string>@8@0:4</string>
+ 			</dict>
+ 		</dict>
++		<key>NSLayoutConstraint</key>
++		<dict>
++			<key>+</key>
++			<dict>
++				<key>activateConstraints:</key>
++				<string>v12@0:4@8</string>
++				<key>constraintWithAnchor:relatedBy:constant:</key>
++				<string>@20@0:4@8i12f16</string>
++				<key>constraintWithAnchor:relatedBy:toAnchor:multiplier:constant:</key>
++				<string>@28@0:4@8i12@16f20f24</string>
++				<key>constraintWithItem:attribute:relatedBy:constant:</key>
++				<string>@24@0:4@8i12i16f20</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:</key>
++				<string>@28@0:4@8i12i16@20i24</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:constant:</key>
++				<string>@32@0:4@8i12i16@20i24f28</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:</key>
++				<string>@32@0:4@8i12i16@20i24f28</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:</key>
++				<string>@36@0:4@8i12i16@20i24f28f32</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:priority:</key>
++				<string>@40@0:4@8i12i16@20i24f28f32f36</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:symbolicConstant:</key>
++				<string>@36@0:4@8i12i16@20i24f28@32</string>
++				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:symbolicConstant:theme:</key>
++				<string>@40@0:4@8i12i16@20i24f28@32@36</string>
++				<key>constraintWithItem:height:</key>
++				<string>@16@0:4@8f12</string>
++				<key>constraintsWithVisualFormat:options:metrics:views:</key>
++				<string>@24@0:4@8I12@16@20</string>
++				<key>deactivateConstraints:</key>
++				<string>v12@0:4@8</string>
++			</dict>
++			<key>-</key>
++			<dict>
++				<key>animations</key>
++				<string>@8@0:4</string>
++				<key>asciiArtDescription</key>
++				<string>@8@0:4</string>
++				<key>constant</key>
++				<string>f8@0:4</string>
++				<key>container</key>
++				<string>@8@0:4</string>
++				<key>dealloc</key>
++				<string>v8@0:4</string>
++				<key>defaultResolvedValue:forSymbolicConstant:error:</key>
++				<string>c20@0:4^f8@12^@16</string>
++				<key>description</key>
++				<string>@8@0:4</string>
++				<key>descriptionAccessory</key>
++				<string>@8@0:4</string>
++				<key>dissatisfaction</key>
++				<string>f8@0:4</string>
++				<key>encodeWithCoder:</key>
++				<string>v12@0:4@8</string>
++				<key>equationDescription</key>
++				<string>@8@0:4</string>
++				<key>firstAnchor</key>
++				<string>@8@0:4</string>
++				<key>firstAttribute</key>
++				<string>i8@0:4</string>
++				<key>firstItem</key>
++				<string>@8@0:4</string>
++				<key>hasBeenLowered</key>
++				<string>c8@0:4</string>
++				<key>identifier</key>
++				<string>@8@0:4</string>
++				<key>init</key>
++				<string>@8@0:4</string>
++				<key>initWithCoder:</key>
++				<string>@12@0:4@8</string>
++				<key>isActive</key>
++				<string>c8@0:4</string>
++				<key>multiplier</key>
++				<string>f8@0:4</string>
++				<key>priority</key>
++				<string>f8@0:4</string>
++				<key>priorityForVariable:</key>
++				<string>f12@0:4@8</string>
++				<key>relation</key>
++				<string>i8@0:4</string>
++				<key>secondAnchor</key>
++				<string>@8@0:4</string>
++				<key>secondAttribute</key>
++				<string>i8@0:4</string>
++				<key>secondItem</key>
++				<string>@8@0:4</string>
++				<key>setActive:</key>
++				<string>v12@0:4c8</string>
++				<key>setAnimations:</key>
++				<string>v12@0:4@8</string>
++				<key>setConstant:</key>
++				<string>v12@0:4f8</string>
++				<key>setContainer:</key>
++				<string>v12@0:4@8</string>
++				<key>setHasBeenLowered:</key>
++				<string>v12@0:4c8</string>
++				<key>setIdentifier:</key>
++				<string>v12@0:4@8</string>
++				<key>setPriority:</key>
++				<string>v12@0:4f8</string>
++				<key>setShouldBeArchived:</key>
++				<string>v12@0:4c8</string>
++				<key>setSymbolicConstant:</key>
++				<string>v12@0:4@8</string>
++				<key>shouldBeArchived</key>
++				<string>c8@0:4</string>
++				<key>sourceRelationshipHierarchy</key>
++				<string>@8@0:4</string>
++				<key>symbolicConstant</key>
++				<string>@8@0:4</string>
++				<key>unsatisfaction</key>
++				<string>f8@0:4</string>
++			</dict>
++		</dict>
+ 	</dict>
+ 	<key>GLKit</key>
+ 	<dict>
+@@ -88148,121 +88263,6 @@
+ 				<string>f12@0:4@8</string>
+ 			</dict>
+ 		</dict>
+-		<key>NSLayoutConstraint</key>
+-		<dict>
+-			<key>+</key>
+-			<dict>
+-				<key>activateConstraints:</key>
+-				<string>v12@0:4@8</string>
+-				<key>constraintWithAnchor:relatedBy:constant:</key>
+-				<string>@20@0:4@8i12f16</string>
+-				<key>constraintWithAnchor:relatedBy:toAnchor:multiplier:constant:</key>
+-				<string>@28@0:4@8i12@16f20f24</string>
+-				<key>constraintWithItem:attribute:relatedBy:constant:</key>
+-				<string>@24@0:4@8i12i16f20</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:</key>
+-				<string>@28@0:4@8i12i16@20i24</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:constant:</key>
+-				<string>@32@0:4@8i12i16@20i24f28</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:</key>
+-				<string>@32@0:4@8i12i16@20i24f28</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:</key>
+-				<string>@36@0:4@8i12i16@20i24f28f32</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:priority:</key>
+-				<string>@40@0:4@8i12i16@20i24f28f32f36</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:symbolicConstant:</key>
+-				<string>@36@0:4@8i12i16@20i24f28@32</string>
+-				<key>constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:symbolicConstant:theme:</key>
+-				<string>@40@0:4@8i12i16@20i24f28@32@36</string>
+-				<key>constraintWithItem:height:</key>
+-				<string>@16@0:4@8f12</string>
+-				<key>constraintsWithVisualFormat:options:metrics:views:</key>
+-				<string>@24@0:4@8I12@16@20</string>
+-				<key>deactivateConstraints:</key>
+-				<string>v12@0:4@8</string>
+-			</dict>
+-			<key>-</key>
+-			<dict>
+-				<key>animations</key>
+-				<string>@8@0:4</string>
+-				<key>asciiArtDescription</key>
+-				<string>@8@0:4</string>
+-				<key>constant</key>
+-				<string>f8@0:4</string>
+-				<key>container</key>
+-				<string>@8@0:4</string>
+-				<key>dealloc</key>
+-				<string>v8@0:4</string>
+-				<key>defaultResolvedValue:forSymbolicConstant:error:</key>
+-				<string>c20@0:4^f8@12^@16</string>
+-				<key>description</key>
+-				<string>@8@0:4</string>
+-				<key>descriptionAccessory</key>
+-				<string>@8@0:4</string>
+-				<key>dissatisfaction</key>
+-				<string>f8@0:4</string>
+-				<key>encodeWithCoder:</key>
+-				<string>v12@0:4@8</string>
+-				<key>equationDescription</key>
+-				<string>@8@0:4</string>
+-				<key>firstAnchor</key>
+-				<string>@8@0:4</string>
+-				<key>firstAttribute</key>
+-				<string>i8@0:4</string>
+-				<key>firstItem</key>
+-				<string>@8@0:4</string>
+-				<key>hasBeenLowered</key>
+-				<string>c8@0:4</string>
+-				<key>identifier</key>
+-				<string>@8@0:4</string>
+-				<key>init</key>
+-				<string>@8@0:4</string>
+-				<key>initWithCoder:</key>
+-				<string>@12@0:4@8</string>
+-				<key>isActive</key>
+-				<string>c8@0:4</string>
+-				<key>multiplier</key>
+-				<string>f8@0:4</string>
+-				<key>priority</key>
+-				<string>f8@0:4</string>
+-				<key>priorityForVariable:</key>
+-				<string>f12@0:4@8</string>
+-				<key>relation</key>
+-				<string>i8@0:4</string>
+-				<key>secondAnchor</key>
+-				<string>@8@0:4</string>
+-				<key>secondAttribute</key>
+-				<string>i8@0:4</string>
+-				<key>secondItem</key>
+-				<string>@8@0:4</string>
+-				<key>setActive:</key>
+-				<string>v12@0:4c8</string>
+-				<key>setAnimations:</key>
+-				<string>v12@0:4@8</string>
+-				<key>setConstant:</key>
+-				<string>v12@0:4f8</string>
+-				<key>setContainer:</key>
+-				<string>v12@0:4@8</string>
+-				<key>setHasBeenLowered:</key>
+-				<string>v12@0:4c8</string>
+-				<key>setIdentifier:</key>
+-				<string>v12@0:4@8</string>
+-				<key>setPriority:</key>
+-				<string>v12@0:4f8</string>
+-				<key>setShouldBeArchived:</key>
+-				<string>v12@0:4c8</string>
+-				<key>setSymbolicConstant:</key>
+-				<string>v12@0:4@8</string>
+-				<key>shouldBeArchived</key>
+-				<string>c8@0:4</string>
+-				<key>sourceRelationshipHierarchy</key>
+-				<string>@8@0:4</string>
+-				<key>symbolicConstant</key>
+-				<string>@8@0:4</string>
+-				<key>unsatisfaction</key>
+-				<string>f8@0:4</string>
+-			</dict>
+-		</dict>
+ 		<key>NSLayoutDimension</key>
+ 		<dict>
+ 			<key>+</key>
+diff --git a/GuestMakefile/Makefile b/GuestMakefile/Makefile
+index b996195..737d5da 100644
+--- a/GuestMakefile/Makefile
++++ b/GuestMakefile/Makefile
+@@ -187,7 +187,8 @@ UIKit_CFLAGS = -fobjc-arc -DLC32_UIKIT_COMPATIBILITY=$(LC32_UIKIT_COMPATIBILITY)
+ UIKit_FRAMEWORKS = LC32
+ UIKit_LDFLAGS = \
+   -compatibility_version 1.0.0 \
+-  -current_version 1.0.0
++  -current_version 1.0.0 \
++  -Wl,-reexport_library,$(THEOS_OBJ_DIR)/Foundation.framework/Foundation
+ 
+ # Publish host settings only after UIKit has built successfully. Preserve the
+ # header timestamp when unchanged so incremental host builds stay incremental.

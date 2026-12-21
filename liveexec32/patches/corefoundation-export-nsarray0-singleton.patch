@@ -1,0 +1,35 @@
+From 1c39c1d61bb47493c257c206a34fd6c0469beb2b Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:44 -0700
+Subject: [PATCH] CoreFoundation: export ___NSArray0__ singleton (fixes #99)
+
+Provide the shared immutable empty array singleton initialized via CFArrayCreate so legacy apps linking ___NSArray0__ load cleanly. Fixes LiveContainer/LiveExec32#99.
+---
+ GuestFrameworks/CoreFoundation/CFArray.m | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/GuestFrameworks/CoreFoundation/CFArray.m b/GuestFrameworks/CoreFoundation/CFArray.m
+index 29d6e4d..b476e4c 100644
+--- a/GuestFrameworks/CoreFoundation/CFArray.m
++++ b/GuestFrameworks/CoreFoundation/CFArray.m
+@@ -523,3 +523,20 @@ void CFArraySortValues(CFMutableArrayRef array, CFRange range,
+     }
+     free(storage);
+ }
++
++/*
++ * Legacy iOS binaries emitted references to the shared empty NSArray
++ * singleton symbol (___NSArray0__). Initialize it lazily as a genuine
++ * immutable empty CoreFoundation array so it requires no Foundation link
++ * dependency and stays valid across retain/release traffic.
++ */
++__attribute__((visibility("default")))
++id __NSArray0__ = nil;
++
++__attribute__((constructor))
++static void LC32InitializeEmptyArraySingleton(void) {
++    if(!__NSArray0__) {
++        __NSArray0__ = (id)CFArrayCreate(
++            kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
++    }
++}

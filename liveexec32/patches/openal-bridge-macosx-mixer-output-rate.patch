@@ -1,0 +1,135 @@
+From bdd7409e14014a5ecc93dc9d53ec22e3901b9597 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:13 -0700
+Subject: [PATCH] OpenAL: bridge alcMacOSXMixerOutputRate helpers (fixes #100)
+
+Export and dispatch alcMacOSXMixerOutputRate and alcMacOSXGetMixerOutputRate with a 44.1 kHz fallback when the host lacks the extension proc or uses the silent simulator context. Fixes LiveContainer/LiveExec32#100.
+---
+ GuestFrameworks/OpenAL/OpenAL.m   | 23 ++++++++++++++++
+ HostFrameworks/OpenAL/OpenAL.mm   | 44 +++++++++++++++++++++++++++++++
+ OpenALBridge/LC32OpenALProtocol.h |  2 ++
+ 3 files changed, 69 insertions(+)
+
+diff --git a/GuestFrameworks/OpenAL/OpenAL.m b/GuestFrameworks/OpenAL/OpenAL.m
+index e571d09..35ece14 100644
+--- a/GuestFrameworks/OpenAL/OpenAL.m
++++ b/GuestFrameworks/OpenAL/OpenAL.m
+@@ -72,6 +72,15 @@ static ALdouble LC32OpenALDoubleResult(uint32_t low, uint32_t high) {
+     return result.value;
+ }
+ 
++static void LC32OpenALDoubleWords(ALdouble value, uint32_t *low, uint32_t *high) {
++    union {
++        ALdouble value;
++        uint64_t bits;
++    } converted = { .value = value };
++    *low = (uint32_t)(converted.bits & 0xffffffffu);
++    *high = (uint32_t)(converted.bits >> 32);
++}
++
+ static const char *LC32OpenALCopyString(LC32OpenALOpcode opcode,
+                                         uint32_t argument0,
+                                         uint32_t argument1,
+@@ -308,6 +317,18 @@ LC32_OPENAL_PTRRET1(ALCdevice *, alcOpenDevice, const ALCchar *, devicename, LC3
+ LC32_OPENAL_RET1(ALCboolean, alcCloseDevice, ALCdevice *, device, LC32_OPENAL_PTR(device))
+ LC32_OPENAL_RET1(ALCenum, alcGetError, ALCdevice *, device, LC32_OPENAL_PTR(device))
+ 
++ALvoid alcMacOSXMixerOutputRate(const ALdouble value) {
++    LC32_OPENAL_PACKET();
++    LC32OpenALDoubleWords(value, &packet.words[0], &packet.words[1]);
++    LC32_OPENAL_CALL(alcMacOSXMixerOutputRate);
++}
++
++ALdouble alcMacOSXGetMixerOutputRate(void) {
++    LC32_OPENAL_PACKET();
++    LC32_OPENAL_CALL(alcMacOSXGetMixerOutputRate);
++    return LC32OpenALDoubleResult(packet.words[0], packet.words[1]);
++}
++
+ ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname) {
+     (void)device;
+     (void)extname;
+@@ -448,6 +469,8 @@ static void *LC32OpenALLookupALCProc(const char *name) {
+     LC32_OPENAL_PROC(alcCaptureStart);
+     LC32_OPENAL_PROC(alcCaptureStop);
+     LC32_OPENAL_PROC(alcCaptureSamples);
++    LC32_OPENAL_PROC(alcMacOSXMixerOutputRate);
++    LC32_OPENAL_PROC(alcMacOSXGetMixerOutputRate);
+     /* Apple's static-buffer extension is also queried through the ALC API. */
+     LC32_OPENAL_PROC(alBufferDataStatic);
+     return NULL;
+diff --git a/HostFrameworks/OpenAL/OpenAL.mm b/HostFrameworks/OpenAL/OpenAL.mm
+index d0a5acf..2599a84 100644
+--- a/HostFrameworks/OpenAL/OpenAL.mm
++++ b/HostFrameworks/OpenAL/OpenAL.mm
+@@ -47,6 +47,7 @@ std::vector<HandleEntry> gHandles;
+ std::unordered_map<void *, uint32_t> gDeviceTokens;
+ std::unordered_map<void *, uint32_t> gContextTokens;
+ std::atomic<uint32_t> gSilentCurrentContextToken{0};
++std::atomic<double> gFallbackMixerOutputRate{44100.0};
+ 
+ static bool UseSilentSimulatorContext() {
+ #if TARGET_OS_SIMULATOR
+@@ -1040,6 +1041,49 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
+             if (!WriteGuestArray(w[1], bytes)) return 0;
+             break;
+         }
++        case LC32_OPENAL_OP_alcMacOSXMixerOutputRate: {
++            const uint64_t bits = static_cast<uint64_t>(w[0]) |
++                (static_cast<uint64_t>(w[1]) << 32);
++            double rate = 0.0;
++            std::memcpy(&rate, &bits, sizeof(rate));
++            if (std::isfinite(rate) && rate > 0.0) {
++                gFallbackMixerOutputRate.store(rate, std::memory_order_release);
++            }
++            if (!UseSilentSimulatorContext()) {
++                using SetRateProc = ALvoid (*)(const ALdouble);
++                auto proc = reinterpret_cast<SetRateProc>(
++                    alcGetProcAddress(nullptr, "alcMacOSXMixerOutputRate"));
++                if (!proc) {
++                    proc = reinterpret_cast<SetRateProc>(
++                        dlsym(RTLD_DEFAULT, "alcMacOSXMixerOutputRate"));
++                }
++                if (proc) proc(rate);
++            }
++            break;
++        }
++        case LC32_OPENAL_OP_alcMacOSXGetMixerOutputRate: {
++            double rate = gFallbackMixerOutputRate.load(std::memory_order_acquire);
++            if (!UseSilentSimulatorContext()) {
++                using GetRateProc = ALdouble (*)();
++                auto proc = reinterpret_cast<GetRateProc>(
++                    alcGetProcAddress(nullptr, "alcMacOSXGetMixerOutputRate"));
++                if (!proc) {
++                    proc = reinterpret_cast<GetRateProc>(
++                        dlsym(RTLD_DEFAULT, "alcMacOSXGetMixerOutputRate"));
++                }
++                if (proc) {
++                    const double hostRate = proc();
++                    if (std::isfinite(hostRate) && hostRate > 0.0) {
++                        rate = hostRate;
++                    }
++                }
++            }
++            uint64_t bits = 0;
++            std::memcpy(&bits, &rate, sizeof(bits));
++            w[0] = static_cast<uint32_t>(bits & 0xffffffffu);
++            w[1] = static_cast<uint32_t>(bits >> 32);
++            break;
++        }
+         default:
+             return 0;
+     }
+diff --git a/OpenALBridge/LC32OpenALProtocol.h b/OpenALBridge/LC32OpenALProtocol.h
+index 2de0117..bf43641 100644
+--- a/OpenALBridge/LC32OpenALProtocol.h
++++ b/OpenALBridge/LC32OpenALProtocol.h
+@@ -116,6 +116,8 @@ enum {
+     LC32_OPENAL_OP_alcCaptureStart,
+     LC32_OPENAL_OP_alcCaptureStop,
+     LC32_OPENAL_OP_alcCaptureSamples,
++    LC32_OPENAL_OP_alcMacOSXMixerOutputRate,
++    LC32_OPENAL_OP_alcMacOSXGetMixerOutputRate,
+ 
+     LC32_OPENAL_OP_COUNT
+ };

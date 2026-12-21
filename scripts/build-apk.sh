@@ -250,6 +250,21 @@ if [ -d build/guest-installer/share ]; then
   cp -R build/guest-installer/share/Payload "$O/assets/share/"
   (cd "$O" && zip -q -r base.apk assets/share)
 fi
+# Open-source LiveExec32 runtime (scripts/build-liveexec32.sh), bundled so 32-bit app
+# support never downloads LiveExec32 from GitHub at runtime.
+if [ -f build/liveexec32/LiveExec32 ]; then
+  mkdir -p "$O/assets/liveexec32"
+  cp -R build/liveexec32/. "$O/assets/liveexec32/"
+  rm -f "$O/assets/liveexec32/LICENSES.txt"
+  (cd "$O" && zip -q -r base.apk assets/liveexec32)
+  if [ -s build/liveexec32/LICENSES.txt ]; then
+    mkdir -p "$O/assets"
+    cat build/liveexec32/LICENSES.txt >> "$O/assets/NOTICES.txt"
+    (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+  fi
+else
+  echo "build-apk.sh: no build/liveexec32: 32-bit app support unavailable"
+fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
