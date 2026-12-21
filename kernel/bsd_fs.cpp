@@ -2466,14 +2466,27 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
   return r;
 }
 
-Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
-  char safe[256], hp[path::kMax];
+namespace {
+int sem_host_path(const char* nm, char* hp, size_t cap) {
+  if (!nm) return d::EFAULT_;
+  if (!*nm) return d::EINVAL_;
+  char safe[256];
   size_t k = 0;
-  for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+  for (const char* q = nm; *q; ++q) {
+    if (k == sizeof safe - 1) return d::ENAMETOOLONG_;
+    safe[k++] = *q == '/' ? '_' : *q;
+  }
   safe[k] = 0;
-  const char* hdir = path::shm_dir();
-  mkdir(hdir, 0777);
-  snprintf(hp, sizeof hp, "%s/sem-%s", hdir, safe);
+  const int len = snprintf(hp, cap, "%s/sem-%s", path::shm_dir(), safe);
+  if (len < 0 || static_cast<size_t>(len) >= cap) return d::ENAMETOOLONG_;
+  return 0;
+}
+}  // namespace
+
+Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
+  char hp[path::kMax];
+  if (int e = sem_host_path(nm, hp, sizeof hp)) return Sys::fail(e);
+  mkdir(path::shm_dir(), 0777);
   int lf = O_RDWR | O_CLOEXEC;
   if (oflag & d::O_CREAT_) lf |= O_CREAT;
   if (oflag & d::O_EXCL_) lf |= O_EXCL;
@@ -2485,8 +2498,9 @@ Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
     static std::atomic<uint64_t> g_sem_tmp_seq{0};
     char tmp[path::kMax + 64];
     for (int attempt = 0; attempt < 256; ++attempt) {
-      snprintf(tmp, sizeof tmp, "%s.%d.%llu", hp, static_cast<int>(getpid()),
-               static_cast<unsigned long long>(g_sem_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+      int tlen = snprintf(tmp, sizeof tmp, "%s.%d.%llu", hp, static_cast<int>(getpid()),
+                          static_cast<unsigned long long>(g_sem_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+      if (tlen < 0 || static_cast<size_t>(tlen) >= sizeof tmp) return Sys::fail(d::ENAMETOOLONG_);
       fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
       if (fd >= 0 || errno != EEXIST) break;
     }
@@ -2515,11 +2529,8 @@ Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
 }
 
 Sys named_sem_unlink(const char* nm) {
-  char safe[256], hp[path::kMax];
-  size_t k = 0;
-  for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
-  safe[k] = 0;
-  snprintf(hp, sizeof hp, "%s/sem-%s", path::shm_dir(), safe);
+  char hp[path::kMax];
+  if (int e = sem_host_path(nm, hp, sizeof hp)) return Sys::fail(e);
   return host(unlink(hp));
 }
 
