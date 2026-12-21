@@ -276,10 +276,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       memcpy(reinterpret_cast<void*>(a[0]), tb, 8);
       return KERN_SUCCESS;
     }
-    case M_mach_wait_until_trap: {
-      threads::BlockingGuard bg;
-      return commpage::wait_until(a[0]);
-    }
+    case M_mach_wait_until_trap: return commpage::wait_until(a[0]);
     case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
     case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
     case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);

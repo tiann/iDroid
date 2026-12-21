@@ -18,6 +18,7 @@
 #include "cpu_topo.h"
 #include "log.h"
 #include "signals.h"
+#include "threads.h"
 #include "quiescent.h"
 #include "vm.h"
 
@@ -117,6 +118,7 @@ uint64_t wait_until(uint64_t deadline) {
   if (deadline <= now) return 0;
   const uint64_t ns = ticks_to_ns_saturating(deadline - now);
   const timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+  threads::BlockingGuard bg;  // only a wait that sleeps gives up its worker slot
   if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) return 14;  // KERN_ABORTED
   return 0;
 }

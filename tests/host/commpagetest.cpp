@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "../../kernel/cpu_topo.h"
 #include "../../kernel/log.h"
 #include "../../kernel/quiescent.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 extern "C" {
@@ -170,18 +172,59 @@ void test_wait_until() {
   sigaction(SIGUSR1, &sa, nullptr);
   const uint64_t cases[] = {commpage::absolute_time() + 60 * second, UINT64_MAX};
   const char* names[] = {"a deadline a minute away", "a deadline of UINT64_MAX"};
+  struct Wait {
+    std::atomic<bool> done{false};
+    std::atomic<bool> started{false};
+    uint64_t result = 99;
+    double took = 0;
+  };
   for (int i = 0; i < 2; ++i) {
-    pthread_t self = pthread_self();
-    std::thread kicker([self] {
-      usleep(200000);
-      pthread_kill(self, SIGUSR1);
+    // The waiter runs on its own thread and the main thread keeps sending SIGUSR1 until it
+    // reports back (a signal handled before the sleep begins is lost), with a bound so that a
+    // wait that is never ended (a restarted sleep) fails the test instead of hanging it.
+    auto w = std::make_shared<Wait>();
+    const uint64_t deadline = cases[i];
+    std::thread waiter([w, deadline] {
+      w->started.store(true, std::memory_order_release);
+      const double t0 = ms();
+      w->result = commpage::wait_until(deadline);
+      w->took = (ms() - t0) / 1000;
+      w->done.store(true, std::memory_order_release);
     });
-    took = timed(cases[i], &r);
-    kicker.join();
+    const pthread_t tid = waiter.native_handle();
+    while (!w->started.load(std::memory_order_acquire)) usleep(1000);
+    usleep(200000);
+    const double t0 = ms();
+    while (!w->done.load(std::memory_order_acquire) && ms() - t0 < 20000) {
+      pthread_kill(tid, SIGUSR1);
+      usleep(50000);
+    }
     char what[96];
+    if (!w->done.load(std::memory_order_acquire)) {
+      snprintf(what, sizeof what, "%s is ended by a signal within the bound", names[i]);
+      check(false, what);
+      waiter.detach();  // still asleep; the process ends it at exit
+      continue;
+    }
+    waiter.join();
     snprintf(what, sizeof what, "%s is ended early by a signal with 14", names[i]);
-    check(r == 14 && took >= 0.1 && took < 30, what);
+    check(w->result == 14 && w->took >= 0.1 && w->took < 30, what);
   }
+
+  // A worker slot is given up only for a wait that sleeps, never for one that is already due.
+  static int enters, leaves;
+  threads::g_blocking_enter = [](bool* active) { ++enters; *active = true; };
+  threads::g_blocking_leave = [](bool active) { if (active) ++leaves; };
+  threads::t_constrained_worker = true;
+  commpage::wait_until(0);
+  commpage::wait_until(commpage::absolute_time() - 1);
+  check(enters == 0 && leaves == 0, "a deadline already past does not give up the worker slot");
+  enters = leaves = 0;
+  commpage::wait_until(commpage::absolute_time() + second / 50);
+  check(enters == 1 && leaves == 1, "a wait that sleeps gives up the worker slot and takes it back");
+  threads::t_constrained_worker = false;
+  threads::g_blocking_enter = nullptr;
+  threads::g_blocking_leave = nullptr;
 }
 
 }  // namespace
