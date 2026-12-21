@@ -1,0 +1,413 @@
+From 095a0cc80b91a5caee985853f4c309300896ca83 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:44:56 -0700
+Subject: [PATCH] AudioToolbox/Foundation: interleave planar RemoteIO PCM,
+ support AUConverter->RemoteIO, add pointer/cstring NSInvocation and tolerant
+ unarchiver (#94)
+
+---
+ GuestFrameworks/AudioToolbox/AudioToolbox.m |  49 +++++++--
+ HostFrameworks/AudioToolbox/AudioToolbox.mm |  90 ++++++++++++++---
+ HostFrameworks/Foundation/Foundation.mm     | 104 ++++++++++++++++++++
+ HostFrameworks/Foundation/NSInvocation.mm   |  16 ++-
+ 4 files changed, 236 insertions(+), 23 deletions(-)
+
+diff --git a/GuestFrameworks/AudioToolbox/AudioToolbox.m b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+index 788d4a2..7b32d51 100644
+--- a/GuestFrameworks/AudioToolbox/AudioToolbox.m
++++ b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+@@ -459,7 +459,8 @@ static LC32SilentAudioUnit *LC32SilentAudioMixerForConnection(
+         connection->sourceAudioUnit);
+     return source &&
+             (source->kind == LC32SilentAudioUnitKindSpatialMixer ||
+-             source->kind == LC32SilentAudioUnitKindMultiChannelMixer)
++             source->kind == LC32SilentAudioUnitKindMultiChannelMixer ||
++             source->kind == LC32SilentAudioUnitKindAUConverter)
+         ? source : NULL;
+ }
+ 
+@@ -673,6 +674,34 @@ static OSStatus LC32SilentAudioRenderMixer(
+     return result;
+ }
+ 
++static OSStatus LC32SilentAudioRenderConverter(
++        LC32SilentAudioPump *pump,
++        AudioUnitRenderActionFlags *actionFlags,
++        const AudioTimeStamp *timeStamp) {
++    LC32SilentAudioUnit *converter = pump ? pump->sourceMixer : NULL;
++    if(!converter || !actionFlags || !timeStamp)
++        return kAudio_ParamError;
++
++    pthread_mutex_lock(&converter->mutex);
++    if(converter->magic != LC32SilentAudioUnitMagic ||
++       converter->kind != LC32SilentAudioUnitKindAUConverter ||
++       !converter->initialized ||
++       converter->disposed) {
++        pthread_mutex_unlock(&converter->mutex);
++        return kAudioUnitErr_Uninitialized;
++    }
++    const AURenderCallbackStruct callback = converter->renderCallback;
++    pthread_mutex_unlock(&converter->mutex);
++
++    if(!callback.inputProc) {
++        *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
++        return noErr;
++    }
++    return callback.inputProc(
++        callback.inputProcRefCon, actionFlags, timeStamp, 0,
++        pump->numberFrames, pump->bufferList);
++}
++
+ static void LC32SilentAudioApplyOutputVolume(
+         LC32SilentAudioPump *pump,
+         AudioUnitRenderActionFlags *actionFlags) {
+@@ -751,7 +780,8 @@ static LC32SilentAudioPump *LC32SilentAudioCreatePump(
+         return NULL;
+     }
+ 
+-    if(sourceMixer) {
++    if(sourceMixer &&
++       sourceMixer->kind != LC32SilentAudioUnitKindAUConverter) {
+         if(pump->numberFrames > SIZE_MAX / sizeof(Float32)) {
+             LC32SilentAudioDestroyPump(pump);
+             return NULL;
+@@ -803,13 +833,20 @@ static void *LC32SilentAudioPumpMain(void *context) {
+         actionFlags &= ~(kAudioUnitRenderAction_PreRender |
+             kAudioUnitRenderAction_PostRender |
+             kAudioUnitRenderAction_PostRenderError);
+-        const OSStatus renderStatus = pump->sourceMixer
+-            ? LC32SilentAudioRenderMixer(
+-                pump, &actionFlags, &timeStamp)
+-            : pump->callback.inputProc(
++        OSStatus renderStatus;
++        if(pump->sourceMixer) {
++            renderStatus =
++                pump->sourceMixer->kind == LC32SilentAudioUnitKindAUConverter
++                    ? LC32SilentAudioRenderConverter(
++                        pump, &actionFlags, &timeStamp)
++                    : LC32SilentAudioRenderMixer(
++                        pump, &actionFlags, &timeStamp);
++        } else {
++            renderStatus = pump->callback.inputProc(
+                 pump->callback.inputProcRefCon,
+                 &actionFlags, &timeStamp, 0, pump->numberFrames,
+                 pump->bufferList);
++        }
+         if(renderStatus == noErr) {
+             LC32SilentAudioApplyOutputVolume(pump, &actionFlags);
+         }
+diff --git a/HostFrameworks/AudioToolbox/AudioToolbox.mm b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+index 27abc41..971661c 100644
+--- a/HostFrameworks/AudioToolbox/AudioToolbox.mm
++++ b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+@@ -179,6 +179,8 @@ struct RemoteIOOutputEntry {
+     u32 guestBytesPerFrame = 0;
+     u32 nativeBytesPerFrame = 0;
+     u32 nativeBufferBytes = 0;
++    u32 channelCount = 0;
++    u32 sampleBytes = 0;
+     u32 submitTimeoutMilliseconds = 100;
+     bool nonInterleaved = false;
+     RemoteIOOutputBufferEntry buffers[kRemoteIOOutputBufferCount];
+@@ -1573,6 +1575,11 @@ OSStatus ConfigureRemoteIOOutputEntry(
+     const bool nonInterleaved =
+         (guestFormat.mFormatFlags &
+             kAudioFormatFlagIsNonInterleaved) != 0;
++    if(nonInterleaved && guestFormat.mChannelsPerFrame > 1 &&
++       (guestFormat.mBytesPerFrame == 0 ||
++        guestFormat.mBytesPerFrame > 8)) {
++        return kAudioUnitErr_FormatNotSupported;
++    }
+     const uint64_t nativeBytesPerFrame =
+         static_cast<uint64_t>(guestFormat.mBytesPerFrame) *
+         (nonInterleaved ? guestFormat.mChannelsPerFrame : 1u);
+@@ -1586,6 +1593,7 @@ OSStatus ConfigureRemoteIOOutputEntry(
+ 
+     AudioStreamBasicDescription nativeFormat = guestFormat;
+     nativeFormat.mFormatFlags &= ~kAudioFormatFlagIsNonInterleaved;
++    nativeFormat.mFramesPerPacket = 1;
+     nativeFormat.mBytesPerFrame = static_cast<u32>(nativeBytesPerFrame);
+     nativeFormat.mBytesPerPacket = nativeFormat.mBytesPerFrame;
+ 
+@@ -1595,6 +1603,8 @@ OSStatus ConfigureRemoteIOOutputEntry(
+     entry.guestBytesPerFrame = guestFormat.mBytesPerFrame;
+     entry.nativeBytesPerFrame = nativeFormat.mBytesPerFrame;
+     entry.nativeBufferBytes = static_cast<u32>(nativeBufferBytes);
++    entry.channelCount = guestFormat.mChannelsPerFrame;
++    entry.sampleBytes = guestFormat.mBytesPerFrame;
+     entry.nonInterleaved = nonInterleaved;
+     const double timeoutMilliseconds =
+         3000.0 * framesPerQuantum / guestFormat.mSampleRate;
+@@ -1840,11 +1850,31 @@ OSStatus DispatchRemoteIOOutputSubmit(
+             guest.byteSize >= entry->nativeBufferBytes && guest.data &&
+             ReadGuestBytes(guest.data, entry->nativeBufferBytes,
+                 nativeBytes);
++    } else if(guestBufferCount == 1) {
++        const GuestAudioBuffer &guest = guestBuffers[0];
++        copied = guest.channels == 1 &&
++            guest.byteSize >= entry->nativeBufferBytes && guest.data &&
++            ReadGuestBytes(guest.data, entry->nativeBufferBytes,
++                nativeBytes);
+     } else {
+-        const size_t channelBytes =
+-            static_cast<size_t>(entry->guestBytesPerFrame) *
+-            entry->framesPerQuantum;
+-        const size_t totalGuestBytes = channelBytes * guestBufferCount;
++        const u32 channelCount = entry->channelCount;
++        const u32 sampleBytes = entry->sampleBytes;
++        const u32 frames = entry->framesPerQuantum;
++        const uint64_t channelBytes64 =
++            static_cast<uint64_t>(sampleBytes) * frames;
++        const uint64_t totalGuestBytes64 = channelBytes64 * channelCount;
++        if(channelCount != guestBufferCount ||
++           channelCount == 0 || channelCount > kRemoteIOOutputMaximumChannels ||
++           sampleBytes == 0 || sampleBytes > 8 ||
++           channelBytes64 == 0 ||
++           totalGuestBytes64 != entry->nativeBufferBytes ||
++           totalGuestBytes64 > kRemoteIOOutputMaximumBufferBytes ||
++           totalGuestBytes64 > selected->buffer->mAudioDataBytesCapacity) {
++            releaseSelected();
++            return kAudio_ParamError;
++        }
++        const size_t channelBytes = static_cast<size_t>(channelBytes64);
++        const size_t totalGuestBytes = static_cast<size_t>(totalGuestBytes64);
+         std::vector<uint8_t> planarBytes;
+         try {
+             planarBytes.resize(totalGuestBytes);
+@@ -1853,7 +1883,7 @@ OSStatus DispatchRemoteIOOutputSubmit(
+             return kAudio_MemFullError;
+         }
+         for(size_t channel = 0;
+-                copied && channel < guestBufferCount; ++channel) {
++                copied && channel < channelCount; ++channel) {
+             const GuestAudioBuffer &guest = guestBuffers[channel];
+             copied = guest.channels == 1 &&
+                 guest.byteSize >= channelBytes && guest.data &&
+@@ -1861,17 +1891,45 @@ OSStatus DispatchRemoteIOOutputSubmit(
+                     planarBytes.data() + channel * channelBytes);
+         }
+         if(copied) {
+-            for(u32 frame = 0; frame < entry->framesPerQuantum; ++frame) {
+-                for(size_t channel = 0;
+-                        channel < guestBufferCount; ++channel) {
+-                    memcpy(nativeBytes +
+-                            (static_cast<size_t>(frame) *
+-                                guestBufferCount + channel) *
+-                                entry->guestBytesPerFrame,
+-                        planarBytes.data() + channel * channelBytes +
+-                            static_cast<size_t>(frame) *
+-                                entry->guestBytesPerFrame,
+-                        entry->guestBytesPerFrame);
++            const uint8_t *srcBase = planarBytes.data();
++            if(sampleBytes == 2) {
++                for(u32 frame = 0; frame < frames; ++frame) {
++                    uint8_t *dstFrame = nativeBytes +
++                        static_cast<size_t>(frame) * channelCount * 2;
++                    const size_t srcOffset =
++                        static_cast<size_t>(frame) * 2;
++                    for(u32 channel = 0;
++                            channel < channelCount; ++channel) {
++                        memcpy(dstFrame + static_cast<size_t>(channel) * 2,
++                            srcBase + channel * channelBytes + srcOffset, 2);
++                    }
++                }
++            } else if(sampleBytes == 4) {
++                for(u32 frame = 0; frame < frames; ++frame) {
++                    uint8_t *dstFrame = nativeBytes +
++                        static_cast<size_t>(frame) * channelCount * 4;
++                    const size_t srcOffset =
++                        static_cast<size_t>(frame) * 4;
++                    for(u32 channel = 0;
++                            channel < channelCount; ++channel) {
++                        memcpy(dstFrame + static_cast<size_t>(channel) * 4,
++                            srcBase + channel * channelBytes + srcOffset, 4);
++                    }
++                }
++            } else {
++                for(u32 frame = 0; frame < frames; ++frame) {
++                    uint8_t *dstFrame = nativeBytes +
++                        static_cast<size_t>(frame) * channelCount *
++                            sampleBytes;
++                    const size_t srcOffset =
++                        static_cast<size_t>(frame) * sampleBytes;
++                    for(u32 channel = 0;
++                            channel < channelCount; ++channel) {
++                        memcpy(dstFrame +
++                                static_cast<size_t>(channel) * sampleBytes,
++                            srcBase + channel * channelBytes + srcOffset,
++                            sampleBytes);
++                    }
+                 }
+             }
+         }
+diff --git a/HostFrameworks/Foundation/Foundation.mm b/HostFrameworks/Foundation/Foundation.mm
+index aeeae75..170be30 100644
+--- a/HostFrameworks/Foundation/Foundation.mm
++++ b/HostFrameworks/Foundation/Foundation.mm
+@@ -1,10 +1,15 @@
+ @import Foundation;
++#import <objc/runtime.h>
+ #import "bridge.h"
+ #import "MachPort.h"
+ #include "filesystem.h"
+ #include "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
+ 
++#include <cstdlib>
+ #include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_set>
+ 
+ namespace {
+ 
+@@ -43,8 +48,107 @@ NSString *LC32UserSearchPath(NSSearchPathDirectory directory,
+     return [base stringByAppendingPathComponent:suffix];
+ }
+ 
++BOOL LC32ShouldSubstituteMissingArchivedClass(NSString *className) {
++    if(!className || className.length == 0) return NO;
++    const char *env = getenv("LC32_TOLERANT_UNARCHIVER");
++    if(env && env[0]) {
++        return strcmp(env, "0") != 0;
++    }
++    const char *name = className.UTF8String;
++    if(!name || !name[0]) return NO;
++    static const char *const kDeadSDKPrefixes[] = {
++        "OF",
++        "OpenFeint",
++        "Flurry",
++        "Mobclix",
++        "InMobi",
++        "UAirship",
++        "Vungle",
++        "Chartboost",
++        "Tapjoy",
++        "GAD",
++        "AdMob",
++        "PlayHaven",
++    };
++    for(size_t i = 0; i < sizeof(kDeadSDKPrefixes) / sizeof(kDeadSDKPrefixes[0]); ++i) {
++        const char *prefix = kDeadSDKPrefixes[i];
++        if(strncmp(name, prefix, strlen(prefix)) == 0) {
++            return YES;
++        }
++    }
++    return NO;
++}
++
++void LC32LogMissingArchivedClassOnce(NSString *className) {
++    const char *utf8 = className.UTF8String;
++    if(!utf8 || !utf8[0]) return;
++    static std::mutex *mutex = new std::mutex();
++    static std::unordered_set<std::string> *logged =
++        new std::unordered_set<std::string>();
++    std::lock_guard<std::mutex> lock(*mutex);
++    if(logged->insert(utf8).second) {
++        NSLog(@"LC32: NSKeyedUnarchiver substituting missing class %@ with LC32MissingArchivedObject",
++            className);
++    }
++}
++
+ } // namespace
+ 
++@interface LC32MissingArchivedObject : NSObject <NSCoding>
++@end
++
++@implementation LC32MissingArchivedObject
++
++- (instancetype)initWithCoder:(NSCoder *)coder {
++    (void)coder;
++    return [super init];
++}
++
++- (void)encodeWithCoder:(NSCoder *)coder {
++    (void)coder;
++}
++
++- (id)valueForUndefinedKey:(NSString *)key {
++    (void)key;
++    return nil;
++}
++
++- (void)setValue:(id)value forUndefinedKey:(NSString *)key {
++    (void)value;
++    (void)key;
++}
++
++@end
++
++@implementation NSKeyedUnarchiver (LC32TolerantMissingClasses)
++
+++ (void)load {
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        Method original = class_getInstanceMethod(
++            self, @selector(classForClassName:));
++        Method replacement = class_getInstanceMethod(
++            self, @selector(lc32_classForClassName:));
++        if(original && replacement) {
++            method_exchangeImplementations(original, replacement);
++        }
++    });
++}
++
++- (Class)lc32_classForClassName:(NSString *)codedName {
++    Class mapped = [self lc32_classForClassName:codedName];
++    if(mapped || !codedName || codedName.length == 0) return mapped;
++    if([[self class] classForClassName:codedName]) return nil;
++    if([NSKeyedUnarchiver classForClassName:codedName]) return nil;
++    const char *utf8 = codedName.UTF8String;
++    if(!utf8 || !utf8[0] || objc_lookUpClass(utf8)) return nil;
++    if(!LC32ShouldSubstituteMissingArchivedClass(codedName)) return nil;
++    LC32LogMissingArchivedClassOnce(codedName);
++    return [LC32MissingArchivedObject class];
++}
++
++@end
++
+ __BEGIN_DECLS
+ 
+ void LC32MountFoundationTemporaryDirectory() {
+diff --git a/HostFrameworks/Foundation/NSInvocation.mm b/HostFrameworks/Foundation/NSInvocation.mm
+index a8cb452..92c9bd7 100644
+--- a/HostFrameworks/Foundation/NSInvocation.mm
++++ b/HostFrameworks/Foundation/NSInvocation.mm
+@@ -178,6 +178,15 @@ static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
+             LC32StoreHostInvocationValue(hostStorage, value);
+             return nativeSize == sizeof(value);
+         }
++        case '^':
++        case '*': {
++            uint32_t guestPtr = 0;
++            if(!LC32ReadGuestInvocationValue(guestStorage, guestPtr))
++                return false;
++            const uintptr_t hostPtr = guestPtr;
++            LC32StoreHostInvocationValue(hostStorage, hostPtr);
++            return nativeSize == sizeof(void *);
++        }
+         default:
+             return false;
+     }
+@@ -233,6 +242,11 @@ static bool LC32CopyHostInvocationValueToGuest(const char *type,
+         case 'i': case 'I': case 'l': case 'L': case 'f':
+             guestSize = 4; break;
+         case 'q': case 'Q': case 'd': guestSize = 8; break;
++        case '^':
++        case '*':
++            if(bits > UINT32_MAX) return false;
++            guestSize = 4;
++            break;
+         default: return false;
+     }
+     return guestStorage && u64(guestStorage) + guestSize <= (UINT64_C(1) << 32) &&
+@@ -250,7 +264,7 @@ static bool LC32TransferHostInvocationValue(NSInvocation *invocation,
+     const char *unqualified = type;
+     while(unqualified && *unqualified && strchr("rnNoORVA", *unqualified)) unqualified++;
+     if(!argument && unqualified && *unqualified == 'v') return true;
+-    if(!unqualified || !*unqualified || !strchr("@#:BcCsSiIlLqQfd{", *unqualified))
++    if(!unqualified || !*unqualified || !strchr("@#:BcCsSiIlLqQfd{^*", *unqualified))
+         return false;
+     NSUInteger size = 0;
+     NSGetSizeAndAlignment(type, &size, nullptr);
+-- 
+2.53.0.windows.1

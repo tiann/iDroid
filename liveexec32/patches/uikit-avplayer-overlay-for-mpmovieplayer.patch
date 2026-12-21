@@ -1,0 +1,503 @@
+From a95478ad95ed66176f45bca5b0c8d72e36f080c3 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:44:55 -0700
+Subject: [PATCH] UIKit: add AVPlayerViewController overlay for legacy
+ MPMoviePlayerController playback (#54, #85)
+
+---
+ HostFrameworks/LC32/Makefile              |   4 +-
+ HostFrameworks/UIKit/LegacyMoviePlayer.mm | 461 ++++++++++++++++++++++
+ 2 files changed, 464 insertions(+), 1 deletion(-)
+ create mode 100644 HostFrameworks/UIKit/LegacyMoviePlayer.mm
+
+diff --git a/HostFrameworks/LC32/Makefile b/HostFrameworks/LC32/Makefile
+index 52455b6..c844ef1 100644
+--- a/HostFrameworks/LC32/Makefile
++++ b/HostFrameworks/LC32/Makefile
+@@ -79,7 +79,8 @@ LiveExec32Shared_FILES = \
+ 	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../UIKit/UIKit.mm \
+ 	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyAlerts.mm \
+ 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
+-	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm
++	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
++	../UIKit/LegacyMoviePlayer.mm
+ LiveExec32Shared_CFLAGS = \
+ 	-I. -I$(DYNARMIC_ROOT)/src -I../../include -DDYNARMIC_MASTER \
+ 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
+@@ -91,6 +92,7 @@ crash_exception.mm_CFLAGS = -fobjc-arc
+ ../UIKit/LegacyRotation.mm_CFLAGS = -fobjc-arc
+ ../UIKit/GuestStatusBar.mm_CFLAGS = -fobjc-arc
+ ../UIKit/ClassicPresentation.mm_CFLAGS = -fobjc-arc
++../UIKit/LegacyMoviePlayer.mm_CFLAGS = -fobjc-arc
+ LiveExec32Shared_OBJ_FILES = $(DYNARMIC_STATIC_LIBS)
+ LiveExec32Shared_LDFLAGS = -L../../External/mini-gdbstub/build -Wl,-weak-lMobileGestalt
+ LiveExec32Shared_LIBRARIES = gdbstub
+diff --git a/HostFrameworks/UIKit/LegacyMoviePlayer.mm b/HostFrameworks/UIKit/LegacyMoviePlayer.mm
+new file mode 100644
+index 0000000..0c258c4
+--- /dev/null
++++ b/HostFrameworks/UIKit/LegacyMoviePlayer.mm
+@@ -0,0 +1,461 @@
++#import <UIKit/UIKit.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
++#include <dlfcn.h>
++#include <stdlib.h>
++#include <string.h>
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++namespace {
++
++const void *kSessionKey = &kSessionKey;
++
++NSString *const kAVItemDidPlayToEndNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
++NSString *const kAVItemFailedToPlayToEndNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
++
++NSString *const kMPLoadStateDidChangeNotification = @"MPMoviePlayerLoadStateDidChangeNotification";
++NSString *const kMPPlaybackStateDidChangeNotification = @"MPMoviePlayerPlaybackStateDidChangeNotification";
++NSString *const kMPPlaybackDidFinishNotification = @"MPMoviePlayerPlaybackDidFinishNotification";
++NSString *const kMPPlaybackDidFinishReasonKey = @"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey";
++
++using VoidMethodIMP = void (*)(id, SEL);
++using FactoryWithObjectIMP = id (*)(id, SEL, id);
++
++VoidMethodIMP sOrigPlay = nullptr;
++VoidMethodIMP sOrigPause = nullptr;
++VoidMethodIMP sOrigStop = nullptr;
++VoidMethodIMP sOrigPrepareToPlay = nullptr;
++
++BOOL LC32LegacyAVPlayerOverlayEnabled(void) {
++    const char *disable = getenv("LC32_DISABLE_AVPLAYER_OVERLAY");
++    return !(disable && disable[0] != '\0' && strcmp(disable, "0") != 0);
++}
++
++BOOL LC32LoadAVPlayerClasses(Class *outItemClass,
++                             Class *outPlayerClass,
++                             Class *outPlayerVCClass) {
++    static dispatch_once_t onceToken;
++    static Class sPlayerItemClass = Nil;
++    static Class sPlayerClass = Nil;
++    static Class sPlayerVCClass = Nil;
++    dispatch_once(&onceToken, ^{
++        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
++        dlopen("/System/Library/Frameworks/AVKit.framework/AVKit", RTLD_LAZY);
++        sPlayerItemClass = NSClassFromString(@"AVPlayerItem");
++        sPlayerClass = NSClassFromString(@"AVPlayer");
++        sPlayerVCClass = NSClassFromString(@"AVPlayerViewController");
++    });
++    if (!sPlayerItemClass || !sPlayerClass || !sPlayerVCClass) return NO;
++    if (outItemClass) *outItemClass = sPlayerItemClass;
++    if (outPlayerClass) *outPlayerClass = sPlayerClass;
++    if (outPlayerVCClass) *outPlayerVCClass = sPlayerVCClass;
++    return YES;
++}
++
++void LC32RunOnMainThread(dispatch_block_t block) {
++    if (!block) return;
++    if (NSThread.isMainThread) {
++        block();
++    } else {
++        dispatch_async(dispatch_get_main_queue(), block);
++    }
++}
++
++UIWindowScene *LC32FindTargetWindowScene(void) {
++    UIApplication *app = UIApplication.sharedApplication;
++    if (!app) return nil;
++    UIWindowScene *fallbackScene = nil;
++    for (UIScene *scene in app.connectedScenes) {
++        if (![scene isKindOfClass:UIWindowScene.class]) continue;
++        UIWindowScene *windowScene = (UIWindowScene *)scene;
++        if (!fallbackScene) fallbackScene = windowScene;
++        if (windowScene.activationState == UISceneActivationStateForegroundActive) {
++            return windowScene;
++        }
++    }
++    return fallbackScene;
++}
++
++UIWindow *LC32FindCurrentKeyWindow(UIWindowScene *scene) {
++    NSArray<UIWindow *> *windows = scene ? scene.windows : UIApplication.sharedApplication.windows;
++    for (UIWindow *window in windows) {
++        if (window.isKeyWindow && !window.hidden) return window;
++    }
++    return nil;
++}
++
++void LC32InstallVoidHook(Class cls, const char *selectorName,
++                         IMP replacement, VoidMethodIMP *outOriginal) {
++    if (!cls || !selectorName || !replacement || !outOriginal) return;
++    SEL selector = sel_registerName(selectorName);
++    Method method = class_getInstanceMethod(cls, selector);
++    if (!method || method_getNumberOfArguments(method) != 2) return;
++    char returnType[16] = {};
++    method_getReturnType(method, returnType, sizeof(returnType));
++    if (strcmp(returnType, "v") != 0) return;
++    *outOriginal = (VoidMethodIMP)method_getImplementation(method);
++    class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
++}
++
++} // namespace
++
++@interface LC32AVPlayerOverlaySession : NSObject
++@property(nonatomic, weak) id moviePlayer;
++@property(nonatomic, strong) NSURL *contentURL;
++@property(nonatomic, strong) id playerItem;
++@property(nonatomic, strong) id player;
++@property(nonatomic, strong) UIViewController *playerViewController;
++@property(nonatomic, strong) UIWindow *overlayWindow;
++@property(nonatomic, weak) UIWindow *previousKeyWindow;
++@property(nonatomic, strong) UITapGestureRecognizer *skipDoubleTapRecognizer;
++@property(atomic, assign, getter=isFinished) BOOL finished;
++
++- (instancetype)initWithMoviePlayer:(id)moviePlayer contentURL:(NSURL *)contentURL;
++- (void)startWithItemClass:(Class)itemClass
++               playerClass:(Class)playerClass
++             playerVCClass:(Class)playerVCClass;
++- (void)pause;
++- (void)finishWithReason:(NSInteger)reason postNotification:(BOOL)postNotification;
++@end
++
++@implementation LC32AVPlayerOverlaySession
++
++- (instancetype)initWithMoviePlayer:(id)moviePlayer contentURL:(NSURL *)contentURL {
++    self = [super init];
++    if (self) {
++        _moviePlayer = moviePlayer;
++        _contentURL = contentURL;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    [NSNotificationCenter.defaultCenter removeObserver:self];
++    UIWindow *window = _overlayWindow;
++    id player = _player;
++    UIViewController *playerVC = _playerViewController;
++    UITapGestureRecognizer *recognizer = _skipDoubleTapRecognizer;
++    if (window || player || playerVC || recognizer) {
++        dispatch_block_t cleanup = ^{
++            if (recognizer && window) {
++                [window removeGestureRecognizer:recognizer];
++            }
++            if (player) {
++                SEL pauseSel = @selector(pause);
++                if ([player respondsToSelector:pauseSel]) {
++                    ((VoidMethodIMP)objc_msgSend)(player, pauseSel);
++                }
++            }
++            if (playerVC) {
++                @try {
++                    [playerVC setValue:nil forKey:@"player"];
++                } @catch (NSException *) {
++                }
++            }
++            if (window) {
++                window.hidden = YES;
++                window.rootViewController = nil;
++            }
++        };
++        if (NSThread.isMainThread) {
++            cleanup();
++        } else {
++            dispatch_async(dispatch_get_main_queue(), cleanup);
++        }
++    }
++}
++
++- (void)startWithItemClass:(Class)itemClass
++               playerClass:(Class)playerClass
++             playerVCClass:(Class)playerVCClass {
++    LC32RunOnMainThread(^{
++        if (self.isFinished) return;
++        id moviePlayer = self.moviePlayer;
++        if (!moviePlayer || !self.contentURL) {
++            [self finishWithReason:1 postNotification:NO];
++            return;
++        }
++
++        SEL itemFactorySel = @selector(playerItemWithURL:);
++        SEL playerFactorySel = @selector(playerWithPlayerItem:);
++        if (![itemClass respondsToSelector:itemFactorySel] ||
++                ![playerClass respondsToSelector:playerFactorySel]) {
++            [self finishWithReason:1 postNotification:YES];
++            return;
++        }
++
++        id playerItem = ((FactoryWithObjectIMP)objc_msgSend)(
++            itemClass, itemFactorySel, self.contentURL);
++        if (!playerItem) {
++            [self finishWithReason:1 postNotification:YES];
++            return;
++        }
++
++        id player = ((FactoryWithObjectIMP)objc_msgSend)(
++            playerClass, playerFactorySel, playerItem);
++        if (!player) {
++            [self finishWithReason:1 postNotification:YES];
++            return;
++        }
++
++        UIViewController *playerVC = [[playerVCClass alloc] init];
++        if (![playerVC isKindOfClass:UIViewController.class]) {
++            [self finishWithReason:1 postNotification:YES];
++            return;
++        }
++
++        @try {
++            [playerVC setValue:player forKey:@"player"];
++        } @catch (NSException *) {
++            [self finishWithReason:1 postNotification:YES];
++            return;
++        }
++
++        NSInteger controlStyle = 1;
++        @try {
++            id value = [moviePlayer valueForKey:@"controlStyle"];
++            if ([value respondsToSelector:@selector(integerValue)]) {
++                controlStyle = [value integerValue];
++            }
++        } @catch (NSException *) {
++            controlStyle = 1;
++        }
++        BOOL showControls = (controlStyle != 0);
++        @try {
++            [playerVC setValue:@(showControls) forKey:@"showsPlaybackControls"];
++        } @catch (NSException *) {
++        }
++
++        UIWindowScene *targetScene = LC32FindTargetWindowScene();
++        self.previousKeyWindow = LC32FindCurrentKeyWindow(targetScene);
++
++        UIWindow *overlayWindow = targetScene
++            ? [[UIWindow alloc] initWithWindowScene:targetScene]
++            : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++        overlayWindow.windowLevel = UIWindowLevelNormal + 1.0;
++        overlayWindow.backgroundColor = UIColor.blackColor;
++        overlayWindow.rootViewController = playerVC;
++
++        if (!showControls) {
++            UITapGestureRecognizer *doubleTap =
++                [[UITapGestureRecognizer alloc] initWithTarget:self
++                                                        action:@selector(handleSkipDoubleTap:)];
++            doubleTap.numberOfTapsRequired = 2;
++            [overlayWindow addGestureRecognizer:doubleTap];
++            self.skipDoubleTapRecognizer = doubleTap;
++        }
++
++        self.playerItem = playerItem;
++        self.player = player;
++        self.playerViewController = playerVC;
++        self.overlayWindow = overlayWindow;
++
++        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++        [center addObserver:self
++                   selector:@selector(handlePlayerItemDidFinish:)
++                       name:kAVItemDidPlayToEndNotification
++                     object:playerItem];
++        [center addObserver:self
++                   selector:@selector(handlePlayerItemDidFail:)
++                       name:kAVItemFailedToPlayToEndNotification
++                     object:playerItem];
++
++        [overlayWindow makeKeyAndVisible];
++
++        SEL playSel = @selector(play);
++        if ([player respondsToSelector:playSel]) {
++            ((VoidMethodIMP)objc_msgSend)(player, playSel);
++        }
++
++        [center postNotificationName:kMPLoadStateDidChangeNotification object:moviePlayer];
++        [center postNotificationName:kMPPlaybackStateDidChangeNotification object:moviePlayer];
++    });
++}
++
++- (void)pause {
++    LC32RunOnMainThread(^{
++        if (self.isFinished) return;
++        id player = self.player;
++        SEL pauseSel = @selector(pause);
++        if (player && [player respondsToSelector:pauseSel]) {
++            ((VoidMethodIMP)objc_msgSend)(player, pauseSel);
++        }
++    });
++}
++
++- (void)handlePlayerItemDidFinish:(NSNotification *)notification {
++    (void)notification;
++    [self finishWithReason:0 postNotification:YES];
++}
++
++- (void)handlePlayerItemDidFail:(NSNotification *)notification {
++    (void)notification;
++    [self finishWithReason:1 postNotification:YES];
++}
++
++- (void)handleSkipDoubleTap:(UITapGestureRecognizer *)recognizer {
++    if (recognizer.state == UIGestureRecognizerStateEnded) {
++        [self finishWithReason:2 postNotification:YES];
++    }
++}
++
++- (void)finishWithReason:(NSInteger)reason postNotification:(BOOL)postNotification {
++    LC32RunOnMainThread(^{
++        if (self.isFinished) return;
++        self.finished = YES;
++
++        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++        [center removeObserver:self name:kAVItemDidPlayToEndNotification object:nil];
++        [center removeObserver:self name:kAVItemFailedToPlayToEndNotification object:nil];
++
++        id player = self.player;
++        if (player) {
++            SEL pauseSel = @selector(pause);
++            if ([player respondsToSelector:pauseSel]) {
++                ((VoidMethodIMP)objc_msgSend)(player, pauseSel);
++            }
++        }
++
++        UIViewController *playerVC = self.playerViewController;
++        if (playerVC) {
++            @try {
++                [playerVC setValue:nil forKey:@"player"];
++            } @catch (NSException *) {
++            }
++        }
++
++        UIWindow *overlayWindow = self.overlayWindow;
++        UITapGestureRecognizer *doubleTap = self.skipDoubleTapRecognizer;
++        UIWindow *previousKeyWindow = self.previousKeyWindow;
++        BOOL wasKeyWindow = overlayWindow.isKeyWindow;
++        if (doubleTap && overlayWindow) {
++            [overlayWindow removeGestureRecognizer:doubleTap];
++        }
++        if (overlayWindow) {
++            overlayWindow.hidden = YES;
++            overlayWindow.rootViewController = nil;
++        }
++        if (wasKeyWindow && previousKeyWindow && previousKeyWindow != overlayWindow &&
++                !previousKeyWindow.hidden) {
++            [previousKeyWindow makeKeyWindow];
++        }
++
++        self.skipDoubleTapRecognizer = nil;
++        self.overlayWindow = nil;
++        self.previousKeyWindow = nil;
++        self.playerViewController = nil;
++        self.player = nil;
++        self.playerItem = nil;
++
++        id moviePlayer = self.moviePlayer;
++        if (moviePlayer) {
++            @synchronized(moviePlayer) {
++                id current = objc_getAssociatedObject(moviePlayer, kSessionKey);
++                if (current == self) {
++                    objc_setAssociatedObject(moviePlayer, kSessionKey, nil,
++                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                }
++            }
++            if (postNotification) {
++                [center postNotificationName:kMPPlaybackDidFinishNotification
++                                      object:moviePlayer
++                                    userInfo:@{kMPPlaybackDidFinishReasonKey: @(reason)}];
++            }
++        }
++    });
++}
++
++@end
++
++namespace {
++
++LC32AVPlayerOverlaySession *LC32ActiveSession(id moviePlayer) {
++    if (!moviePlayer) return nil;
++    @synchronized(moviePlayer) {
++        LC32AVPlayerOverlaySession *session =
++            objc_getAssociatedObject(moviePlayer, kSessionKey);
++        return (session && !session.isFinished) ? session : nil;
++    }
++}
++
++void LC32MoviePlayerPlay(id self, SEL _cmd) {
++    NSURL *contentURL = nil;
++    @try {
++        id value = [self valueForKey:@"contentURL"];
++        if ([value isKindOfClass:NSURL.class]) {
++            contentURL = (NSURL *)value;
++        }
++    } @catch (NSException *) {
++        contentURL = nil;
++    }
++
++    Class itemClass = Nil;
++    Class playerClass = Nil;
++    Class playerVCClass = Nil;
++    if (!contentURL || !LC32LoadAVPlayerClasses(&itemClass, &playerClass, &playerVCClass)) {
++        if (sOrigPlay) sOrigPlay(self, _cmd);
++        return;
++    }
++
++    LC32AVPlayerOverlaySession *newSession =
++        [[LC32AVPlayerOverlaySession alloc] initWithMoviePlayer:self contentURL:contentURL];
++    LC32AVPlayerOverlaySession *previousSession = nil;
++    @synchronized(self) {
++        previousSession = objc_getAssociatedObject(self, kSessionKey);
++        objc_setAssociatedObject(self, kSessionKey, newSession,
++            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    if (previousSession) {
++        [previousSession finishWithReason:2 postNotification:NO];
++    }
++
++    [newSession startWithItemClass:itemClass playerClass:playerClass playerVCClass:playerVCClass];
++}
++
++void LC32MoviePlayerPause(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        [session pause];
++        return;
++    }
++    if (sOrigPause) sOrigPause(self, _cmd);
++}
++
++void LC32MoviePlayerStop(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        [session finishWithReason:2 postNotification:YES];
++    }
++    if (sOrigStop) sOrigStop(self, _cmd);
++}
++
++void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
++    if (sOrigPrepareToPlay) sOrigPrepareToPlay(self, _cmd);
++}
++
++} // namespace
++
++@interface LC32LegacyMoviePlayerHooks : NSObject
++@end
++
++@implementation LC32LegacyMoviePlayerHooks
++
+++ (void)load {
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        if (!LC32LegacyAVPlayerOverlayEnabled()) return;
++        Class mpClass = NSClassFromString(@"MPMoviePlayerController");
++        if (!mpClass) return;
++        LC32InstallVoidHook(mpClass, "play", (IMP)LC32MoviePlayerPlay, &sOrigPlay);
++        LC32InstallVoidHook(mpClass, "pause", (IMP)LC32MoviePlayerPause, &sOrigPause);
++        LC32InstallVoidHook(mpClass, "stop", (IMP)LC32MoviePlayerStop, &sOrigStop);
++        LC32InstallVoidHook(mpClass, "prepareToPlay", (IMP)LC32MoviePlayerPrepareToPlay,
++            &sOrigPrepareToPlay);
++    });
++}
++
++@end
++
++#pragma clang diagnostic pop
+-- 
+2.53.0.windows.1
