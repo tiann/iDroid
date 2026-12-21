@@ -29,9 +29,9 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  crates/metal2vulkan-runtime/src/coherence.rs  |  8 +-
  .../src/tests/coherence.rs                    | 84 +++++++++++++++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
- crates/metal2vulkan-runtime/src/texture.rs    | 21 ++++-
+ crates/metal2vulkan-runtime/src/texture.rs    | 19 +++++
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
- 6 files changed, 116 insertions(+), 7 deletions(-)
+ 6 files changed, 115 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index d7e7e64787827610d9ab8b50f9c1065f49e31ed4..f4fecb17b8d0cf4d7256dc07bd80ca4436f614ad 100644
@@ -176,18 +176,9 @@ index 8254ca277ed9e150f2d55773f804b84208f0431b..465b21c90aea4188165d61686362ea7d
      CoherenceUnderTheView = "coherence_under_the_view",
      CoherenceUpload = "coherence_upload",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 497da57154f30b4fdeffa98f53ef90cb40d0ae1a..0c8887475f5af2faa93bf67276bd070a2bdd6bd0 100644
+index 497da57154f30b4fdeffa98f53ef90cb40d0ae1a..54885e5343c5e0736c574040113c7704fe0ad2d1 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -6288,7 +6288,7 @@ unsafe fn explicit_fit(
-         &mut explicit,
-     );
-     // SAFETY: the caller's contract: the device's queries offer the modifier's image.
--    let (image, laid) = unsafe { explicit_image(core, &info, bind, plan.unit) }?;
-+    let (image, laid) = unsafe { explicit_image(core, &info, bind) }?;
-     // SAFETY: the image is the device's.
-     let requirements = unsafe { device.get_image_memory_requirements(image) };
-     let past = explicit_past_reach(&laid, requirements.size, bind);
 @@ -10243,6 +10243,25 @@ pub(crate) trait TextureObject {
      /// what the flushes and invalidates of Shared memory name (`crate::coherence`).
      fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
