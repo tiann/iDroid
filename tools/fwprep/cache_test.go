@@ -428,6 +428,39 @@ func TestMalformedCacheHeader(t *testing.T) {
 			le.PutUint64(b[0x40+24:], 0x2000) // slide info offset
 			le.PutUint64(b[0x40+32:], 0x100)  // slide info size
 		}},
+		{"rebase chain out of its mapping", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)   // mapping size
+			le.PutUint64(b[0x80+24:], 0x180)  // slide info offset
+			le.PutUint64(b[0x80+32:], 0x40)   // slide info size
+			le.PutUint32(b[0x180:], 5)        // version
+			le.PutUint32(b[0x180+4:], 0x1000) // page size
+			le.PutUint32(b[0x180+8:], 1)      // pages
+			le.PutUint16(b[0x180+24:], 0x120) // inside the file, past the mapping's 0x100 bytes
+			le.PutUint64(b[0x120:], 1<<63)    // a plain rebase entry
+		}},
+		{"rebase chain link out of its mapping", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)   // mapping size
+			le.PutUint64(b[0x80+24:], 0x180)  // slide info offset
+			le.PutUint64(b[0x80+32:], 0x40)   // slide info size
+			le.PutUint32(b[0x180:], 5)        // version
+			le.PutUint32(b[0x180+4:], 0x100)  // page size
+			le.PutUint32(b[0x180+8:], 1)      // pages
+			le.PutUint16(b[0x180+24:], 0x20)  // first pointer inside the mapping
+			le.PutUint64(b[0x20:], 32<<52)    // next link 256 bytes past the mapping
+		}},
+		{"slide info zero page size", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)
+			le.PutUint64(b[0x80+24:], 0x180)
+			le.PutUint64(b[0x80+32:], 0x40)
+			le.PutUint32(b[0x180:], 5)
+			le.PutUint32(b[0x180+8:], 1)
+		}},
 		{"rebase chain out of the file", func(b []byte) {
 			le.PutUint32(b[0x138:], 0x80)
 			le.PutUint32(b[0x13c:], 1)
@@ -969,6 +1002,8 @@ func TestCoresDiffer(t *testing.T) {
 		{"one answer, cpu 2 to 6 not asked", []coreCode{{0, a, false}, {1, a, false}, {7, a, false}}, false, "cpu 0-1 d4d45480, cpu 7 d4d45480"},
 		{"all trap", []coreCode{{0, 0, true}, {1, 0, true}}, false, "cpu 0-1 traps"},
 		{"two core types", []coreCode{{0, a, false}, {1, a, false}, {2, b, false}}, true, "cpu 0-1 d4d45480, cpu 2 ee31d2fc"},
+		{"one answer, two children", []coreCode{{0, a, false}, {1, a, false}, {0, a, false}, {1, a, false}}, false, "cpu 0-1 d4d45480, cpu 0-1 d4d45480"},
+		{"a key for each thread", []coreCode{{0, a, false}, {1, a, false}, {0, b, false}, {1, b, false}}, true, "cpu 0-1 d4d45480, cpu 0-1 ee31d2fc"},
 		{"a code of 0 and a trap", []coreCode{{0, 0, false}, {1, 0, true}}, true, "cpu 0 00000000, cpu 1 traps"},
 	} {
 		if got := coresDiffer(c.cores); got != c.differ {
@@ -986,6 +1021,16 @@ func TestPacgaByCore(t *testing.T) {
 	t.Logf("PACGA: %q", describeCores(cores))
 	if want := runtime.GOARCH == "arm64" && runtime.GOOS != "darwin"; want != (len(cores) > 0) {
 		t.Errorf("%d cores answered on %s/%s", len(cores), runtime.GOOS, runtime.GOARCH)
+	}
+	// Both children asked every core.
+	asked := map[int]int{}
+	for _, c := range cores {
+		asked[c.cpu]++
+	}
+	for cpu, n := range asked {
+		if n != 2 {
+			t.Errorf("cpu %d answered %d times, want 2", cpu, n)
+		}
 	}
 }
 

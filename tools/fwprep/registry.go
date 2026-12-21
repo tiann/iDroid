@@ -109,11 +109,12 @@ func parseDT(b []byte) (*dtNode, error) {
 			length := le.Uint32(b[off+32:])
 			placeholder := length&0x80000000 != 0
 			length &= 0x7FFFFFFF
-			if off+36+int(length) > len(b) {
+			padded := (length + 3) &^ 3
+			if off+36+int(padded) > len(b) {
 				return nil, 0, fmt.Errorf("short device tree")
 			}
 			n.props = append(n.props, dtProp{name, b[off+36 : off+36+int(length)], placeholder})
-			off += 36 + int((length+3)&^3)
+			off += 36 + int(padded)
 		}
 		for i := 0; i < nchildren; i++ {
 			c, next, err := node(off)
@@ -466,7 +467,10 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
 			{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}},
 		children: []*regNode{container}}}
-	services = append(services, physical)
+	blkDev := &regNode{name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
+		chain: []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(), children: []*regNode{physical}}
+	services = append(services, blkDev)
 
 	// Input. Touch: the panel's sensor as a generic HID digitizer (an IOHIDEventService the
 	// HID event system in backboardd opens through IOHIDEventServicePlugin). On the phone
@@ -688,11 +692,16 @@ func stylusService(id *ids) *regNode {
 }
 
 func motionServices(id *ids) []*regNode {
+	fastPath := vDict{
+		{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}
 	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
 		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
 		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil),
-		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, vDict{
-			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}),
+		hidService(id, "compassmotion", "Compass Device Motion", 0xFF0C, 0x04, fastPath),
+		// MagSafe-capable accessory compass motion service (0xFF0C/0x08) queried by CLCompass7
+		// on newer iOS builds; shares the host's 9-axis NWU stream via dual fan-out.
+		hidService(id, "compassmotionaccessory", "Accessory Compass Device Motion", 0xFF0C, 0x08, fastPath),
+		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, fastPath),
 		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
 }
 
@@ -876,18 +885,18 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "15\n"
+const registryVersion = "18\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.3\n"
+const watchRegistryVersion = "3.5\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-6\n"
+const macRegistryVersion = "mac-7\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-6\n"
+const padRegistryVersion = "pad-9\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -927,13 +936,21 @@ func refreshRegistry(root, tree string) (bool, error) {
 		if regOK && string(stamp) == stampFor(dt) {
 			return false, nil
 		}
-		return true, writeRegistry(root, dir, dt, nil)
+		if err := writeRegistry(root, dir, dt, nil); err != nil {
+			return true, err
+		}
+		clearMobileGestaltCache(root)
+		return true, nil
 	}
 	if regOK && err == nil && string(stamp) == registryVersion {
 		return false, nil
 	}
 	if tree != "" {
-		return true, installRegistry(root, tree)
+		if err := installRegistry(root, tree); err != nil {
+			return true, err
+		}
+		clearMobileGestaltCache(root)
+		return true, nil
 	}
 	if !os.IsNotExist(keptErr) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
@@ -942,10 +959,83 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n":
-		return true, migrateRegistry(dir)
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n", "17\n":
+		if err := migrateRegistry(dir); err != nil {
+			return true, err
+		}
+		clearMobileGestaltCache(root)
+		return true, nil
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
+	}
+}
+
+// clearMobileGestaltCache removes on-disk MobileGestalt caches strictly inside root so
+// DeviceTree/IOKit changes (such as omitting absent hardware like ANE) take effect on
+// upgraded roots instead of serving stale cached answers. Symlinked directories and files
+// are skipped so a guest-controlled link cannot redirect deletion outside root.
+func clearMobileGestaltCache(root string) {
+	if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
+		return
+	}
+	removeGuestRegularFile(root, "private", "var", "mobile", "Library", "Caches", "com.apple.MobileGestalt.plist")
+	sg := walkRealDirs(root, "private", "var", "containers", "Shared", "SystemGroup")
+	if sg == "" {
+		return
+	}
+	entries, err := os.ReadDir(sg)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot scan SystemGroup for MobileGestalt cache: %v\n", err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		group := filepath.Join(sg, entry.Name())
+		if fi, err := os.Lstat(group); err != nil || !fi.IsDir() {
+			continue
+		}
+		removeGuestRegularFile(group, "Library", "Caches", "com.apple.MobileGestalt.plist")
+	}
+}
+
+func walkRealDirs(base string, dirs ...string) string {
+	fi, err := os.Lstat(base)
+	if err != nil || !fi.IsDir() {
+		return ""
+	}
+	cur := base
+	for _, d := range dirs {
+		cur = filepath.Join(cur, d)
+		fi, err := os.Lstat(cur)
+		if err != nil || !fi.IsDir() {
+			return ""
+		}
+	}
+	return cur
+}
+
+func removeGuestRegularFile(base string, components ...string) {
+	if len(components) == 0 {
+		return
+	}
+	dir := walkRealDirs(base, components[:len(components)-1]...)
+	if dir == "" {
+		return
+	}
+	target := filepath.Join(dir, components[len(components)-1])
+	fi, err := os.Lstat(target)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot inspect MobileGestalt cache %s: %v\n", target, err)
+		}
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		return
+	}
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot remove MobileGestalt cache %s: %v\n", target, err)
 	}
 }
 

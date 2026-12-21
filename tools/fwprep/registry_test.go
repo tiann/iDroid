@@ -21,6 +21,24 @@ func tinyTree() []byte {
 	return append(b, []byte("device-tree\x00")...)
 }
 
+func TestParseDTRejectsTruncatedPropertyPadding(t *testing.T) {
+	b := u32(1)
+	b = append(b, u32(0)...)
+	name := make([]byte, 32)
+	copy(name, "name")
+	b = append(b, name...)
+	const value = "device-tree" // 11 bytes, needs one byte of alignment padding
+	b = append(b, u32(uint32(len(value)))...)
+	b = append(b, value...)
+	if dt, err := parseDT(b); err == nil || dt != nil {
+		t.Fatalf("truncated property padding accepted: %#v, %v", dt, err)
+	}
+	b = append(b, 0)
+	if dt, err := parseDT(b); err != nil || dt == nil {
+		t.Fatalf("valid padded property rejected: %v", err)
+	}
+}
+
 func TestRefreshRegistry(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, registryDir)
@@ -323,7 +341,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation", "mouse", "gamepad", "keyboard", "als"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "compassmotionaccessory", "orientation", "mouse", "gamepad", "keyboard", "als"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
@@ -952,4 +970,321 @@ func TestOmitANEDeviceTreeNode(t *testing.T) {
 	if !hasNode(migrated, "arm-io") || !hasNode(migrated, "isp") {
 		t.Fatal("migrated legacy registry lost arm-io/isp siblings")
 	}
+}
+
+func padTree() []byte {
+	prop := func(k, v string) []byte {
+		name := make([]byte, 32)
+		copy(name, k)
+		val := append([]byte(v), 0)
+		pad := (4 - len(val)%4) % 4
+		b := append(name, u32(uint32(len(val)))...)
+		b = append(b, val...)
+		return append(b, make([]byte, pad)...)
+	}
+	b := u32(2)
+	b = append(b, u32(0)...)
+	b = append(b, prop("name", "device-tree")...)
+	b = append(b, prop("model", "iPad14,1")...)
+	return b
+}
+
+func TestRefreshPadRegistryAddsCompassMotion(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	tree := filepath.Join(t.TempDir(), "DeviceTree.j517ap.im4p")
+	if err := os.WriteFile(tree, padTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, tree); err != nil || !made {
+		t.Fatalf("initial pad refresh: made %v, err %v", made, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("pad-6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("pad upgrade refresh: made %v, err %v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != padRegistryVersion {
+		t.Fatalf("pad stamp = %q, err = %v", b, err)
+	}
+	reg, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var walk func(v value)
+	walk = func(v value) {
+		props, children, ok := registryNodes(v)
+		if !ok {
+			return
+		}
+		if name, _ := props.get("name"); name == vStr("compassmotion") || name == vStr("compassmotionaccessory") {
+			count++
+		}
+		for _, c := range children {
+			walk(c)
+		}
+	}
+	walk(reg)
+	if count != 2 {
+		t.Fatalf("compassmotion service count in refreshed iPad registry = %d, want 2", count)
+	}
+}
+
+func TestBuildRegistryDiskHasBlockStorageParent(t *testing.T) {
+	dt := &dtNode{props: []dtProp{{name: "name", value: []byte("device-tree\x00")}}}
+	reg := buildRegistry(dt, false)
+	var findParent func(n, parent *regNode) *regNode
+	findParent = func(n, parent *regNode) *regNode {
+		if n.class == "IOMedia" && n.name == "APPLE SSD" {
+			return parent
+		}
+		for _, c := range n.children {
+			if p := findParent(c, n); p != nil {
+				return p
+			}
+		}
+		return nil
+	}
+	par := findParent(reg, nil)
+	if par == nil || par.class != "IOBlockStorageDevice" {
+		t.Fatalf("APPLE SSD parent = %#v, want IOBlockStorageDevice", par)
+	}
+}
+
+func TestMigrateWrapBlockStorageDevice(t *testing.T) {
+	// Legacy registry with APPLE SSD directly under AppleARMPE.
+	disk := &regNode{
+		name:   "APPLE SSD",
+		class:  "IOMedia",
+		chain:  []string{"IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1,
+		id:     10,
+		props:  vDict{{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)}},
+	}
+	root := nodeValue(&regNode{
+		name:     "root",
+		class:    "IORegistryEntry",
+		planes:   1,
+		id:       1,
+		children: []*regNode{{name: "AppleARMPE", class: "AppleARMPE", planes: 1, id: 2, children: []*regNode{disk}}},
+	})
+	next := &ids{50}
+	wrapBlockStorageDevice(root, next)
+	// Second call must be idempotent.
+	wrapBlockStorageDevice(root, next)
+
+	_, topKids, _ := registryNodes(root)
+	_, peKids, _ := registryNodes(topKids[0])
+	if len(peKids) != 1 {
+		t.Fatalf("got %d AppleARMPE children, want 1", len(peKids))
+	}
+	blk, blkKids, _ := registryNodes(peKids[0])
+	if cls, _ := blk.get("class"); cls != vStr("IOBlockStorageDevice") {
+		t.Fatalf("wrapper class = %v, want IOBlockStorageDevice", cls)
+	}
+	if id, _ := blk.get("id"); id != vNum(50) {
+		t.Fatalf("wrapper id = %v, want 50", id)
+	}
+	if len(blkKids) != 1 {
+		t.Fatalf("got %d IOBlockStorageDevice children, want 1", len(blkKids))
+	}
+	child, _, _ := registryNodes(blkKids[0])
+	if name, _ := child.get("name"); name != vStr("APPLE SSD") {
+		t.Fatalf("child name = %v, want APPLE SSD", name)
+	}
+
+	// End-to-end refreshRegistry migration from version 16 without a retained device tree.
+	tmpRoot := t.TempDir()
+	dir := filepath.Join(tmpRoot, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dt, err := parseDT(tinyTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v16 := buildRegistry(dt, false)
+	// Strip the IOBlockStorageDevice wrapper to simulate a version 16 registry.
+	platform := v16.children[0]
+	unwrapped := false
+	for i, child := range platform.children {
+		if child.class == "IOBlockStorageDevice" && len(child.children) == 1 {
+			platform.children[i] = child.children[0]
+			unwrapped = true
+			break
+		}
+	}
+	if !unwrapped {
+		t.Fatal("buildRegistry did not wrap APPLE SSD under IOBlockStorageDevice")
+	}
+	regPath := filepath.Join(dir, registryFile)
+	if err := os.WriteFile(regPath, serializeRegistry(nodeValue(v16)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(tmpRoot, ""); err != nil || !made {
+		t.Fatalf("refreshRegistry v16 -> v17: made=%v, err=%v", made, err)
+	}
+	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
+	if err != nil || string(stamp) != registryVersion {
+		t.Fatalf("stamp = %q (%v), want %q", stamp, err, registryVersion)
+	}
+	migrated, err := readRegistry(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mTopKids, _ := registryNodes(migrated)
+	_, mPeKids, _ := registryNodes(mTopKids[0])
+	foundWrapper := false
+	for _, svc := range mPeKids {
+		n, kids, _ := registryNodes(svc)
+		if cls, _ := n.get("class"); cls == vStr("IOBlockStorageDevice") && len(kids) == 1 {
+			c, _, _ := registryNodes(kids[0])
+			if nm, _ := c.get("name"); nm == vStr("APPLE SSD") {
+				foundWrapper = true
+				break
+			}
+		}
+	}
+	if !foundWrapper {
+		t.Fatal("migrated v16 registry missing IOBlockStorageDevice wrapper around APPLE SSD")
+	}
+	if made, err := refreshRegistry(tmpRoot, ""); err != nil || made {
+		t.Fatalf("second refreshRegistry after v17 migration: made=%v, err=%v (want no-op)", made, err)
+	}
+}
+
+func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
+	writeFile := func(path string, data []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertGone := func(path string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, err=%v", path, err)
+		}
+	}
+	assertExists := func(path string) {
+		t.Helper()
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("expected %s to exist, err=%v", path, err)
+		}
+	}
+
+	mobileRel := filepath.Join("private", "var", "mobile", "Library", "Caches", "com.apple.MobileGestalt.plist")
+	groupRel := filepath.Join("private", "var", "containers", "Shared", "SystemGroup",
+		"systemgroup.com.apple.mobilegestaltcache", "Library", "Caches", "com.apple.MobileGestalt.plist")
+
+	// Rebuild from retained DeviceTree for phone (17 -> 18) and iPad (pad-8 -> pad-9).
+	for _, tc := range []struct {
+		name, oldStamp, wantStamp string
+		tree                      []byte
+	}{
+		{"phone", "17\n", registryVersion, tinyTree()},
+		{"ipad", "pad-8\n", padRegistryVersion, padTree()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tree := filepath.Join(t.TempDir(), "DeviceTree")
+			writeFile(tree, tc.tree)
+			if err := installRegistry(root, tree); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(filepath.Join(root, registryDir, registryStamp), []byte(tc.oldStamp))
+			mobileCache := filepath.Join(root, mobileRel)
+			groupCache := filepath.Join(root, groupRel)
+			writeFile(mobileCache, []byte("stale-mobile"))
+			writeFile(groupCache, []byte("stale-group"))
+
+			if made, err := refreshRegistry(root, ""); err != nil || !made {
+				t.Fatalf("refresh from %q: made=%v, err=%v", tc.oldStamp, made, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(root, registryDir, registryStamp)); err != nil || string(b) != tc.wantStamp {
+				t.Fatalf("stamp = %q (%v), want %q", b, err, tc.wantStamp)
+			}
+			assertGone(mobileCache)
+			assertGone(groupCache)
+
+			// A second no-op refresh must leave freshly regenerated cache files untouched.
+			writeFile(mobileCache, []byte("fresh-mobile"))
+			writeFile(groupCache, []byte("fresh-group"))
+			if made, err := refreshRegistry(root, ""); err != nil || made {
+				t.Fatalf("second refresh: made=%v, err=%v (want no-op)", made, err)
+			}
+			assertExists(mobileCache)
+			assertExists(groupCache)
+		})
+	}
+
+	// Legacy migration from 17\n without a retained DeviceTree clears both cache files.
+	t.Run("legacy-v17", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, registryDir)
+		dt, err := parseDT(tinyTree())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt, false)), "17\n"); err != nil {
+			t.Fatal(err)
+		}
+		mobileCache := filepath.Join(root, mobileRel)
+		groupCache := filepath.Join(root, groupRel)
+		writeFile(mobileCache, []byte("stale-mobile"))
+		writeFile(groupCache, []byte("stale-group"))
+
+		if made, err := refreshRegistry(root, ""); err != nil || !made {
+			t.Fatalf("migrate from 17: made=%v, err=%v", made, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != registryVersion {
+			t.Fatalf("stamp = %q (%v), want %q", b, err, registryVersion)
+		}
+		assertGone(mobileCache)
+		assertGone(groupCache)
+	})
+
+	// Symlinked directories or cache files pointing outside root are never followed.
+	t.Run("symlinks-skipped", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		outsideMobile := filepath.Join(outside, "mobile.plist")
+		outsideGroupDir := filepath.Join(outside, "group")
+		outsideGroup := filepath.Join(outsideGroupDir, "Library", "Caches", "com.apple.MobileGestalt.plist")
+		writeFile(outsideMobile, []byte("keep-outside-mobile"))
+		writeFile(outsideGroup, []byte("keep-outside-group"))
+
+		mobileCache := filepath.Join(root, mobileRel)
+		if err := os.MkdirAll(filepath.Dir(mobileCache), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideMobile, mobileCache); err != nil {
+			t.Fatal(err)
+		}
+		sgDir := filepath.Join(root, "private", "var", "containers", "Shared", "SystemGroup")
+		if err := os.MkdirAll(sgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkGroup := filepath.Join(sgDir, "linked-group")
+		if err := os.Symlink(outsideGroupDir, linkGroup); err != nil {
+			t.Fatal(err)
+		}
+
+		clearMobileGestaltCache(root)
+		assertExists(outsideMobile)
+		assertExists(outsideGroup)
+		assertExists(mobileCache)
+		assertExists(linkGroup)
+	})
 }
