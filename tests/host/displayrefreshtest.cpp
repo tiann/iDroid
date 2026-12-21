@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of live display refresh rate selection, wire encoding, validation, and clamping.
+// Host test of live display refresh rate selection, wire encoding, validation, clamping,
+// and DisplayPace release pacing.
 //   scripts/test-host.sh
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <mutex>
+#include <thread>
+#include <vector>
 
+#include "../../gpu/host/display_pace.hpp"
 #include "../../kernel/display_link.h"
 
 namespace {
@@ -235,6 +242,203 @@ void test_period_clamping() {
   check(display_clamp_period_ns(-1, k60Hz) == -1, "negative guest period stays unchanged");
 }
 
+int64_t ms_since(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+void test_display_pace() {
+  constexpr int64_t k120Hz = 8333333;
+  constexpr int64_t k90Hz = 11111111;
+  constexpr int64_t k60Hz = 16666666;
+  constexpr int64_t kLongCapNs = 400000000;  // 400 ms synthetic cap for deterministic wakeup checks
+
+  check(!DisplayPace::is_throttled(k120Hz, 0), "unset live period is not throttled");
+  check(!DisplayPace::is_throttled(k120Hz, k120Hz), "matching 120 Hz is not throttled");
+  check(!DisplayPace::is_throttled(k120Hz, k120Hz + k120Hz / 16), "minor jitter stays unthrottled");
+  check(DisplayPace::is_throttled(k120Hz, k90Hz), "120 -> 90 Hz cap is throttled");
+  check(DisplayPace::is_throttled(k120Hz, k60Hz), "120 -> 60 Hz cap is throttled");
+  check(!DisplayPace::is_throttled(k60Hz, k120Hz), "faster display than guest is not throttled");
+
+  struct Sink {
+    std::mutex lock;
+    std::condition_variable cv;
+    bool block_first = false;
+    bool entered_blocked = false;
+    bool allow_unblock = false;
+    struct Event {
+      uint64_t name;
+      uint64_t value;
+      std::chrono::steady_clock::time_point at;
+    };
+    std::vector<Event> events;
+
+    static void on_release(void* ctx, uint64_t name, uint64_t value) {
+      auto* self = static_cast<Sink*>(ctx);
+      std::unique_lock<std::mutex> hold(self->lock);
+      if (self->block_first) {
+        self->block_first = false;
+        self->entered_blocked = true;
+        self->cv.notify_all();
+        self->cv.wait(hold, [&] { return self->allow_unblock; });
+      }
+      self->events.push_back({name, value, std::chrono::steady_clock::now()});
+      self->cv.notify_all();
+    }
+
+    bool wait_count(size_t n, int timeout_ms = 500) {
+      std::unique_lock<std::mutex> hold(lock);
+      return cv.wait_for(hold, std::chrono::milliseconds(timeout_ms),
+                         [&] { return events.size() >= n; });
+    }
+
+    void clear() {
+      std::lock_guard<std::mutex> hold(lock);
+      events.clear();
+      block_first = false;
+      entered_blocked = false;
+      allow_unblock = false;
+    }
+  } sink;
+
+  DisplayPace pace;
+  pace.set_release_callback(&Sink::on_release, &sink);
+  pace.set_active(true);
+  pace.set_period(k120Hz);
+
+  // Native 120 Hz never defers release.
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool any_deferred = false;
+    for (int i = 0; i < 6; ++i) any_deferred |= pace.defer_release(k120Hz, 1, static_cast<uint64_t>(i));
+    check(!any_deferred && ms_since(t0) < 20, "native 120 Hz releases immediately without deferring");
+  }
+
+  // Throttled 120 -> 60 Hz: first frame releases immediately; next 3 return non-blocking and fire spaced at ~16.7 ms.
+  pace.set_period(k60Hz);
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    check(!pace.defer_release(k120Hz, 10, 1), "first throttled frame releases immediately");
+    check(pace.defer_release(k120Hz, 10, 2), "second throttled frame defers release");
+    check(pace.defer_release(k120Hz, 10, 3), "third throttled frame defers release");
+    check(pace.defer_release(k120Hz, 10, 4), "fourth throttled frame defers release");
+    check(ms_since(t0) < 15, "defer_release does not block caller thread");
+    check(sink.wait_count(3, 300), "three deferred 60 Hz releases fire");
+    const auto span = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          sink.events[2].at - t0)
+                          .count();
+    check(span >= 40 && span < 150 && sink.events[0].value == 2 && sink.events[1].value == 3 &&
+              sink.events[2].value == 4,
+          "deferred 60 Hz releases fire in FIFO order over ~50 ms");
+  }
+
+  // Step-down 90 -> 60 Hz with items already queued slows remaining releases to 60 Hz spacing.
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  sink.clear();
+  pace.set_period(k90Hz);
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    check(!pace.defer_release(k120Hz, 15, 1), "first 90 Hz frame releases immediately");
+    check(pace.defer_release(k120Hz, 15, 2), "second 90 Hz frame queues");
+    check(pace.defer_release(k120Hz, 15, 3), "third 90 Hz frame queues");
+    check(pace.defer_release(k120Hz, 15, 4), "fourth 90 Hz frame queues");
+    pace.set_period(k60Hz);
+    check(sink.wait_count(3, 300), "90 -> 60 Hz step-down fires all 3 queued releases");
+    const auto span = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          sink.events[2].at - t0)
+                          .count();
+    check(span >= 44 && span < 150, "90 -> 60 Hz step-down spaces queued items at ~60 Hz");
+  }
+
+  // Idle gap longer than 2 periods re-anchors with immediate release on the first frame back.
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  sink.clear();
+  check(!pace.defer_release(k120Hz, 20, 1), "first frame after idle gap releases immediately");
+
+  // Recovery back to 120 Hz flushes queued releases immediately and keeps strict FIFO with concurrent kSwap.
+  pace.set_active(false);
+  pace.set_active(true);
+  pace.set_period(kLongCapNs);
+  sink.clear();
+  sink.block_first = true;
+  check(!pace.defer_release(k120Hz, 30, 1), "anchor frame before recovery check");
+  check(pace.defer_release(k120Hz, 30, 2), "queued release waits under long cap");
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  {
+    const auto recover_at = std::chrono::steady_clock::now();
+    pace.set_period(k120Hz);
+    {
+      std::unique_lock<std::mutex> hold(sink.lock);
+      check(sink.cv.wait_for(hold, std::chrono::milliseconds(150),
+                             [&] { return sink.entered_blocked; }),
+            "recovery to 120 Hz wakes worker immediately");
+    }
+    bool caller_returned = false;
+    std::thread caller([&] {
+      const bool deferred = pace.defer_release(k120Hz, 30, 3);
+      std::lock_guard<std::mutex> hold(sink.lock);
+      caller_returned = !deferred;
+      if (!deferred) sink.events.push_back({30, 3, std::chrono::steady_clock::now()});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+      std::lock_guard<std::mutex> hold(sink.lock);
+      check(!caller_returned, "unthrottled defer_release waits for in-flight worker callback");
+      sink.allow_unblock = true;
+    }
+    sink.cv.notify_all();
+    caller.join();
+    check(sink.wait_count(2, 150) && sink.events[0].value == 2 && sink.events[1].value == 3,
+          "recovery flush preserves strict FIFO order with concurrent immediate release");
+    const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             sink.events[0].at - recover_at)
+                             .count();
+    check(wake_ms >= 0 && wake_ms < 200, "recovery flush completes promptly");
+  }
+
+  // Hiding or disconnecting flushes queued releases immediately without stale anchor.
+  pace.set_period(kLongCapNs);
+  sink.clear();
+  check(!pace.defer_release(k120Hz, 40, 1), "anchor frame before hide check");
+  check(pace.defer_release(k120Hz, 40, 2), "queued release waits before hide");
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  {
+    const auto hide_at = std::chrono::steady_clock::now();
+    pace.set_active(false);
+    check(sink.wait_count(1, 150), "hiding display flushes queued release");
+    const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             sink.events[0].at - hide_at)
+                             .count();
+    check(wake_ms >= 0 && wake_ms < 150 && sink.events[0].value == 2,
+          "hide flush wakes immediately");
+  }
+
+  // flush_name flushes only the target event before unname while keeping other names queued.
+  pace.set_active(true);
+  pace.set_period(kLongCapNs);
+  sink.clear();
+  check(!pace.defer_release(k120Hz, 50, 1), "anchor frame before flush_name check");
+  check(pace.defer_release(k120Hz, 50, 2), "event 50 queues");
+  check(pace.defer_release(k120Hz, 60, 1), "event 60 queues");
+  check(pace.defer_release(k120Hz, 50, 3), "second event 50 queues");
+  pace.flush_name(50);
+  {
+    std::lock_guard<std::mutex> hold(sink.lock);
+    check(sink.events.size() == 2 && sink.events[0].name == 50 && sink.events[0].value == 2 &&
+              sink.events[1].name == 50 && sink.events[1].value == 3,
+          "flush_name flushes matching event in FIFO order without disturbing others");
+  }
+
+  // stop() flushes remaining live queue cleanly before returning.
+  pace.stop();
+  {
+    std::lock_guard<std::mutex> hold(sink.lock);
+    check(sink.events.size() == 3 && sink.events[2].name == 60 && sink.events[2].value == 1,
+          "stop() flushes remaining queued releases before returning");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -244,6 +448,7 @@ int main() {
   test_frame_flow_detection();
   test_packet_encoding_and_validation();
   test_period_clamping();
+  test_display_pace();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
