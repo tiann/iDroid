@@ -1,0 +1,944 @@
+From 18347f61852a058f7dc3e641a3ce704f0cb01482 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:07:01 -0700
+Subject: [PATCH 34/36] LC32: harden CP15/coprocessors, guard JIT Run/Step,
+ align commpage, and support legacy blocks & pointer args
+
+---
+ HostFrameworks/LC32/LiveExec32Shared.cpp    |  10 +-
+ HostFrameworks/LC32/arm_dynarmic_cp15.cpp   | 265 ++++++++++++++---
+ HostFrameworks/LC32/arm_dynarmic_cp15.h     |  22 ++
+ HostFrameworks/LC32/block_bridge.h          |   2 +
+ HostFrameworks/LC32/block_bridge.mm         | 305 +++++++++++++++++---
+ HostFrameworks/LC32/dynarmic_core.cpp       |  53 +++-
+ HostFrameworks/LC32/dynarmic_native_jit.cpp |   7 +-
+ 7 files changed, 573 insertions(+), 91 deletions(-)
+
+diff --git a/HostFrameworks/LC32/LiveExec32Shared.cpp b/HostFrameworks/LC32/LiveExec32Shared.cpp
+index 40773b3..bf55b89 100644
+--- a/HostFrameworks/LC32/LiveExec32Shared.cpp
++++ b/HostFrameworks/LC32/LiveExec32Shared.cpp
+@@ -1506,13 +1506,13 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+     u32 commpage = Dynarmic_mmap(0xffff4000, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+     sharedHandle.ucb->MemoryWrite16(commpage + 0x1E, 3); // version
+     sharedHandle.ucb->MemoryWrite32(commpage + 0x20, 0x9000);
+-    sharedHandle.ucb->MemoryWrite8(commpage + 0x22, 1); // number of CPUs
++    sharedHandle.ucb->MemoryWrite8(commpage + 0x22, 2); // number of CPUs
+     sharedHandle.ucb->MemoryWrite8(commpage + 0x24, DYN_PAGE_BITS); // 32-bit page shift
+-    sharedHandle.ucb->MemoryWrite16(commpage + 0x26, 128); // cache line size, 32? 64?
++    sharedHandle.ucb->MemoryWrite16(commpage + 0x26, 64); // cache line size
+     //sharedHandle.ucb->MemoryWrite32(commpage + 0x28, 128); // sched count
+-    sharedHandle.ucb->MemoryWrite8(commpage + 0x34, 1); // active CPU
+-    sharedHandle.ucb->MemoryWrite8(commpage + 0x35, 1); // physical CPU
+-    sharedHandle.ucb->MemoryWrite8(commpage + 0x36, 1); // logical CPU
++    sharedHandle.ucb->MemoryWrite8(commpage + 0x34, 2); // active CPUs
++    sharedHandle.ucb->MemoryWrite8(commpage + 0x35, 2); // physical CPUs
++    sharedHandle.ucb->MemoryWrite8(commpage + 0x36, 2); // logical CPUs
+     sharedHandle.ucb->MemoryWrite8(commpage + 0x37, DYN_PAGE_BITS); // kernel page shift
+     uint32_t memoryLimitBytes = 0x40000000u; // default 1 GiB
+     if(const char *memLimitEnv = getenv("LC32_MEMORY_LIMIT_MB")) {
+diff --git a/HostFrameworks/LC32/arm_dynarmic_cp15.cpp b/HostFrameworks/LC32/arm_dynarmic_cp15.cpp
+index def6449..ed0ef7d 100644
+--- a/HostFrameworks/LC32/arm_dynarmic_cp15.cpp
++++ b/HostFrameworks/LC32/arm_dynarmic_cp15.cpp
+@@ -5,12 +5,43 @@
+ #include "arm_dynarmic_cp15.h"
+ 
+ #include <atomic>
++#include <cstdarg>
++#include <cstdio>
++#include <mutex>
++#include <unordered_set>
++
++#include <mach/mach_time.h>
+ 
+ using Callback = Dynarmic::A32::Coprocessor::Callback;
+ using CallbackOrAccessOneWord = Dynarmic::A32::Coprocessor::CallbackOrAccessOneWord;
+ using CallbackOrAccessTwoWords = Dynarmic::A32::Coprocessor::CallbackOrAccessTwoWords;
+ 
+-static Callback MemoryBarrierCallback() {
++namespace {
++
++constexpr u32 kCntfrqHz = 24000000u;
++constexpr u32 kMidrCortexA9R3P0 = 0x413FC090u;
++constexpr u32 kCtrArmv7 = 0x83338003u;
++
++Callback NoopCallback() {
++    const auto callback =
++        static_cast<u64 (*)(void *, u32, u32)>(
++            [](void *, u32, u32) -> u64 {
++                return 0;
++            });
++    return {callback, nullptr};
++}
++
++template <u32 Value>
++Callback ConstantWordCallback() {
++    const auto callback =
++        static_cast<u64 (*)(void *, u32, u32)>(
++            [](void *, u32, u32) -> u64 {
++                return Value;
++            });
++    return {callback, nullptr};
++}
++
++Callback MemoryBarrierCallback() {
+     const auto callback =
+         static_cast<u64 (*)(void *, u32, u32)>(
+             [](void *, u32, u32) -> u64 {
+@@ -21,30 +52,140 @@ static Callback MemoryBarrierCallback() {
+     return {callback, nullptr};
+ }
+ 
++u64 ReadCounter24MHz() {
++    static mach_timebase_info_data_t timebase = {};
++    static std::once_flag timebaseOnce;
++    std::call_once(timebaseOnce, [] {
++        (void)mach_timebase_info(&timebase);
++        if (timebase.denom == 0) {
++            timebase.numer = 125;
++            timebase.denom = 3;
++        }
++    });
++
++    const u64 ticks = mach_absolute_time();
++    if (timebase.numer == 125 && timebase.denom == 3) {
++        return ticks;
++    }
++    const __uint128_t scaled =
++        (static_cast<__uint128_t>(ticks) * timebase.numer * 24u) /
++        (static_cast<__uint128_t>(timebase.denom) * 1000u);
++    return static_cast<u64>(scaled);
++}
++
++Callback Counter24MHzCallback() {
++    const auto callback =
++        static_cast<u64 (*)(void *, u32, u32)>(
++            [](void *, u32, u32) -> u64 {
++                return ReadCounter24MHz();
++            });
++    return {callback, nullptr};
++}
++
++Callback CycleCounterLow32Callback() {
++    const auto callback =
++        static_cast<u64 (*)(void *, u32, u32)>(
++            [](void *, u32, u32) -> u64 {
++                return static_cast<u32>(mach_absolute_time());
++            });
++    return {callback, nullptr};
++}
++
++void LogUnhandledCP15Once(u64 key, const char *format, ...) {
++    static std::mutex seenMutex;
++    static std::unordered_set<u64> seenOps;
++    {
++        std::lock_guard<std::mutex> lock(seenMutex);
++        if (!seenOps.insert(key).second) {
++            return;
++        }
++    }
++    va_list args;
++    va_start(args, format);
++    vfprintf(stderr, format, args);
++    va_end(args);
++}
++
++u64 PackCP15Key(u8 kind, bool flag1, bool flag2, unsigned opc1,
++                unsigned reg1, unsigned reg2, unsigned reg3, unsigned opc2) {
++    return (static_cast<u64>(kind) << 56) |
++           (static_cast<u64>(flag1 ? 1u : 0u) << 55) |
++           (static_cast<u64>(flag2 ? 1u : 0u) << 54) |
++           (static_cast<u64>(opc1 & 0xFFu) << 40) |
++           (static_cast<u64>(reg1 & 0xFFu) << 32) |
++           (static_cast<u64>(reg2 & 0xFFu) << 24) |
++           (static_cast<u64>(reg3 & 0xFFu) << 16) |
++           static_cast<u64>(opc2 & 0xFFFFu);
++}
++
++} // namespace
++
++std::optional<Callback> ArmDynarmicIgnoredCoprocessor::CompileInternalOperation(
++        bool, unsigned, CoprocReg, CoprocReg, CoprocReg, unsigned) {
++    return NoopCallback();
++}
++
++CallbackOrAccessOneWord ArmDynarmicIgnoredCoprocessor::CompileSendOneWord(
++        bool, unsigned, CoprocReg, CoprocReg, unsigned) {
++    return NoopCallback();
++}
++
++CallbackOrAccessTwoWords ArmDynarmicIgnoredCoprocessor::CompileSendTwoWords(
++        bool, unsigned, CoprocReg) {
++    return NoopCallback();
++}
++
++CallbackOrAccessOneWord ArmDynarmicIgnoredCoprocessor::CompileGetOneWord(
++        bool, unsigned, CoprocReg, CoprocReg, unsigned) {
++    return NoopCallback();
++}
++
++CallbackOrAccessTwoWords ArmDynarmicIgnoredCoprocessor::CompileGetTwoWords(
++        bool, unsigned, CoprocReg) {
++    return NoopCallback();
++}
++
++std::optional<Callback> ArmDynarmicIgnoredCoprocessor::CompileLoadWords(
++        bool, bool, CoprocReg, std::optional<u8>) {
++    return NoopCallback();
++}
++
++std::optional<Callback> ArmDynarmicIgnoredCoprocessor::CompileStoreWords(
++        bool, bool, CoprocReg, std::optional<u8>) {
++    return NoopCallback();
++}
++
++const std::shared_ptr<Dynarmic::A32::Coprocessor> &ArmDynarmicSharedIgnoredCoprocessor() {
++    static const std::shared_ptr<Dynarmic::A32::Coprocessor> instance =
++        std::make_shared<ArmDynarmicIgnoredCoprocessor>();
++    return instance;
++}
++
+ std::optional<Callback> DynarmicCP15::CompileInternalOperation(bool two, unsigned opc1,
+                                                                CoprocReg CRd, CoprocReg CRn,
+                                                                CoprocReg CRm, unsigned opc2) {
+-    printf("CompileInternalOperation two=%d, opc1=%u, CRd=%d, CRn=%d, CRm=%d, opc2=%u\n", two, opc1, CRd, CRn, CRm, opc2);
+-    return std::nullopt;
++    LogUnhandledCP15Once(
++        PackCP15Key(1, two, false, opc1, static_cast<unsigned>(CRd),
++                    static_cast<unsigned>(CRn), static_cast<unsigned>(CRm), opc2),
++        "LC32: unhandled CP15 CDP two=%d opc1=%u CRd=%d CRn=%d CRm=%d opc2=%u (no-op)\n",
++        two, opc1, static_cast<int>(CRd), static_cast<int>(CRn),
++        static_cast<int>(CRm), opc2);
++    return NoopCallback();
+ }
+ 
+ CallbackOrAccessOneWord DynarmicCP15::CompileSendOneWord(bool two, unsigned opc1, CoprocReg CRn,
+                                                          CoprocReg CRm, unsigned opc2) {
+-    printf("CompileSendOneWord two=%d, opc1=%u, CRn=%d, CRm=%d, opc2=%u\n", two, opc1, CRn, CRm, opc2);
+-    if (!two && CRn == CoprocReg::C7 && opc1 == 0 && CRm == CoprocReg::C5 && opc2 == 4) {
+-        // CP15_FLUSH_PREFETCH_BUFFER
+-        return MemoryBarrierCallback();
+-    }
+-
+-    if (!two && CRn == CoprocReg::C7 && opc1 == 0 && CRm == CoprocReg::C10) {
+-        switch (opc2) {
+-        case 4:
+-            // CP15_DATA_SYNC_BARRIER
++    if (!two && opc1 == 0 && CRn == CoprocReg::C7) {
++        if (CRm == CoprocReg::C5 && opc2 == 4) {
++            // CP15_FLUSH_PREFETCH_BUFFER (ISB)
+             return MemoryBarrierCallback();
+-        case 5:
+-            // CP15_DATA_MEMORY_BARRIER
++        }
++        if (CRm == CoprocReg::C10 && (opc2 == 4 || opc2 == 5)) {
++            // CP15_DATA_SYNC_BARRIER / CP15_DATA_MEMORY_BARRIER (DSB / DMB)
+             return MemoryBarrierCallback();
+         }
++        // ARMv6/v7 cache maintenance and branch-predictor invalidation MCRs.
++        return NoopCallback();
+     }
+ 
+     if (!two && CRn == CoprocReg::C13 && opc1 == 0 && CRm == CoprocReg::C0 && opc2 == 2) {
+@@ -52,52 +193,96 @@ CallbackOrAccessOneWord DynarmicCP15::CompileSendOneWord(bool two, unsigned opc1
+         return &uprw;
+     }
+ 
+-    return {};
++    LogUnhandledCP15Once(
++        PackCP15Key(2, two, false, opc1, static_cast<unsigned>(CRn),
++                    static_cast<unsigned>(CRm), 0, opc2),
++        "LC32: unhandled CP15 MCR two=%d opc1=%u CRn=%d CRm=%d opc2=%u (no-op)\n",
++        two, opc1, static_cast<int>(CRn), static_cast<int>(CRm), opc2);
++    return NoopCallback();
+ }
+ 
+ CallbackOrAccessTwoWords DynarmicCP15::CompileSendTwoWords(bool two, unsigned opc, CoprocReg CRm) {
+-    printf("CompileSendTwoWords two=%d, opc=%u, CRm=%d\n", two, opc, CRm);
+-    return std::monostate{};
++    LogUnhandledCP15Once(
++        PackCP15Key(3, two, false, opc, static_cast<unsigned>(CRm), 0, 0, 0),
++        "LC32: unhandled CP15 MCRR two=%d opc=%u CRm=%d (no-op)\n",
++        two, opc, static_cast<int>(CRm));
++    return NoopCallback();
+ }
+ 
+ CallbackOrAccessOneWord DynarmicCP15::CompileGetOneWord(bool two, unsigned opc1, CoprocReg CRn,
+                                                         CoprocReg CRm, unsigned opc2) {
+-    if (!two && CRn == CoprocReg::C13 && opc1 == 0 && CRm == CoprocReg::C0) {
+-        switch (opc2) {
+-        case 2:
+-            // CP15_THREAD_UPRW
+-            return &uprw;
+-        case 3:
+-            // CP15_THREAD_URO
+-            return &uro;
++    if (!two && opc1 == 0) {
++        if (CRn == CoprocReg::C0 && CRm == CoprocReg::C0) {
++            switch (opc2) {
++            case 0:
++                // MIDR (Cortex-A9 r3p0)
++                return ConstantWordCallback<kMidrCortexA9R3P0>();
++            case 1:
++                // CTR (Cache Type Register)
++                return ConstantWordCallback<kCtrArmv7>();
++            default:
++                break;
++            }
++        }
++        if (CRn == CoprocReg::C9 && CRm == CoprocReg::C13 && opc2 == 0) {
++            // PMCCNTR (low 32 bits of mach_absolute_time)
++            return CycleCounterLow32Callback();
++        }
++        if (CRn == CoprocReg::C13 && CRm == CoprocReg::C0) {
++            switch (opc2) {
++            case 2:
++                // CP15_THREAD_UPRW
++                return &uprw;
++            case 3:
++                // CP15_THREAD_URO
++                return &uro;
++            default:
++                break;
++            }
++        }
++        if (CRn == CoprocReg::C14 && CRm == CoprocReg::C0 && opc2 == 0) {
++            // CNTFRQ (24 MHz)
++            return ConstantWordCallback<kCntfrqHz>();
+         }
+     }
+ 
+-    return {};
++    LogUnhandledCP15Once(
++        PackCP15Key(4, two, false, opc1, static_cast<unsigned>(CRn),
++                    static_cast<unsigned>(CRm), 0, opc2),
++        "LC32: unhandled CP15 MRC two=%d opc1=%u CRn=%d CRm=%d opc2=%u (returning 0)\n",
++        two, opc1, static_cast<int>(CRn), static_cast<int>(CRm), opc2);
++    return NoopCallback();
+ }
+ 
+ CallbackOrAccessTwoWords DynarmicCP15::CompileGetTwoWords(bool two, unsigned opc, CoprocReg CRm) {
+-    printf("CompileGetTwoWords two=%d, opc=%u, CRm=%d\n", two, opc, CRm);
+-    if (!two && opc == 0 && CRm == CoprocReg::C14) {
+-        // CNTPCT
+-        const auto callback = static_cast<u64 (*)(void*, u32, u32)>(
+-            [](void* arg, u32, u32) -> u64 {
+-                return 0x10000000000;
+-            });
+-        return Dynarmic::A32::Coprocessor::Callback{callback, nullptr};
++    if (!two && CRm == CoprocReg::C14 && (opc == 0 || opc == 1)) {
++        // CNTPCT (opc == 0) / CNTVCT (opc == 1)
++        return Counter24MHzCallback();
+     }
+ 
+-    return {};
++    LogUnhandledCP15Once(
++        PackCP15Key(5, two, false, opc, static_cast<unsigned>(CRm), 0, 0, 0),
++        "LC32: unhandled CP15 MRRC two=%d opc=%u CRm=%d (returning 0)\n",
++        two, opc, static_cast<int>(CRm));
++    return NoopCallback();
+ }
+ 
+ std::optional<Callback> DynarmicCP15::CompileLoadWords(bool two, bool long_transfer, CoprocReg CRd,
+                                                        std::optional<u8> option) {
+-    printf("CompileLoadWords two=%d, CRd=%d\n", two, CRd);
+-    return std::nullopt;
++    LogUnhandledCP15Once(
++        PackCP15Key(6, two, long_transfer, option.value_or(0),
++                    static_cast<unsigned>(CRd), 0, 0, option.has_value() ? 1u : 0u),
++        "LC32: unhandled CP15 LDC two=%d long=%d CRd=%d (no-op)\n",
++        two, long_transfer, static_cast<int>(CRd));
++    return NoopCallback();
+ }
+ 
+ std::optional<Callback> DynarmicCP15::CompileStoreWords(bool two, bool long_transfer, CoprocReg CRd,
+                                                         std::optional<u8> option) {
+-    printf("CompileStoreWords two=%d, CRd=%d\n", two, CRd);
+-    return std::nullopt;
++    LogUnhandledCP15Once(
++        PackCP15Key(7, two, long_transfer, option.value_or(0),
++                    static_cast<unsigned>(CRd), 0, 0, option.has_value() ? 1u : 0u),
++        "LC32: unhandled CP15 STC two=%d long=%d CRd=%d (no-op)\n",
++        two, long_transfer, static_cast<int>(CRd));
++    return NoopCallback();
+ }
+diff --git a/HostFrameworks/LC32/arm_dynarmic_cp15.h b/HostFrameworks/LC32/arm_dynarmic_cp15.h
+index 72483b0..a999b8b 100644
+--- a/HostFrameworks/LC32/arm_dynarmic_cp15.h
++++ b/HostFrameworks/LC32/arm_dynarmic_cp15.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <memory>
+ #include <optional>
+ 
+@@ -19,6 +20,27 @@ using u16 = std::uint16_t;
+ using u32 = std::uint32_t;
+ using u64 = std::uint64_t;
+ 
++class ArmDynarmicIgnoredCoprocessor final : public Dynarmic::A32::Coprocessor {
++public:
++    using CoprocReg = Dynarmic::A32::CoprocReg;
++
++    std::optional<Callback> CompileInternalOperation(bool two, unsigned opc1, CoprocReg CRd,
++                                                     CoprocReg CRn, CoprocReg CRm,
++                                                     unsigned opc2) override;
++    CallbackOrAccessOneWord CompileSendOneWord(bool two, unsigned opc1, CoprocReg CRn,
++                                               CoprocReg CRm, unsigned opc2) override;
++    CallbackOrAccessTwoWords CompileSendTwoWords(bool two, unsigned opc, CoprocReg CRm) override;
++    CallbackOrAccessOneWord CompileGetOneWord(bool two, unsigned opc1, CoprocReg CRn, CoprocReg CRm,
++                                              unsigned opc2) override;
++    CallbackOrAccessTwoWords CompileGetTwoWords(bool two, unsigned opc, CoprocReg CRm) override;
++    std::optional<Callback> CompileLoadWords(bool two, bool long_transfer, CoprocReg CRd,
++                                             std::optional<u8> option) override;
++    std::optional<Callback> CompileStoreWords(bool two, bool long_transfer, CoprocReg CRd,
++                                              std::optional<u8> option) override;
++};
++
++const std::shared_ptr<Dynarmic::A32::Coprocessor> &ArmDynarmicSharedIgnoredCoprocessor();
++
+ class DynarmicCP15 final : public Dynarmic::A32::Coprocessor {
+ public:
+     using CoprocReg = Dynarmic::A32::CoprocReg;
+diff --git a/HostFrameworks/LC32/block_bridge.h b/HostFrameworks/LC32/block_bridge.h
+index 09e87c9..8ebd24d 100644
+--- a/HostFrameworks/LC32/block_bridge.h
++++ b/HostFrameworks/LC32/block_bridge.h
+@@ -10,6 +10,8 @@ extern "C" {
+ #endif
+ 
+ uint64_t LC32CreateHostBlock(uint32_t guest_block);
++uint64_t LC32CreateHostBlockWithSignatureHint(
++    uint32_t guest_block, const char *signature_hint);
+ bool LC32SubmitTypedGuestSelectorCallback(
+     uint32_t guestSelf,
+     uint32_t guestSelector,
+diff --git a/HostFrameworks/LC32/block_bridge.mm b/HostFrameworks/LC32/block_bridge.mm
+index 1c71ff6..b0e587a 100644
+--- a/HostFrameworks/LC32/block_bridge.mm
++++ b/HostFrameworks/LC32/block_bridge.mm
+@@ -60,8 +60,42 @@ enum class BlockValueKind : uint32_t {
+     Unsigned64 = LC32GuestBlockValueUnsigned64,
+     Range = LC32GuestBlockValueRange,
+     CharPointer = LC32GuestBlockValueCharPointer,
++    // Host-direct-only indirect pointer encodings. These are not part of the
++    // fixed LC32GuestBlockCallbackDescriptor guest-executor ABI.
++    ObjectPointer = 100,
++    Signed32Pointer = 101,
++    Unsigned32Pointer = 102,
++    Signed64Pointer = 103,
++    Unsigned64Pointer = 104,
+ };
+ 
++static bool IsPointerValueKind(BlockValueKind kind) {
++    switch(kind) {
++        case BlockValueKind::CharPointer:
++        case BlockValueKind::ObjectPointer:
++        case BlockValueKind::Signed32Pointer:
++        case BlockValueKind::Unsigned32Pointer:
++        case BlockValueKind::Signed64Pointer:
++        case BlockValueKind::Unsigned64Pointer:
++            return true;
++        default:
++            return false;
++    }
++}
++
++static bool IsHostOnlyPointerKind(BlockValueKind kind) {
++    switch(kind) {
++        case BlockValueKind::ObjectPointer:
++        case BlockValueKind::Signed32Pointer:
++        case BlockValueKind::Unsigned32Pointer:
++        case BlockValueKind::Signed64Pointer:
++        case BlockValueKind::Unsigned64Pointer:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ struct BlockSignature {
+     BlockValueKind result = BlockValueKind::Void;
+     std::array<BlockValueKind, MaxLogicalArguments> arguments = {};
+@@ -264,12 +298,42 @@ static bool ConsumeValueType(const char *&cursor, bool allowVoid,
+         case '^': {
+             cursor++;
+             SkipQualifiers(cursor);
+-            if(*cursor != 'B' && *cursor != 'c' && *cursor != 'C') {
+-                return false;
++            switch(*cursor) {
++                case 'B':
++                case 'c':
++                case 'C':
++                    cursor++;
++                    kind = BlockValueKind::CharPointer;
++                    return true;
++                case 'i':
++                case 'l':
++                    // Apple's ObjC type encoding defines 'l'/'L' as 32-bit on
++                    // both ILP32 and LP64 targets; 'q'/'Q' represent 64-bit.
++                    cursor++;
++                    kind = BlockValueKind::Signed32Pointer;
++                    return true;
++                case 'I':
++                case 'L':
++                    cursor++;
++                    kind = BlockValueKind::Unsigned32Pointer;
++                    return true;
++                case 'q':
++                    cursor++;
++                    kind = BlockValueKind::Signed64Pointer;
++                    return true;
++                case 'Q':
++                    cursor++;
++                    kind = BlockValueKind::Unsigned64Pointer;
++                    return true;
++                case '@':
++                    if(!ConsumeObjectType(cursor, false)) {
++                        return false;
++                    }
++                    kind = BlockValueKind::ObjectPointer;
++                    return true;
++                default:
++                    return false;
+             }
+-            cursor++;
+-            kind = BlockValueKind::CharPointer;
+-            return true;
+         }
+         case '{':
+             if(!ConsumeRangeType(cursor)) return false;
+@@ -285,7 +349,7 @@ static bool ParseBlockSignature(const char *encoding,
+     const char *cursor = encoding;
+     if(!ConsumeValueType(cursor, true, signature.result)) return false;
+     if(signature.result == BlockValueKind::Range ||
+-       signature.result == BlockValueKind::CharPointer) {
++       IsPointerValueKind(signature.result)) {
+         return false;
+     }
+     SkipOffset(cursor);
+@@ -305,24 +369,99 @@ static bool ParseBlockSignature(const char *encoding,
+     return true;
+ }
+ 
+-class GuestCharPointerStorage {
++static id HostObjectForGuestResult(u32 guestObject);
++
++class GuestPointerStorage {
+ public:
+-    GuestCharPointerStorage() {
++    GuestPointerStorage() {
+         originalStackPointer = threadHandle.jit->Regs()[Reg::SP];
+     }
+ 
+-    ~GuestCharPointerStorage() {
++    ~GuestPointerStorage() {
++        std::array<u64, MaxLogicalArguments> rawValues = {};
++        std::array<bool, MaxLogicalArguments> readOk = {};
+         for(size_t index = 0; index < count; index++) {
+-            char value = 0;
+-            if(Dynarmic_mem_1read(entries[index].guestPointer,
+-                    sizeof(value), &value) == 0) {
+-                *entries[index].hostPointer = value;
++            const Entry &entry = entries[index];
++            switch(entry.kind) {
++                case BlockValueKind::CharPointer: {
++                    char value = 0;
++                    if(Dynarmic_mem_1read(entry.guestPointer,
++                            sizeof(value), &value) == 0) {
++                        rawValues[index] = static_cast<uint8_t>(value);
++                        readOk[index] = true;
++                    }
++                    break;
++                }
++                case BlockValueKind::ObjectPointer:
++                case BlockValueKind::Signed32Pointer:
++                case BlockValueKind::Unsigned32Pointer: {
++                    u32 value = 0;
++                    if(Dynarmic_mem_1read(entry.guestPointer,
++                            sizeof(value),
++                            reinterpret_cast<char *>(&value)) == 0) {
++                        rawValues[index] = value;
++                        readOk[index] = true;
++                    }
++                    break;
++                }
++                case BlockValueKind::Signed64Pointer:
++                case BlockValueKind::Unsigned64Pointer: {
++                    u64 value = 0;
++                    if(Dynarmic_mem_1read(entry.guestPointer,
++                            sizeof(value),
++                            reinterpret_cast<char *>(&value)) == 0) {
++                        rawValues[index] = value;
++                        readOk[index] = true;
++                    }
++                    break;
++                }
++                default:
++                    break;
+             }
+         }
++        // Restore guest SP before calling back into guest host_self helpers.
+         threadHandle.jit->Regs()[Reg::SP] = originalStackPointer;
++
++        for(size_t index = 0; index < count; index++) {
++            if(!readOk[index]) continue;
++            const Entry &entry = entries[index];
++            switch(entry.kind) {
++                case BlockValueKind::CharPointer:
++                    *static_cast<char *>(entry.hostPointer) =
++                        static_cast<char>(rawValues[index]);
++                    break;
++                case BlockValueKind::Signed32Pointer:
++                case BlockValueKind::Unsigned32Pointer: {
++                    const u32 value = static_cast<u32>(rawValues[index]);
++                    memcpy(entry.hostPointer, &value, sizeof(value));
++                    break;
++                }
++                case BlockValueKind::Signed64Pointer:
++                case BlockValueKind::Unsigned64Pointer: {
++                    const u64 value = rawValues[index];
++                    memcpy(entry.hostPointer, &value, sizeof(value));
++                    break;
++                }
++                case BlockValueKind::ObjectPointer: {
++                    const u32 outGuestObject =
++                        static_cast<u32>(rawValues[index]);
++                    if(outGuestObject == 0) {
++                        *static_cast<id *>(entry.hostPointer) = nil;
++                    } else if(outGuestObject != entry.initialGuestObject) {
++                        id outHostObject =
++                            HostObjectForGuestResult(outGuestObject);
++                        *static_cast<id *>(entry.hostPointer) =
++                            objc_autorelease(objc_retain(outHostObject));
++                    }
++                    break;
++                }
++                default:
++                    break;
++            }
++        }
+     }
+ 
+-    bool Add(char *hostPointer, u32 &guestPointer) {
++    bool Add(BlockValueKind kind, void *hostPointer, u32 &guestPointer) {
+         if(!hostPointer) {
+             guestPointer = 0;
+             return true;
+@@ -331,20 +470,61 @@ public:
+ 
+         u32 &stackPointer = threadHandle.jit->Regs()[Reg::SP];
+         stackPointer -= sizeof(u64);
+-        const char value = *hostPointer;
+-        if(Dynarmic_mem_1write(stackPointer, sizeof(value),
+-                const_cast<char *>(&value)) != 0) {
+-            return false;
++        u32 initialGuestObject = 0;
++        switch(kind) {
++            case BlockValueKind::CharPointer: {
++                const char value = *static_cast<char *>(hostPointer);
++                if(Dynarmic_mem_1write(stackPointer, sizeof(value),
++                        const_cast<char *>(&value)) != 0) {
++                    return false;
++                }
++                break;
++            }
++            case BlockValueKind::Signed32Pointer:
++            case BlockValueKind::Unsigned32Pointer: {
++                u32 value = 0;
++                memcpy(&value, hostPointer, sizeof(value));
++                if(Dynarmic_mem_1write(stackPointer, sizeof(value),
++                        reinterpret_cast<char *>(&value)) != 0) {
++                    return false;
++                }
++                break;
++            }
++            case BlockValueKind::Signed64Pointer:
++            case BlockValueKind::Unsigned64Pointer: {
++                u64 value = 0;
++                memcpy(&value, hostPointer, sizeof(value));
++                if(Dynarmic_mem_1write(stackPointer, sizeof(value),
++                        reinterpret_cast<char *>(&value)) != 0) {
++                    return false;
++                }
++                break;
++            }
++            case BlockValueKind::ObjectPointer: {
++                id inObject = *static_cast<id *>(hostPointer);
++                initialGuestObject = inObject ? [inObject guest_self] : 0;
++                if(Dynarmic_mem_1write(stackPointer,
++                        sizeof(initialGuestObject),
++                        reinterpret_cast<char *>(&initialGuestObject)) != 0) {
++                    return false;
++                }
++                break;
++            }
++            default:
++                return false;
+         }
+-        entries[count++] = {hostPointer, stackPointer};
++        entries[count++] = {kind, hostPointer, stackPointer,
++            initialGuestObject};
+         guestPointer = stackPointer;
+         return true;
+     }
+ 
+ private:
+     struct Entry {
+-        char *hostPointer = nullptr;
++        BlockValueKind kind = BlockValueKind::Void;
++        void *hostPointer = nullptr;
+         u32 guestPointer = 0;
++        u32 initialGuestObject = 0;
+     };
+ 
+     u32 originalStackPointer = 0;
+@@ -381,6 +561,11 @@ static u64 NormalizeGuestResult(BlockValueKind kind, u64 result) {
+             return result;
+         case BlockValueKind::Range:
+         case BlockValueKind::CharPointer:
++        case BlockValueKind::ObjectPointer:
++        case BlockValueKind::Signed32Pointer:
++        case BlockValueKind::Unsigned32Pointer:
++        case BlockValueKind::Signed64Pointer:
++        case BlockValueKind::Unsigned64Pointer:
+             return 0;
+     }
+ }
+@@ -524,7 +709,7 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
+     size_t guestWordCount = 1;
+     size_t hostSlot = 0;
+     guestArguments[0] = context.block;
+-    GuestCharPointerStorage pointerStorage;
++    GuestPointerStorage pointerStorage;
+ 
+     for(size_t index = 0; index < context.signature.argumentCount; index++) {
+         const BlockValueKind kind = context.signature.arguments[index];
+@@ -568,10 +753,15 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
+             case BlockValueKind::Unsigned32:
+                 value = static_cast<u32>(hostArguments[hostSlot++]);
+                 break;
+-            case BlockValueKind::CharPointer: {
+-                char *hostPointer = reinterpret_cast<char *>(
++            case BlockValueKind::CharPointer:
++            case BlockValueKind::ObjectPointer:
++            case BlockValueKind::Signed32Pointer:
++            case BlockValueKind::Unsigned32Pointer:
++            case BlockValueKind::Signed64Pointer:
++            case BlockValueKind::Unsigned64Pointer: {
++                void *hostPointer = reinterpret_cast<void *>(
+                     static_cast<uintptr_t>(hostArguments[hostSlot++]));
+-                if(!pointerStorage.Add(hostPointer, value)) return 0;
++                if(!pointerStorage.Add(kind, hostPointer, value)) return 0;
+                 break;
+             }
+             default:
+@@ -609,6 +799,13 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
+     size_t hostSlot = 0;
+     for(size_t index = 0; index < context.signature.argumentCount; index++) {
+         const BlockValueKind kind = context.signature.arguments[index];
++        if(IsHostOnlyPointerKind(kind)) {
++            fprintf(stderr,
++                "LC32: guest block 0x%x with indirect pointer signature %s "
++                "cannot execute on an unregistered host thread\n",
++                context.block, context.encoding);
++            return 0;
++        }
+         LC32GuestBlockCallbackArgument &argument =
+             descriptor.arguments[index];
+         argument.kind = static_cast<uint32_t>(kind);
+@@ -883,35 +1080,59 @@ extern "C" bool LC32SubmitTypedGuestSelectorCallback(
+     return true;
+ }
+ 
+-extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
++extern "C" u64 LC32CreateHostBlockWithSignatureHint(
++        u32 guestBlock, const char *signatureHint) {
+     const u32 copiedGuestBlock = LC32CopyGuestBlock(guestBlock);
+     if(!copiedGuestBlock) return 0;
+ 
+     GuestBlockLiteral32 literal = {};
+     if(Dynarmic_mem_1read(copiedGuestBlock, sizeof(literal),
+             reinterpret_cast<char *>(&literal)) != 0 ||
+-       !literal.invoke || !literal.descriptor ||
+-       !(literal.flags & BlockHasSignature)) {
++       !literal.invoke) {
+         fprintf(stderr,
+             "LC32: cannot bridge guest block 0x%x without a readable "
+-            "invoke pointer and signature\n", copiedGuestBlock);
++            "invoke pointer\n", copiedGuestBlock);
+         LC32ReleaseGuestBlock(copiedGuestBlock);
+         return 0;
+     }
+ 
+-    u32 signatureAddress = 0;
+-    const u32 signatureOffset = 8 +
+-        ((literal.flags & BlockHasCopyDispose) ? 8 : 0);
+     char encoding[128] = {};
+-    if(Dynarmic_mem_1read(literal.descriptor + signatureOffset,
+-            sizeof(signatureAddress),
+-            reinterpret_cast<char *>(&signatureAddress)) != 0 ||
+-       !ReadCString(signatureAddress, encoding, sizeof(encoding))) {
+-        fprintf(stderr,
+-            "LC32: cannot read signature for guest block 0x%x\n",
+-            copiedGuestBlock);
+-        LC32ReleaseGuestBlock(copiedGuestBlock);
+-        return 0;
++    if(literal.flags & BlockHasSignature) {
++        u32 signatureAddress = 0;
++        const u32 signatureOffset = 8 +
++            ((literal.flags & BlockHasCopyDispose) ? 8 : 0);
++        if(!literal.descriptor ||
++           Dynarmic_mem_1read(literal.descriptor + signatureOffset,
++                sizeof(signatureAddress),
++                reinterpret_cast<char *>(&signatureAddress)) != 0 ||
++           !ReadCString(signatureAddress, encoding, sizeof(encoding))) {
++            fprintf(stderr,
++                "LC32: cannot read signature for guest block 0x%x\n",
++                copiedGuestBlock);
++            LC32ReleaseGuestBlock(copiedGuestBlock);
++            return 0;
++        }
++    } else {
++        const char *fallback =
++            (signatureHint && signatureHint[0] != '\0')
++                ? signatureHint
++                : "v4@?0";
++        if(strlcpy(encoding, fallback, sizeof(encoding)) >=
++           sizeof(encoding)) {
++            fprintf(stderr,
++                "LC32: fallback signature too long for guest block 0x%x\n",
++                copiedGuestBlock);
++            LC32ReleaseGuestBlock(copiedGuestBlock);
++            return 0;
++        }
++        static std::atomic<bool> warnedMissingSignature{false};
++        if(!warnedMissingSignature.exchange(
++                true, std::memory_order_relaxed)) {
++            fprintf(stderr,
++                "LC32: guest block 0x%x lacks BLOCK_HAS_SIGNATURE; "
++                "using fallback signature %s\n",
++                copiedGuestBlock, encoding);
++        }
+     }
+ 
+     BlockSignature signature;
+@@ -941,6 +1162,10 @@ extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
+ #endif
+ }
+ 
++extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
++    return LC32CreateHostBlockWithSignatureHint(guestBlock, nullptr);
++}
++
+ /* Focused integration hook used by test/block_bridge.m. The guest supplies a
+  * real ARM32 block; invoking its native wrapper on a global queue exercises
+  * the same unregistered-host-thread path used by Foundation completion APIs. */
+diff --git a/HostFrameworks/LC32/dynarmic_core.cpp b/HostFrameworks/LC32/dynarmic_core.cpp
+index 7e15f99..d263138 100644
+--- a/HostFrameworks/LC32/dynarmic_core.cpp
++++ b/HostFrameworks/LC32/dynarmic_core.cpp
+@@ -18,10 +18,28 @@ static Dynarmic::HaltReason RunGuestJit(
+         Dynarmic::A32::Jit *jit) {
+     for (;;) {
+         Dynarmic::HaltReason reason;
+-        {
++        try {
+             GuestVmEpochGuard guard(
+                 CurrentGuestVmEpochParticipant());
+             reason = jit->Run();
++        } catch (const std::exception &e) {
++            const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
++            fprintf(stderr,
++                "LC32: Dynarmic JIT exception at pc=0x%08x: %s\n",
++                pc, e.what());
++            SetPendingGuestCrashMessage(
++                "Dynarmic JIT exception at 0x%08x: %s", pc, e.what());
++            RecordGuestStopSignal(SIGILL, true);
++            return LC32HaltReasonTrap;
++        } catch (...) {
++            const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
++            fprintf(stderr,
++                "LC32: unknown Dynarmic JIT exception at pc=0x%08x\n",
++                pc);
++            SetPendingGuestCrashMessage(
++                "Unknown Dynarmic JIT exception at 0x%08x", pc);
++            RecordGuestStopSignal(SIGILL, true);
++            return LC32HaltReasonTrap;
+         }
+         if (!!reason ||
+                 NativeThreadStatePauseRequestedForCurrent()) {
+@@ -33,9 +51,29 @@ static Dynarmic::HaltReason RunGuestJit(
+ 
+ static Dynarmic::HaltReason StepGuestJit(
+         Dynarmic::A32::Jit *jit) {
+-    GuestVmEpochGuard guard(
+-        CurrentGuestVmEpochParticipant());
+-    return jit->Step();
++    try {
++        GuestVmEpochGuard guard(
++            CurrentGuestVmEpochParticipant());
++        return jit->Step();
++    } catch (const std::exception &e) {
++        const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
++        fprintf(stderr,
++            "LC32: Dynarmic JIT step exception at pc=0x%08x: %s\n",
++            pc, e.what());
++        SetPendingGuestCrashMessage(
++            "Dynarmic JIT step exception at 0x%08x: %s", pc, e.what());
++        RecordGuestStopSignal(SIGILL, true);
++        return LC32HaltReasonTrap;
++    } catch (...) {
++        const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
++        fprintf(stderr,
++            "LC32: unknown Dynarmic JIT step exception at pc=0x%08x\n",
++            pc);
++        SetPendingGuestCrashMessage(
++            "Unknown Dynarmic JIT step exception at 0x%08x", pc);
++        RecordGuestStopSignal(SIGILL, true);
++        return LC32HaltReasonTrap;
++    }
+ }
+ 
+ static void ServiceGuestSVC() {
+@@ -105,10 +143,15 @@ bool Dynarmic_nativeInitialize() {
+         Dynarmic::A32::UserConfig config;
+         config.callbacks =
+             DynarmicCallbacks32UserCallbacks(callbacks);
++        const auto &ignoredCoprocessor =
++            ArmDynarmicSharedIgnoredCoprocessor();
++        for (size_t cp = 0; cp < 15; ++cp) {
++            config.coprocessors[cp] = ignoredCoprocessor;
++        }
+         config.coprocessors[15] = DynarmicCallbacks32CP15(callbacks);
+         config.processor_id = 0;
+         config.global_monitor = sharedHandle.monitor;
+-        config.always_little_endian = false;
++        config.always_little_endian = true;
+         config.wall_clock_cntpct = true;
+         config.check_halt_on_memory_access = true;
+         //    config.page_table_pointer_mask_bits = DYN_PAGE_BITS;
+diff --git a/HostFrameworks/LC32/dynarmic_native_jit.cpp b/HostFrameworks/LC32/dynarmic_native_jit.cpp
+index 8d92ca6..2d2f67c 100644
+--- a/HostFrameworks/LC32/dynarmic_native_jit.cpp
++++ b/HostFrameworks/LC32/dynarmic_native_jit.cpp
+@@ -360,10 +360,15 @@ static NativeGuestJit *CreateNativeGuestJit(
+     Dynarmic::A32::UserConfig config;
+     config.callbacks =
+         DynarmicCallbacks32UserCallbacks(runtime->callbacks);
++    const auto &ignoredCoprocessor =
++        ArmDynarmicSharedIgnoredCoprocessor();
++    for (size_t cp = 0; cp < 15; ++cp) {
++        config.coprocessors[cp] = ignoredCoprocessor;
++    }
+     config.coprocessors[15] = DynarmicCallbacks32CP15(runtime->callbacks);
+     config.processor_id = processorId;
+     config.global_monitor = sharedHandle.monitor;
+-    config.always_little_endian = false;
++    config.always_little_endian = true;
+     config.wall_clock_cntpct = true;
+     config.check_halt_on_memory_access = true;
+     config.define_unpredictable_behaviour = true;

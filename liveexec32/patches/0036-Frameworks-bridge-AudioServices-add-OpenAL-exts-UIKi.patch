@@ -1,0 +1,2271 @@
+From 9233366e7f1e4c3be232c846d905fb7ef65059db Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:07:01 -0700
+Subject: [PATCH 36/36] Frameworks: bridge AudioServices, add OpenAL exts,
+ UIKit/StoreKit guards, dead SDKs, guest iAd/Twitter/GKSession, and CG decode
+
+---
+ GuestFrameworks/AudioToolbox/AudioToolbox.m   | 184 +++++++-
+ .../AudioToolbox/LC32AudioToolboxBridge.h     |  10 +
+ GuestFrameworks/CoreGraphics/CoreGraphics.m   |   7 +-
+ GuestFrameworks/GameKit/GKSession+LC32.m      | 244 +++++++++++
+ .../GameKit/GameKit+LC32LegacyBlocks.m        |  46 ++
+ GuestFrameworks/OpenAL/OpenAL.m               |  11 +-
+ GuestFrameworks/StoreKit/StoreKit.m           | 220 +++++++++-
+ GuestFrameworks/Twitter/Twitter.m             | 184 ++++++++
+ GuestFrameworks/UIKit/UIKit.m                 | 400 ++++++++++++++++++
+ GuestFrameworks/iAd/iAd.m                     | 257 +++++++++++
+ GuestMakefile/Makefile                        |  24 ++
+ HostFrameworks/AudioToolbox/AudioToolbox.mm   | 333 +++++++++++++++
+ HostFrameworks/CoreGraphics/CoreGraphics.mm   |  69 ++-
+ HostFrameworks/UIKit/GuestSelectorHooks.mm    |   4 +
+ 14 files changed, 1945 insertions(+), 48 deletions(-)
+ create mode 100644 GuestFrameworks/GameKit/GKSession+LC32.m
+ create mode 100644 GuestFrameworks/Twitter/Twitter.m
+
+diff --git a/GuestFrameworks/AudioToolbox/AudioToolbox.m b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+index 20cc7ed..31caa75 100644
+--- a/GuestFrameworks/AudioToolbox/AudioToolbox.m
++++ b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+@@ -1897,42 +1897,87 @@ OSStatus AudioQueueOfflineRender(AudioQueueRef inAQ,
+         LC32_AUDIO_U32((uintptr_t)ioBuffer), LC32_AUDIO_U32(inNumberFrames));
+ }
+ 
+-// TODO: remaining AudioServices forwarding
++static uint32_t LC32NextSystemSoundID = 0x7F000000u;
++
++static BOOL LC32IsFallbackSystemSoundID(SystemSoundID soundID) {
++    return (uint32_t)soundID >= 0x7F000000u;
++}
++
++static SystemSoundID LC32AllocateFallbackSystemSoundID(void) {
++    return (SystemSoundID)__atomic_fetch_add(
++        &LC32NextSystemSoundID, 1u, __ATOMIC_RELAXED);
++}
++
++static void LC32AudioServicesInvokeCompletion(
++        uint32_t callbackAddress, SystemSoundID soundID, void *clientData) {
++    if(!callbackAddress) return;
++    AudioServicesSystemSoundCompletionProc callback =
++        (AudioServicesSystemSoundCompletionProc)(uintptr_t)callbackAddress;
++    callback(soundID, clientData);
++}
+ 
+ OSStatus AudioServicesAddSystemSoundCompletion(
+         SystemSoundID inSystemSoundID, CFRunLoopRef inRunLoop,
+         CFStringRef inRunLoopMode,
+         AudioServicesSystemSoundCompletionProc inCompletionRoutine,
+         void *inClientData) {
+-    (void)inSystemSoundID;
+-    (void)inRunLoop;
+-    (void)inRunLoopMode;
+-    (void)inCompletionRoutine;
+-    (void)inClientData;
+-    return noErr;
++    if(!inCompletionRoutine) return kAudio_ParamError;
++    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return noErr;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesAddSystemSoundCompletion,
++        LC32_AUDIO_U32(inSystemSoundID),
++        inRunLoop ? [(id)inRunLoop host_self] : 0,
++        inRunLoopMode ? [(id)inRunLoopMode host_self] : 0,
++        LC32_AUDIO_U32((uintptr_t)inCompletionRoutine),
++        LC32_AUDIO_U32((uintptr_t)&LC32AudioServicesInvokeCompletion),
++        LC32_AUDIO_U32((uintptr_t)inClientData));
+ }
+ 
+ void AudioServicesRemoveSystemSoundCompletion(SystemSoundID inSystemSoundID) {
+-    (void)inSystemSoundID;
++    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return;
++    (void)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesRemoveSystemSoundCompletion,
++        LC32_AUDIO_U32(inSystemSoundID));
+ }
+ 
+-static uint32_t LC32NextSystemSoundID = 0x1000;
+-
+ OSStatus AudioServicesCreateSystemSoundID(CFURLRef inFileURL, SystemSoundID *outSystemSoundID) {
+-    (void)inFileURL;
+-    if(outSystemSoundID) {
+-        *outSystemSoundID = (SystemSoundID)__atomic_fetch_add(
+-            &LC32NextSystemSoundID, 1u, __ATOMIC_RELAXED);
++    if(!outSystemSoundID) return kAudio_ParamError;
++    *outSystemSoundID = 0;
++    if(!inFileURL) {
++        *outSystemSoundID = LC32AllocateFallbackSystemSoundID();
++        return noErr;
+     }
+-    return noErr;
++    pthread_once(&LC32AudioToolboxDispatcherOnce,
++        LC32AudioToolboxResolveDispatcher);
++    if(!LC32AudioToolboxDispatcherAddress) {
++        *outSystemSoundID = LC32AllocateFallbackSystemSoundID();
++        return noErr;
++    }
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesCreateSystemSoundID,
++        [(id)inFileURL host_self],
++        LC32_AUDIO_U32((uintptr_t)outSystemSoundID));
+ }
+ 
+ OSStatus AudioServicesDisposeSystemSoundID(SystemSoundID inSystemSoundID) {
+-    return 0;
++    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return noErr;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesDisposeSystemSoundID,
++        LC32_AUDIO_U32(inSystemSoundID));
+ }
+ 
+ void AudioServicesPlaySystemSound(SystemSoundID inSystemSoundID) {
+-    
++    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return;
++    (void)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesPlaySystemSound,
++        LC32_AUDIO_U32(inSystemSoundID));
++}
++
++void AudioServicesPlayAlertSound(SystemSoundID inSystemSoundID) {
++    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return;
++    (void)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesPlayAlertSound,
++        LC32_AUDIO_U32(inSystemSoundID));
+ }
+ 
+ OSStatus AudioQueueAddPropertyListener(AudioQueueRef inAQ, AudioQueuePropertyID inID, AudioQueuePropertyListenerProc inProc, void * inUserData) {
+@@ -1945,8 +1990,95 @@ OSStatus AudioQueueAddPropertyListener(AudioQueueRef inAQ, AudioQueuePropertyID
+         LC32_AUDIO_U32((uintptr_t)inUserData));
+ }
+ 
+-OSStatus AudioServicesSetProperty(AudioServicesPropertyID inPropertyID, UInt32 inSpecifierSize, const void * inSpecifier, UInt32 inPropertyDataSize, const void * inPropertyData) {
+-    return 0;
++static BOOL LC32AudioServicesSpecifierIsFallback(
++        UInt32 inSpecifierSize, const void *inSpecifier) {
++    if(inSpecifierSize != sizeof(SystemSoundID) || !inSpecifier) return NO;
++    SystemSoundID soundID = 0;
++    memcpy(&soundID, inSpecifier, sizeof(soundID));
++    return LC32IsFallbackSystemSoundID(soundID);
++}
++
++OSStatus AudioServicesGetPropertyInfo(AudioServicesPropertyID inPropertyID,
++                                      UInt32 inSpecifierSize,
++                                      const void *inSpecifier,
++                                      UInt32 *outPropertyDataSize,
++                                      Boolean *outWritable) {
++    if(inSpecifierSize && !inSpecifier) return kAudio_ParamError;
++    if(LC32AudioServicesSpecifierIsFallback(inSpecifierSize, inSpecifier)) {
++        if(inPropertyID == kAudioServicesPropertyIsUISound ||
++           inPropertyID == kAudioServicesPropertyCompletePlaybackIfAppDies) {
++            if(outPropertyDataSize) *outPropertyDataSize = sizeof(UInt32);
++            if(outWritable) *outWritable = true;
++            return noErr;
++        }
++        return kAudioServicesUnsupportedPropertyError;
++    }
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesGetPropertyInfo,
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inSpecifierSize),
++        LC32_AUDIO_U32((uintptr_t)inSpecifier),
++        LC32_AUDIO_U32((uintptr_t)outPropertyDataSize),
++        LC32_AUDIO_U32((uintptr_t)outWritable));
++}
++
++OSStatus AudioServicesGetProperty(AudioServicesPropertyID inPropertyID,
++                                  UInt32 inSpecifierSize,
++                                  const void *inSpecifier,
++                                  UInt32 *ioPropertyDataSize,
++                                  void *outPropertyData) {
++    if(!ioPropertyDataSize || (inSpecifierSize && !inSpecifier)) {
++        return kAudio_ParamError;
++    }
++    if(LC32AudioServicesSpecifierIsFallback(inSpecifierSize, inSpecifier)) {
++        if(inPropertyID != kAudioServicesPropertyIsUISound &&
++           inPropertyID != kAudioServicesPropertyCompletePlaybackIfAppDies) {
++            return kAudioServicesUnsupportedPropertyError;
++        }
++        const UInt32 needed = sizeof(UInt32);
++        if(*ioPropertyDataSize < needed) {
++            *ioPropertyDataSize = needed;
++            return kAudioServicesBadPropertySizeError;
++        }
++        if(!outPropertyData) return kAudio_ParamError;
++        const UInt32 value =
++            (inPropertyID == kAudioServicesPropertyIsUISound) ? 1u : 0u;
++        memcpy(outPropertyData, &value, sizeof(value));
++        *ioPropertyDataSize = needed;
++        return noErr;
++    }
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesGetProperty,
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inSpecifierSize),
++        LC32_AUDIO_U32((uintptr_t)inSpecifier),
++        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
++        LC32_AUDIO_U32((uintptr_t)outPropertyData));
++}
++
++OSStatus AudioServicesSetProperty(AudioServicesPropertyID inPropertyID,
++                                  UInt32 inSpecifierSize,
++                                  const void *inSpecifier,
++                                  UInt32 inPropertyDataSize,
++                                  const void *inPropertyData) {
++    if((inSpecifierSize && !inSpecifier) ||
++       (inPropertyDataSize && !inPropertyData)) {
++        return kAudio_ParamError;
++    }
++    if(LC32AudioServicesSpecifierIsFallback(inSpecifierSize, inSpecifier)) {
++        if(inPropertyID == kAudioServicesPropertyIsUISound ||
++           inPropertyID == kAudioServicesPropertyCompletePlaybackIfAppDies) {
++            return noErr;
++        }
++        return kAudioServicesUnsupportedPropertyError;
++    }
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioServicesSetProperty,
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inSpecifierSize),
++        LC32_AUDIO_U32((uintptr_t)inSpecifier),
++        LC32_AUDIO_U32(inPropertyDataSize),
++        LC32_AUDIO_U32((uintptr_t)inPropertyData));
+ }
+ 
+ OSStatus AudioQueueAllocateBuffer(AudioQueueRef inAQ, UInt32 inBufferByteSize, AudioQueueBufferRef * outBuffer) {
+@@ -2364,6 +2496,11 @@ OSStatus AudioSessionSetActive(Boolean active) {
+         LC32_AUDIO_U32(active != false));
+ }
+ 
++OSStatus AudioSessionSetActiveWithFlags(Boolean active, UInt32 inFlags) {
++    (void)inFlags;
++    return AudioSessionSetActive(active);
++}
++
+ OSStatus AudioSessionSetProperty(AudioSessionPropertyID inID, UInt32 inDataSize, const void * inData) {
+     if(inDataSize && !inData) return kAudio_ParamError;
+     const OSStatus status = (OSStatus)LC32_AUDIO_CALL(
+@@ -2423,6 +2560,15 @@ OSStatus AudioSessionGetProperty(AudioSessionPropertyID property,
+         LC32_AUDIO_U32((uintptr_t)outData));
+ }
+ 
++OSStatus AudioSessionGetPropertySize(AudioSessionPropertyID inID,
++                                     UInt32 *outDataSize) {
++    if(!outDataSize) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioSessionGetPropertySize,
++        LC32_AUDIO_U32(inID),
++        LC32_AUDIO_U32((uintptr_t)outDataSize));
++}
++
+ #pragma mark Audio File Services
+ 
+ OSStatus AudioFileCreateWithURL(
+diff --git a/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h b/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
+index c3f6895..ece953d 100644
+--- a/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
++++ b/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
+@@ -105,6 +105,16 @@ typedef enum : uint32_t {
+     LC32AudioToolboxOpAudioConverterReset = 64,
+     LC32AudioToolboxOpAudioFileGetGlobalInfoSize = 65,
+     LC32AudioToolboxOpAudioFileGetGlobalInfo = 66,
++    LC32AudioToolboxOpAudioServicesCreateSystemSoundID = 67,
++    LC32AudioToolboxOpAudioServicesPlaySystemSound = 68,
++    LC32AudioToolboxOpAudioServicesPlayAlertSound = 69,
++    LC32AudioToolboxOpAudioServicesDisposeSystemSoundID = 70,
++    LC32AudioToolboxOpAudioServicesAddSystemSoundCompletion = 71,
++    LC32AudioToolboxOpAudioServicesRemoveSystemSoundCompletion = 72,
++    LC32AudioToolboxOpAudioServicesGetPropertyInfo = 73,
++    LC32AudioToolboxOpAudioServicesGetProperty = 74,
++    LC32AudioToolboxOpAudioServicesSetProperty = 75,
++    LC32AudioToolboxOpAudioSessionGetPropertySize = 76,
+ } LC32AudioToolboxOpcode;
+ 
+ #endif
+diff --git a/GuestFrameworks/CoreGraphics/CoreGraphics.m b/GuestFrameworks/CoreGraphics/CoreGraphics.m
+index fdf41fd..7fc3cbb 100644
+--- a/GuestFrameworks/CoreGraphics/CoreGraphics.m
++++ b/GuestFrameworks/CoreGraphics/CoreGraphics.m
+@@ -810,10 +810,7 @@ bool CGFontGetGlyphBBoxes(CGFontRef font, const CGGlyph *glyphs,
+ CGImageRef CGImageCreateWithJPEGDataProvider(
+         CGDataProviderRef source, const CGFloat *decode,
+         bool shouldInterpolate, CGColorRenderingIntent intent) {
+-    /* CoreGraphics does not expose the decode-array length.  Until it can be
+-     * derived reliably, reject rather than let a native decoder dereference
+-     * an ARM32 address. */
+-    if(!source || decode) return NULL;
++    if(!source) return NULL;
+     return (CGImageRef)LC32_CG_CALL(
+         LC32CoreGraphicsOpImageCreateWithJPEGDataProvider,
+         LC32_CG_HOST(source), LC32_CG_U32((uintptr_t)decode),
+@@ -823,7 +820,7 @@ CGImageRef CGImageCreateWithJPEGDataProvider(
+ CGImageRef CGImageCreateWithPNGDataProvider(
+         CGDataProviderRef source, const CGFloat *decode,
+         bool shouldInterpolate, CGColorRenderingIntent intent) {
+-    if(!source || decode) return NULL;
++    if(!source) return NULL;
+     return (CGImageRef)LC32_CG_CALL(
+         LC32CoreGraphicsOpImageCreateWithPNGDataProvider,
+         LC32_CG_HOST(source), LC32_CG_U32((uintptr_t)decode),
+diff --git a/GuestFrameworks/GameKit/GKSession+LC32.m b/GuestFrameworks/GameKit/GKSession+LC32.m
+new file mode 100644
+index 0000000..751f4bf
+--- /dev/null
++++ b/GuestFrameworks/GameKit/GKSession+LC32.m
+@@ -0,0 +1,244 @@
++#import <Foundation/Foundation.h>
++#import <GameKit/GameKit.h>
++#import <dispatch/dispatch.h>
++
++/*
++ * Guest-only compatibility stubs for legacy GameKit Bluetooth/peer networking.
++ * Never forward GKSession or GKPeerPickerController to the host: doing so
++ * touches Bluetooth and triggers TCC SIGABRT on modern iOS.
++ *
++ * GameKit is compiled with:
++ *   -Xclang -disable-objc-default-synthesize-properties
++ *   -Werror=objc-property-implementation
++ * Every @property below therefore has an explicit @synthesize or explicit
++ * getter and setter.
++ */
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++#if __has_include(<GameKit/GKSession.h>)
++typedef GKSessionMode LC32GKSessionMode;
++typedef GKSendDataMode LC32GKSendDataMode;
++typedef GKPeerConnectionState LC32GKPeerConnectionState;
++#else
++extern NSString *const GKSessionErrorDomain;
++typedef int LC32GKSessionMode;
++typedef int LC32GKSendDataMode;
++typedef int LC32GKPeerConnectionState;
++
++@interface GKSession : NSObject
++@property (nonatomic, assign) id delegate;
++@property (nonatomic, readonly) NSString *sessionID;
++@property (nonatomic, readonly) NSString *displayName;
++@property (nonatomic, readonly) LC32GKSessionMode sessionMode;
++@property (nonatomic, readonly) NSString *peerID;
++@property (nonatomic, assign, getter=isAvailable) BOOL available;
++@property (nonatomic, assign, getter=isBusy) BOOL busy;
++@property (nonatomic, assign) BOOL wifiEnabled;
++@property (nonatomic, assign) NSTimeInterval disconnectTimeout;
++@end
++#endif
++
++@implementation GKSession {
++@private
++    id _delegate;
++    id _privateDelegate;
++    NSString *_sessionID;
++    NSString *_displayName;
++    NSString *_peerID;
++    LC32GKSessionMode _sessionMode;
++    BOOL _available;
++    BOOL _busy;
++    BOOL _wifiEnabled;
++    NSTimeInterval _disconnectTimeout;
++    id _dataReceiveHandler;
++    void *_dataReceiveContext;
++}
++
++@synthesize delegate = _delegate;
++@synthesize sessionID = _sessionID;
++@synthesize displayName = _displayName;
++@synthesize sessionMode = _sessionMode;
++@synthesize peerID = _peerID;
++@synthesize available = _available;
++@synthesize busy = _busy;
++@synthesize wifiEnabled = _wifiEnabled;
++@synthesize disconnectTimeout = _disconnectTimeout;
++
++- (instancetype)initWithSessionID:(NSString *)sessionID
++                      displayName:(NSString *)name
++                      sessionMode:(LC32GKSessionMode)mode {
++    self = [super init];
++    if(self) {
++        _sessionID = [sessionID copy];
++        _displayName = [name copy];
++        _sessionMode = mode;
++        _peerID = [@"0" copy];
++        _available = NO;
++        _busy = NO;
++        _wifiEnabled = YES;
++        _disconnectTimeout = 20.0;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    _privateDelegate = nil;
++    _dataReceiveHandler = nil;
++    _dataReceiveContext = NULL;
++    [_sessionID release];
++    [_displayName release];
++    [_peerID release];
++    [super dealloc];
++}
++
++- (id)privateDelegate {
++    return _privateDelegate;
++}
++
++- (void)setPrivateDelegate:(id)privateDelegate {
++    _privateDelegate = privateDelegate;
++}
++
++- (NSArray *)peersWithConnectionState:(LC32GKPeerConnectionState)state {
++    (void)state;
++    return [NSArray array];
++}
++
++- (NSString *)displayNameForPeer:(NSString *)peerID {
++    (void)peerID;
++    return nil;
++}
++
++- (BOOL)sendData:(NSData *)data
++         toPeers:(NSArray *)peers
++    withDataMode:(LC32GKSendDataMode)mode
++           error:(NSError **)error {
++    (void)data;
++    (void)peers;
++    (void)mode;
++    if(error) {
++        *error = [NSError errorWithDomain:GKSessionErrorDomain
++                                     code:30502
++                                 userInfo:nil];
++    }
++    return NO;
++}
++
++- (BOOL)sendDataToAllPeers:(NSData *)data
++              withDataMode:(LC32GKSendDataMode)mode
++                     error:(NSError **)error {
++    (void)data;
++    (void)mode;
++    if(error) {
++        *error = [NSError errorWithDomain:GKSessionErrorDomain
++                                     code:30502
++                                 userInfo:nil];
++    }
++    return NO;
++}
++
++- (void)setDataReceiveHandler:(id)handler withContext:(void *)context {
++    _dataReceiveHandler = handler;
++    _dataReceiveContext = context;
++}
++
++- (void)connectToPeer:(NSString *)peerID withTimeout:(NSTimeInterval)timeout {
++    (void)peerID;
++    (void)timeout;
++}
++
++- (void)cancelConnectToPeer:(NSString *)peerID {
++    (void)peerID;
++}
++
++- (BOOL)acceptConnectionFromPeer:(NSString *)peerID error:(NSError **)error {
++    (void)peerID;
++    if(error) {
++        *error = [NSError errorWithDomain:GKSessionErrorDomain
++                                     code:30502
++                                 userInfo:nil];
++    }
++    return NO;
++}
++
++- (void)denyConnectionFromPeer:(NSString *)peerID {
++    (void)peerID;
++}
++
++- (void)disconnectPeerFromAllPeers:(NSString *)peerID {
++    (void)peerID;
++}
++
++- (void)disconnectFromAllPeers {
++}
++
++- (BOOL)isPeerBusy:(NSString *)peerID {
++    (void)peerID;
++    return NO;
++}
++
++@end
++
++#if __has_include(<GameKit/GKPeerPickerController.h>)
++typedef GKPeerPickerConnectionType LC32GKPeerPickerConnectionType;
++#else
++typedef NSUInteger LC32GKPeerPickerConnectionType;
++
++@interface GKPeerPickerController : NSObject
++@property (nonatomic, assign) LC32GKPeerPickerConnectionType connectionTypesMask;
++@property (nonatomic, assign) id delegate;
++@property (nonatomic, readonly, getter=isVisible) BOOL visible;
++- (void)show;
++- (void)dismiss;
++@end
++#endif
++
++@implementation GKPeerPickerController {
++@private
++    LC32GKPeerPickerConnectionType _connectionTypesMask;
++    id _delegate;
++    BOOL _visible;
++}
++
++@synthesize connectionTypesMask = _connectionTypesMask;
++@synthesize delegate = _delegate;
++@synthesize visible = _visible;
++
++- (instancetype)init {
++    self = [super init];
++    if(self) {
++        _connectionTypesMask = 0;
++        _visible = NO;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    [super dealloc];
++}
++
++- (void)show {
++    _visible = NO;
++    id delegate = _delegate;
++    SEL cancelSelector = @selector(peerPickerControllerDidCancel:);
++    if(delegate && [delegate respondsToSelector:cancelSelector]) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if(self->_delegate == delegate &&
++               [delegate respondsToSelector:cancelSelector]) {
++                [delegate performSelector:cancelSelector withObject:self];
++            }
++        });
++    }
++}
++
++- (void)dismiss {
++    _visible = NO;
++}
++
++@end
++
++#pragma clang diagnostic pop
+diff --git a/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m b/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m
+index 08bcbac..01d2b2c 100644
+--- a/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m
++++ b/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m
+@@ -1,5 +1,9 @@
+ #import <GameKit/GameKit.h>
+ #import <LC32/LC32.h>
++#import <dispatch/dispatch.h>
++#if !__has_feature(objc_arc)
++#include <Block.h>
++#endif
+ 
+ /*
+  * Some games built with early Apple LLVM versions set BLOCK_HAS_SIGNATURE on
+@@ -41,6 +45,48 @@
+ 
+ @end
+ 
++@implementation GKScore (LC32LegacyPropertyCompatibility)
++
++- (NSString *)category {
++    return self.leaderboardIdentifier;
++}
++
++- (void)setCategory:(NSString *)category {
++    self.leaderboardIdentifier = category;
++}
++
++- (void)reportScoreWithCompletionHandler:
++        (void (^)(NSError *error))completionHandler {
++    if(![GKLocalPlayer localPlayer].isAuthenticated) {
++        if(!completionHandler) return;
++#if __has_feature(objc_arc)
++        void (^copied)(NSError *) = [completionHandler copy];
++#else
++        void (^copied)(NSError *) = Block_copy(completionHandler);
++#endif
++        dispatch_async(dispatch_get_main_queue(), ^{
++            NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
++                                                 code:2
++                                             userInfo:nil];
++            copied(error);
++#if !__has_feature(objc_arc)
++            Block_release(copied);
++#endif
++        });
++        return;
++    }
++
++    void (^typedHandler)(NSError *) = nil;
++    if(completionHandler) {
++        typedHandler = ^(NSError *error) {
++            completionHandler(error);
++        };
++    }
++    [GKScore reportScores:@[self] withCompletionHandler:typedHandler];
++}
++
++@end
++
+ @implementation GKLocalPlayer (LC32LegacyBlockCompatibility)
+ 
+ - (void)authenticateWithCompletionHandler:
+diff --git a/GuestFrameworks/OpenAL/OpenAL.m b/GuestFrameworks/OpenAL/OpenAL.m
+index 35ece14..8234151 100644
+--- a/GuestFrameworks/OpenAL/OpenAL.m
++++ b/GuestFrameworks/OpenAL/OpenAL.m
+@@ -331,8 +331,12 @@ ALdouble alcMacOSXGetMixerOutputRate(void) {
+ 
+ ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname) {
+     (void)device;
+-    (void)extname;
+-    return ALC_FALSE;
++    if (!extname) {
++        return ALC_FALSE;
++    }
++    return (strcmp(extname, "ALC_EXT_STATIC_BUFFER") == 0 ||
++            strcmp(extname, "ALC_EXT_MAC_OSX") == 0)
++        ? ALC_TRUE : ALC_FALSE;
+ }
+ 
+ void *alcGetProcAddress(ALCdevice *device, const ALCchar *funcname) {
+@@ -343,9 +347,8 @@ void *alcGetProcAddress(ALCdevice *device, const ALCchar *funcname) {
+ LC32_OPENAL_RET2(ALCenum, alcGetEnumValue, ALCdevice *, device, LC32_OPENAL_PTR(device), const ALCchar *, enumname, LC32_OPENAL_PTR(enumname))
+ 
+ const ALCchar *alcGetString(ALCdevice *device, ALCenum param) {
+-    /* No ALC extension entry points are bridged yet, so advertise none. */
+     if (param == ALC_EXTENSIONS) {
+-        return "";
++        return "ALC_EXT_STATIC_BUFFER ALC_EXT_MAC_OSX";
+     }
+     return LC32OpenALCopyString(LC32_OPENAL_OP_alcGetString,
+                                 LC32_OPENAL_PTR(device), LC32_OPENAL_WORD(param), 2,
+diff --git a/GuestFrameworks/StoreKit/StoreKit.m b/GuestFrameworks/StoreKit/StoreKit.m
+index 34e99d1..5a2872d 100644
+--- a/GuestFrameworks/StoreKit/StoreKit.m
++++ b/GuestFrameworks/StoreKit/StoreKit.m
+@@ -1,6 +1,8 @@
+ #import <StoreKit/StoreKit.h>
+ #import <LC32/LC32.h>
+-#include <pthread.h>
++#import <objc/runtime.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ NSString *const SKErrorDomain = @"SKErrorDomain";
+ 
+@@ -33,18 +35,214 @@ NSString *const SKReceiptPropertyIsVolumePurchase = @"vpp";
+ 
+ NSTimeInterval SKDownloadTimeRemainingUnknown = -1.0;
+ 
+-static pthread_once_t LC32TerminateForInvalidReceiptOnce = PTHREAD_ONCE_INIT;
+-static uint64_t LC32TerminateForInvalidReceiptAddress;
++/* Never invoke host SKTerminateForInvalidReceipt (which calls exit(173)) on
++ * sideloaded 32-bit IPAs. */
++void SKTerminateForInvalidReceipt(void) {
++}
++
++static BOOL LC32StoreKitOfflineMode(void) {
++    const char *env = getenv("LC32_STOREKIT_OFFLINE");
++    if(env && strcmp(env, "0") == 0) {
++        return NO;
++    }
++    return YES;
++}
+ 
+-static void LC32ResolveTerminateForInvalidReceipt(void) {
+-    LC32TerminateForInvalidReceiptAddress =
+-        LC32Dlsym("SKTerminateForInvalidReceipt", YES);
++static NSHashTable *LC32StoreKitObservers(void) {
++    static NSHashTable *observers;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        observers = [NSHashTable weakObjectsHashTable];
++    });
++    return observers;
+ }
+ 
+-void SKTerminateForInvalidReceipt(void) {
+-    pthread_once(&LC32TerminateForInvalidReceiptOnce,
+-        LC32ResolveTerminateForInvalidReceipt);
+-    if(LC32TerminateForInvalidReceiptAddress) {
+-        (void)LC32InvokeHostCRet32(LC32TerminateForInvalidReceiptAddress);
++@implementation SKPaymentQueue (LC32OfflineCompatibility)
++
+++ (BOOL)canMakePayments {
++    if(LC32StoreKitOfflineMode()) {
++        return NO;
+     }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    return (BOOL)LC32InvokeHostSelector(
++        self.host_self, selector, (uint64_t)0);
+ }
++
++- (void)addTransactionObserver:(id<SKPaymentTransactionObserver>)observer {
++    if(!observer) return;
++    if(LC32StoreKitOfflineMode()) {
++        NSHashTable *observers = LC32StoreKitObservers();
++        @synchronized(observers) {
++            [observers addObject:observer];
++        }
++        return;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector,
++        [(id)observer host_self], (uint64_t)0);
++}
++
++- (void)removeTransactionObserver:(id<SKPaymentTransactionObserver>)observer {
++    if(!observer) return;
++    if(LC32StoreKitOfflineMode()) {
++        NSHashTable *observers = LC32StoreKitObservers();
++        @synchronized(observers) {
++            [observers removeObject:observer];
++        }
++        return;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector,
++        [(id)observer host_self], (uint64_t)0);
++}
++
++- (NSArray<SKPaymentTransaction *> *)transactions {
++    if(LC32StoreKitOfflineMode()) {
++        return @[];
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    return LC32InvokeHostObjectSelector(
++        self.host_self, selector, (uint64_t)0);
++}
++
++- (void)addPayment:(SKPayment *)payment {
++    if(!payment || LC32StoreKitOfflineMode()) return;
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector,
++        [payment host_self], (uint64_t)0);
++}
++
++- (void)finishTransaction:(SKPaymentTransaction *)transaction {
++    if(!transaction || LC32StoreKitOfflineMode()) return;
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector,
++        [transaction host_self], (uint64_t)0);
++}
++
++- (void)restoreCompletedTransactions {
++    if(LC32StoreKitOfflineMode()) {
++        NSHashTable *table = LC32StoreKitObservers();
++        NSArray *snapshot = nil;
++        @synchronized(table) {
++            snapshot = [table allObjects];
++        }
++        dispatch_async(dispatch_get_main_queue(), ^{
++            for(id observer in snapshot) {
++                if([observer respondsToSelector:
++                        @selector(paymentQueueRestoreCompletedTransactionsFinished:)]) {
++                    [observer paymentQueueRestoreCompletedTransactionsFinished:self];
++                }
++            }
++        });
++        return;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector, (uint64_t)0);
++}
++
++- (void)restoreCompletedTransactionsWithApplicationUsername:
++        (NSString *)username {
++    if(LC32StoreKitOfflineMode()) {
++        [self restoreCompletedTransactions];
++        return;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector,
++        [username host_self], (uint64_t)0);
++}
++
++@end
++
++@interface LC32OfflineProductsResponse : NSObject
++@property (nonatomic, copy) NSArray *products;
++@property (nonatomic, copy) NSArray *invalidProductIdentifiers;
++@end
++
++@implementation LC32OfflineProductsResponse
++@end
++
++static const void *kLC32ProductIdentifiersKey = &kLC32ProductIdentifiersKey;
++static const void *kLC32RequestCancelledKey = &kLC32RequestCancelledKey;
++
++@implementation SKProductsRequest (LC32OfflineCompatibility)
++
++- (instancetype)initWithProductIdentifiers:
++        (NSSet<NSString *> *)productIdentifiers {
++    if(LC32StoreKitOfflineMode()) {
++        self = [super init];
++        if(self) {
++            objc_setAssociatedObject(self, kLC32ProductIdentifiersKey,
++                [productIdentifiers copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
++        }
++        return self;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    return LC32InvokeHostObjectSelector(self.host_self, selector,
++        [productIdentifiers host_self], (uint64_t)0);
++}
++
++- (void)start {
++    if(LC32StoreKitOfflineMode()) {
++        NSSet *identifiers = objc_getAssociatedObject(
++            self, kLC32ProductIdentifiersKey);
++        LC32OfflineProductsResponse *response =
++            [[LC32OfflineProductsResponse alloc] init];
++        response.products = @[];
++        response.invalidProductIdentifiers = identifiers
++            ? [identifiers allObjects] : @[];
++        objc_setAssociatedObject(self, kLC32RequestCancelledKey,
++            @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if([objc_getAssociatedObject(
++                    self, kLC32RequestCancelledKey) boolValue]) {
++                return;
++            }
++            id<SKProductsRequestDelegate> delegate = self.delegate;
++            if([delegate respondsToSelector:
++                    @selector(productsRequest:didReceiveResponse:)]) {
++                [delegate productsRequest:self
++                       didReceiveResponse:(SKProductsResponse *)response];
++            }
++            if([delegate respondsToSelector:@selector(requestDidFinish:)]) {
++                [delegate requestDidFinish:self];
++            }
++        });
++        return;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector, (uint64_t)0);
++}
++
++- (void)cancel {
++    if(LC32StoreKitOfflineMode()) {
++        objc_setAssociatedObject(self, kLC32RequestCancelledKey,
++            @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        return;
++    }
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    LC32InvokeHostSelector(self.host_self, selector, (uint64_t)0);
++}
++
++@end
+diff --git a/GuestFrameworks/Twitter/Twitter.m b/GuestFrameworks/Twitter/Twitter.m
+new file mode 100644
+index 0000000..ed16ed2
+--- /dev/null
++++ b/GuestFrameworks/Twitter/Twitter.m
+@@ -0,0 +1,184 @@
++#import <Foundation/Foundation.h>
++#import <UIKit/UIKit.h>
++#include <Block.h>
++
++/*
++ * Guest-only compatibility stubs for the removed Twitter.framework API.
++ * Compiled under MRC to match default GuestMakefile flags.
++ */
++
++typedef void (^LC32TWTweetComposeViewControllerCompletionHandler)(NSInteger result);
++typedef void (^LC32TWRequestHandler)(NSData *responseData,
++                                      NSHTTPURLResponse *urlResponse,
++                                      NSError *error);
++
++@interface TWTweetComposeViewController : UIViewController {
++@private
++    LC32TWTweetComposeViewControllerCompletionHandler _completionHandler;
++}
++
+++ (BOOL)canSendTweet;
++- (BOOL)setInitialText:(NSString *)text;
++- (BOOL)addImage:(UIImage *)image;
++- (BOOL)addURL:(NSURL *)url;
++- (BOOL)removeAllImages;
++- (BOOL)removeAllURLs;
++- (LC32TWTweetComposeViewControllerCompletionHandler)completionHandler;
++- (void)setCompletionHandler:
++    (LC32TWTweetComposeViewControllerCompletionHandler)completionHandler;
++
++@end
++
++@implementation TWTweetComposeViewController
++
+++ (BOOL)canSendTweet {
++    return NO;
++}
++
++- (instancetype)init {
++    return [super init];
++}
++
++- (void)dealloc {
++    if(_completionHandler) {
++        Block_release(_completionHandler);
++        _completionHandler = NULL;
++    }
++    [super dealloc];
++}
++
++- (BOOL)setInitialText:(NSString *)text {
++    (void)text;
++    return NO;
++}
++
++- (BOOL)addImage:(UIImage *)image {
++    (void)image;
++    return NO;
++}
++
++- (BOOL)addURL:(NSURL *)url {
++    (void)url;
++    return NO;
++}
++
++- (BOOL)removeAllImages {
++    return YES;
++}
++
++- (BOOL)removeAllURLs {
++    return YES;
++}
++
++- (LC32TWTweetComposeViewControllerCompletionHandler)completionHandler {
++    return _completionHandler;
++}
++
++- (void)setCompletionHandler:
++        (LC32TWTweetComposeViewControllerCompletionHandler)completionHandler {
++    if(_completionHandler == completionHandler) return;
++    if(_completionHandler) {
++        Block_release(_completionHandler);
++        _completionHandler = NULL;
++    }
++    if(completionHandler) {
++        _completionHandler = Block_copy(completionHandler);
++    }
++}
++
++@end
++
++@interface TWRequest : NSObject {
++@private
++    NSURL *_URL;
++    NSDictionary *_parameters;
++    NSInteger _requestMethod;
++    id _account;
++}
++
++- (instancetype)initWithURL:(NSURL *)url
++                 parameters:(NSDictionary *)parameters
++              requestMethod:(NSInteger)requestMethod;
++- (NSURL *)URL;
++- (NSDictionary *)parameters;
++- (NSInteger)requestMethod;
++- (id)account;
++- (void)setAccount:(id)account;
++- (void)addMultiPartData:(NSData *)data
++                withName:(NSString *)name
++                    type:(NSString *)type;
++- (NSURLRequest *)signedURLRequest;
++- (void)performRequestWithHandler:(LC32TWRequestHandler)handler;
++
++@end
++
++@implementation TWRequest
++
++- (instancetype)initWithURL:(NSURL *)url
++                 parameters:(NSDictionary *)parameters
++              requestMethod:(NSInteger)requestMethod {
++    self = [super init];
++    if(self) {
++        _URL = [url retain];
++        _parameters = [parameters copy];
++        _requestMethod = requestMethod;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    [_URL release];
++    [_parameters release];
++    [_account release];
++    [super dealloc];
++}
++
++- (NSURL *)URL {
++    return _URL;
++}
++
++- (NSDictionary *)parameters {
++    return _parameters;
++}
++
++- (NSInteger)requestMethod {
++    return _requestMethod;
++}
++
++- (id)account {
++    return _account;
++}
++
++- (void)setAccount:(id)account {
++    if(_account == account) return;
++    [_account release];
++    _account = [account retain];
++}
++
++- (void)addMultiPartData:(NSData *)data
++                withName:(NSString *)name
++                    type:(NSString *)type {
++    (void)data;
++    (void)name;
++    (void)type;
++}
++
++- (NSURLRequest *)signedURLRequest {
++    return nil;
++}
++
++- (void)performRequestWithHandler:(LC32TWRequestHandler)handler {
++    if(!handler) return;
++    LC32TWRequestHandler copied = Block_copy(handler);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        NSError *error = [NSError errorWithDomain:@"TWRequestErrorDomain"
++                                             code:-1
++                                         userInfo:@{
++            NSLocalizedDescriptionKey: @"Twitter integration is unavailable"
++        }];
++        copied(nil, nil, error);
++        Block_release(copied);
++    });
++}
++
++@end
+diff --git a/GuestFrameworks/UIKit/UIKit.m b/GuestFrameworks/UIKit/UIKit.m
+index e21dbc0..98170d9 100644
+--- a/GuestFrameworks/UIKit/UIKit.m
++++ b/GuestFrameworks/UIKit/UIKit.m
+@@ -1,6 +1,7 @@
+ #import <LC32/LC32.h>
+ #import <CoreGraphics/CoreGraphics+LC32.h>
+ #import <UIKit/UIKit+LC32.h>
++#import <objc/message.h>
+ #import <objc/runtime.h>
+ 
+ #include "LC32LegacyCanvas.h"
+@@ -535,6 +536,85 @@ static void LC32DisableLegacyAdMobNetworking(void) {
+         { "MCSession", "start", NO },
+         { "MCSessionTracking", "start", NO },
+         { "MCCrashReportController", "start", NO },
++        { "LocalyticsSession", "startSession:", NO },
++        { "LocalyticsSession", "tagEvent:", NO },
++        { "LocalyticsSession", "tagEvent:attributes:", NO },
++        { "LocalyticsSession", "upload", NO },
++        { "LocalyticsSession", "resume", NO },
++        { "LocalyticsSession", "close", NO },
++        { "Localytics", "integrate:", YES },
++        { "Localytics", "integrate:launchOptions:", YES },
++        { "Localytics", "tagEvent:", YES },
++        { "Localytics", "tagEvent:attributes:", YES },
++        { "Localytics", "upload", YES },
++        { "Localytics", "openSession", YES },
++        { "Localytics", "closeSession", YES },
++        { "MPAdView", "loadAd", NO },
++        { "MPAdView", "forceRefreshAd", NO },
++        { "MPAdView", "startAutomaticallyRefreshingContents", NO },
++        { "MPInterstitialAdController", "loadAd", NO },
++        { "MPInterstitialAdController", "showFromViewController:", NO },
++        { "MoPub", "initializeSdkWithConfiguration:completion:", YES },
++        { "MoPub", "start", YES },
++        { "AdColony", "configureWithAppID:zoneIDs:delegate:logging:", YES },
++        { "AdColony", "playVideoAdForZone:withDelegate:", YES },
++        { "AdColony", "takeoverReturnedVideoAdForZone:", YES },
++        { "RevMobAds", "startSessionWithAppID:", YES },
++        { "RevMobAds", "startSessionWithAppID:andDelegate:", YES },
++        { "RevMobAds", "showFullscreen", NO },
++        { "RevMobAds", "showBanner", NO },
++        { "RevMobAds", "showPopup", NO },
++        { "RevMobFullscreen", "loadAd", NO },
++        { "RevMobFullscreen", "showAd", NO },
++        { "RevMobBanner", "loadAd", NO },
++        { "RevMobBanner", "showAd", NO },
++        { "MMAdView", "getAd", NO },
++        { "MMAdView", "start", NO },
++        { "MMSDK", "initialize", YES },
++        { "MillennialMedia", "initialize", YES },
++        { "MillennialMedia", "start", YES },
++        { "ALSdk", "initializeSdk", YES },
++        { "ALSdk", "initializeSdkWithCompletionHandler:", YES },
++        { "ALInterstitialAd", "show", YES },
++        { "ALInterstitialAd", "showOver:", NO },
++        { "AppLovin", "initializeSdk", YES },
++        { "HeyzapAds", "startWithPublisherID:", YES },
++        { "HeyzapAds", "startWithPublisherID:andOptions:", YES },
++        { "HZInterstitialAd", "fetch", YES },
++        { "HZInterstitialAd", "show", YES },
++        { "HZInterstitialAd", "showFromViewController:", YES },
++        { "TestFlight", "takeOff:", YES },
++        { "TestFlight", "passCheckpoint:", YES },
++        { "TestFlight", "submitFeedback:", YES },
++        { "Crashlytics", "startWithAPIKey:", YES },
++        { "Crashlytics", "startWithAPIKey:delegate:", YES },
++        { "Fabric", "with:", YES },
++        { "GANTracker", "startTrackerWithAccountID:dispatchPeriod:delegate:", NO },
++        { "GANTracker", "trackEvent:action:label:value:withError:", NO },
++        { "GANTracker", "trackPageview:withError:", NO },
++        { "GANTracker", "dispatch", NO },
++        { "GAI", "trackerWithTrackingId:", NO },
++        { "GAI", "dispatch", NO },
++        { "SLSession", "start", NO },
++        { "SLSession", "authenticate", NO },
++        { "Scoreloop", "start", YES },
++        { "CrystalSession", "initCrystalWithAppID:version:theme:secretKey:", YES },
++        { "CrystalSession", "activateCrystalUI", YES },
++        { "CrystalSession", "postLeaderboardResult:forLeaderboardId:lowestValFirst:", YES },
++        { "PHAPIRequest", "send", NO },
++        { "PHAPIRequest", "cancel", NO },
++        { "Mobclix", "startWithApplicationId:delegate:", YES },
++        { "Mobclix", "updateLocation", YES },
++        { "Mobclix", "sync", YES },
++        { "MobclixAdView", "getAd", NO },
++        { "MobclixAdView", "resumeAdAutoRefresh", NO },
++        { "MCAdView", "getAd", NO },
++        { "MCAdView", "loadAd", NO },
++        { "MCAdView", "resumeAdAutoRefresh", NO },
++        { "MCBrowserViewController", "loadURL:", NO },
++        { "MCBrowserViewController", "show", NO },
++        { "MobclixFullScreenAdViewController", "requestAd", NO },
++        { "MobclixFullScreenAdViewController", "displayAdFromViewController:", NO },
+     };
+ 
+     const size_t targetCount =
+@@ -992,6 +1072,34 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
+     });
+ }
+ 
++- (NSString *)model {
++#if LC32_UIKIT_COMPATIBILITY
++    if(LC32RequiresLegacyIPadCanvas()) {
++        return @"iPad";
++    }
++#endif
++
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    return LC32InvokeHostObjectSelector(
++        self.host_self, selector, (uint64_t)0);
++}
++
++- (NSString *)localizedModel {
++#if LC32_UIKIT_COMPATIBILITY
++    if(LC32RequiresLegacyIPadCanvas()) {
++        return @"iPad";
++    }
++#endif
++
++    static uint64_t hostSelector __attribute__((aligned(8)));
++    const uint64_t selector = LC32CachedHostSelector(
++        &hostSelector, _cmd, NO);
++    return LC32InvokeHostObjectSelector(
++        self.host_self, selector, (uint64_t)0);
++}
++
+ - (UIUserInterfaceIdiom)userInterfaceIdiom {
+ #if LC32_UIKIT_COMPATIBILITY
+     if(LC32RequiresLegacyIPadCanvas()) {
+@@ -1111,3 +1219,295 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
+ }
+ 
+ @end
++
++@interface LC32SyntheticAcceleration : NSObject
++@property (nonatomic, assign) NSTimeInterval timestamp;
++@property (nonatomic, assign) double x;
++@property (nonatomic, assign) double y;
++@property (nonatomic, assign) double z;
++@end
++
++@implementation LC32SyntheticAcceleration
++@end
++
++@interface LC32SyntheticAccelerometerState : NSObject
++@property (nonatomic, weak) id delegate;
++@property (nonatomic, assign) NSTimeInterval updateInterval;
++@property (nonatomic, strong) NSTimer *timer;
++@property (nonatomic, weak) id owner;
++- (void)rescheduleTimer;
++- (void)stopTimer;
++- (void)fireTick:(NSTimer *)timer;
++@end
++
++@implementation LC32SyntheticAccelerometerState
++
++- (instancetype)init {
++    self = [super init];
++    if(self) {
++        _updateInterval = 1.0 / 30.0;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    [_timer invalidate];
++}
++
++- (void)stopTimer {
++    [self.timer invalidate];
++    self.timer = nil;
++}
++
++- (void)rescheduleTimer {
++    dispatch_block_t update = ^{
++        [self stopTimer];
++        if(!self.delegate) return;
++        NSTimeInterval interval = self.updateInterval;
++        if(interval <= 0.0) interval = 1.0 / 30.0;
++        if(interval < 0.01) interval = 0.01;
++        if(interval > 1.0) interval = 1.0;
++        NSTimer *timer = [NSTimer timerWithTimeInterval:interval
++                                                 target:self
++                                               selector:@selector(fireTick:)
++                                               userInfo:nil
++                                                repeats:YES];
++        self.timer = timer;
++        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
++    };
++    if(NSThread.isMainThread) {
++        update();
++    } else {
++        dispatch_async(dispatch_get_main_queue(), update);
++    }
++}
++
++- (void)fireTick:(NSTimer *)timer {
++    (void)timer;
++    id delegate = self.delegate;
++    id owner = self.owner;
++    if(!delegate || !owner) {
++        [self stopTimer];
++        return;
++    }
++    SEL callback = sel_registerName("accelerometer:didAccelerate:");
++    if(![delegate respondsToSelector:callback]) return;
++
++    double gx = 0.0;
++    double gy = -1.0;
++    double gz = 0.0;
++    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
++    UIApplication *app = UIApplication.sharedApplication;
++    if(app) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        orientation = app.statusBarOrientation;
++#pragma clang diagnostic pop
++    }
++    switch(orientation) {
++        case UIInterfaceOrientationPortraitUpsideDown:
++            gx = 0.0; gy = 1.0;
++            break;
++        case UIInterfaceOrientationLandscapeLeft:
++            gx = 1.0; gy = 0.0;
++            break;
++        case UIInterfaceOrientationLandscapeRight:
++            gx = -1.0; gy = 0.0;
++            break;
++        case UIInterfaceOrientationPortrait:
++        default:
++            gx = 0.0; gy = -1.0;
++            break;
++    }
++
++    LC32SyntheticAcceleration *sample = [[LC32SyntheticAcceleration alloc] init];
++    sample.timestamp = CFAbsoluteTimeGetCurrent();
++    sample.x = gx;
++    sample.y = gy;
++    sample.z = gz;
++    ((void (*)(id, SEL, id, id))objc_msgSend)(
++        delegate, callback, owner, sample);
++}
++
++@end
++
++static BOOL LC32ForceSyntheticAccelerometer(void) {
++    const char *env = getenv("LC32_SYNTHETIC_ACCELEROMETER");
++    return env && env[0] != '\0' && strcmp(env, "0") != 0;
++}
++
++static BOOL LC32SyntheticAccelerometerDisabled(void) {
++    const char *env = getenv("LC32_SYNTHETIC_ACCELEROMETER");
++    return env && strcmp(env, "0") == 0;
++}
++
++static LC32SyntheticAccelerometerState *LC32SharedSyntheticAccelerometerState(void) {
++    static LC32SyntheticAccelerometerState *state;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        state = [[LC32SyntheticAccelerometerState alloc] init];
++    });
++    return state;
++}
++
++static id (*LC32OrigAccelerometerShared)(id, SEL);
++static id (*LC32OrigAccelerometerDelegate)(id, SEL);
++static void (*LC32OrigAccelerometerSetDelegate)(id, SEL, id);
++static NSTimeInterval (*LC32OrigAccelerometerUpdateInterval)(id, SEL);
++static void (*LC32OrigAccelerometerSetUpdateInterval)(id, SEL, NSTimeInterval);
++static BOOL LC32UsingSyntheticAccelerometer;
++
++static id LC32AccelSharedHook(id self, SEL _cmd) {
++    if(LC32ForceSyntheticAccelerometer()) {
++        LC32UsingSyntheticAccelerometer = YES;
++        LC32SyntheticAccelerometerState *state =
++            LC32SharedSyntheticAccelerometerState();
++        if(!state.owner) {
++            id instance = [[self alloc] init];
++            state.owner = instance;
++            return instance;
++        }
++        return state.owner;
++    }
++    id result = LC32OrigAccelerometerShared
++        ? LC32OrigAccelerometerShared(self, _cmd) : nil;
++    if(!result && !LC32SyntheticAccelerometerDisabled()) {
++        LC32UsingSyntheticAccelerometer = YES;
++        LC32SyntheticAccelerometerState *state =
++            LC32SharedSyntheticAccelerometerState();
++        if(!state.owner) {
++            id instance = [[self alloc] init];
++            state.owner = instance;
++            return instance;
++        }
++        return state.owner;
++    }
++    return result;
++}
++
++static id LC32AccelDelegateHook(id self, SEL _cmd) {
++    if(LC32UsingSyntheticAccelerometer) {
++        return LC32SharedSyntheticAccelerometerState().delegate;
++    }
++    return LC32OrigAccelerometerDelegate
++        ? LC32OrigAccelerometerDelegate(self, _cmd) : nil;
++}
++
++static void LC32AccelSetDelegateHook(id self, SEL _cmd, id delegate) {
++    if(LC32UsingSyntheticAccelerometer || LC32ForceSyntheticAccelerometer()) {
++        LC32UsingSyntheticAccelerometer = YES;
++        LC32SyntheticAccelerometerState *state =
++            LC32SharedSyntheticAccelerometerState();
++        state.owner = self;
++        state.delegate = delegate;
++        if(delegate) {
++            [state rescheduleTimer];
++        } else {
++            [state stopTimer];
++        }
++        return;
++    }
++    if(LC32OrigAccelerometerSetDelegate) {
++        LC32OrigAccelerometerSetDelegate(self, _cmd, delegate);
++    }
++}
++
++static NSTimeInterval LC32AccelUpdateIntervalHook(id self, SEL _cmd) {
++    if(LC32UsingSyntheticAccelerometer) {
++        return LC32SharedSyntheticAccelerometerState().updateInterval;
++    }
++    return LC32OrigAccelerometerUpdateInterval
++        ? LC32OrigAccelerometerUpdateInterval(self, _cmd) : (1.0 / 30.0);
++}
++
++static void LC32AccelSetUpdateIntervalHook(id self, SEL _cmd, NSTimeInterval interval) {
++    if(LC32UsingSyntheticAccelerometer || LC32ForceSyntheticAccelerometer()) {
++        LC32UsingSyntheticAccelerometer = YES;
++        LC32SyntheticAccelerometerState *state =
++            LC32SharedSyntheticAccelerometerState();
++        state.owner = self;
++        state.updateInterval = interval;
++        if(state.delegate) {
++            [state rescheduleTimer];
++        }
++        return;
++    }
++    if(LC32OrigAccelerometerSetUpdateInterval) {
++        LC32OrigAccelerometerSetUpdateInterval(self, _cmd, interval);
++    }
++}
++
++@interface LC32SyntheticAccelerometerInstaller : NSObject
++@end
++
++@implementation LC32SyntheticAccelerometerInstaller
++
+++ (void)load {
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        Class accelClass = objc_getClass("UIAccelerometer");
++        if(!accelClass) return;
++
++        Class metaClass = object_getClass(accelClass);
++        SEL sharedSel = sel_registerName("sharedAccelerometer");
++        Method sharedMethod = class_getClassMethod(accelClass, sharedSel);
++        if(sharedMethod) {
++            LC32OrigAccelerometerShared =
++                (id (*)(id, SEL))method_getImplementation(sharedMethod);
++            method_setImplementation(sharedMethod, (IMP)LC32AccelSharedHook);
++        } else if(metaClass) {
++            class_addMethod(metaClass, sharedSel,
++                (IMP)LC32AccelSharedHook, "@@:");
++        }
++
++        SEL delegateSel = sel_registerName("delegate");
++        Method delegateMethod = class_getInstanceMethod(accelClass, delegateSel);
++        if(delegateMethod) {
++            LC32OrigAccelerometerDelegate =
++                (id (*)(id, SEL))method_getImplementation(delegateMethod);
++            method_setImplementation(delegateMethod, (IMP)LC32AccelDelegateHook);
++        } else {
++            class_addMethod(accelClass, delegateSel,
++                (IMP)LC32AccelDelegateHook, "@@:");
++        }
++
++        SEL setDelegateSel = sel_registerName("setDelegate:");
++        Method setDelegateMethod = class_getInstanceMethod(accelClass, setDelegateSel);
++        if(setDelegateMethod) {
++            LC32OrigAccelerometerSetDelegate =
++                (void (*)(id, SEL, id))method_getImplementation(setDelegateMethod);
++            method_setImplementation(setDelegateMethod, (IMP)LC32AccelSetDelegateHook);
++        } else {
++            class_addMethod(accelClass, setDelegateSel,
++                (IMP)LC32AccelSetDelegateHook, "v@:@");
++        }
++
++        SEL intervalSel = sel_registerName("updateInterval");
++        Method intervalMethod = class_getInstanceMethod(accelClass, intervalSel);
++        if(intervalMethod) {
++            LC32OrigAccelerometerUpdateInterval =
++                (NSTimeInterval (*)(id, SEL))method_getImplementation(intervalMethod);
++            method_setImplementation(intervalMethod, (IMP)LC32AccelUpdateIntervalHook);
++        } else {
++            class_addMethod(accelClass, intervalSel,
++                (IMP)LC32AccelUpdateIntervalHook, "d@:");
++        }
++
++        SEL setIntervalSel = sel_registerName("setUpdateInterval:");
++        Method setIntervalMethod = class_getInstanceMethod(accelClass, setIntervalSel);
++        if(setIntervalMethod) {
++            LC32OrigAccelerometerSetUpdateInterval =
++                (void (*)(id, SEL, NSTimeInterval))method_getImplementation(setIntervalMethod);
++            method_setImplementation(setIntervalMethod, (IMP)LC32AccelSetUpdateIntervalHook);
++        } else {
++            class_addMethod(accelClass, setIntervalSel,
++                (IMP)LC32AccelSetUpdateIntervalHook, "v@:d");
++        }
++
++        if(LC32ForceSyntheticAccelerometer()) {
++            LC32UsingSyntheticAccelerometer = YES;
++        }
++    });
++}
++
++@end
+diff --git a/GuestFrameworks/iAd/iAd.m b/GuestFrameworks/iAd/iAd.m
+index 6c0725a..cb7d473 100644
+--- a/GuestFrameworks/iAd/iAd.m
++++ b/GuestFrameworks/iAd/iAd.m
+@@ -1,4 +1,7 @@
+ #import <iAd/iAd.h>
++#import <UIKit/UIKit.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <Foundation/Foundation.h>
+ 
+ NSString *const ADErrorDomain = @"ADErrorDomain";
+ NSString *const ADClientErrorDomain = @"ADClientErrorDomain";
+@@ -16,3 +19,257 @@ NSString *const ADBannerContentSizeIdentifier320x50 =
+     @"ADBannerContentSize320x50";
+ NSString *const ADBannerContentSizeIdentifier480x32 =
+     @"ADBannerContentSize480x32";
++
++#if __has_include(<iAd/ADBannerView.h>)
++typedef ADAdType LC32ADAdType;
++#else
++typedef NSInteger LC32ADAdType;
++@interface ADBannerView : UIView
++@end
++#endif
++
++#if !__has_include(<iAd/ADInterstitialAd.h>)
++@interface ADInterstitialAd : NSObject
++@end
++#endif
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++@implementation ADBannerView {
++    id _delegate;
++    BOOL _bannerLoaded;
++    BOOL _bannerViewActionInProgress;
++    LC32ADAdType _adType;
++    NSString *_advertisingSection;
++    NSSet *_requiredContentSizeIdentifiers;
++    NSString *_currentContentSizeIdentifier;
++}
++
+++ (BOOL)requiresConstraintBasedLayout {
++    return NO;
++}
++
+++ (CGSize)sizeFromBannerContentSizeIdentifier:(NSString *)contentSizeIdentifier {
++    if([contentSizeIdentifier isEqualToString:ADBannerContentSizeIdentifierLandscape] ||
++       [contentSizeIdentifier isEqualToString:ADBannerContentSizeIdentifier480x32]) {
++        return CGSizeMake(480.0f, 32.0f);
++    }
++    return CGSizeMake(320.0f, 50.0f);
++}
++
++- (instancetype)initWithFrame:(CGRect)frame {
++    (void)frame;
++    self = [super initWithFrame:CGRectZero];
++    if(self) {
++        self.hidden = YES;
++        self.alpha = 0.0f;
++        self.userInteractionEnabled = NO;
++        _currentContentSizeIdentifier = [ADBannerContentSizeIdentifierPortrait copy];
++    }
++    return self;
++}
++
++- (instancetype)initWithAdType:(LC32ADAdType)type {
++    self = [self initWithFrame:CGRectZero];
++    if(self) {
++        _adType = type;
++    }
++    return self;
++}
++
++- (instancetype)initWithCoder:(NSCoder *)coder {
++    self = [super initWithCoder:coder];
++    if(self) {
++        self.bounds = CGRectZero;
++        self.hidden = YES;
++        self.alpha = 0.0f;
++        self.userInteractionEnabled = NO;
++        _currentContentSizeIdentifier = [ADBannerContentSizeIdentifierPortrait copy];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    [_advertisingSection release];
++    [_requiredContentSizeIdentifiers release];
++    [_currentContentSizeIdentifier release];
++    [super dealloc];
++}
++
++- (CGSize)sizeThatFits:(CGSize)size {
++    (void)size;
++    return CGSizeZero;
++}
++
++- (CGSize)intrinsicContentSize {
++    return CGSizeZero;
++}
++
++- (void)setFrame:(CGRect)frame {
++    (void)frame;
++    [super setFrame:CGRectZero];
++}
++
++- (void)setBounds:(CGRect)bounds {
++    (void)bounds;
++    [super setBounds:CGRectZero];
++}
++
++- (void)setHidden:(BOOL)hidden {
++    (void)hidden;
++    [super setHidden:YES];
++}
++
++- (void)setAlpha:(CGFloat)alpha {
++    (void)alpha;
++    [super setAlpha:0.0f];
++}
++
++- (id)delegate {
++    return _delegate;
++}
++
++- (void)setDelegate:(id)delegate {
++    _delegate = delegate;
++    if(!delegate) return;
++    SEL failSelector = @selector(bannerView:didFailToReceiveAdWithError:);
++    if([delegate respondsToSelector:failSelector]) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if(self->_delegate == delegate &&
++               [delegate respondsToSelector:failSelector]) {
++                NSError *error = [NSError errorWithDomain:ADErrorDomain
++                                                     code:5
++                                                 userInfo:nil];
++                [delegate performSelector:failSelector
++                               withObject:self
++                               withObject:error];
++            }
++        });
++    }
++}
++
++- (LC32ADAdType)adType {
++    return _adType;
++}
++
++- (BOOL)isBannerLoaded {
++    return _bannerLoaded;
++}
++
++- (BOOL)isBannerViewActionInProgress {
++    return _bannerViewActionInProgress;
++}
++
++- (void)cancelBannerViewAction {
++}
++
++- (NSString *)advertisingSection {
++    return _advertisingSection;
++}
++
++- (void)setAdvertisingSection:(NSString *)advertisingSection {
++    if(_advertisingSection == advertisingSection) return;
++    [_advertisingSection release];
++    _advertisingSection = [advertisingSection copy];
++}
++
++- (NSSet *)requiredContentSizeIdentifiers {
++    return _requiredContentSizeIdentifiers;
++}
++
++- (void)setRequiredContentSizeIdentifiers:(NSSet *)identifiers {
++    if(_requiredContentSizeIdentifiers == identifiers) return;
++    [_requiredContentSizeIdentifiers release];
++    _requiredContentSizeIdentifiers = [identifiers copy];
++}
++
++- (NSString *)currentContentSizeIdentifier {
++    return _currentContentSizeIdentifier;
++}
++
++- (void)setCurrentContentSizeIdentifier:(NSString *)identifier {
++    if(_currentContentSizeIdentifier == identifier) return;
++    [_currentContentSizeIdentifier release];
++    _currentContentSizeIdentifier = [identifier copy];
++}
++
++@end
++
++@implementation ADInterstitialAd {
++    id _delegate;
++    BOOL _loaded;
++    BOOL _actionInProgress;
++}
++
++- (instancetype)init {
++    self = [super init];
++    if(self) {
++        _loaded = NO;
++        _actionInProgress = NO;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    [super dealloc];
++}
++
++- (id)delegate {
++    return _delegate;
++}
++
++- (void)setDelegate:(id)delegate {
++    _delegate = delegate;
++    if(!delegate) return;
++    SEL failSelector = @selector(interstitialAd:didFailWithError:);
++    if([delegate respondsToSelector:failSelector]) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if(self->_delegate == delegate &&
++               [delegate respondsToSelector:failSelector]) {
++                NSError *error = [NSError errorWithDomain:ADErrorDomain
++                                                     code:5
++                                                 userInfo:nil];
++                [delegate performSelector:failSelector
++                               withObject:self
++                               withObject:error];
++            }
++        });
++    }
++}
++
++- (BOOL)isLoaded {
++    return _loaded;
++}
++
++- (void)setLoaded:(BOOL)loaded {
++    (void)loaded;
++    _loaded = NO;
++}
++
++- (BOOL)isActionInProgress {
++    return _actionInProgress;
++}
++
++- (void)setActionInProgress:(BOOL)actionInProgress {
++    (void)actionInProgress;
++    _actionInProgress = NO;
++}
++
++- (void)cancelAction {
++}
++
++- (void)presentFromViewController:(UIViewController *)viewController {
++    (void)viewController;
++}
++
++- (BOOL)presentInView:(UIView *)containerView {
++    (void)containerView;
++    return NO;
++}
++
++@end
++
++#pragma clang diagnostic pop
+diff --git a/GuestMakefile/Makefile b/GuestMakefile/Makefile
+index cc4b4a5..1caf37f 100644
+--- a/GuestMakefile/Makefile
++++ b/GuestMakefile/Makefile
+@@ -215,6 +215,23 @@ Security_CFLAGS = -Wno-nonnull
+ # Missing bridges must not silently turn into guest-only synthesized storage.
+ GameKit_CFLAGS = -Xclang -disable-objc-default-synthesize-properties \
+   -Werror=objc-property-implementation
++GameKit_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/GameKit/GKSession.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/GameKit/GKPeerPickerController.m, \
++  $(call framework_sources,GameKit))
++
++# Legacy removed frameworks implemented as guest-only compatibility shims.
++iAd_FRAMEWORKS = LC32 UIKit CoreGraphics Foundation
++iAd_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/iAd/ADBannerView.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/iAd/ADInterstitialAd.m, \
++  $(call framework_sources,iAd))
++
++Twitter_FRAMEWORKS = LC32 UIKit Foundation
++Twitter_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/Twitter/TWTweetComposeViewController.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/Twitter/TWRequest.m, \
++  $(call framework_sources,Twitter))
+ 
+ # These SDK headers require ARC for weak Objective-C properties.
+ MapKit_CFLAGS = -fobjc-arc
+@@ -300,6 +317,13 @@ ImageIO: | CoreFoundation
+ ImageIO.all.framework.variables: | CoreFoundation.all.framework.variables
+ IOKit: | CoreFoundation
+ IOKit.all.framework.variables: | CoreFoundation.all.framework.variables
++iAd: | UIKit CoreGraphics Foundation
++iAd.all.framework.variables: | \
++  UIKit.all.framework.variables CoreGraphics.all.framework.variables \
++  Foundation.all.framework.variables
++Twitter: | UIKit Foundation
++Twitter.all.framework.variables: | \
++  UIKit.all.framework.variables Foundation.all.framework.variables
+ endif
+ 
+ # Exclude linking against CoreFoundation and Foundation for themselves
+diff --git a/HostFrameworks/AudioToolbox/AudioToolbox.mm b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+index 7211d93..f13512f 100644
+--- a/HostFrameworks/AudioToolbox/AudioToolbox.mm
++++ b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+@@ -1505,6 +1505,303 @@ OSStatus DispatchAudioSessionGetProperty(
+     return status;
+ }
+ 
++OSStatus DispatchAudioSessionGetPropertySize(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 2) || !SlotU32(call, 1))
++        return kAudio_ParamError;
++
++    const AudioSessionPropertyID property = SlotU32(call, 0);
++    UInt32 propertySize = 0;
++    switch(property) {
++        case kAudioSessionProperty_OtherMixableAudioShouldDuck:
++        case kAudioSessionProperty_OtherAudioIsPlaying:
++        case kAudioSessionProperty_AudioInputAvailable:
++        case kAudioSessionProperty_CurrentHardwareInputNumberChannels:
++        case kAudioSessionProperty_CurrentHardwareOutputNumberChannels:
++            propertySize = sizeof(UInt32);
++            return WriteGuestU32(SlotU32(call, 1), propertySize)
++                ? noErr : kAudio_ParamError;
++        case kAudioSessionProperty_CurrentHardwareOutputVolume:
++        case kAudioSessionProperty_CurrentHardwareIOBufferDuration:
++            propertySize = sizeof(Float32);
++            return WriteGuestU32(SlotU32(call, 1), propertySize)
++                ? noErr : kAudio_ParamError;
++        case kAudioSessionProperty_CurrentHardwareSampleRate:
++            propertySize = sizeof(Float64);
++            return WriteGuestU32(SlotU32(call, 1), propertySize)
++                ? noErr : kAudio_ParamError;
++        default:
++            break;
++    }
++
++    if(IsAudioSessionObjectProperty(property)) {
++        return WriteGuestU32(SlotU32(call, 1), sizeof(u32))
++            ? noErr : kAudio_ParamError;
++    }
++
++    const OSStatus initializationStatus =
++        EnsureNativeAudioSessionInitialized();
++    if(initializationStatus != noErr) return initializationStatus;
++
++    const OSStatus status = AudioSessionGetPropertySize(
++        property, &propertySize);
++    if(status != noErr) return status;
++    return WriteGuestU32(SlotU32(call, 1), propertySize)
++        ? noErr : kAudio_ParamError;
++}
++
++struct SystemSoundCompletionEntry {
++    u32 guestCallback = 0;
++    u32 guestThunk = 0;
++    u32 guestClientData = 0;
++    std::atomic<bool> enabled{true};
++};
++
++std::mutex systemSoundCompletionsMutex;
++std::unordered_map<SystemSoundID, std::shared_ptr<SystemSoundCompletionEntry>>
++    systemSoundCompletions;
++
++void AudioServicesCompletionBridge(SystemSoundID soundID, void *) {
++    std::shared_ptr<SystemSoundCompletionEntry> entry;
++    {
++        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
++        const auto iterator = systemSoundCompletions.find(soundID);
++        if(iterator != systemSoundCompletions.end()) {
++            entry = iterator->second;
++        }
++    }
++    if(!entry || !entry->enabled.load(std::memory_order_acquire)) return;
++    const u32 arguments[] = {
++        entry->guestCallback,
++        static_cast<u32>(soundID),
++        entry->guestClientData,
++    };
++    if(!InvokeGuestAudioQueueFunction(
++            entry->guestThunk, arguments,
++            sizeof(arguments) / sizeof(arguments[0]))) {
++        fprintf(stderr,
++            "LC32: could not deliver AudioServices completion callback 0x%x\n",
++            entry->guestCallback);
++    }
++}
++
++OSStatus DispatchAudioServicesCreateSystemSoundID(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 2) || !SlotU32(call, 1))
++        return kAudio_ParamError;
++    CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
++    if(!url || CFGetTypeID(url) != CFURLGetTypeID())
++        return kAudioServicesSystemSoundUnspecifiedError;
++    NSURL *nsURL = (NSURL *)url;
++    if(nsURL.isFileURL && nsURL.path.length) {
++        nsURL = [NSURL fileURLWithPath:nsURL.path];
++    }
++    SystemSoundID soundID = 0;
++    const OSStatus status =
++        AudioServicesCreateSystemSoundID((CFURLRef)nsURL, &soundID);
++    if(status != noErr) return status;
++    if(!WriteGuestU32(SlotU32(call, 1), static_cast<u32>(soundID))) {
++        AudioServicesDisposeSystemSoundID(soundID);
++        return kAudio_ParamError;
++    }
++    return noErr;
++}
++
++OSStatus DispatchAudioServicesDisposeSystemSoundID(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 1)) return kAudio_ParamError;
++    const SystemSoundID soundID = static_cast<SystemSoundID>(SlotU32(call, 0));
++    std::shared_ptr<SystemSoundCompletionEntry> removed;
++    {
++        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
++        const auto iterator = systemSoundCompletions.find(soundID);
++        if(iterator != systemSoundCompletions.end()) {
++            removed = iterator->second;
++            removed->enabled.store(false, std::memory_order_release);
++            systemSoundCompletions.erase(iterator);
++        }
++    }
++    if(removed) {
++        AudioServicesRemoveSystemSoundCompletion(soundID);
++    }
++    return AudioServicesDisposeSystemSoundID(soundID);
++}
++
++OSStatus DispatchAudioServicesAddSystemSoundCompletion(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 6)) return kAudio_ParamError;
++    const SystemSoundID soundID = static_cast<SystemSoundID>(SlotU32(call, 0));
++    CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++    CFStringRef runLoopMode = SlotHostObject<CFStringRef>(call, 2);
++    const u32 guestCallback = SlotU32(call, 3);
++    const u32 guestThunk = SlotU32(call, 4);
++    const u32 guestClientData = SlotU32(call, 5);
++    if(!guestCallback || !guestThunk) return kAudio_ParamError;
++    if(runLoop && CFGetTypeID(runLoop) != CFRunLoopGetTypeID())
++        return kAudio_ParamError;
++    if(runLoopMode && CFGetTypeID(runLoopMode) != CFStringGetTypeID())
++        return kAudio_ParamError;
++
++    auto entry = std::make_shared<SystemSoundCompletionEntry>();
++    entry->guestCallback = guestCallback;
++    entry->guestThunk = guestThunk;
++    entry->guestClientData = guestClientData;
++
++    {
++        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
++        const auto existing = systemSoundCompletions.find(soundID);
++        if(existing != systemSoundCompletions.end()) {
++            existing->second->enabled.store(false, std::memory_order_release);
++        }
++        systemSoundCompletions[soundID] = entry;
++    }
++
++    const OSStatus status = AudioServicesAddSystemSoundCompletion(
++        soundID,
++        runLoop ? runLoop : CFRunLoopGetMain(),
++        runLoopMode ? runLoopMode : kCFRunLoopCommonModes,
++        AudioServicesCompletionBridge,
++        nullptr);
++    if(status != noErr) {
++        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
++        const auto current = systemSoundCompletions.find(soundID);
++        if(current != systemSoundCompletions.end() &&
++           current->second == entry) {
++            entry->enabled.store(false, std::memory_order_release);
++            systemSoundCompletions.erase(current);
++        }
++    }
++    return status;
++}
++
++OSStatus DispatchAudioServicesRemoveSystemSoundCompletion(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 1)) return kAudio_ParamError;
++    const SystemSoundID soundID = static_cast<SystemSoundID>(SlotU32(call, 0));
++    {
++        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
++        const auto iterator = systemSoundCompletions.find(soundID);
++        if(iterator != systemSoundCompletions.end()) {
++            iterator->second->enabled.store(false, std::memory_order_release);
++            systemSoundCompletions.erase(iterator);
++        }
++    }
++    AudioServicesRemoveSystemSoundCompletion(soundID);
++    return noErr;
++}
++
++OSStatus DispatchAudioServicesGetPropertyInfo(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 5)) return kAudio_ParamError;
++    const AudioServicesPropertyID property = SlotU32(call, 0);
++    const u32 specifierSize = SlotU32(call, 1);
++    const u32 guestSpecifier = SlotU32(call, 2);
++    const u32 guestOutSize = SlotU32(call, 3);
++    const u32 guestOutWritable = SlotU32(call, 4);
++    if(specifierSize > kMaximumPropertyBytes ||
++       (specifierSize && !guestSpecifier)) {
++        return kAudio_ParamError;
++    }
++
++    std::vector<uint8_t> specifier(specifierSize ? specifierSize : 1);
++    if(specifierSize &&
++       !ReadGuestBytes(guestSpecifier, specifierSize, specifier.data())) {
++        return kAudio_ParamError;
++    }
++
++    UInt32 dataSize = 0;
++    Boolean writable = false;
++    const OSStatus status = AudioServicesGetPropertyInfo(
++        property, specifierSize,
++        specifierSize ? specifier.data() : nullptr,
++        guestOutSize ? &dataSize : nullptr,
++        guestOutWritable ? &writable : nullptr);
++    if(status != noErr) return status;
++    if(guestOutSize && !WriteGuestU32(guestOutSize, dataSize))
++        return kAudio_ParamError;
++    if(guestOutWritable) {
++        const uint8_t value = writable ? 1 : 0;
++        if(!WriteGuestBytes(guestOutWritable, sizeof(value), &value))
++            return kAudio_ParamError;
++    }
++    return noErr;
++}
++
++OSStatus DispatchAudioServicesGetProperty(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 5) || !SlotU32(call, 3))
++        return kAudio_ParamError;
++    const AudioServicesPropertyID property = SlotU32(call, 0);
++    const u32 specifierSize = SlotU32(call, 1);
++    const u32 guestSpecifier = SlotU32(call, 2);
++    const u32 guestIOSize = SlotU32(call, 3);
++    const u32 guestOutData = SlotU32(call, 4);
++    if(specifierSize > kMaximumPropertyBytes ||
++       (specifierSize && !guestSpecifier)) {
++        return kAudio_ParamError;
++    }
++
++    u32 requestedSize = 0;
++    if(!ReadGuestU32(guestIOSize, requestedSize) ||
++       requestedSize > kMaximumPropertyBytes) {
++        return kAudio_ParamError;
++    }
++
++    std::vector<uint8_t> specifier(specifierSize ? specifierSize : 1);
++    if(specifierSize &&
++       !ReadGuestBytes(guestSpecifier, specifierSize, specifier.data())) {
++        return kAudio_ParamError;
++    }
++
++    std::vector<uint8_t> data(requestedSize ? requestedSize : 1);
++    UInt32 returnedSize = requestedSize;
++    const OSStatus status = AudioServicesGetProperty(
++        property, specifierSize,
++        specifierSize ? specifier.data() : nullptr,
++        &returnedSize,
++        requestedSize ? data.data() : nullptr);
++    if(!WriteGuestU32(guestIOSize, returnedSize)) return kAudio_ParamError;
++    if(status == noErr && returnedSize) {
++        if(returnedSize > requestedSize || !guestOutData ||
++           !WriteGuestBytes(guestOutData, returnedSize, data.data())) {
++            return kAudio_ParamError;
++        }
++    }
++    return status;
++}
++
++OSStatus DispatchAudioServicesSetProperty(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 5)) return kAudio_ParamError;
++    const AudioServicesPropertyID property = SlotU32(call, 0);
++    const u32 specifierSize = SlotU32(call, 1);
++    const u32 guestSpecifier = SlotU32(call, 2);
++    const u32 dataSize = SlotU32(call, 3);
++    const u32 guestData = SlotU32(call, 4);
++    if(specifierSize > kMaximumPropertyBytes ||
++       dataSize > kMaximumPropertyBytes ||
++       (specifierSize && !guestSpecifier) ||
++       (dataSize && !guestData)) {
++        return kAudio_ParamError;
++    }
++
++    std::vector<uint8_t> specifier(specifierSize ? specifierSize : 1);
++    if(specifierSize &&
++       !ReadGuestBytes(guestSpecifier, specifierSize, specifier.data())) {
++        return kAudio_ParamError;
++    }
++
++    std::vector<uint8_t> data(dataSize ? dataSize : 1);
++    if(dataSize && !ReadGuestBytes(guestData, dataSize, data.data()))
++        return kAudio_ParamError;
++
++    return AudioServicesSetProperty(
++        property, specifierSize,
++        specifierSize ? specifier.data() : nullptr,
++        dataSize,
++        dataSize ? data.data() : nullptr);
++}
++
+ void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
+                             AudioQueueBufferRef nativeBuffer) {
+     const uintptr_t rawToken = reinterpret_cast<uintptr_t>(rawEntry);
+@@ -4450,6 +4747,42 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
+             return static_cast<u32>(DispatchRemoteIOOutputSubmit(call));
+         case LC32AudioToolboxOpRemoteIOOutputStop:
+             return static_cast<u32>(DispatchRemoteIOOutputStop(call));
++        case LC32AudioToolboxOpAudioServicesCreateSystemSoundID:
++            return static_cast<u32>(
++                DispatchAudioServicesCreateSystemSoundID(call));
++        case LC32AudioToolboxOpAudioServicesPlaySystemSound:
++            if(!RequireSlots(call, 1))
++                return static_cast<u32>(kAudio_ParamError);
++            AudioServicesPlaySystemSound(
++                static_cast<SystemSoundID>(SlotU32(call, 0)));
++            return static_cast<u32>(noErr);
++        case LC32AudioToolboxOpAudioServicesPlayAlertSound:
++            if(!RequireSlots(call, 1))
++                return static_cast<u32>(kAudio_ParamError);
++            AudioServicesPlayAlertSound(
++                static_cast<SystemSoundID>(SlotU32(call, 0)));
++            return static_cast<u32>(noErr);
++        case LC32AudioToolboxOpAudioServicesDisposeSystemSoundID:
++            return static_cast<u32>(
++                DispatchAudioServicesDisposeSystemSoundID(call));
++        case LC32AudioToolboxOpAudioServicesAddSystemSoundCompletion:
++            return static_cast<u32>(
++                DispatchAudioServicesAddSystemSoundCompletion(call));
++        case LC32AudioToolboxOpAudioServicesRemoveSystemSoundCompletion:
++            return static_cast<u32>(
++                DispatchAudioServicesRemoveSystemSoundCompletion(call));
++        case LC32AudioToolboxOpAudioServicesGetPropertyInfo:
++            return static_cast<u32>(
++                DispatchAudioServicesGetPropertyInfo(call));
++        case LC32AudioToolboxOpAudioServicesGetProperty:
++            return static_cast<u32>(
++                DispatchAudioServicesGetProperty(call));
++        case LC32AudioToolboxOpAudioServicesSetProperty:
++            return static_cast<u32>(
++                DispatchAudioServicesSetProperty(call));
++        case LC32AudioToolboxOpAudioSessionGetPropertySize:
++            return static_cast<u32>(
++                DispatchAudioSessionGetPropertySize(call));
+     }
+     return static_cast<u32>(kAudio_ParamError);
+ }
+diff --git a/HostFrameworks/CoreGraphics/CoreGraphics.mm b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+index e65e328..053557d 100644
+--- a/HostFrameworks/CoreGraphics/CoreGraphics.mm
++++ b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+@@ -1037,21 +1037,72 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 4)) return 0;
+             CGDataProviderRef provider =
+                 SlotHostObject<CGDataProviderRef>(call, 0);
+-            /* A CGFloat decode array has no length in this API.  Never pass
+-             * the guest address to CoreGraphics; reject it until the required
+-             * component count can be established safely. */
+-            if(!provider || SlotU32(call, 1) != 0) return 0;
++            if(!provider ||
++               CFGetTypeID(provider) != CGDataProviderGetTypeID()) {
++                return 0;
++            }
+ 
++            const u32 guestDecode = SlotU32(call, 1);
+             const bool shouldInterpolate = SlotU32(call, 2) != 0;
+-            const auto intent = static_cast<CGColorRenderingIntent>(
+-                SlotU32(call, 3));
+-            CGImageRef image =
+-                static_cast<LC32CoreGraphicsOpcode>(opcode) ==
+-                        LC32CoreGraphicsOpImageCreateWithJPEGDataProvider
++            const u32 intentValue = SlotU32(call, 3);
++            if(intentValue > kCGRenderingIntentSaturation) return 0;
++            const auto intent = static_cast<CGColorRenderingIntent>(intentValue);
++            const bool isJPEG = static_cast<LC32CoreGraphicsOpcode>(opcode) ==
++                LC32CoreGraphicsOpImageCreateWithJPEGDataProvider;
++
++            if(!guestDecode) {
++                CGImageRef image = isJPEG
+                     ? CGImageCreateWithJPEGDataProvider(provider, nullptr,
+                         shouldInterpolate, intent)
+                     : CGImageCreateWithPNGDataProvider(provider, nullptr,
+                         shouldInterpolate, intent);
++                if(!image) return 0;
++                return LC32GuestObjectForOwnedHostObject(image);
++            }
++
++            /* Snapshot the provider so we can determine the image color space
++             * component count without double-consuming a sequential provider,
++             * then marshal the guest float decode array to host CGFloat[]. */
++            CFDataRef providerData = CGDataProviderCopyData(provider);
++            if(!providerData) return 0;
++            CGDataProviderRef replayProvider =
++                CGDataProviderCreateWithCFData(providerData);
++            CFRelease(providerData);
++            if(!replayProvider) return 0;
++
++            CGImageRef probe = isJPEG
++                ? CGImageCreateWithJPEGDataProvider(replayProvider, nullptr,
++                    shouldInterpolate, intent)
++                : CGImageCreateWithPNGDataProvider(replayProvider, nullptr,
++                    shouldInterpolate, intent);
++            if(!probe) {
++                CGDataProviderRelease(replayProvider);
++                return 0;
++            }
++
++            CGColorSpaceRef colorSpace = CGImageGetColorSpace(probe);
++            const size_t componentCount = colorSpace
++                ? CGColorSpaceGetNumberOfComponents(colorSpace) : 0;
++            CGImageRelease(probe);
++
++            std::vector<CGFloat> decodeValues;
++            const CGFloat *decode = nullptr;
++            if(!componentCount ||
++               componentCount > kMaximumColorComponents ||
++               componentCount > SIZE_MAX / 2 ||
++               !ReadGuestCGFloatArray(guestDecode,
++                   componentCount * 2, false,
++                   decodeValues, decode)) {
++                CGDataProviderRelease(replayProvider);
++                return 0;
++            }
++
++            CGImageRef image = isJPEG
++                ? CGImageCreateWithJPEGDataProvider(replayProvider, decode,
++                    shouldInterpolate, intent)
++                : CGImageCreateWithPNGDataProvider(replayProvider, decode,
++                    shouldInterpolate, intent);
++            CGDataProviderRelease(replayProvider);
+             if(!image) return 0;
+             return LC32GuestObjectForOwnedHostObject(image);
+         }
+diff --git a/HostFrameworks/UIKit/GuestSelectorHooks.mm b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+index 80a0ade..e228f53 100644
+--- a/HostFrameworks/UIKit/GuestSelectorHooks.mm
++++ b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+@@ -58,6 +58,10 @@
+     // Modern alert windows must attach to their scene on the main thread.
+     // Schedule only guest show requests; native UIKit calls remain untouched.
+     void (^show)(void) = ^{
++        if(self.numberOfButtons == 0) {
++            // Prevent non-dismissible legacy alerts from deadlocking the user.
++            [self addButtonWithTitle:@"OK"];
++        }
+         const SEL original = @selector(show);
+         ((void (*)(id, SEL))LC32NativeHostMethod(self, original))(self, original);
+     };

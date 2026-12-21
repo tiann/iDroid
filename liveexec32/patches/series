@@ -32,3 +32,7 @@ opengles-bgra-stencil-pack-texstorage-pvrtc-shaders.patch
 lc32-neon-fallback-sysctl-offline-and-expanded-quirks.patch
 uikit-foundation-ios-version-dead-sdks-and-audiotoolbox.patch
 uikit-avplayer-overlay-v2-controls-passthrough-repeat-state.patch
+0033-OpenGLES-fix-HALF_FLOAT_OES-ES3-MSAA-scissor-shadow-.patch
+0034-LC32-harden-CP15-coprocessors-guard-JIT-Run-Step-ali.patch
+0035-LC32-add-CPU-hints-sysctl-fs-ABI-fixes-Mach-MIG-hand.patch
+0036-Frameworks-bridge-AudioServices-add-OpenAL-exts-UIKi.patch

@@ -1,0 +1,2633 @@
+From 058f73eced6b29826d4cea88172a9fc15ebb24fa Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:07:00 -0700
+Subject: [PATCH 33/36] OpenGLES: fix HALF_FLOAT_OES/ES3, MSAA scissor, shadow
+ compare, PowerVR link reconciliation, sharegroup FBO mirror,
+ GLSL/NPOT/paletted
+
+---
+ HostFrameworks/OpenGLES/OpenGLES.mm | 2137 +++++++++++++++++++++++++--
+ 1 file changed, 2011 insertions(+), 126 deletions(-)
+
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index 588709f..a5bea6a 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -59,6 +59,22 @@ namespace {
+ constexpr size_t kMaximumTransfer = 256u * 1024u * 1024u;
+ constexpr size_t kMaximumString = 16u * 1024u * 1024u;
+ 
++constexpr GLenum kGlHalfFloat = 0x140Bu;
++constexpr GLenum kGlHalfFloatOes = 0x8D61u;
++constexpr GLenum kGlRgb8Oes = 0x8051u;
++constexpr GLenum kGlRgba8Oes = 0x8058u;
++constexpr GLenum kGlDepthStencil = 0x84F9u;
++constexpr GLenum kGlDepthComponent32F = 0x8CACu;
++constexpr GLenum kGlRgba16F = 0x881Au;
++constexpr GLenum kGlRgb16F = 0x881Bu;
++constexpr GLenum kGlR16F = 0x822Du;
++constexpr GLenum kGlRg16F = 0x822Fu;
++constexpr GLenum kGlRed = 0x1903u;
++constexpr GLenum kGlRg = 0x8227u;
++constexpr GLenum kGlTextureCompareModeExt = 0x884Cu;
++constexpr GLenum kGlTextureCompareFuncExt = 0x884Du;
++constexpr GLenum kGlGenerateMipmap = 0x8191u;
++
+ thread_local GLenum bridgeError = GL_NO_ERROR;
+ 
+ void SetBridgeError(GLenum error) {
+@@ -580,19 +596,15 @@ size_t TextureParameterElementCount(GLenum pname) {
+         case GL_TEXTURE_MIN_FILTER:
+         case GL_TEXTURE_WRAP_S:
+         case GL_TEXTURE_WRAP_T:
+-#ifdef GL_GENERATE_MIPMAP
+-        case GL_GENERATE_MIPMAP:
+-#endif
++        case kGlGenerateMipmap:
+ #ifdef GL_TEXTURE_MAX_LEVEL_APPLE
+         case GL_TEXTURE_MAX_LEVEL_APPLE:
+ #endif
+ #ifdef GL_TEXTURE_MAX_ANISOTROPY_EXT
+         case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+ #endif
+-#ifdef GL_TEXTURE_COMPARE_MODE_EXT
+-        case GL_TEXTURE_COMPARE_MODE_EXT:
+-        case GL_TEXTURE_COMPARE_FUNC_EXT:
+-#endif
++        case kGlTextureCompareModeExt:
++        case kGlTextureCompareFuncExt:
+ #ifdef GL_TEXTURE_IMMUTABLE_FORMAT_EXT
+         case GL_TEXTURE_IMMUTABLE_FORMAT_EXT:
+ #endif
+@@ -823,9 +835,8 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
+             return true;
+         case GL_UNSIGNED_SHORT:
+         case GL_SHORT:
+-#ifdef GL_HALF_FLOAT
+-        case GL_HALF_FLOAT:
+-#endif
++        case kGlHalfFloat:
++        case kGlHalfFloatOes:
+             return CheckedByteCount(components, 2, bytesPerPixel);
+         case GL_UNSIGNED_INT:
+         case GL_INT:
+@@ -1136,19 +1147,6 @@ GLenum RewriteTextureMinFilter(GLenum value) {
+     }
+ }
+ 
+-GLfloat RewriteTextureMinFilterFloat(GLfloat value) {
+-    if(!(value >= 0.0f && value <= 65535.0f)) return value;
+-    const GLenum asEnum = static_cast<GLenum>(value);
+-    const GLenum rewritten = RewriteTextureMinFilter(asEnum);
+-    return rewritten != asEnum ? static_cast<GLfloat>(rewritten) : value;
+-}
+-
+-GLfixed RewriteTextureMinFilterFixed(GLfixed value) {
+-    const GLenum asEnum = static_cast<GLenum>(value);
+-    const GLenum rewritten = RewriteTextureMinFilter(asEnum);
+-    return rewritten != asEnum ? static_cast<GLfixed>(rewritten) : value;
+-}
+-
+ uintptr_t CurrentGLContextKey() {
+     EAGLContext *context = EAGLContext.currentContext;
+     const uintptr_t contextKey = reinterpret_cast<uintptr_t>(
+@@ -1774,6 +1772,66 @@ uint32_t RetireMappedBufferLocked(uintptr_t sharegroupKey, GLuint buffer) {
+     return guestPointer;
+ }
+ 
++struct ShadowCompareState {
++    GLenum mode = GL_NONE;
++    GLenum func = GL_LEQUAL;
++};
++
++struct Texture2DTrackState {
++    GLsizei width = 0;
++    GLsizei height = 0;
++    GLenum minFilter = GL_NEAREST_MIPMAP_LINEAR;
++    GLenum wrapS = GL_REPEAT;
++    GLenum wrapT = GL_REPEAT;
++    bool hasMipmaps = false;
++    bool npotOverridden = false;
++};
++
++struct FboAttachmentRecord {
++    GLenum objectType = GL_NONE;
++    GLenum textarget = 0;
++    GLuint name = 0;
++    GLint level = 0;
++    GLint layer = 0;
++};
++
++struct TrackedShaderSource {
++    GLenum type = 0;
++    std::string source;
++};
++
++struct SharegroupExtraState {
++    std::unordered_map<GLuint, ShadowCompareState> shadowCompareStates;
++    std::unordered_set<GLuint> generateMipmapTextures;
++    std::unordered_map<GLuint, Texture2DTrackState> tex2DStates;
++    std::unordered_map<GLuint, std::unordered_map<GLenum, FboAttachmentRecord>>
++        fboAttachments;
++    std::unordered_map<GLuint, TrackedShaderSource> shaderSources;
++    size_t npotNoMipmapCount = 0;
++};
++
++std::mutex sharegroupExtraMutex;
++std::unordered_map<uintptr_t, SharegroupExtraState> sharegroupExtraStates;
++
++bool IsPowerOfTwoDim(GLsizei value) {
++    return value > 0 && (value & (value - 1)) == 0;
++}
++
++bool IsTex2DNpotWithoutMipmaps(const Texture2DTrackState &state) {
++    return state.width > 0 && state.height > 0 &&
++           (!IsPowerOfTwoDim(state.width) || !IsPowerOfTwoDim(state.height)) &&
++           !state.hasMipmaps;
++}
++
++void UpdateNpotNoMipmapCount(SharegroupExtraState &sg,
++                             bool wasNpot, bool isNpot) {
++    if(!wasNpot && isNpot) {
++        ++sg.npotNoMipmapCount;
++    } else if(wasNpot && !isNpot && sg.npotNoMipmapCount > 0) {
++        --sg.npotNoMipmapCount;
++    }
++}
++
+ void RemoveAuxiliarySharegroupState(uintptr_t sharegroupKey) {
+     for(;;) {
+         uint32_t guestPointer = 0;
+@@ -1798,6 +1856,538 @@ void RemoveAuxiliarySharegroupState(uintptr_t sharegroupKey) {
+             }
+         }
+     }
++    {
++        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++        sharegroupExtraStates.erase(sharegroupKey);
++    }
++}
++
++GLenum TranslateHalfFloatTypeForCurrentContext(GLenum type) {
++    if(type == kGlHalfFloatOes && CurrentContextIsES3()) {
++        return kGlHalfFloat;
++    }
++    return type;
++}
++
++GLenum PromoteRenderbufferInternalFormat(GLenum internalformat) {
++    if(internalformat == GL_RGBA) return kGlRgba8Oes;
++    if(internalformat == GL_RGB) return kGlRgb8Oes;
++    return internalformat;
++}
++
++void BlitFramebufferWithoutScissor(GLint srcX0, GLint srcY0,
++                                   GLint srcX1, GLint srcY1,
++                                   GLint dstX0, GLint dstY0,
++                                   GLint dstX1, GLint dstY1,
++                                   GLbitfield mask, GLenum filter) {
++    const GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
++    if(scissorEnabled) glDisable(GL_SCISSOR_TEST);
++    glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1,
++        mask, filter);
++    if(scissorEnabled) glEnable(GL_SCISSOR_TEST);
++}
++
++void NormalizeTexImageInternalFormatForES3(GLint &internalformat,
++                                           GLenum &format, GLenum type) {
++    if(!CurrentContextIsES3()) return;
++    const GLenum ifmt = static_cast<GLenum>(internalformat);
++    if(ifmt == kGlDepthStencil) {
++        internalformat = static_cast<GLint>(kGlDepth24Stencil8Oes);
++        return;
++    }
++    if(ifmt == GL_DEPTH_COMPONENT) {
++        if(type == GL_UNSIGNED_SHORT) {
++            internalformat = static_cast<GLint>(kGlDepthComponent16);
++        } else if(type == GL_UNSIGNED_INT) {
++            internalformat = static_cast<GLint>(kGlDepthComponent24Oes);
++        } else if(type == GL_FLOAT) {
++            internalformat = static_cast<GLint>(kGlDepthComponent32F);
++        }
++        return;
++    }
++    if(type == kGlHalfFloat || type == kGlHalfFloatOes) {
++        switch(ifmt) {
++            case GL_RGBA:
++                internalformat = static_cast<GLint>(kGlRgba16F);
++                break;
++            case GL_RGB:
++                internalformat = static_cast<GLint>(kGlRgb16F);
++                break;
++            case GL_LUMINANCE_ALPHA:
++                internalformat = static_cast<GLint>(kGlRg16F);
++                if(format == GL_LUMINANCE_ALPHA) format = kGlRg;
++                break;
++            case GL_LUMINANCE:
++                internalformat = static_cast<GLint>(kGlR16F);
++                if(format == GL_LUMINANCE) format = kGlRed;
++                break;
++            case GL_ALPHA:
++                internalformat = static_cast<GLint>(kGlR16F);
++                if(format == GL_ALPHA) format = kGlRed;
++                break;
++            case kGlRed:
++                internalformat = static_cast<GLint>(kGlR16F);
++                break;
++            case kGlRg:
++                internalformat = static_cast<GLint>(kGlRg16F);
++                break;
++            default:
++                break;
++        }
++    }
++}
++
++GLuint CurrentBoundTextureForTarget(GLenum target) {
++    const GLenum bindingPname = TextureBindingPnameForTarget(target);
++    if(!bindingPname || !EAGLContext.currentContext) return 0;
++    GLint texId = 0;
++    glGetIntegerv(bindingPname, &texId);
++    return texId > 0 ? static_cast<GLuint>(texId) : 0;
++}
++
++GLuint CurrentBoundFramebufferForTarget(GLenum target) {
++    if(!EAGLContext.currentContext) return 0;
++    GLenum pname = GL_FRAMEBUFFER_BINDING;
++    if(CurrentContextIsES1()) {
++        pname = GL_FRAMEBUFFER_BINDING_OES;
++    } else if(CurrentContextIsES3()) {
++#ifdef GL_READ_FRAMEBUFFER
++        if(target == GL_READ_FRAMEBUFFER) {
++            pname = GL_READ_FRAMEBUFFER_BINDING;
++        } else {
++            pname = GL_DRAW_FRAMEBUFFER_BINDING;
++        }
++#endif
++    }
++#ifdef GL_READ_FRAMEBUFFER_APPLE
++    else if(target == GL_READ_FRAMEBUFFER_APPLE) {
++        pname = GL_READ_FRAMEBUFFER_BINDING_APPLE;
++    } else if(target == GL_DRAW_FRAMEBUFFER_APPLE) {
++        pname = GL_DRAW_FRAMEBUFFER_BINDING_APPLE;
++    }
++#endif
++    GLint fbo = 0;
++    glGetIntegerv(pname, &fbo);
++    return fbo > 0 ? static_cast<GLuint>(fbo) : 0;
++}
++
++void ClearTrackedTextureExtraState(GLsizei count, const GLuint *names) {
++    if(count <= 0 || !names || !EAGLContext.currentContext) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto it = sharegroupExtraStates.find(sharegroupKey);
++    if(it == sharegroupExtraStates.end()) return;
++    auto &sg = it->second;
++    for(GLsizei i = 0; i < count; ++i) {
++        sg.shadowCompareStates.erase(names[i]);
++        sg.generateMipmapTextures.erase(names[i]);
++        auto texIt = sg.tex2DStates.find(names[i]);
++        if(texIt != sg.tex2DStates.end()) {
++            UpdateNpotNoMipmapCount(sg, IsTex2DNpotWithoutMipmaps(texIt->second),
++                false);
++            sg.tex2DStates.erase(texIt);
++        }
++    }
++}
++
++void ClearTrackedShaderSource(GLuint shader) {
++    if(!shader || !EAGLContext.currentContext) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto it = sharegroupExtraStates.find(sharegroupKey);
++    if(it != sharegroupExtraStates.end()) {
++        it->second.shaderSources.erase(shader);
++    }
++}
++
++void RecordTrackedShaderSource(GLuint shader, GLenum type,
++                               const std::string &source) {
++    if(!shader || !EAGLContext.currentContext) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    sharegroupExtraStates[sharegroupKey].shaderSources[shader] = {type, source};
++}
++
++bool LookupTrackedShaderSource(GLuint shader, GLenum &typeOut,
++                               std::string &sourceOut) {
++    typeOut = 0;
++    sourceOut.clear();
++    if(!shader || !EAGLContext.currentContext) return false;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(sharegroupKey) {
++        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++        auto it = sharegroupExtraStates.find(sharegroupKey);
++        if(it != sharegroupExtraStates.end()) {
++            auto sit = it->second.shaderSources.find(shader);
++            if(sit != it->second.shaderSources.end()) {
++                typeOut = sit->second.type;
++                sourceOut = sit->second.source;
++                return true;
++            }
++        }
++    }
++    GLint shaderType = 0;
++    glGetShaderiv(shader, GL_SHADER_TYPE, &shaderType);
++    if(shaderType != GL_VERTEX_SHADER && shaderType != GL_FRAGMENT_SHADER) {
++        return false;
++    }
++    GLint srcLen = 0;
++    glGetShaderiv(shader, GL_SHADER_SOURCE_LENGTH, &srcLen);
++    if(srcLen <= 1) return false;
++    std::vector<GLchar> buf(static_cast<size_t>(srcLen) + 1, 0);
++    GLsizei written = 0;
++    glGetShaderSource(shader, srcLen, &written, buf.data());
++    if(written <= 0) return false;
++    typeOut = static_cast<GLenum>(shaderType);
++    sourceOut.assign(buf.data(), static_cast<size_t>(written));
++    return true;
++}
++
++void ClearTrackedFboAttachments(GLsizei count, const GLuint *names) {
++    if(count <= 0 || !names || !EAGLContext.currentContext) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto it = sharegroupExtraStates.find(sharegroupKey);
++    if(it == sharegroupExtraStates.end()) return;
++    for(GLsizei i = 0; i < count; ++i) {
++        it->second.fboAttachments.erase(names[i]);
++    }
++}
++
++void RecordFboAttachment(GLenum fbTarget, GLenum attachment,
++                         GLenum objectType, GLenum textarget,
++                         GLuint name, GLint level, GLint layer) {
++    if(!EAGLContext.currentContext) return;
++    const GLuint fbo = CurrentBoundFramebufferForTarget(fbTarget);
++    if(!fbo) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto &attMap = sharegroupExtraStates[sharegroupKey].fboAttachments[fbo];
++    if(name == 0) {
++        attMap.erase(attachment);
++    } else {
++        attMap[attachment] = {objectType, textarget, name, level, layer};
++    }
++}
++
++bool LookupSharegroupFboAttachment(GLuint fbo, GLenum attachment,
++                                   FboAttachmentRecord &out) {
++    out = {};
++    if(!fbo || !EAGLContext.currentContext) return false;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return false;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto sgIt = sharegroupExtraStates.find(sharegroupKey);
++    if(sgIt == sharegroupExtraStates.end()) return false;
++    auto fboIt = sgIt->second.fboAttachments.find(fbo);
++    if(fboIt == sgIt->second.fboAttachments.end()) return false;
++    auto attIt = fboIt->second.find(attachment);
++    if(attIt == fboIt->second.end()) return false;
++    out = attIt->second;
++    return true;
++}
++
++bool QueryMirroredFboAttachmentParam(GLenum fbTarget, GLenum attachment,
++                                     GLenum pname, GLint &valueOut) {
++    const GLuint fbo = CurrentBoundFramebufferForTarget(fbTarget);
++    if(!fbo) return false;
++    FboAttachmentRecord rec = {};
++    if(!LookupSharegroupFboAttachment(fbo, attachment, rec)) return false;
++    const bool live = (rec.objectType == GL_TEXTURE)
++        ? (glIsTexture(rec.name) == GL_TRUE)
++        : (CurrentContextIsES1()
++            ? (glIsRenderbufferOES(rec.name) == GL_TRUE)
++            : (glIsRenderbuffer(rec.name) == GL_TRUE));
++    if(!live) return false;
++    switch(pname) {
++        case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE:
++            valueOut = static_cast<GLint>(rec.objectType);
++            return true;
++        case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME:
++            valueOut = static_cast<GLint>(rec.name);
++            return true;
++        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL:
++            if(rec.objectType != GL_TEXTURE) return false;
++            valueOut = rec.level;
++            return true;
++        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
++            if(rec.objectType != GL_TEXTURE) return false;
++            if(rec.textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
++               rec.textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
++                valueOut = static_cast<GLint>(rec.textarget);
++            } else {
++                valueOut = 0;
++            }
++            return true;
++#ifdef GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER
++        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
++            if(rec.objectType != GL_TEXTURE) return false;
++            valueOut = rec.layer;
++            return true;
++#endif
++        default:
++            return false;
++    }
++}
++
++void RecordGenerateMipmapFlag(GLenum target, bool enabled) {
++    const GLuint texId = CurrentBoundTextureForTarget(target);
++    if(!texId) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto &set = sharegroupExtraStates[sharegroupKey].generateMipmapTextures;
++    if(enabled) set.insert(texId);
++    else set.erase(texId);
++}
++
++bool QueryGenerateMipmapFlag(GLenum target) {
++    const GLuint texId = CurrentBoundTextureForTarget(target);
++    if(!texId) return false;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return false;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto it = sharegroupExtraStates.find(sharegroupKey);
++    if(it == sharegroupExtraStates.end()) return false;
++    return it->second.generateMipmapTextures.find(texId) !=
++           it->second.generateMipmapTextures.end();
++}
++
++void PreservePendingGLErrors();
++bool ContextSupportsShadowSamplers();
++
++void MaybeAutoGenerateMipmapAfterUpload(GLenum target, GLint level) {
++    if(level != 0 || CurrentContextIsES1() || !EAGLContext.currentContext) {
++        return;
++    }
++    GLenum genTarget = 0;
++    if(target == GL_TEXTURE_2D) {
++        genTarget = GL_TEXTURE_2D;
++    } else if(target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
++              target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
++        genTarget = GL_TEXTURE_CUBE_MAP;
++    } else {
++        return;
++    }
++    if(!QueryGenerateMipmapFlag(genTarget)) return;
++    PreservePendingGLErrors();
++    glGenerateMipmap(genTarget);
++    const GLenum genErr = glGetError();
++    if(genErr == GL_NO_ERROR && genTarget == GL_TEXTURE_2D) {
++        const GLuint texId = CurrentBoundTextureForTarget(GL_TEXTURE_2D);
++        const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++        if(texId && sharegroupKey) {
++            std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++            auto &sg = sharegroupExtraStates[sharegroupKey];
++            auto &state = sg.tex2DStates[texId];
++            const bool wasNpot = IsTex2DNpotWithoutMipmaps(state);
++            state.hasMipmaps = true;
++            UpdateNpotNoMipmapCount(sg, wasNpot,
++                IsTex2DNpotWithoutMipmaps(state));
++        }
++    }
++    for(int i = 0; i < 8; ++i) {
++        if(glGetError() == GL_NO_ERROR) break;
++    }
++}
++
++void RecordTex2DUploadState(GLenum target, GLint level,
++                            GLsizei width, GLsizei height) {
++    if(target != GL_TEXTURE_2D || !EAGLContext.currentContext) return;
++    const GLuint texId = CurrentBoundTextureForTarget(GL_TEXTURE_2D);
++    if(!texId) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto &sg = sharegroupExtraStates[sharegroupKey];
++    auto &state = sg.tex2DStates[texId];
++    const bool wasNpot = IsTex2DNpotWithoutMipmaps(state);
++    if(level == 0) {
++        if(state.width != width || state.height != height) {
++            state.hasMipmaps = false;
++        }
++        state.width = width;
++        state.height = height;
++    } else if(level > 0 && width > 0 && height > 0) {
++        state.hasMipmaps = true;
++    }
++    UpdateNpotNoMipmapCount(sg, wasNpot, IsTex2DNpotWithoutMipmaps(state));
++}
++
++void RecordTex2DMipmapsGenerated(GLenum target) {
++    if(target != GL_TEXTURE_2D || !EAGLContext.currentContext) return;
++    const GLuint texId = CurrentBoundTextureForTarget(GL_TEXTURE_2D);
++    if(!texId) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto &sg = sharegroupExtraStates[sharegroupKey];
++    auto &state = sg.tex2DStates[texId];
++    const bool wasNpot = IsTex2DNpotWithoutMipmaps(state);
++    state.hasMipmaps = true;
++    UpdateNpotNoMipmapCount(sg, wasNpot, IsTex2DNpotWithoutMipmaps(state));
++}
++
++void RecordTex2DFilterOrWrap(GLenum target, GLenum pname, GLenum value) {
++    if(target != GL_TEXTURE_2D || !EAGLContext.currentContext) return;
++    if(pname != GL_TEXTURE_MIN_FILTER &&
++       pname != GL_TEXTURE_WRAP_S &&
++       pname != GL_TEXTURE_WRAP_T) {
++        return;
++    }
++    const GLuint texId = CurrentBoundTextureForTarget(GL_TEXTURE_2D);
++    if(!texId) return;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto &state = sharegroupExtraStates[sharegroupKey].tex2DStates[texId];
++    if(pname == GL_TEXTURE_MIN_FILTER) state.minFilter = value;
++    else if(pname == GL_TEXTURE_WRAP_S) state.wrapS = value;
++    else if(pname == GL_TEXTURE_WRAP_T) state.wrapT = value;
++}
++
++bool QueryRecordedTex2DFilterOrWrap(GLenum target, GLenum pname,
++                                    GLint &valueOut) {
++    if(target != GL_TEXTURE_2D || !EAGLContext.currentContext) return false;
++    if(pname != GL_TEXTURE_MIN_FILTER &&
++       pname != GL_TEXTURE_WRAP_S &&
++       pname != GL_TEXTURE_WRAP_T) {
++        return false;
++    }
++    const GLuint texId = CurrentBoundTextureForTarget(GL_TEXTURE_2D);
++    if(!texId) return false;
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return false;
++    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++    auto it = sharegroupExtraStates.find(sharegroupKey);
++    if(it == sharegroupExtraStates.end()) return false;
++    auto texIt = it->second.tex2DStates.find(texId);
++    if(texIt == it->second.tex2DStates.end() ||
++       !texIt->second.npotOverridden) {
++        return false;
++    }
++    if(pname == GL_TEXTURE_MIN_FILTER) {
++        valueOut = static_cast<GLint>(texIt->second.minFilter);
++    } else if(pname == GL_TEXTURE_WRAP_S) {
++        valueOut = static_cast<GLint>(texIt->second.wrapS);
++    } else {
++        valueOut = static_cast<GLint>(texIt->second.wrapT);
++    }
++    return true;
++}
++
++void ApplyNpotTextureClampIfNeeded(GLenum target, bool checkCountOnly = false) {
++    if(!FixTextureMinFilterEnabled() || target != GL_TEXTURE_2D ||
++       !EAGLContext.currentContext) {
++        return;
++    }
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(!sharegroupKey) return;
++    if(checkCountOnly) {
++        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++        auto it = sharegroupExtraStates.find(sharegroupKey);
++        if(it == sharegroupExtraStates.end() ||
++           it->second.npotNoMipmapCount == 0) {
++            return;
++        }
++    }
++    const GLuint texId = CurrentBoundTextureForTarget(GL_TEXTURE_2D);
++    if(!texId) return;
++    bool needClamp = false;
++    bool needRestore = false;
++    GLenum targetMinFilter = GL_LINEAR;
++    GLenum targetWrapS = GL_CLAMP_TO_EDGE;
++    GLenum targetWrapT = GL_CLAMP_TO_EDGE;
++    {
++        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++        auto it = sharegroupExtraStates.find(sharegroupKey);
++        if(it == sharegroupExtraStates.end()) return;
++        auto texIt = it->second.tex2DStates.find(texId);
++        if(texIt == it->second.tex2DStates.end()) return;
++        Texture2DTrackState &state = texIt->second;
++        if(IsTex2DNpotWithoutMipmaps(state)) {
++            const GLenum clamped = RewriteTextureMinFilter(state.minFilter);
++            if(clamped != state.minFilter ||
++               state.wrapS != GL_CLAMP_TO_EDGE ||
++               state.wrapT != GL_CLAMP_TO_EDGE) {
++                needClamp = true;
++                targetMinFilter = clamped;
++                targetWrapS = GL_CLAMP_TO_EDGE;
++                targetWrapT = GL_CLAMP_TO_EDGE;
++                state.npotOverridden = true;
++            }
++        } else if(state.npotOverridden) {
++            needRestore = true;
++            targetMinFilter = state.minFilter;
++            targetWrapS = state.wrapS;
++            targetWrapT = state.wrapT;
++            state.npotOverridden = false;
++        }
++    }
++    if(needClamp || needRestore) {
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
++            static_cast<GLint>(targetMinFilter));
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
++            static_cast<GLint>(targetWrapS));
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
++            static_cast<GLint>(targetWrapT));
++    }
++}
++
++bool MaybeInterceptShadowCompareTexParameter(GLenum target, GLenum pname,
++                                             GLint param) {
++    if(pname != kGlTextureCompareModeExt &&
++       pname != kGlTextureCompareFuncExt) {
++        return false;
++    }
++    if(CurrentContextIsES1() || ContextSupportsShadowSamplers()) {
++        return false;
++    }
++    const GLuint texId = CurrentBoundTextureForTarget(target);
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(texId && sharegroupKey) {
++        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++        auto &state =
++            sharegroupExtraStates[sharegroupKey].shadowCompareStates[texId];
++        if(pname == kGlTextureCompareModeExt) {
++            state.mode = static_cast<GLenum>(param);
++        } else {
++            state.func = static_cast<GLenum>(param);
++        }
++    }
++    return true;
++}
++
++bool MaybeQueryShadowCompareTexParameter(GLenum target, GLenum pname,
++                                         GLint &valueOut) {
++    if(pname != kGlTextureCompareModeExt &&
++       pname != kGlTextureCompareFuncExt) {
++        return false;
++    }
++    if(CurrentContextIsES1() || ContextSupportsShadowSamplers()) {
++        return false;
++    }
++    valueOut = (pname == kGlTextureCompareModeExt) ? GL_NONE : GL_LEQUAL;
++    const GLuint texId = CurrentBoundTextureForTarget(target);
++    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
++    if(texId && sharegroupKey) {
++        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
++        auto sgIt = sharegroupExtraStates.find(sharegroupKey);
++        if(sgIt != sharegroupExtraStates.end()) {
++            auto texIt = sgIt->second.shadowCompareStates.find(texId);
++            if(texIt != sgIt->second.shadowCompareStates.end()) {
++                valueOut = (pname == kGlTextureCompareModeExt)
++                    ? static_cast<GLint>(texIt->second.mode)
++                    : static_cast<GLint>(texIt->second.func);
++            }
++        }
++    }
++    return true;
+ }
+ 
+ VertexArrayClientState &CurrentVertexArrayState(
+@@ -2045,9 +2635,8 @@ size_t ClientArrayScalarSize(GLenum type) {
+         case GL_UNSIGNED_INT:
+         case GL_FIXED:
+         case GL_FLOAT: return 4;
+-#ifdef GL_HALF_FLOAT_OES
+-        case GL_HALF_FLOAT_OES: return 2;
+-#endif
++        case kGlHalfFloat:
++        case kGlHalfFloatOes: return 2;
+         default: return 0;
+     }
+ }
+@@ -2084,11 +2673,8 @@ bool VertexAttribDescriptorValid(GLuint index, GLint size, GLenum type,
+     return type == GL_BYTE || type == GL_UNSIGNED_BYTE ||
+         type == GL_SHORT || type == GL_UNSIGNED_SHORT ||
+         type == GL_INT || type == GL_UNSIGNED_INT ||
+-        type == GL_FIXED || type == GL_FLOAT
+-#ifdef GL_HALF_FLOAT
+-        || type == GL_HALF_FLOAT
+-#endif
+-        ;
++        type == GL_FIXED || type == GL_FLOAT ||
++        type == kGlHalfFloat || type == kGlHalfFloatOes;
+ }
+ 
+ bool FixedClientDescriptorValid(ClientArrayKind kind, GLint size,
+@@ -2208,8 +2794,9 @@ bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
+                         descriptor.type, descriptor.stride, pointer);
+                 } else {
+                     glVertexAttribPointer(descriptor.index, descriptor.size,
+-                        descriptor.type, descriptor.normalized,
+-                        descriptor.stride, pointer);
++                        TranslateHalfFloatTypeForCurrentContext(
++                            descriptor.type),
++                        descriptor.normalized, descriptor.stride, pointer);
+                 }
+                 break;
+             case ClientArrayKind::Vertex:
+@@ -3082,6 +3669,8 @@ bool ContextSupportsExtension(const char *extensionName) {
+ 
+ constexpr const char *kPvrtcExtension = "GL_IMG_texture_compression_pvrtc";
+ constexpr const char *kPalettedExtension = "GL_OES_compressed_paletted_texture";
++constexpr const char *kLimitedNpotExtension =
++    "GL_APPLE_texture_2D_limited_npot";
+ 
+ bool ContextSupportsPVRTC() {
+     return ContextSupportsExtension(kPvrtcExtension);
+@@ -3102,6 +3691,9 @@ std::vector<const char *> MissingAdvertisedExtensions() {
+     if(!EAGLContext.currentContext) return missing;
+     if(!ContextSupportsPVRTC()) missing.push_back(kPvrtcExtension);
+     if(!ContextSupportsPaletted()) missing.push_back(kPalettedExtension);
++    if(!ContextSupportsExtension(kLimitedNpotExtension)) {
++        missing.push_back(kLimitedNpotExtension);
++    }
+     if(!CurrentContextIsES1() && !ContextSupportsShadowSamplers()) {
+         missing.push_back(kShadowSamplersExtension);
+     }
+@@ -3112,7 +3704,9 @@ bool BuildAugmentedExtensionsString(std::string &out) {
+     const GLubyte *raw = glGetString(GL_EXTENSIONS);
+     if(!raw) return false;
+     out = reinterpret_cast<const char *>(raw);
+-    const char *const advertised[] = {kPvrtcExtension, kPalettedExtension};
++    const char *const advertised[] = {
++        kPvrtcExtension, kPalettedExtension, kLimitedNpotExtension
++    };
+     for(const char *ext : advertised) {
+         if(!ExtensionListContains(out.c_str(), ext)) {
+             if(!out.empty() && out.back() != ' ') out.push_back(' ');
+@@ -3681,13 +4275,22 @@ void UploadPalettedFallback(GLenum target, GLint level, GLenum format,
+         const size_t indexBytes = (info.indexBits == 4u)
+             ? ((pixelCount + 1u) / 2u)
+             : pixelCount;
+-        if(offset > imageSize || indexBytes > imageSize - offset) {
++        const bool isTailTiny = (curW == 1u && curH == 1u);
++        if(offset > imageSize) {
++            if(!isTailTiny) {
++                SetBridgeError(GL_INVALID_VALUE);
++                return;
++            }
++        } else if(indexBytes > imageSize - offset && !isTailTiny &&
++                  !(i > 0 && (curW <= 2u && curH <= 2u))) {
+             SetBridgeError(GL_INVALID_VALUE);
+             return;
+         }
+         const GLint dstLevel = (level < 0) ? static_cast<GLint>(i) : level;
+         mips.push_back({dstLevel, curW, curH, pixelCount, offset, indexBytes});
+-        offset += indexBytes;
++        offset = (offset <= imageSize && indexBytes <= imageSize - offset)
++            ? (offset + indexBytes)
++            : imageSize;
+         curW = std::max<size_t>(1u, curW >> 1);
+         curH = std::max<size_t>(1u, curH >> 1);
+     }
+@@ -3699,9 +4302,24 @@ void UploadPalettedFallback(GLenum target, GLint level, GLenum format,
+     }
+ 
+     std::vector<uint8_t> rgba;
++    std::vector<uint8_t> paddedIndices;
+     for(const MipPlan &mip : mips) {
+         rgba.resize(mip.pixelCount * 4u);
+-        const uint8_t *indices = bytes + mip.indexOffset;
++        const size_t available = (mip.indexOffset < imageSize)
++            ? (imageSize - mip.indexOffset)
++            : 0u;
++        const uint8_t *indices = nullptr;
++        if(available >= mip.indexBytes) {
++            indices = bytes + mip.indexOffset;
++        } else {
++            // Zero-pad short/missing 1x1 or tail mip index slices safely.
++            paddedIndices.assign(mip.indexBytes, 0u);
++            if(available > 0u) {
++                memcpy(paddedIndices.data(), bytes + mip.indexOffset,
++                    available);
++            }
++            indices = paddedIndices.data();
++        }
+         uint8_t *dst = rgba.data();
+         if(info.indexBits == 4u) {
+             for(size_t p = 0; p < mip.pixelCount; ++p) {
+@@ -3710,11 +4328,16 @@ void UploadPalettedFallback(GLenum target, GLint level, GLenum format,
+                 const size_t idx = (p & 1u)
+                     ? (packed & 0x0Fu)
+                     : ((packed >> 4) & 0x0Fu);
+-                memcpy(dst + p * 4u, palette[idx], 4u);
++                const size_t safeIdx =
++                    (idx < info.paletteEntries) ? idx : 0u;
++                memcpy(dst + p * 4u, palette[safeIdx], 4u);
+             }
+         } else {
+             for(size_t p = 0; p < mip.pixelCount; ++p) {
+-                memcpy(dst + p * 4u, palette[indices[p]], 4u);
++                const size_t idx = indices[p];
++                const size_t safeIdx =
++                    (idx < info.paletteEntries) ? idx : 0u;
++                memcpy(dst + p * 4u, palette[safeIdx], 4u);
+             }
+         }
+         UploadRgba8WithTightUnpack(true, target, mip.level, 0, 0,
+@@ -3834,6 +4457,75 @@ bool NextGlslToken(const std::string &src, size_t &pos, bool &atLineStart,
+     return false;
+ }
+ 
++bool MatchGlslConditionalExtensionBlock(const std::string &src,
++                                        size_t startPos,
++                                        size_t &blockEndOut,
++                                        bool &hasExtensionOut) {
++    blockEndOut = startPos;
++    hasExtensionOut = false;
++    size_t pos = startPos;
++    int depth = 0;
++    bool atLineStart = true;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            size_t lineEnd = pos;
++            SkipGlslPreprocessorLine(src, lineEnd);
++            if(directive == "if" || directive == "ifdef" ||
++               directive == "ifndef") {
++                ++depth;
++            } else if(directive == "endif") {
++                --depth;
++                if(depth == 0) {
++                    blockEndOut = lineEnd;
++                    return hasExtensionOut;
++                }
++                if(depth < 0) return false;
++            } else if(directive == "elif" || directive == "else") {
++                if(depth <= 0) return false;
++            } else if(directive == "extension") {
++                hasExtensionOut = true;
++            } else {
++                return false;
++            }
++            atLineStart = (lineEnd > pos && src[lineEnd - 1] == '\n');
++            pos = lineEnd;
++            continue;
++        }
++        return false;
++    }
++    return false;
++}
++
+ bool PatchFragmentShaderPrecision(std::string &src) {
+     // Pass 1: find insertion point after leading whitespace, comments,
+     // #version, and leading #extension directives; also skip GLSL ES 3.00+.
+@@ -3905,6 +4597,18 @@ bool PatchFragmentShaderPrecision(std::string &src) {
+                 insertPos = pos;
+                 continue;
+             }
++            if(directive == "if" || directive == "ifdef" ||
++               directive == "ifndef") {
++                size_t blockEnd = pos;
++                bool hasExt = false;
++                if(MatchGlslConditionalExtensionBlock(src, pos, blockEnd,
++                                                      hasExt) && hasExt) {
++                    pos = blockEnd;
++                    atLineStart = (pos > 0 && src[pos - 1] == '\n');
++                    insertPos = pos;
++                    continue;
++                }
++            }
+             // Non-version/non-extension preprocessor directive ends prologue.
+             hasBody = true;
+             break;
+@@ -3915,7 +4619,9 @@ bool PatchFragmentShaderPrecision(std::string &src) {
+     if(!hasBody) return false;
+ 
+     // Pass 2: check outside comments and preprocessor lines whether a
+-    // precision <lowp|mediump|highp> float; statement is already declared.
++    // precision <lowp|mediump|highp|macro> float; statement is already declared.
++    // Preserves UDK-style commented precision directives and avoids clobbering
++    // existing precision highp float; declarations (e.g. BioShock).
+     size_t scanPos = 0;
+     bool scanLineStart = true;
+     std::string t0, t1, t2, t3;
+@@ -3925,8 +4631,8 @@ bool PatchFragmentShaderPrecision(std::string &src) {
+         t1.swap(t2);
+         t2.swap(t3);
+         t3.swap(tok);
+-        if(t0 == "precision" &&
+-           (t1 == "lowp" || t1 == "mediump" || t1 == "highp") &&
++        if(t0 == "precision" && !t1.empty() &&
++           IsGlslIdentStart(t1[0]) &&
+            t2 == "float" && t3 == ";") {
+             return false;
+         }
+@@ -4044,6 +4750,18 @@ size_t FindGlslShadowHelperInsertPos(const std::string &src) {
+                 insertPos = p;
+                 continue;
+             }
++            if(directive == "if" || directive == "ifdef" ||
++               directive == "ifndef") {
++                size_t blockEnd = p;
++                bool hasExt = false;
++                if(MatchGlslConditionalExtensionBlock(src, p, blockEnd,
++                                                      hasExt) && hasExt) {
++                    p = blockEnd;
++                    lineStart = (p > 0 && src[p - 1] == '\n');
++                    insertPos = p;
++                    continue;
++                }
++            }
+             break;
+         }
+         size_t tp = p;
+@@ -4229,6 +4947,28 @@ bool HoistGlslExtensions(std::string &src) {
+             SkipGlslPreprocessorLine(src, lineEnd);
+             if(directive == "if" || directive == "ifdef" ||
+                directive == "ifndef") {
++                if(condDepth == 0) {
++                    size_t blockEnd = pos;
++                    bool hasExt = false;
++                    if(MatchGlslConditionalExtensionBlock(src, pos, blockEnd,
++                                                          hasExt) && hasExt) {
++                        if(seenNonPrologue) {
++                            hoisted.append(src, pos, blockEnd - pos);
++                            if(!hoisted.empty() && hoisted.back() != '\n') {
++                                hoisted.push_back('\n');
++                            }
++                            for(size_t k = pos; k < blockEnd; ++k) {
++                                if(src[k] == '\n') body.push_back('\n');
++                            }
++                        } else {
++                            body.append(src, pos, blockEnd - pos);
++                        }
++                        atLineStart =
++                            (blockEnd > pos && src[blockEnd - 1] == '\n');
++                        pos = blockEnd;
++                        continue;
++                    }
++                }
+                 ++condDepth;
+                 seenNonPrologue = true;
+                 body.append(src, pos, lineEnd - pos);
+@@ -4501,7 +5241,924 @@ GLuint AttribSlotCount(GLenum type, GLint size) {
+     return perElem * static_cast<GLuint>(std::max<GLint>(1, size));
+ }
+ 
++// Shared GLSL lexer/editing helpers for Modern Combat 4 global initializer
++// hoisting and PowerVR cross-stage program link reconciliation.
++struct GlslToken {
++    std::string text;
++    size_t start = 0;
++    size_t end = 0;
++};
++
++std::vector<GlslToken> TokenizeGlsl(const std::string &src) {
++    std::vector<GlslToken> tokens;
++    size_t pos = 0;
++    bool atLineStart = true;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            SkipGlslPreprocessorLine(src, pos);
++            atLineStart = true;
++            continue;
++        }
++        atLineStart = false;
++        if(IsGlslIdentStart(ch)) {
++            const size_t start = pos++;
++            while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
++            tokens.push_back({src.substr(start, pos - start), start, pos});
++            continue;
++        }
++        if((ch >= '0' && ch <= '9') ||
++           (ch == '.' && pos + 1 < src.size() &&
++            src[pos + 1] >= '0' && src[pos + 1] <= '9')) {
++            const size_t start = pos++;
++            while(pos < src.size()) {
++                const char nc = src[pos];
++                if((nc >= '0' && nc <= '9') || nc == '.' ||
++                   nc == 'e' || nc == 'E' ||
++                   nc == 'x' || nc == 'X' ||
++                   (nc >= 'a' && nc <= 'f') || (nc >= 'A' && nc <= 'F') ||
++                   nc == 'u' || nc == 'U') {
++                    if((nc == 'e' || nc == 'E') && pos + 1 < src.size() &&
++                       (src[pos + 1] == '+' || src[pos + 1] == '-')) {
++                        pos += 2;
++                        continue;
++                    }
++                    ++pos;
++                    continue;
++                }
++                break;
++            }
++            tokens.push_back({src.substr(start, pos - start), start, pos});
++            continue;
++        }
++        tokens.push_back({std::string(1, ch), pos, pos + 1});
++        ++pos;
++    }
++    return tokens;
++}
++
++std::unordered_set<std::string> CollectGlslMacroNames(const std::string &src) {
++    std::unordered_set<std::string> macros;
++    size_t pos = 0;
++    bool atLineStart = true;
++    while(pos < src.size()) {
++        const char ch = src[pos];
++        if(IsGlslWhitespace(ch)) {
++            if(ch == '\n') atLineStart = true;
++            ++pos;
++            continue;
++        }
++        if(ch == '/' && pos + 1 < src.size()) {
++            if(src[pos + 1] == '/') {
++                pos += 2;
++                while(pos < src.size() && src[pos] != '\n') ++pos;
++                if(pos < src.size()) {
++                    ++pos;
++                    atLineStart = true;
++                }
++                continue;
++            }
++            if(src[pos + 1] == '*') {
++                pos += 2;
++                while(pos + 1 < src.size() &&
++                      !(src[pos] == '*' && src[pos + 1] == '/')) {
++                    if(src[pos] == '\n') atLineStart = true;
++                    ++pos;
++                }
++                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
++                continue;
++            }
++        }
++        if(atLineStart && ch == '#') {
++            size_t argStart = 0;
++            const std::string directive =
++                ReadGlslPreprocessorDirective(src, pos, argStart);
++            size_t lineEnd = pos;
++            SkipGlslPreprocessorLine(src, lineEnd);
++            if(directive == "define") {
++                size_t p = argStart;
++                while(p < lineEnd && (src[p] == ' ' || src[p] == '\t')) ++p;
++                const size_t nameStart = p;
++                while(p < lineEnd && IsGlslIdentChar(src[p])) ++p;
++                if(p > nameStart) {
++                    macros.insert(src.substr(nameStart, p - nameStart));
++                }
++            }
++            atLineStart = (lineEnd > pos && src[lineEnd - 1] == '\n');
++            pos = lineEnd;
++            continue;
++        }
++        atLineStart = false;
++        ++pos;
++    }
++    return macros;
++}
++
++bool IsGlslPrecisionQualifier(const std::string &tok) {
++    return tok == "lowp" || tok == "mediump" || tok == "highp";
++}
++
++bool IsGlslFloatMathType(const std::string &tok) {
++    return tok == "float" || tok == "vec2" || tok == "vec3" || tok == "vec4" ||
++           tok == "mat2" || tok == "mat3" || tok == "mat4";
++}
++
++bool IsGlslBuiltinValueType(const std::string &tok) {
++    return IsGlslFloatMathType(tok) ||
++           tok == "int" || tok == "ivec2" || tok == "ivec3" || tok == "ivec4" ||
++           tok == "bool" || tok == "bvec2" || tok == "bvec3" || tok == "bvec4";
++}
++
++std::string GlslZeroExprForType(const std::string &type) {
++    if(type == "float") return "0.0";
++    if(type == "vec2") return "vec2(0.0)";
++    if(type == "vec3") return "vec3(0.0)";
++    if(type == "vec4") return "vec4(0.0)";
++    if(type == "int") return "0";
++    if(type == "ivec2") return "ivec2(0)";
++    if(type == "ivec3") return "ivec3(0)";
++    if(type == "ivec4") return "ivec4(0)";
++    if(type == "bool") return "false";
++    if(type == "bvec2") return "bvec2(false)";
++    if(type == "bvec3") return "bvec3(false)";
++    if(type == "bvec4") return "bvec4(false)";
++    if(type == "mat2") return "mat2(0.0)";
++    if(type == "mat3") return "mat3(0.0)";
++    if(type == "mat4") return "mat4(0.0)";
++    return std::string();
++}
++
++int GlslPrecisionRank(const std::string &prec) {
++    if(prec == "lowp") return 1;
++    if(prec == "mediump") return 2;
++    if(prec == "highp") return 3;
++    return 0;
++}
++
++const char *GlslPrecisionName(int rank) {
++    if(rank == 1) return "lowp";
++    if(rank == 2) return "mediump";
++    if(rank == 3) return "highp";
++    return "";
++}
++
++bool FindGlslMainBodyBounds(const std::vector<GlslToken> &tokens,
++                            size_t &mainStartOffset,
++                            size_t &openBraceOffset,
++                            size_t &closeBraceOffset) {
++    mainStartOffset = std::string::npos;
++    openBraceOffset = std::string::npos;
++    closeBraceOffset = std::string::npos;
++    int braceDepth = 0;
++    for(size_t i = 0; i < tokens.size(); ++i) {
++        if(tokens[i].text == "{") {
++            ++braceDepth;
++            continue;
++        }
++        if(tokens[i].text == "}") {
++            if(braceDepth > 0) --braceDepth;
++            continue;
++        }
++        if(braceDepth == 0 && tokens[i].text == "void" &&
++           i + 3 < tokens.size() && tokens[i + 1].text == "main" &&
++           tokens[i + 2].text == "(") {
++            size_t j = i + 3;
++            int parenDepth = 1;
++            while(j < tokens.size() && parenDepth > 0) {
++                if(tokens[j].text == "(") ++parenDepth;
++                else if(tokens[j].text == ")") --parenDepth;
++                ++j;
++            }
++            if(parenDepth == 0 && j < tokens.size() &&
++               tokens[j].text == "{") {
++                const size_t openIdx = j;
++                int bodyDepth = 0;
++                for(size_t k = openIdx; k < tokens.size(); ++k) {
++                    if(tokens[k].text == "{") ++bodyDepth;
++                    else if(tokens[k].text == "}") {
++                        --bodyDepth;
++                        if(bodyDepth == 0) {
++                            mainStartOffset = tokens[i].start;
++                            openBraceOffset = tokens[openIdx].end;
++                            closeBraceOffset = tokens[k].start;
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    return false;
++}
++
++bool ParseSimpleDecimalInt(const std::string &tok, int &out) {
++    if(tok.empty()) return false;
++    long long val = 0;
++    for(char ch : tok) {
++        if(ch < '0' || ch > '9') return false;
++        val = val * 10 + (ch - '0');
++        if(val > 1000000) return false;
++    }
++    out = static_cast<int>(val);
++    return val > 0;
++}
++
++struct GlslSpanEdit {
++    size_t start = 0;
++    size_t end = 0;
++    std::string replacement;
++};
++
++void ApplyGlslSpanEdits(std::string &src, std::vector<GlslSpanEdit> &edits) {
++    if(edits.empty()) return;
++    std::sort(edits.begin(), edits.end(),
++        [](const GlslSpanEdit &a, const GlslSpanEdit &b) {
++            if(a.start != b.start) return a.start > b.start;
++            return a.end > b.end;
++        });
++    size_t lastAppliedStart = std::string::npos;
++    for(const GlslSpanEdit &edit : edits) {
++        if(edit.start > edit.end || edit.end > src.size()) continue;
++        if(edit.end > lastAppliedStart) continue;
++        src.replace(edit.start, edit.end - edit.start, edit.replacement);
++        lastAppliedStart = edit.start;
++    }
++}
++
++bool HoistNonConstantGlobalInitializers(std::string &src) {
++    if(src.find('=') == std::string::npos || src.find("main") == std::string::npos) {
++        return false;
++    }
++    if(IsGlslES300OrHigher(src)) return false;
++
++    const std::vector<GlslToken> tokens = TokenizeGlsl(src);
++    size_t mainStart = 0, mainOpen = 0, mainClose = 0;
++    if(!FindGlslMainBodyBounds(tokens, mainStart, mainOpen, mainClose)) {
++        return false;
++    }
++
++    const std::unordered_set<std::string> macros = CollectGlslMacroNames(src);
++    std::unordered_set<std::string> nonConstVars;
++    std::unordered_set<std::string> constVars;
++    int braceDepth = 0;
++    for(size_t i = 0; i < tokens.size(); ++i) {
++        if(tokens[i].text == "{") { ++braceDepth; continue; }
++        if(tokens[i].text == "}") { if(braceDepth > 0) --braceDepth; continue; }
++        if(braceDepth != 0) continue;
++        const std::string &t = tokens[i].text;
++        if(t == "uniform" || t == "attribute" || t == "varying" || t == "const") {
++            const bool isConst = (t == "const");
++            size_t j = i + 1;
++            while(j < tokens.size() && tokens[j].text != ";") {
++                if(IsGlslIdentStart(tokens[j].text[0]) &&
++                   !IsGlslPrecisionQualifier(tokens[j].text) &&
++                   !IsGlslBuiltinValueType(tokens[j].text)) {
++                    if(j + 1 < tokens.size() &&
++                       (tokens[j + 1].text == "," ||
++                        tokens[j + 1].text == ";" ||
++                        tokens[j + 1].text == "=" ||
++                        tokens[j + 1].text == "[")) {
++                        if(isConst) constVars.insert(tokens[j].text);
++                        else nonConstVars.insert(tokens[j].text);
++                    }
++                }
++                ++j;
++            }
++            i = j;
++        }
++    }
++
++    std::vector<GlslSpanEdit> edits;
++    std::vector<std::string> initStmts;
++    braceDepth = 0;
++    for(size_t i = 0; i < tokens.size(); ++i) {
++        if(tokens[i].text == "{") { ++braceDepth; continue; }
++        if(tokens[i].text == "}") { if(braceDepth > 0) --braceDepth; continue; }
++        if(braceDepth != 0) continue;
++
++        size_t j = i;
++        if(IsGlslPrecisionQualifier(tokens[j].text)) {
++            ++j;
++            if(j >= tokens.size()) break;
++        }
++        const std::string &typeTok = tokens[j].text;
++        if(!IsGlslBuiltinValueType(typeTok)) {
++            if(tokens[i].text == "uniform" || tokens[i].text == "attribute" ||
++               tokens[i].text == "varying" || tokens[i].text == "const" ||
++               tokens[i].text == "precision" || tokens[i].text == "struct") {
++                while(i < tokens.size() && tokens[i].text != ";" &&
++                      tokens[i].text != "{") {
++                    ++i;
++                }
++                if(i < tokens.size() && tokens[i].text == "{") {
++                    --i;
++                }
++            }
++            continue;
++        }
++        if(j + 3 >= tokens.size()) continue;
++        const GlslToken &nameTok = tokens[j + 1];
++        if(!IsGlslIdentStart(nameTok.text[0])) continue;
++        if(tokens[j + 2].text != "=") {
++            // Skip plain declarations / function definitions.
++            continue;
++        }
++        size_t semi = j + 3;
++        int parenDepth = 0;
++        bool hasTopComma = false;
++        while(semi < tokens.size()) {
++            if(tokens[semi].text == "(") ++parenDepth;
++            else if(tokens[semi].text == ")") { if(parenDepth > 0) --parenDepth; }
++            else if(parenDepth == 0 && tokens[semi].text == ",") {
++                hasTopComma = true;
++                break;
++            } else if(parenDepth == 0 && tokens[semi].text == ";") {
++                break;
++            } else if(parenDepth == 0 && tokens[semi].text == "{") {
++                semi = tokens.size();
++                break;
++            }
++            ++semi;
++        }
++        if(hasTopComma || semi >= tokens.size() || tokens[semi].text != ";") {
++            continue;
++        }
++
++        // Determine whether the initializer expression is clearly non-constant.
++        bool isNonConstant = false;
++        for(size_t k = j + 3; k < semi; ++k) {
++            const std::string &tk = tokens[k].text;
++            if(!IsGlslIdentStart(tk[0])) continue;
++            if(tk == "true" || tk == "false") continue;
++            if(IsGlslBuiltinValueType(tk)) continue;
++            if(macros.find(tk) != macros.end() ||
++               constVars.find(tk) != constVars.end()) {
++                continue;
++            }
++            if(nonConstVars.find(tk) != nonConstVars.end()) {
++                isNonConstant = true;
++                break;
++            }
++            if(k + 1 < semi && tokens[k + 1].text == "(") {
++                isNonConstant = true;
++                break;
++            }
++        }
++        if(isNonConstant) {
++            const std::string expr = src.substr(
++                tokens[j + 3].start, tokens[semi].start - tokens[j + 3].start);
++            edits.push_back({nameTok.end, tokens[semi].start, ""});
++            initStmts.push_back("    " + nameTok.text + " = " + expr + ";\n");
++            nonConstVars.insert(nameTok.text);
++        } else {
++            nonConstVars.insert(nameTok.text);
++        }
++        i = semi;
++    }
++
++    if(initStmts.empty()) return false;
++    std::string block;
++    block.push_back('\n');
++    for(const std::string &s : initStmts) block.append(s);
++    edits.push_back({mainOpen, mainOpen, std::move(block)});
++    ApplyGlslSpanEdits(src, edits);
++    return true;
++}
++
++bool PatchGlslShaderSource(std::string &source, bool isFragment) {
++    bool modified = HoistGlslExtensions(source);
++    if(isFragment) {
++        modified = PatchFragmentShaderPrecision(source) || modified;
++    }
++    if(!ContextSupportsShadowSamplers()) {
++        modified = PatchFragmentShaderShadowSamplers(source, isFragment) ||
++                   modified;
++    }
++    modified = PatchGlslTextureLodAnd3D(source, isFragment) || modified;
++    modified = HoistNonConstantGlobalInitializers(source) || modified;
++    return modified;
++}
++
++struct GlslVarDeclInfo {
++    std::string qualifier;
++    std::string precision;
++    std::string type;
++    std::string name;
++    std::string arraySpec;
++    int arraySize = -1;
++    size_t qualifierEnd = 0;
++    size_t precStart = std::string::npos;
++    size_t precEnd = std::string::npos;
++    size_t arrayDigitsStart = std::string::npos;
++    size_t arrayDigitsEnd = std::string::npos;
++    bool isMultiDecl = false;
++};
++
++struct GlslStructFieldInfo {
++    std::string name;
++    std::string fullText;
++};
++
++struct GlslStructDefInfo {
++    std::string name;
++    size_t bodyStart = 0;
++    size_t bodyEnd = 0;
++    std::vector<GlslStructFieldInfo> fields;
++};
++
++std::string TrimGlslString(const std::string &s) {
++    size_t start = 0;
++    while(start < s.size() && IsGlslWhitespace(s[start])) ++start;
++    size_t end = s.size();
++    while(end > start && IsGlslWhitespace(s[end - 1])) --end;
++    return s.substr(start, end - start);
++}
++
++void ParseGlslTopLevelDecls(
++        const std::string &src,
++        const std::vector<GlslToken> &tokens,
++        std::vector<GlslVarDeclInfo> &varyings,
++        std::vector<GlslVarDeclInfo> &uniforms,
++        std::vector<GlslStructDefInfo> &structs,
++        std::string &defaultFloatPrecision) {
++    varyings.clear();
++    uniforms.clear();
++    structs.clear();
++    defaultFloatPrecision.clear();
++
++    int braceDepth = 0;
++    for(size_t i = 0; i < tokens.size(); ++i) {
++        if(tokens[i].text == "{") { ++braceDepth; continue; }
++        if(tokens[i].text == "}") { if(braceDepth > 0) --braceDepth; continue; }
++        if(braceDepth != 0) continue;
++
++        if(tokens[i].text == "precision" && i + 3 < tokens.size() &&
++           IsGlslPrecisionQualifier(tokens[i + 1].text) &&
++           tokens[i + 2].text == "float" && tokens[i + 3].text == ";") {
++            defaultFloatPrecision = tokens[i + 1].text;
++            i += 3;
++            continue;
++        }
++
++        if(tokens[i].text == "struct" && i + 2 < tokens.size() &&
++           IsGlslIdentStart(tokens[i + 1].text[0]) &&
++           tokens[i + 2].text == "{") {
++            const std::string structName = tokens[i + 1].text;
++            const size_t openIdx = i + 2;
++            int sDepth = 0;
++            size_t closeIdx = tokens.size();
++            bool hasNestedBrace = false;
++            for(size_t k = openIdx; k < tokens.size(); ++k) {
++                if(tokens[k].text == "{") {
++                    ++sDepth;
++                    if(sDepth > 1) hasNestedBrace = true;
++                } else if(tokens[k].text == "}") {
++                    --sDepth;
++                    if(sDepth == 0) {
++                        closeIdx = k;
++                        break;
++                    }
++                }
++            }
++            if(closeIdx < tokens.size() && !hasNestedBrace) {
++                const size_t bodyStart = tokens[openIdx].end;
++                const size_t bodyEnd = tokens[closeIdx].start;
++                const std::string rawBody =
++                    src.substr(bodyStart, bodyEnd - bodyStart);
++                if(rawBody.find('#') == std::string::npos) {
++                    GlslStructDefInfo def;
++                    def.name = structName;
++                    def.bodyStart = bodyStart;
++                    def.bodyEnd = bodyEnd;
++                    size_t fieldStartTok = openIdx + 1;
++                    bool validFields = true;
++                    for(size_t k = openIdx + 1; k < closeIdx; ++k) {
++                        if(tokens[k].text == ";") {
++                            if(k <= fieldStartTok) {
++                                validFields = false;
++                                break;
++                            }
++                            bool hasComma = false;
++                            size_t nameTokIdx = k - 1;
++                            for(size_t m = fieldStartTok; m < k; ++m) {
++                                if(tokens[m].text == ",") hasComma = true;
++                            }
++                            if(hasComma) {
++                                validFields = false;
++                                break;
++                            }
++                            // Walk backwards past optional [N]
++                            if(nameTokIdx > fieldStartTok &&
++                               tokens[nameTokIdx].text == "]") {
++                                while(nameTokIdx > fieldStartTok &&
++                                      tokens[nameTokIdx].text != "[") {
++                                    --nameTokIdx;
++                                }
++                                if(nameTokIdx > fieldStartTok) --nameTokIdx;
++                            }
++                            if(!IsGlslIdentStart(tokens[nameTokIdx].text[0])) {
++                                validFields = false;
++                                break;
++                            }
++                            const std::string fieldText = TrimGlslString(
++                                src.substr(tokens[fieldStartTok].start,
++                                           tokens[k].start -
++                                               tokens[fieldStartTok].start));
++                            def.fields.push_back(
++                                {tokens[nameTokIdx].text, fieldText});
++                            fieldStartTok = k + 1;
++                        }
++                    }
++                    if(validFields && !def.fields.empty()) {
++                        structs.push_back(std::move(def));
++                    }
++                }
++            }
++            if(closeIdx < tokens.size()) i = closeIdx;
++            continue;
++        }
++
++        size_t qualIdx = i;
++        if(tokens[qualIdx].text == "invariant" && qualIdx + 1 < tokens.size()) {
++            ++qualIdx;
++        }
++        const std::string &qual = tokens[qualIdx].text;
++        if(qual != "varying" && qual != "uniform") continue;
++
++        size_t j = qualIdx + 1;
++        std::string prec;
++        size_t precStart = std::string::npos;
++        size_t precEnd = std::string::npos;
++        if(j < tokens.size() && IsGlslPrecisionQualifier(tokens[j].text)) {
++            prec = tokens[j].text;
++            precStart = tokens[j].start;
++            precEnd = tokens[j].end;
++            ++j;
++        }
++        if(j >= tokens.size() || !IsGlslIdentStart(tokens[j].text[0])) continue;
++        const std::string typeTok = tokens[j].text;
++        ++j;
++        if(j >= tokens.size()) continue;
++
++        size_t semi = j;
++        size_t topCommaCount = 0;
++        int bracketDepth = 0;
++        while(semi < tokens.size() && tokens[semi].text != ";") {
++            if(tokens[semi].text == "[") ++bracketDepth;
++            else if(tokens[semi].text == "]") {
++                if(bracketDepth > 0) --bracketDepth;
++            } else if(tokens[semi].text == "," && bracketDepth == 0) {
++                ++topCommaCount;
++            }
++            ++semi;
++        }
++        if(semi >= tokens.size()) continue;
++        const bool isMulti = (topCommaCount > 0);
++
++        size_t d = j;
++        while(d < semi) {
++            if(!IsGlslIdentStart(tokens[d].text[0])) {
++                ++d;
++                continue;
++            }
++            GlslVarDeclInfo info;
++            info.qualifier = qual;
++            info.precision = prec;
++            info.type = typeTok;
++            info.name = tokens[d].text;
++            info.qualifierEnd = tokens[qualIdx].end;
++            info.precStart = precStart;
++            info.precEnd = precEnd;
++            info.isMultiDecl = isMulti;
++            ++d;
++            if(d < semi && tokens[d].text == "[") {
++                const size_t openBracket = tokens[d].start;
++                ++d;
++                if(d + 1 < semi && tokens[d + 1].text == "]") {
++                    int parsed = -1;
++                    if(ParseSimpleDecimalInt(tokens[d].text, parsed)) {
++                        info.arraySize = parsed;
++                        info.arrayDigitsStart = tokens[d].start;
++                        info.arrayDigitsEnd = tokens[d].end;
++                    }
++                    info.arraySpec = src.substr(
++                        openBracket, tokens[d + 1].end - openBracket);
++                    d += 2;
++                } else {
++                    while(d < semi && tokens[d].text != "]") ++d;
++                    if(d < semi) {
++                        info.arraySpec = src.substr(
++                            openBracket, tokens[d].end - openBracket);
++                        ++d;
++                    }
++                }
++            }
++            if(qual == "varying") varyings.push_back(std::move(info));
++            else uniforms.push_back(std::move(info));
++            while(d < semi && tokens[d].text != ",") ++d;
++            if(d < semi && tokens[d].text == ",") ++d;
++        }
++        i = semi;
++    }
++}
++
++void ReconcileProgramShadersBeforeLink(GLuint program) {
++    if(!program || CurrentContextIsES1() || !glIsProgram(program)) return;
++    GLint attachedCount = 0;
++    glGetProgramiv(program, GL_ATTACHED_SHADERS, &attachedCount);
++    if(attachedCount < 2) return;
++    std::vector<GLuint> attached(static_cast<size_t>(attachedCount), 0);
++    GLsizei returnedCount = 0;
++    glGetAttachedShaders(program, attachedCount, &returnedCount,
++        attached.data());
++    GLuint vs = 0;
++    GLuint fs = 0;
++    for(GLsizei i = 0; i < returnedCount; ++i) {
++        GLint stype = 0;
++        glGetShaderiv(attached[i], GL_SHADER_TYPE, &stype);
++        if(stype == GL_VERTEX_SHADER && !vs) vs = attached[i];
++        else if(stype == GL_FRAGMENT_SHADER && !fs) fs = attached[i];
++    }
++    if(!vs || !fs) return;
++
++    GLenum vsType = 0, fsType = 0;
++    std::string origVsSrc, origFsSrc;
++    if(!LookupTrackedShaderSource(vs, vsType, origVsSrc) ||
++       !LookupTrackedShaderSource(fs, fsType, origFsSrc)) {
++        return;
++    }
++    if(IsGlslES300OrHigher(origVsSrc) || IsGlslES300OrHigher(origFsSrc)) {
++        return;
++    }
++
++    std::string vsSrc = origVsSrc;
++    std::string fsSrc = origFsSrc;
++    bool vsModified = false;
++    bool fsModified = false;
++
++    const std::vector<GlslToken> vsTokens = TokenizeGlsl(vsSrc);
++    const std::vector<GlslToken> fsTokens = TokenizeGlsl(fsSrc);
++    std::vector<GlslVarDeclInfo> vsVaryings, vsUniforms, fsVaryings, fsUniforms;
++    std::vector<GlslStructDefInfo> vsStructs, fsStructs;
++    std::string vsDefaultFloatPrec, fsDefaultFloatPrec;
++    ParseGlslTopLevelDecls(vsSrc, vsTokens, vsVaryings, vsUniforms, vsStructs,
++        vsDefaultFloatPrec);
++    ParseGlslTopLevelDecls(fsSrc, fsTokens, fsVaryings, fsUniforms, fsStructs,
++        fsDefaultFloatPrec);
++
++    std::unordered_set<std::string> vsStructNames;
++    for(const auto &s : vsStructs) vsStructNames.insert(s.name);
++    std::unordered_set<std::string> fsStructNames;
++    for(const auto &s : fsStructs) fsStructNames.insert(s.name);
++
++    std::vector<GlslSpanEdit> vsEdits;
++    std::vector<GlslSpanEdit> fsEdits;
++
++    // 1. Cross-stage uniform struct field-union.
++    std::unordered_set<std::string> uniformTypes;
++    for(const auto &u : vsUniforms) uniformTypes.insert(u.type);
++    for(const auto &u : fsUniforms) uniformTypes.insert(u.type);
++    for(const auto &vsStruct : vsStructs) {
++        if(uniformTypes.find(vsStruct.name) == uniformTypes.end()) continue;
++        auto fsIt = std::find_if(fsStructs.begin(), fsStructs.end(),
++            [&](const GlslStructDefInfo &s) { return s.name == vsStruct.name; });
++        if(fsIt == fsStructs.end()) continue;
++
++        std::unordered_set<std::string> vsFieldNames, fsFieldNames;
++        for(const auto &f : vsStruct.fields) vsFieldNames.insert(f.name);
++        for(const auto &f : fsIt->fields) fsFieldNames.insert(f.name);
++
++        bool differs = false;
++        std::vector<GlslStructFieldInfo> unified = vsStruct.fields;
++        for(const auto &f : fsIt->fields) {
++            if(vsFieldNames.find(f.name) == vsFieldNames.end()) {
++                unified.push_back(f);
++                differs = true;
++            }
++        }
++        for(const auto &f : vsStruct.fields) {
++            if(fsFieldNames.find(f.name) == fsFieldNames.end()) {
++                differs = true;
++                break;
++            }
++        }
++        if(differs) {
++            std::string body("\n");
++            for(const auto &f : unified) {
++                body.append("    ");
++                body.append(f.fullText);
++                body.append(";\n");
++            }
++            vsEdits.push_back({vsStruct.bodyStart, vsStruct.bodyEnd, body});
++            fsEdits.push_back({fsIt->bodyStart, fsIt->bodyEnd, body});
++            vsModified = true;
++            fsModified = true;
++        }
++    }
++
++    // 2. Cross-stage uniform array max-size promotion & precision reconciliation.
++    const std::unordered_set<std::string> vsMacros =
++        CollectGlslMacroNames(vsSrc);
++    const std::unordered_set<std::string> fsMacros =
++        CollectGlslMacroNames(fsSrc);
++    const bool precisionMacrosDefined =
++        vsMacros.count("lowp") || vsMacros.count("mediump") ||
++        vsMacros.count("highp") ||
++        fsMacros.count("lowp") || fsMacros.count("mediump") ||
++        fsMacros.count("highp");
++
++    std::unordered_map<std::string, const GlslVarDeclInfo *> vsUniformMap;
++    for(const auto &u : vsUniforms) vsUniformMap[u.name] = &u;
++    for(const auto &fsU : fsUniforms) {
++        auto it = vsUniformMap.find(fsU.name);
++        if(it == vsUniformMap.end()) continue;
++        const GlslVarDeclInfo &vsU = *it->second;
++
++        // Uniform array max-size promotion.
++        if(vsU.arraySize > 0 && fsU.arraySize > 0 &&
++           vsU.arraySize != fsU.arraySize &&
++           vsU.arrayDigitsStart != std::string::npos &&
++           fsU.arrayDigitsStart != std::string::npos) {
++            const int maxSize = std::max(vsU.arraySize, fsU.arraySize);
++            const std::string sizeStr = std::to_string(maxSize);
++            if(vsU.arraySize < maxSize) {
++                vsEdits.push_back(
++                    {vsU.arrayDigitsStart, vsU.arrayDigitsEnd, sizeStr});
++                vsModified = true;
++            } else {
++                fsEdits.push_back(
++                    {fsU.arrayDigitsStart, fsU.arrayDigitsEnd, sizeStr});
++                fsModified = true;
++            }
++        }
++
++        // Uniform precision reconciliation (guarding against Real Racing 3
++        // #define lowp / #define mediump macros).
++        if(!precisionMacrosDefined && vsU.type == fsU.type &&
++           IsGlslFloatMathType(vsU.type)) {
++            const int vsEffRank = !vsU.precision.empty()
++                ? GlslPrecisionRank(vsU.precision)
++                : (!vsDefaultFloatPrec.empty()
++                    ? GlslPrecisionRank(vsDefaultFloatPrec)
++                    : 3); // GLSL ES vertex default is highp.
++            const int fsEffRank = !fsU.precision.empty()
++                ? GlslPrecisionRank(fsU.precision)
++                : (!fsDefaultFloatPrec.empty()
++                    ? GlslPrecisionRank(fsDefaultFloatPrec)
++                    : 0);
++            if(vsEffRank > 0 && fsEffRank > 0 && vsEffRank != fsEffRank) {
++                const int targetRank = std::max(vsEffRank, fsEffRank);
++                const char *targetPrec = GlslPrecisionName(targetRank);
++                if(vsEffRank < targetRank) {
++                    if(vsU.precStart != std::string::npos) {
++                        vsEdits.push_back(
++                            {vsU.precStart, vsU.precEnd, targetPrec});
++                        vsModified = true;
++                    } else if(!vsU.isMultiDecl) {
++                        vsEdits.push_back({vsU.qualifierEnd, vsU.qualifierEnd,
++                            std::string(" ") + targetPrec});
++                        vsModified = true;
++                    }
++                }
++                if(fsEffRank < targetRank) {
++                    if(fsU.precStart != std::string::npos) {
++                        fsEdits.push_back(
++                            {fsU.precStart, fsU.precEnd, targetPrec});
++                        fsModified = true;
++                    } else if(!fsU.isMultiDecl) {
++                        fsEdits.push_back({fsU.qualifierEnd, fsU.qualifierEnd,
++                            std::string(" ") + targetPrec});
++                        fsModified = true;
++                    }
++                }
++            }
++        }
++    }
++
++    // 3. Fragment-only varying auto-injection into VS (Gangstar Vegas).
++    std::unordered_set<std::string> vsVaryingNames;
++    for(const auto &v : vsVaryings) vsVaryingNames.insert(v.name);
++    std::string injectedDecls;
++    std::string injectedInits;
++    for(const auto &fv : fsVaryings) {
++        if(vsVaryingNames.find(fv.name) != vsVaryingNames.end()) continue;
++        if(!fv.arraySpec.empty() && fv.arraySize <= 0) continue;
++        const bool isBuiltin = IsGlslBuiltinValueType(fv.type);
++        if(!isBuiltin && vsStructNames.find(fv.type) == vsStructNames.end()) {
++            continue;
++        }
++        const std::string zeroExpr = GlslZeroExprForType(fv.type);
++        if(zeroExpr.empty()) continue;
++
++        injectedDecls.append("varying ");
++        if(!fv.precision.empty()) {
++            injectedDecls.append(fv.precision);
++            injectedDecls.push_back(' ');
++        }
++        injectedDecls.append(fv.type);
++        injectedDecls.push_back(' ');
++        injectedDecls.append(fv.name);
++        injectedDecls.append(fv.arraySpec);
++        injectedDecls.append(";\n");
++
++        if(fv.arraySize > 16) {
++            injectedInits.append("    for (int _lc32_i = 0; _lc32_i < ");
++            injectedInits.append(std::to_string(fv.arraySize));
++            injectedInits.append("; ++_lc32_i) ");
++            injectedInits.append(fv.name);
++            injectedInits.append("[_lc32_i] = ");
++            injectedInits.append(zeroExpr);
++            injectedInits.append(";\n");
++        } else if(fv.arraySize > 0) {
++            for(int idx = 0; idx < fv.arraySize; ++idx) {
++                injectedInits.append("    ");
++                injectedInits.append(fv.name);
++                injectedInits.push_back('[');
++                injectedInits.append(std::to_string(idx));
++                injectedInits.append("] = ");
++                injectedInits.append(zeroExpr);
++                injectedInits.append(";\n");
++            }
++        } else if(fv.arraySpec.empty()) {
++            injectedInits.append("    ");
++            injectedInits.append(fv.name);
++            injectedInits.append(" = ");
++            injectedInits.append(zeroExpr);
++            injectedInits.append(";\n");
++        }
++        vsVaryingNames.insert(fv.name);
++    }
++
++    if(!injectedDecls.empty()) {
++        size_t mainStart = 0, mainOpen = 0, mainClose = 0;
++        if(FindGlslMainBodyBounds(vsTokens, mainStart, mainOpen, mainClose)) {
++            vsEdits.push_back({mainStart, mainStart, injectedDecls});
++            if(!injectedInits.empty()) {
++                vsEdits.push_back({mainClose, mainClose, injectedInits});
++            }
++            vsModified = true;
++        }
++    }
++
++    if(!vsModified && !fsModified) return;
++
++    ApplyGlslSpanEdits(vsSrc, vsEdits);
++    ApplyGlslSpanEdits(fsSrc, fsEdits);
++
++    auto uploadAndCompile = [](GLuint shader, const std::string &src) -> bool {
++        const GLchar *ptr = src.c_str();
++        const GLint len = static_cast<GLint>(src.size());
++        glShaderSource(shader, 1, &ptr, &len);
++        glCompileShader(shader);
++        GLint status = GL_FALSE;
++        glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
++        return status == GL_TRUE;
++    };
++
++    bool vsOk = true;
++    bool fsOk = true;
++    if(vsModified) vsOk = uploadAndCompile(vs, vsSrc);
++    if(fsModified) fsOk = uploadAndCompile(fs, fsSrc);
++
++    if(!vsOk || !fsOk) {
++        // Roll back both stages to original sources if reconciliation failed.
++        if(vsModified) (void)uploadAndCompile(vs, origVsSrc);
++        if(fsModified) (void)uploadAndCompile(fs, origFsSrc);
++        return;
++    }
++
++    if(vsModified) RecordTrackedShaderSource(vs, GL_VERTEX_SHADER, vsSrc);
++    if(fsModified) RecordTrackedShaderSource(fs, GL_FRAGMENT_SHADER, fsSrc);
++}
++
+ void LinkProgramWithOptionalReverseAttribs(GLuint program) {
++    ReconcileProgramShadersBeforeLink(program);
+     glLinkProgram(program);
+     if(!ReverseAttribLocationsEnabled() || !program ||
+        CurrentContextIsES1() || !glIsProgram(program)) {
+@@ -5080,7 +6737,11 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             else
+                 glBindRenderbuffer(U(0), U(1));
+             return 0;
+-        case LC32OpenGLESOpBindTexture: REQUIRE(2); glBindTexture(U(0), U(1)); return 0;
++        case LC32OpenGLESOpBindTexture:
++            REQUIRE(2);
++            glBindTexture(U(0), U(1));
++            ApplyNpotTextureClampIfNeeded(U(0));
++            return 0;
+         case LC32OpenGLESOpBindProgramPipelineEXT:
+             REQUIRE(1); glBindProgramPipelineEXT(U(0)); return 0;
+         case LC32OpenGLESOpBindSampler:
+@@ -5180,11 +6841,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             if(CurrentContextIsES1()) {
+                 return DispatchObjectInputArray(call,
+                     [](GLsizei n, const GLuint *v) {
++                        ClearTrackedFboAttachments(n, v);
+                         glDeleteFramebuffersOES(n, v);
+                     });
+             }
+             return DispatchObjectInputArray(call,
+                 [](GLsizei n, const GLuint *v) {
++                    ClearTrackedFboAttachments(n, v);
+                     glDeleteFramebuffers(n, v);
+                 });
+         case LC32OpenGLESOpDeleteRenderbuffers:
+@@ -5200,6 +6863,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             return DispatchObjectInputArray(call,
+                 [](GLsizei n, const GLuint *v) {
+                     ClearPvrtcTexStorageTextures(n, v);
++                    ClearTrackedTextureExtraState(n, v);
+                     glDeleteTextures(n, v);
+                 });
+         case LC32OpenGLESOpDeleteProgramPipelinesEXT:
+@@ -5224,7 +6888,11 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 ForgetVertexArrayStates(n, v);
+             });
+         case LC32OpenGLESOpDeleteProgram: REQUIRE(1); glDeleteProgram(U(0)); return 0;
+-        case LC32OpenGLESOpDeleteShader: REQUIRE(1); glDeleteShader(U(0)); return 0;
++        case LC32OpenGLESOpDeleteShader:
++            REQUIRE(1);
++            ClearTrackedShaderSource(U(0));
++            glDeleteShader(U(0));
++            return 0;
+         case LC32OpenGLESOpDeleteSyncAPPLE: {
+             REQUIRE(1);
+             if(!U(0)) return 0;
+@@ -5269,6 +6937,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 static_cast<size_t>(count) - 1;
+             std::vector<StagedClientArray> staged;
+             if(!StageClientArrays(maximumIndex, staged)) return 0;
++            ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
+             glDrawArrays(U(0), first, count);
+             return 0;
+         }
+@@ -5290,6 +6959,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             std::vector<StagedClientArray> staged;
+             if(!StageClientArrays(maximumIndex,
+                     static_cast<size_t>(instanceCount), staged)) return 0;
++            ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
+             glDrawArraysInstancedEXT(U(0), first, count, instanceCount);
+             return 0;
+         }
+@@ -5325,12 +6995,16 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpFlush: REQUIRE(0); glFlush(); return 0;
+         case LC32OpenGLESOpFramebufferRenderbuffer:
+             REQUIRE(4);
+-            if(MaybeAutoPackDepthStencil(U(0), U(1), U(2), U(3))) return 0;
++            if(MaybeAutoPackDepthStencil(U(0), U(1), U(2), U(3))) {
++                RecordFboAttachment(U(0), U(1), GL_RENDERBUFFER, 0, U(3), 0, 0);
++                return 0;
++            }
+             if(CurrentContextIsES1())
+                 glFramebufferRenderbufferOES(
+                     U(0), U(1), U(2), U(3));
+             else
+                 glFramebufferRenderbuffer(U(0), U(1), U(2), U(3));
++            RecordFboAttachment(U(0), U(1), GL_RENDERBUFFER, 0, U(3), 0, 0);
+             return 0;
+         case LC32OpenGLESOpFramebufferTexture2D:
+             REQUIRE(5);
+@@ -5340,10 +7014,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             else
+                 glFramebufferTexture2D(
+                     U(0), U(1), U(2), U(3), I(4));
++            RecordFboAttachment(U(0), U(1), GL_TEXTURE, U(2), U(3), I(4), 0);
+             return 0;
+         case LC32OpenGLESOpFramebufferTextureLayer:
+-            REQUIRE(5); glFramebufferTextureLayer(U(0), U(1), U(2), I(3),
+-                I(4)); return 0;
++            REQUIRE(5);
++            glFramebufferTextureLayer(U(0), U(1), U(2), I(3), I(4));
++            RecordFboAttachment(U(0), U(1), GL_TEXTURE, 0, U(2), I(3), I(4));
++            return 0;
+         case LC32OpenGLESOpFrontFace: REQUIRE(1); glFrontFace(U(0)); return 0;
+         case LC32OpenGLESOpGenBuffers:
+             return DispatchObjectOutputArray(call, [](GLsizei n, GLuint *v) { glGenBuffers(n, v); });
+@@ -5383,12 +7060,25 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             return DispatchObjectOutputArray(call, [](GLsizei n, GLuint *v) { glGenVertexArraysOES(n, v); });
+         case LC32OpenGLESOpGenerateMipmap:
+             REQUIRE(1);
+-            if(CurrentContextIsES1())
++            if(CurrentContextIsES1()) {
+                 glGenerateMipmapOES(U(0));
+-            else
++            } else {
+                 glGenerateMipmap(U(0));
++            }
++            RecordTex2DMipmapsGenerated(U(0));
++            return 0;
++        case LC32OpenGLESOpHint:
++            REQUIRE(2);
++            if(!CurrentContextIsES1()) {
++                const GLenum target = U(0);
++                // Tolerate benign legacy ES1 hint targets on ES2/ES3.
++                if(target == 0x0C50u || target == 0x0C51u ||
++                   target == 0x0C52u || target == 0x0C54u) {
++                    return 0;
++                }
++            }
++            glHint(U(0), U(1));
+             return 0;
+-        case LC32OpenGLESOpHint: REQUIRE(2); glHint(U(0), U(1)); return 0;
+         case LC32OpenGLESOpIsBuffer: REQUIRE(1); return glIsBuffer(U(0));
+         case LC32OpenGLESOpIsEnabled: REQUIRE(1); return glIsEnabled(U(0));
+         case LC32OpenGLESOpIsFramebuffer:
+@@ -5457,21 +7147,26 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpReadBuffer:
+             REQUIRE(1); glReadBuffer(U(0)); return 0;
+         case LC32OpenGLESOpReleaseShaderCompiler: REQUIRE(0); glReleaseShaderCompiler(); return 0;
+-        case LC32OpenGLESOpRenderbufferStorage:
++        case LC32OpenGLESOpRenderbufferStorage: {
+             REQUIRE(4);
++            const GLenum promotedFormat =
++                PromoteRenderbufferInternalFormat(U(1));
+             ForgetBoundDrawableRenderbuffer(U(0));
+             ClearBoundRenderbufferSingleSampleMsaa(U(0));
+             if(CurrentContextIsES1())
+-                glRenderbufferStorageOES(U(0), U(1), I(2), I(3));
++                glRenderbufferStorageOES(U(0), promotedFormat, I(2), I(3));
+             else
+-                glRenderbufferStorage(U(0), U(1), I(2), I(3));
+-            RecordBoundRenderbufferStorageFormat(U(0), U(1), I(2), I(3));
++                glRenderbufferStorage(U(0), promotedFormat, I(2), I(3));
++            RecordBoundRenderbufferStorageFormat(U(0), promotedFormat, I(2),
++                I(3));
+             return 0;
++        }
+         case LC32OpenGLESOpRenderbufferStorageMultisampleAPPLE: {
+             REQUIRE(5);
+             const GLenum target = U(0);
+             const GLsizei samples = I(1);
+-            const GLenum internalformat = U(2);
++            const GLenum internalformat =
++                PromoteRenderbufferInternalFormat(U(2));
+             const GLsizei width = I(3);
+             const GLsizei height = I(4);
+             ForgetBoundDrawableRenderbuffer(target);
+@@ -5529,8 +7224,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 QueryReadColorAttachmentRenderbufferSize(readRb, readW, readH);
+             if(readRb && IsRenderbufferSingleSampleMsaa(readRb)) {
+                 if(es3 && readFbo != drawFbo && haveReadSize) {
+-                    glBlitFramebuffer(0, 0, readW, readH, 0, 0, readW, readH,
+-                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                    BlitFramebufferWithoutScissor(0, 0, readW, readH,
++                        0, 0, readW, readH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                 }
+                 return 0;
+             }
+@@ -5541,7 +7236,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 if(resolveError == GL_INVALID_ENUM ||
+                    resolveError == GL_INVALID_OPERATION) {
+                     if(readFbo != drawFbo && haveReadSize) {
+-                        glBlitFramebuffer(0, 0, readW, readH, 0, 0, readW, readH,
++                        BlitFramebufferWithoutScissor(0, 0, readW, readH,
++                            0, 0, readW, readH,
+                             GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                     } else {
+                         SetBridgeError(resolveError);
+@@ -5570,21 +7266,57 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpStencilOpSeparate: REQUIRE(4); glStencilOpSeparate(U(0), U(1), U(2), U(3)); return 0;
+         case LC32OpenGLESOpTexParameterf: {
+             REQUIRE(3);
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
+             GLfloat param = F(2);
+-            if(FixTextureMinFilterEnabled() && U(1) == GL_TEXTURE_MIN_FILTER) {
+-                param = RewriteTextureMinFilterFloat(param);
++            if(MaybeInterceptShadowCompareTexParameter(
++                   target, pname, static_cast<GLint>(param))) {
++                return 0;
+             }
+-            glTexParameterf(U(0), U(1), param);
++            if(pname == kGlGenerateMipmap && !CurrentContextIsES1()) {
++                RecordGenerateMipmapFlag(target, param != 0.0f);
++                return 0;
++            }
++            if(target == GL_TEXTURE_2D &&
++               (pname == GL_TEXTURE_MIN_FILTER ||
++                pname == GL_TEXTURE_WRAP_S ||
++                pname == GL_TEXTURE_WRAP_T)) {
++                RecordTex2DFilterOrWrap(
++                    target, pname, static_cast<GLenum>(param));
++                if(FixTextureMinFilterEnabled()) {
++                    glTexParameterf(target, pname, param);
++                    ApplyNpotTextureClampIfNeeded(target);
++                    return 0;
++                }
++            }
++            glTexParameterf(target, pname, param);
+             return 0;
+         }
+         case LC32OpenGLESOpTexParameteri: {
+             REQUIRE(3);
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
+             GLint param = I(2);
+-            if(FixTextureMinFilterEnabled() && U(1) == GL_TEXTURE_MIN_FILTER) {
+-                param = static_cast<GLint>(
+-                    RewriteTextureMinFilter(static_cast<GLenum>(param)));
++            if(MaybeInterceptShadowCompareTexParameter(target, pname, param)) {
++                return 0;
++            }
++            if(pname == kGlGenerateMipmap && !CurrentContextIsES1()) {
++                RecordGenerateMipmapFlag(target, param != 0);
++                return 0;
++            }
++            if(target == GL_TEXTURE_2D &&
++               (pname == GL_TEXTURE_MIN_FILTER ||
++                pname == GL_TEXTURE_WRAP_S ||
++                pname == GL_TEXTURE_WRAP_T)) {
++                RecordTex2DFilterOrWrap(
++                    target, pname, static_cast<GLenum>(param));
++                if(FixTextureMinFilterEnabled()) {
++                    glTexParameteri(target, pname, param);
++                    ApplyNpotTextureClampIfNeeded(target);
++                    return 0;
++                }
+             }
+-            glTexParameteri(U(0), U(1), param);
++            glTexParameteri(target, pname, param);
+             return 0;
+         }
+         case LC32OpenGLESOpTexStorage2DEXT: {
+@@ -5723,11 +7455,26 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpTexEnvx: REQUIRE(3); glTexEnvx(U(0), U(1), I(2)); return 0;
+         case LC32OpenGLESOpTexParameterx: {
+             REQUIRE(3);
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
+             GLfixed param = I(2);
+-            if(FixTextureMinFilterEnabled() && U(1) == GL_TEXTURE_MIN_FILTER) {
+-                param = RewriteTextureMinFilterFixed(param);
++            if(pname == kGlGenerateMipmap && !CurrentContextIsES1()) {
++                RecordGenerateMipmapFlag(target, param != 0);
++                return 0;
++            }
++            if(target == GL_TEXTURE_2D &&
++               (pname == GL_TEXTURE_MIN_FILTER ||
++                pname == GL_TEXTURE_WRAP_S ||
++                pname == GL_TEXTURE_WRAP_T)) {
++                RecordTex2DFilterOrWrap(
++                    target, pname, static_cast<GLenum>(param));
++                if(FixTextureMinFilterEnabled()) {
++                    glTexParameterx(target, pname, param);
++                    ApplyNpotTextureClampIfNeeded(target);
++                    return 0;
++                }
+             }
+-            glTexParameterx(U(0), U(1), param);
++            glTexParameterx(target, pname, param);
+             return 0;
+         }
+         case LC32OpenGLESOpTranslatef: REQUIRE(3); glTranslatef(F(0), F(1), F(2)); return 0;
+@@ -5747,18 +7494,26 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpBindRenderbufferOES: REQUIRE(2); glBindRenderbufferOES(U(0), U(1)); return 0;
+         case LC32OpenGLESOpFramebufferRenderbufferOES:
+             REQUIRE(4);
+-            if(MaybeAutoPackDepthStencil(U(0), U(1), U(2), U(3))) return 0;
++            if(MaybeAutoPackDepthStencil(U(0), U(1), U(2), U(3))) {
++                RecordFboAttachment(U(0), U(1), GL_RENDERBUFFER, 0, U(3), 0, 0);
++                return 0;
++            }
+             glFramebufferRenderbufferOES(U(0), U(1), U(2), U(3));
++            RecordFboAttachment(U(0), U(1), GL_RENDERBUFFER, 0, U(3), 0, 0);
+             return 0;
+         case LC32OpenGLESOpGenRenderbuffersOES:
+             return DispatchObjectOutputArray(call, [](GLsizei n, GLuint *v) { glGenRenderbuffersOES(n, v); });
+-        case LC32OpenGLESOpRenderbufferStorageOES:
++        case LC32OpenGLESOpRenderbufferStorageOES: {
+             REQUIRE(4);
++            const GLenum promotedFormat =
++                PromoteRenderbufferInternalFormat(U(1));
+             ForgetBoundDrawableRenderbuffer(U(0));
+             ClearBoundRenderbufferSingleSampleMsaa(U(0));
+-            glRenderbufferStorageOES(U(0), U(1), I(2), I(3));
+-            RecordBoundRenderbufferStorageFormat(U(0), U(1), I(2), I(3));
++            glRenderbufferStorageOES(U(0), promotedFormat, I(2), I(3));
++            RecordBoundRenderbufferStorageFormat(U(0), promotedFormat, I(2),
++                I(3));
+             return 0;
++        }
+         default:
+             break;
+     }
+@@ -6311,6 +8066,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpGetFramebufferAttachmentParameteriv: {
+             REQUIRE(4);
+             GLint value = 0;
++            PreservePendingGLErrors();
+             if(CurrentContextIsES1()) {
+                 glGetFramebufferAttachmentParameterivOES(
+                     U(0), U(1), U(2), &value);
+@@ -6318,6 +8074,15 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 glGetFramebufferAttachmentParameteriv(
+                     U(0), U(1), U(2), &value);
+             }
++            const GLenum queryErr = glGetError();
++            if((queryErr != GL_NO_ERROR ||
++                (U(2) == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE &&
++                 value == GL_NONE)) &&
++               QueryMirroredFboAttachmentParam(U(0), U(1), U(2), value)) {
++                WriteGuestArray(U(3), &value, 1);
++                return 0;
++            }
++            if(queryErr != GL_NO_ERROR) SetBridgeError(queryErr);
+             WriteGuestArray(U(3), &value, 1);
+             return 0;
+         }
+@@ -6474,18 +8239,44 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpGetTexParameterfv:
+         case LC32OpenGLESOpGetTexParameteriv: {
+             REQUIRE(3);
+-            const size_t count = TextureParameterElementCount(U(1));
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
++            const size_t count = TextureParameterElementCount(pname);
+             if(!count) {
+                 SetBridgeError(GL_INVALID_ENUM);
+                 return 0;
+             }
++            GLint overrideValue = 0;
++            bool haveOverride =
++                MaybeQueryShadowCompareTexParameter(
++                    target, pname, overrideValue);
++            if(!haveOverride && pname == kGlGenerateMipmap &&
++               !CurrentContextIsES1()) {
++                overrideValue =
++                    QueryGenerateMipmapFlag(target) ? GL_TRUE : GL_FALSE;
++                haveOverride = true;
++            }
++            if(!haveOverride) {
++                haveOverride =
++                    QueryRecordedTex2DFilterOrWrap(
++                        target, pname, overrideValue);
++            }
++            if(haveOverride) {
++                if(opcode == LC32OpenGLESOpGetTexParameterfv) {
++                    const GLfloat fv = static_cast<GLfloat>(overrideValue);
++                    WriteGuestArray(U(2), &fv, 1);
++                } else {
++                    WriteGuestArray(U(2), &overrideValue, 1);
++                }
++                return 0;
++            }
+             if(opcode == LC32OpenGLESOpGetTexParameterfv) {
+                 std::vector<GLfloat> values(count);
+-                glGetTexParameterfv(U(0), U(1), values.data());
++                glGetTexParameterfv(target, pname, values.data());
+                 WriteGuestArray(U(2), values.data(), count);
+             } else {
+                 std::vector<GLint> values(count);
+-                glGetTexParameteriv(U(0), U(1), values.data());
++                glGetTexParameteriv(target, pname, values.data());
+                 WriteGuestArray(U(2), values.data(), count);
+             }
+             return 0;
+@@ -6568,13 +8359,30 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpGetTexParameterxv: {
+             REQUIRE(3);
+-            const size_t count = TextureParameterElementCount(U(1));
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
++            const size_t count = TextureParameterElementCount(pname);
+             if(!count) {
+                 SetBridgeError(GL_INVALID_ENUM);
+                 return 0;
+             }
++            GLint overrideValue = 0;
++            bool haveOverride = false;
++            if(pname == kGlGenerateMipmap && !CurrentContextIsES1()) {
++                overrideValue =
++                    QueryGenerateMipmapFlag(target) ? GL_TRUE : GL_FALSE;
++                haveOverride = true;
++            } else {
++                haveOverride = QueryRecordedTex2DFilterOrWrap(
++                    target, pname, overrideValue);
++            }
++            if(haveOverride) {
++                const GLfixed xv = static_cast<GLfixed>(overrideValue);
++                WriteGuestArray(U(2), &xv, 1);
++                return 0;
++            }
+             std::vector<GLfixed> values(count);
+-            glGetTexParameterxv(U(0), U(1), values.data());
++            glGetTexParameterxv(target, pname, values.data());
+             WriteGuestArray(U(2), values.data(), count);
+             return 0;
+         }
+@@ -6705,19 +8513,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                     for(const std::string &part : storage) {
+                         combined.append(part);
+                     }
+-                    bool modified = HoistGlslExtensions(combined);
+-                    if(isFragment) {
+-                        modified =
+-                            PatchFragmentShaderPrecision(combined) || modified;
+-                    }
+-                    if(!ContextSupportsShadowSamplers()) {
+-                        modified =
+-                            PatchFragmentShaderShadowSamplers(
+-                                combined, isFragment) || modified;
+-                    }
+-                    modified =
+-                        PatchGlslTextureLodAnd3D(combined, isFragment) ||
+-                        modified;
++                    const bool modified =
++                        PatchGlslShaderSource(combined, isFragment);
++                    RecordTrackedShaderSource(shader,
++                        static_cast<GLenum>(shaderType), combined);
+                     if(modified) {
+                         const GLchar *patchedPtr = combined.c_str();
+                         const GLint patchedLen =
+@@ -6749,7 +8548,23 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 total += storage[i].size();
+                 strings[i] = storage[i].c_str();
+             }
+-            return glCreateShaderProgramvEXT(U(0), I(1), strings.data());
++            const GLenum shaderType = U(0);
++            if(!CurrentContextIsES1() &&
++               (shaderType == GL_VERTEX_SHADER ||
++                shaderType == GL_FRAGMENT_SHADER)) {
++                const bool isFragment = (shaderType == GL_FRAGMENT_SHADER);
++                std::string combined;
++                combined.reserve(total);
++                for(const std::string &part : storage) {
++                    combined.append(part);
++                }
++                if(PatchGlslShaderSource(combined, isFragment)) {
++                    const GLchar *patchedPtr = combined.c_str();
++                    return glCreateShaderProgramvEXT(shaderType, 1,
++                        &patchedPtr);
++                }
++            }
++            return glCreateShaderProgramvEXT(shaderType, I(1), strings.data());
+         }
+         case LC32OpenGLESOpLabelObjectEXT: {
+             REQUIRE(4);
+@@ -6870,34 +8685,40 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 const GLenum target = U(0);
+                 const GLint level = I(1);
+                 GLint internalformat = I(2);
+-                const GLenum format = U(6);
++                GLenum format = U(6);
++                const GLenum type =
++                    TranslateHalfFloatTypeForCurrentContext(U(7));
+                 if(static_cast<GLenum>(internalformat) == 0x80E1u &&
+                    format == 0x80E1u) {
+                     internalformat = GL_RGBA;
+                 }
++                NormalizeTexImageInternalFormatForES3(
++                    internalformat, format, type);
+                 ClearPvrtcTexStorageForBoundTexture(target);
+                 glTexImage2D(target, level, internalformat, I(3), I(4), I(5),
+-                    format, U(7), data);
+-                if(FixTextureMinFilterEnabled() && level == 0) {
+-                    if(target == GL_TEXTURE_2D) {
+-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+-                            GL_LINEAR);
+-                    } else if(target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+-                              target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
+-                        glTexParameteri(GL_TEXTURE_CUBE_MAP,
+-                            GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+-                    }
++                    format, type, data);
++                RecordTex2DUploadState(target, level, I(3), I(4));
++                MaybeAutoGenerateMipmapAfterUpload(target, level);
++                if(FixTextureMinFilterEnabled() && target == GL_TEXTURE_2D) {
++                    ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D);
+                 }
+             } else {
+-                glTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5),
+-                    U(6), U(7), data);
++                const GLenum target = U(0);
++                const GLint level = I(1);
++                const GLenum type =
++                    TranslateHalfFloatTypeForCurrentContext(U(7));
++                glTexSubImage2D(target, level, I(2), I(3), I(4), I(5),
++                    U(6), type, data);
++                MaybeAutoGenerateMipmapAfterUpload(target, level);
+             }
+             return 0;
+         }
+         case LC32OpenGLESOpTexParameterfv:
+         case LC32OpenGLESOpTexParameteriv: {
+             REQUIRE(3);
+-            size_t count = TextureParameterElementCount(U(1));
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
++            size_t count = TextureParameterElementCount(pname);
+             if(!count) {
+                 SetBridgeError(GL_INVALID_ENUM);
+                 return 0;
+@@ -6905,20 +8726,55 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             if(opcode == LC32OpenGLESOpTexParameterfv) {
+                 std::vector<GLfloat> values;
+                 if(!ReadGuestArray(U(2), count, values)) return 0;
+-                if(FixTextureMinFilterEnabled() &&
+-                   U(1) == GL_TEXTURE_MIN_FILTER && !values.empty()) {
+-                    values[0] = RewriteTextureMinFilterFloat(values[0]);
++                if(!values.empty() &&
++                   MaybeInterceptShadowCompareTexParameter(
++                       target, pname, static_cast<GLint>(values[0]))) {
++                    return 0;
++                }
++                if(!values.empty() && pname == kGlGenerateMipmap &&
++                   !CurrentContextIsES1()) {
++                    RecordGenerateMipmapFlag(target, values[0] != 0.0f);
++                    return 0;
++                }
++                if(!values.empty() && target == GL_TEXTURE_2D &&
++                   (pname == GL_TEXTURE_MIN_FILTER ||
++                    pname == GL_TEXTURE_WRAP_S ||
++                    pname == GL_TEXTURE_WRAP_T)) {
++                    RecordTex2DFilterOrWrap(
++                        target, pname, static_cast<GLenum>(values[0]));
++                    if(FixTextureMinFilterEnabled()) {
++                        glTexParameterfv(target, pname, values.data());
++                        ApplyNpotTextureClampIfNeeded(target);
++                        return 0;
++                    }
+                 }
+-                glTexParameterfv(U(0), U(1), values.data());
++                glTexParameterfv(target, pname, values.data());
+             } else {
+                 std::vector<GLint> values;
+                 if(!ReadGuestArray(U(2), count, values)) return 0;
+-                if(FixTextureMinFilterEnabled() &&
+-                   U(1) == GL_TEXTURE_MIN_FILTER && !values.empty()) {
+-                    values[0] = static_cast<GLint>(RewriteTextureMinFilter(
+-                        static_cast<GLenum>(values[0])));
++                if(!values.empty() &&
++                   MaybeInterceptShadowCompareTexParameter(
++                       target, pname, values[0])) {
++                    return 0;
++                }
++                if(!values.empty() && pname == kGlGenerateMipmap &&
++                   !CurrentContextIsES1()) {
++                    RecordGenerateMipmapFlag(target, values[0] != 0);
++                    return 0;
+                 }
+-                glTexParameteriv(U(0), U(1), values.data());
++                if(!values.empty() && target == GL_TEXTURE_2D &&
++                   (pname == GL_TEXTURE_MIN_FILTER ||
++                    pname == GL_TEXTURE_WRAP_S ||
++                    pname == GL_TEXTURE_WRAP_T)) {
++                    RecordTex2DFilterOrWrap(
++                        target, pname, static_cast<GLenum>(values[0]));
++                    if(FixTextureMinFilterEnabled()) {
++                        glTexParameteriv(target, pname, values.data());
++                        ApplyNpotTextureClampIfNeeded(target);
++                        return 0;
++                    }
++                }
++                glTexParameteriv(target, pname, values.data());
+             }
+             return 0;
+         }
+@@ -7080,11 +8936,19 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 return 0;
+             }
+             if(image) {
+-                glTexImage3D(U(0), I(1), I(2), I(3), I(4), I(5), I(6),
+-                    U(7), U(8), data);
++                GLint internalformat = I(2);
++                GLenum format = U(7);
++                const GLenum type =
++                    TranslateHalfFloatTypeForCurrentContext(U(8));
++                NormalizeTexImageInternalFormatForES3(
++                    internalformat, format, type);
++                glTexImage3D(U(0), I(1), internalformat, I(3), I(4), I(5), I(6),
++                    format, type, data);
+             } else {
++                const GLenum type =
++                    TranslateHalfFloatTypeForCurrentContext(U(9));
+                 glTexSubImage3D(U(0), I(1), I(2), I(3), I(4), I(5), I(6),
+-                    I(7), U(8), U(9), data);
++                    I(7), U(8), type, data);
+             }
+             return 0;
+         }
+@@ -7434,6 +9298,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                     SetBridgeError(GL_INVALID_OPERATION);
+                     return 0;
+                 }
++                ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
+                 glDrawElements(U(0), I(1), U(2),
+                     reinterpret_cast<const void *>(static_cast<uintptr_t>(U(3))));
+                 return 0;
+@@ -7458,6 +9323,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             }
+             std::vector<StagedClientArray> staged;
+             if(hasIndex && !StageClientArrays(maximumIndex, staged)) return 0;
++            ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
+             glDrawElements(U(0), I(1), U(2), indices.data());
+             return 0;
+         }
+@@ -7485,6 +9351,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                     SetBridgeError(GL_INVALID_OPERATION);
+                     return 0;
+                 }
++                ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
+                 glDrawElementsInstancedEXT(U(0), count, U(2),
+                     reinterpret_cast<const void *>(
+                         static_cast<uintptr_t>(U(3))), instanceCount);
+@@ -7507,6 +9374,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             std::vector<StagedClientArray> staged;
+             if(hasIndex && !StageClientArrays(maximumIndex,
+                     static_cast<size_t>(instanceCount), staged)) return 0;
++            ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
+             glDrawElementsInstancedEXT(U(0), count, U(2), indices.data(),
+                 instanceCount);
+             return 0;
+@@ -7521,8 +9389,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             }
+             const bool valid = VertexAttribDescriptorValid(U(0), I(1), U(2),
+                 I(4), false);
++            const GLenum hostType =
++                TranslateHalfFloatTypeForCurrentContext(U(2));
+             if(!valid) {
+-                glVertexAttribPointer(U(0), I(1), U(2), U(3), I(4), binding
++                glVertexAttribPointer(U(0), I(1), hostType, U(3), I(4), binding
+                     ? reinterpret_cast<const void *>(
+                         static_cast<uintptr_t>(U(5)))
+                     : nullptr);
+@@ -7533,7 +9403,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 descriptor.kind = ClientArrayKind::VertexAttrib;
+                 descriptor.index = U(0);
+                 descriptor.size = I(1);
+-                descriptor.type = U(2);
++                descriptor.type = hostType;
+                 descriptor.normalized = static_cast<GLboolean>(U(3));
+                 descriptor.stride = I(4);
+                 descriptor.guestPointer = U(5);
+@@ -7547,7 +9417,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 return 0;
+             }
+             RememberVertexAttribPointer(nullptr, U(0));
+-            glVertexAttribPointer(U(0), I(1), U(2), U(3), I(4),
++            glVertexAttribPointer(U(0), I(1), hostType, U(3), I(4),
+                 reinterpret_cast<const void *>(static_cast<uintptr_t>(U(5))));
+             return 0;
+         }
+@@ -7802,19 +9672,34 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpTexParameterxv: {
+             REQUIRE(3);
+-            const size_t count = TextureParameterElementCount(U(1));
++            const GLenum target = U(0);
++            const GLenum pname = U(1);
++            const size_t count = TextureParameterElementCount(pname);
+             if(!count) {
+                 const GLfixed dummy[4] = {};
+-                glTexParameterxv(U(0), U(1), dummy);
++                glTexParameterxv(target, pname, dummy);
+                 return 0;
+             }
+             std::vector<GLfixed> values;
+             if(!ReadGuestArray(U(2), count, values)) return 0;
+-            if(FixTextureMinFilterEnabled() &&
+-               U(1) == GL_TEXTURE_MIN_FILTER && !values.empty()) {
+-                values[0] = RewriteTextureMinFilterFixed(values[0]);
++            if(!values.empty() && pname == kGlGenerateMipmap &&
++               !CurrentContextIsES1()) {
++                RecordGenerateMipmapFlag(target, values[0] != 0);
++                return 0;
++            }
++            if(!values.empty() && target == GL_TEXTURE_2D &&
++               (pname == GL_TEXTURE_MIN_FILTER ||
++                pname == GL_TEXTURE_WRAP_S ||
++                pname == GL_TEXTURE_WRAP_T)) {
++                RecordTex2DFilterOrWrap(
++                    target, pname, static_cast<GLenum>(values[0]));
++                if(FixTextureMinFilterEnabled()) {
++                    glTexParameterxv(target, pname, values.data());
++                    ApplyNpotTextureClampIfNeeded(target);
++                    return 0;
++                }
+             }
+-            glTexParameterxv(U(0), U(1), values.data());
++            glTexParameterxv(target, pname, values.data());
+             return 0;
+         }
+         case LC32OpenGLESOpMultMatrixf: {
