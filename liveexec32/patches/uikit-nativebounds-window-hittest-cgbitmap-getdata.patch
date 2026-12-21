@@ -1,0 +1,267 @@
+From 1ed22884ac310da6495d77a946c96fbd012dd386 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:23:00 -0700
+Subject: [PATCH] UIKit/CoreGraphics: hook UIScreen nativeBounds/nativeScale,
+ guard zero-frame UIWindow and transparent hitTest, and support
+ CGBitmapContextGetData for NULL backing
+
+---
+ HostFrameworks/CoreGraphics/CoreGraphics.mm | 74 +++++++++++++++++++--
+ HostFrameworks/UIKit/GuestScreenMetrics.mm  | 49 +++++++++++++-
+ HostFrameworks/UIKit/UIKit.mm               | 39 +++++++++++
+ 3 files changed, 157 insertions(+), 5 deletions(-)
+
+diff --git a/HostFrameworks/CoreGraphics/CoreGraphics.mm b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+index 340d49b..e65e328 100644
+--- a/HostFrameworks/CoreGraphics/CoreGraphics.mm
++++ b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+@@ -13,6 +13,7 @@
+ #include <unordered_map>
+ #include <vector>
+ #include <atomic>
++#include <sys/mman.h>
+ 
+ namespace {
+ 
+@@ -30,6 +31,8 @@ struct BitmapBacking {
+     size_t hostBytesPerRow = 0;
+     size_t height = 0;
+     size_t guestByteCount = 0;
++    size_t mappedGuestByteCount = 0;
++    bool ownsGuestData = false;
+     std::unique_ptr<uint8_t[]> bytes;
+ };
+ 
+@@ -458,6 +461,11 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
+         if(iterator != bitmapBackings.end() && iterator->second == backing)
+             bitmapBackings.erase(iterator);
+     }
++    if(backing->ownsGuestData && backing->guestData != 0 &&
++            backing->mappedGuestByteCount > 0) {
++        (void)Dynarmic_munmap(backing->guestData,
++            backing->mappedGuestByteCount);
++    }
+     delete backing;
+ }
+ 
+@@ -543,6 +551,28 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+                     }
+                     hostData = backing->bytes.get();
+                 }
++            } else if(width > 0 && height > 0) {
++                CGContextRef probe = CGBitmapContextCreate(
++                    nullptr, width, height, SlotU32(call, 3), bytesPerRow,
++                    colorSpace, SlotU32(call, 6));
++                if(!probe) return 0;
++                const size_t effectiveBpr = CGBitmapContextGetBytesPerRow(probe);
++                CGContextRelease(probe);
++                if(!effectiveBpr || effectiveBpr > kMaximumBitmapBytes / height)
++                    return 0;
++                const size_t effectiveByteCount = effectiveBpr * height;
++                if(effectiveByteCount > kMaximumBitmapBytes) return 0;
++                hostBytesPerRow = effectiveBpr;
++                backing = new BitmapBacking();
++                backing->ownsGuestData = true;
++                backing->guestData = 0;
++                backing->guestBytesPerRow = effectiveBpr;
++                backing->hostBytesPerRow = effectiveBpr;
++                backing->height = height;
++                backing->guestByteCount = effectiveByteCount;
++                backing->bytes = std::make_unique<uint8_t[]>(effectiveByteCount);
++                memset(backing->bytes.get(), 0, effectiveByteCount);
++                hostData = backing->bytes.get();
+             }
+ 
+             CGContextRef context = backing
+@@ -1252,10 +1282,46 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+         case LC32CoreGraphicsOpBitmapContextGetData: {
+             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+-            BitmapBacking *backing = context
+-                ? FindBitmapBacking(context) : nullptr;
+-            if(context && backing) SyncBitmapBacking(context, backing);
+-            return backing ? backing->guestData : 0;
++            if(!context) return 0;
++            BitmapBacking *backing = nullptr;
++            bool needsGuestAllocation = false;
++            size_t guestByteCount = 0;
++            {
++                std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
++                const auto iterator = bitmapBackings.find(context);
++                if(iterator == bitmapBackings.end()) return 0;
++                backing = iterator->second;
++                if(backing && backing->ownsGuestData &&
++                        backing->guestData == 0 &&
++                        backing->guestByteCount > 0) {
++                    needsGuestAllocation = true;
++                    guestByteCount = backing->guestByteCount;
++                }
++            }
++            if(!backing) return 0;
++            if(needsGuestAllocation) {
++                const size_t mappedSize =
++                    (guestByteCount + DYN_PAGE_MASK) & ~size_t(DYN_PAGE_MASK);
++                const u32 mapped = Dynarmic_mmap(
++                    0, mappedSize, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++                if(mapped == UINT32_MAX) return 0;
++                u32 redundantMapping = 0;
++                {
++                    std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
++                    if(backing->guestData == 0) {
++                        backing->guestData = mapped;
++                        backing->mappedGuestByteCount = mappedSize;
++                    } else {
++                        redundantMapping = mapped;
++                    }
++                }
++                if(redundantMapping != 0) {
++                    (void)Dynarmic_munmap(redundantMapping, mappedSize);
++                }
++            }
++            SyncBitmapBacking(context, backing);
++            return backing->guestData;
+         }
+         case LC32CoreGraphicsOpContextSetFont: {
+             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+diff --git a/HostFrameworks/UIKit/GuestScreenMetrics.mm b/HostFrameworks/UIKit/GuestScreenMetrics.mm
+index e2cc72e..41fe1f6 100644
+--- a/HostFrameworks/UIKit/GuestScreenMetrics.mm
++++ b/HostFrameworks/UIKit/GuestScreenMetrics.mm
+@@ -4,6 +4,7 @@
+ #import "LC32ClassicPresentation.h"
+ #include "../../include/LC32UIKitCompatibilityConfig.h"
+ #if LC32_UIKIT_COMPATIBILITY
++#include <algorithm>
+ #include <cmath>
+ 
+ @interface UIScreenMode (LC32ScreenMetricsPrivate)
+@@ -16,6 +17,8 @@
+ 
+ @interface UIScreen (LC32GuestScreenMetrics)
+ - (CGFloat)lc32_guestScreenScale;
++- (CGFloat)lc32_guestScreenNativeScale;
++- (CGRect)lc32_guestScreenNativeBounds;
+ - (CGRect)lc32_classicScreenBounds;
+ - (CGRect)lc32_classicApplicationFrame;
+ @end
+@@ -99,6 +102,41 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+         return scale;
+     return scale * (appSize.width / nativeSize.width);
+ }
++- (CGFloat)lc32_guestScreenNativeScale {
++    LC32ClassicScreenGeometry saved;
++    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved))
++        return [self lc32_guestScreenScale];
++    const SEL selector = @selector(nativeScale);
++    return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
++}
++- (CGRect)lc32_guestScreenNativeBounds {
++    const SEL selector = @selector(nativeBounds);
++    auto nativeGetter = (CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector);
++    LC32ClassicScreenGeometry saved;
++    if(LC32GetClassicScreenGeometry(self, &saved)) {
++        const CGFloat mw = saved.modeSize.width;
++        const CGFloat mh = saved.modeSize.height;
++        if(mw > 0 && mh > 0 && std::isfinite(mw) && std::isfinite(mh)) {
++            const CGFloat w = std::min(mw, mh);
++            const CGFloat h = std::max(mw, mh);
++            return CGRectMake(0, 0, w, h);
++        }
++        return nativeGetter(self, selector);
++    }
++    const CGRect nativeBounds = nativeGetter(self, selector);
++    if(!usesLegacyMetrics) return nativeBounds;
++    const CGFloat nativeScale = NativeScale(self);
++    const CGFloat guestScale = [self lc32_guestScreenScale];
++    if(nativeScale > 0 && std::isfinite(nativeScale) &&
++            guestScale > 0 && std::isfinite(guestScale)) {
++        const CGFloat ratio = guestScale / nativeScale;
++        return CGRectMake(nativeBounds.origin.x * ratio,
++            nativeBounds.origin.y * ratio,
++            nativeBounds.size.width * ratio,
++            nativeBounds.size.height * ratio);
++    }
++    return nativeBounds;
++}
+ - (CGRect)lc32_classicScreenBounds {
+     LC32ClassicScreenGeometry saved;
+     if(LC32GetClassicScreenGeometry(self, &saved)) return saved.bounds;
+@@ -135,8 +173,17 @@ LC32ClassicScreenGeometry LC32CaptureGuestScreenGeometry(UIScreen *screen) {
+     hasApplicationModeSize = class_getInstanceMethod(mode, @selector(_sizeWithLevel:)) != nullptr;
+     LC32RegisterHostSelectorHook(mode, @selector(size),
+         {@selector(lc32_guestScreenModeSize), nullptr});
+-    LC32RegisterHostSelectorHook(objc_getClass("UIScreen"), @selector(scale),
++    Class screenClass = objc_getClass("UIScreen");
++    LC32RegisterHostSelectorHook(screenClass, @selector(scale),
+         {@selector(lc32_guestScreenScale), nullptr});
++    if(class_getInstanceMethod(screenClass, @selector(nativeScale)) != nullptr) {
++        LC32RegisterHostSelectorHook(screenClass, @selector(nativeScale),
++            {@selector(lc32_guestScreenNativeScale), nullptr});
++    }
++    if(class_getInstanceMethod(screenClass, @selector(nativeBounds)) != nullptr) {
++        LC32RegisterHostSelectorHook(screenClass, @selector(nativeBounds),
++            {@selector(lc32_guestScreenNativeBounds), nullptr});
++    }
+ }
+ @end
+ #endif
+diff --git a/HostFrameworks/UIKit/UIKit.mm b/HostFrameworks/UIKit/UIKit.mm
+index 2e469eb..6dce586 100644
+--- a/HostFrameworks/UIKit/UIKit.mm
++++ b/HostFrameworks/UIKit/UIKit.mm
+@@ -3354,6 +3354,15 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
+         [self lc32_makeKeyAndVisible];
+         return;
+     }
++    if(self.bounds.size.width <= 0 || self.bounds.size.height <= 0 ||
++            CGRectIsEmpty(self.frame)) {
++        const CGRect screenBounds = UIScreen.mainScreen.bounds;
++        if(!CGRectIsEmpty(screenBounds) &&
++                screenBounds.size.width > 0 &&
++                screenBounds.size.height > 0) {
++            self.frame = screenBounds;
++        }
++    }
+     LC32AdoptLegacyRootViewController(self);
+     [self lc32_makeKeyAndVisible];
+     /* UIWindowScene geometry is authoritative only after makeKeyAndVisible.
+@@ -3368,6 +3377,36 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
+ 
+ @end
+ 
++@interface UIView (LC32HitTestCompatibility)
++- (UIView *)lc32_hitTest:(CGPoint)point withEvent:(UIEvent *)event;
++@end
++
++@implementation UIView (LC32HitTestCompatibility)
++
+++ (void)load {
++    if(!LC32UIKitLegacyCompatibilityEnabled()) return;
++    Method original = class_getInstanceMethod(self,
++                                               @selector(hitTest:withEvent:));
++    Method compatibility = class_getInstanceMethod(
++        self, @selector(lc32_hitTest:withEvent:));
++    if(original && compatibility) {
++        method_exchangeImplementations(original, compatibility);
++    }
++}
++
++- (UIView *)lc32_hitTest:(CGPoint)point withEvent:(UIEvent *)event {
++    const char *className = class_getName(self.class);
++    if(className && strncmp(className, "LC32", 4) == 0) {
++        return [self lc32_hitTest:point withEvent:event];
++    }
++    if(self.hidden || self.alpha < 0.01 || !self.userInteractionEnabled) {
++        return nil;
++    }
++    return [self lc32_hitTest:point withEvent:event];
++}
++
++@end
++
+ #endif // LC32_UIKIT_COMPATIBILITY
+ 
+ /*
+-- 
+2.53.0.windows.1

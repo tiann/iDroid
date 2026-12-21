@@ -22,3 +22,6 @@ lc32-fs-case-insensitive-sandbox-mhexecute-log.patch
 opengles-paletted-ext-advertise-msaa-blit-guards.patch
 audiotoolbox-channel-layout-session-components.patch
 frameworks-nserror-lproj-gamekit-movie-stall.patch
+lc32-bundle-quirks-offline-and-legacy-ads.patch
+uikit-nativebounds-window-hittest-cgbitmap-getdata.patch
+foundation-stret-forwarding-and-foreign-selector-relay.patch
