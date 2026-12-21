@@ -564,6 +564,25 @@ such frames suffice. A gap of 120 refreshes or a change of guest period
 resets the estimate and depth. Only frames issued at the current depth
 contribute to these decisions.
 
+The Android app enables One-refresh buffer by default for iPhone and iPad
+GPU boots. To turn it off, use Settings → Display and graphics and restart
+the guest. For a standalone launch, pass `--smooth-half-rate` to ikernel.
+
+On a 120 Hz or faster GPU display, repeated alternating short and long requests
+around half the refresh rate can delay the earlier phase by one refresh. This
+requires recent presentation feedback aligned to the refresh grid and a
+live panel period matching the guest rate. A host without that measurement
+keeps ordinary pacing, as does a 120 Hz guest on a panel capped at 60 Hz.
+Steady half rate alone never starts a hold. A missing request, a stall or
+a refresh change resets tracking. After two seconds without a phase change,
+the extra refresh drains at the next gap with room. A burst at full rate
+can keep the offset until then. Ordinary delivery depth still recovers
+independently after 16 safe frames. If that recovery already uses one
+refresh of a two-refresh gap, the offset drains at a later gap. The
+buffer can add one refresh of visual latency (6.94 ms at 144 Hz).
+Turn it off when comparing render time or input response. A fixed glass lead,
+`--adaptive-phase` or `--no-frame-pace` disables this option.
+
 Each side says what it does, so an ikernel, a host and an app of different builds still show
 frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A
 host from before the swap's id and time refuses a swap that carries them, and is asked again

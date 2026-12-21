@@ -960,6 +960,9 @@ public final class SettingsActivity extends Activity {
                         + searchTranslations(R.string.settings_refresh_auto,
                                 R.string.settings_refresh_60, R.string.settings_refresh_30),
                 Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+        if (current.ios())
+            indexSetting(R.string.settings_half_rate_pacing, "frame pacing half rate buffer 缓冲 半速 稳帧 高刷",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
         String refreshTitle = getString(R.string.settings_refresh);
         for (Gpu.RefreshMode mode : Gpu.RefreshMode.values()) {
             indexOption(getString(mode.label), Page.DISPLAY, refreshTitle,
@@ -1489,6 +1492,13 @@ public final class SettingsActivity extends Activity {
         }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
+        if (current.ios()) {
+            android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(rate, getString(R.string.settings_half_rate_pacing),
+                    getString(R.string.settings_half_rate_pacing_detail),
+                    panel.getBoolean(Gpu.HALF_RATE_PACING, Gpu.DEFAULT_HALF_RATE_PACING),
+                    (button, checked) -> panel.edit().putBoolean(Gpu.HALF_RATE_PACING, checked).apply());
+        }
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.cpuChosen(this)) {
             // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.

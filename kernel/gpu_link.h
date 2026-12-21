@@ -114,6 +114,9 @@ enum Op : uint32_t {
   // in[1] = 2 (transit) or 3 (transit and timeline) asks for a fifth
   // scalar. Its high 32 bits are send-to-glass ns, low 32 bits are
   // send-to-ready ns. Missing measurements are zero.
+  // Bit 2 of in[1] also asks for the live display period in ns in the
+  // high 32 bits of each swap id. Old hosts leave those bits zero. This
+  // does not change the stride or require a frame timeline.
   kShown = 16,
 
   // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
@@ -135,7 +138,7 @@ enum Op : uint32_t {
   kSurfaceClientGone = 19,
 };
 inline constexpr unsigned kSurfacePolling = 1u;
-inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
+inline constexpr unsigned kTimeline = 1u, kTransit = 2u, kPanelPeriod = 4u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
 inline constexpr unsigned shown_stride(unsigned feedback) {
   return (feedback & kTransit) ? 5 : (feedback & kTimeline) ? 4 : 3;
@@ -144,8 +147,9 @@ inline constexpr unsigned shown_stride(unsigned feedback) {
 struct Shown {
   uint32_t swap;
   uint64_t glass_ns, lead_ns;
-  uint64_t budget = 0;    // timeline period and signed slack
-  uint64_t delivery = 0;  // send-to-glass and send-to-ready
+  uint64_t budget = 0;           // timeline period and signed slack
+  uint64_t delivery = 0;         // send-to-glass and send-to-ready
+  uint32_t panel_period_ns = 0;  // current physical period, zero if unknown
 };
 
 enum class SwapResult : uint64_t {
@@ -232,7 +236,7 @@ inline int read_shown(const Reply& rp, Shown* out, int max) {
   for (; n < max && n < static_cast<int>(count); ++n) {
     const auto* row = &rp.out[1 + stride * n];
     out[n] = {static_cast<uint32_t>(row[0]), row[1], row[2], stride >= 4 ? row[3] : 0,
-              stride == 5 ? row[4] : 0};
+              stride == 5 ? row[4] : 0, static_cast<uint32_t>(row[0] >> 32)};
   }
   return n;
 }

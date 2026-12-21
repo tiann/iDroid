@@ -167,6 +167,8 @@ final class Gpu {
 
     /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
     private static final String CPU_PREF = "cpu_rendering";
+    static final String HALF_RATE_PACING = "half_rate_pacing";
+    static final boolean DEFAULT_HALF_RATE_PACING = true;
 
     static boolean cpuChosen(Context c) {
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);

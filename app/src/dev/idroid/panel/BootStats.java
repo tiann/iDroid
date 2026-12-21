@@ -59,7 +59,7 @@ final class BootStats {
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
                 || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
-                || "--no-frame-pace".equals(arg) ? 1 : 2;
+                || "--smooth-half-rate".equals(arg) || "--no-frame-pace".equals(arg) ? 1 : 2;
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */

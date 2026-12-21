@@ -24,6 +24,7 @@ using idroid::FramePace;
 constexpr uint64_t kMs = 1000000;
 constexpr uint64_t k60 = 1000000000ull / 60, k120 = 1000000000ull / 120;
 constexpr uint64_t kLead = 10 * kMs;
+constexpr uint64_t k144 = 1000000000ull / 144;
 
 // Give each feedback record a distinct target. The fake host sends at a
 // specified distance from the original latch. Presentation can be late even
@@ -47,24 +48,257 @@ struct Stream {
   }
 };
 
+// A deliberately short, deterministic route to the screen. A hold moves
+// the feedback timestamp, but never the compositor's next request.
+struct HalfStream {
+  FramePace pace;
+  uint64_t period = k144, now = 1000000000ull, target = 0;
+  uint32_t swap = 0;
+  bool enabled = true, feedback = true;
+
+  unsigned frame(unsigned ticks, int64_t phase = 0, int64_t drift = 0) {
+    now += ticks * period;
+    const uint64_t asked = now + period / 2 + phase;
+    target = pace.not_before(++swap, asked, now, period / 10, period, enabled) + period / 4;
+    const auto depth = pace.issued_depth();
+    if (feedback) pace.shown(swap, target + drift, period / 3, period / 10, false, 0, period);
+    return depth;
+  }
+  unsigned warm() {
+    for (int i = 0; i < 16; ++i) frame(2);
+    frame(3);
+    frame(1);
+    frame(3);
+    return frame(1);
+  }
+};
+
+void half_rate_tests() {
+  for (const auto period : {k120, k144, uint64_t{1000000000} / 165}) {
+    HalfStream s;
+    s.period = period;
+    check(s.warm() == 1 && !s.pace.later(), "alternating short and long requests select one extra refresh");
+    bool steady = true;
+    for (unsigned ticks : {2, 2, 3, 2, 1, 3, 1, 2, 3, 1}) {
+      const auto before = s.target;
+      s.frame(ticks);
+      steady &= s.target == before + 2 * period && s.pace.later() == 0;
+    }
+    check(steady, "either phase keeps each picture two refreshes without changing delivery depth");
+    const auto budget = s.pace.budget_ns();
+    s.pace.interrupt_half_rate();
+    check(!s.pace.issued_depth() && budget && s.pace.budget_ns() == budget,
+          "an untimed swap discards the phase but retains the delivery budget");
+    s.warm();
+    s.feedback = false;
+    for (int i = 0; i < 6; ++i) s.frame(2);
+    check(!s.pace.issued_depth(), "missing feedback releases the held phase");
+  }
+  {
+    HalfStream s;
+    s.enabled = false;
+    check(!s.warm(), "ordinary pacing makes no change to a half-rate stream");
+    s.enabled = true;
+    s.feedback = false;
+    check(!s.warm(), "requests alone cannot start a hold");
+    s.feedback = true;
+    s.period = 1000000000ull / 90;
+    check(!s.warm(), "a slower screen stays unmodified");
+    s.period = k120;
+    s.warm();
+    s.period = k60;
+    check(!s.frame(2), "a refresh change discards the extra refresh");
+  }
+  {
+    HalfStream s;
+    s.period = k120;
+    s.warm();
+    s.feedback = false;
+    s.frame(2);
+    s.pace.shown(s.swap, s.target, 0, 0, false, 0, k60);
+    check(!s.pace.issued_depth(), "a physical switch to 60 Hz clears the hold with a fixed 120 Hz guest");
+    s.feedback = true;
+    check(!s.frame(3) && !s.frame(1) && s.warm(), "a matching display must qualify again after a rate change");
+    s.feedback = false;
+    s.frame(2);
+    s.pace.shown(s.swap, s.target, 0, 0);
+    check(!s.pace.issued_depth(), "an unavailable live period clears the hold");
+    s.feedback = true;
+    const bool held = s.warm();
+    s.pace.shown(s.swap, 0, 0, 0, false, 0, k60);
+    check(held && !s.pace.issued_depth(), "a cap reported with an untimed or retired swap clears the hold");
+  }
+  for (const uint64_t panel : {uint64_t{0}, k60, k120 + 9000}) {
+    // All presentations lie on both grids. Each short request reaches
+    // the glass one guest tick late at 60 Hz. A normal step is allowed.
+    HalfStream s;
+    s.period = k120;
+    s.feedback = false;
+    bool held = false;
+    for (int i = 0; i < 64; ++i) {
+      held |= s.frame(i % 2 ? 1 : 3) > s.pace.later();
+      const uint64_t glass = s.now + k120 / 2 + (i % 2 ? k120 : 0);
+      s.pace.shown(s.swap, glass, 0, 0, false, 0, panel);
+    }
+    check(held == (panel == k120 + 9000),
+          "only a matching live period qualifies, including a slightly fractional 120 Hz");
+  }
+  {
+    HalfStream s;
+    bool unchanged = true;
+    for (int i = 0; i < 64; ++i) unchanged &= s.frame(2) == 0;
+    for (int i = 0; i < 64; ++i) unchanged &= s.frame(i % 2 ? 1 : 2) == 0;
+    for (int i = 0; i < 64; ++i) unchanged &= s.frame(i % 2 ? 2 : 3) == 0;
+    check(unchanged, "constant half rate and regular pulldowns never arm a hold");
+    s.warm();
+    bool distinct = true;
+    for (int i = 0; i < 10; ++i) {
+      const auto before = s.target;
+      distinct &= s.frame(1) == 1 && s.target == before + s.period;
+    }
+    const auto before = s.target;
+    check(distinct && !s.frame(2) && s.target == before + s.period,
+          "full-rate burst drains the extra refresh without targeting a refresh twice");
+  }
+  {
+    HalfStream s;
+    s.warm();
+    for (int i = 0; i < 120; ++i) s.frame(2);
+    check(s.pace.issued_depth() == 1, "brief steady stretches preserve the phase");
+    for (int i = 0; i < 32; ++i) s.frame(2);
+    check(!s.pace.issued_depth(), "two seconds without a phase change releases the extra refresh");
+    s.warm();
+    check(!s.frame(4), "a stall resets tracking");
+    s.warm();
+    check(!s.frame(2, s.period / 4), "a fractional request breaks the cadence");
+    s.warm();
+    check(!s.pace.not_before(++s.swap, 0, s.now, kLead, s.period, true) && !s.pace.issued_depth(),
+          "missing timestamps clear a hold");
+  }
+  {
+    HalfStream s, ordinary;
+    ordinary.enabled = false;
+    bool unaligned = false;
+    for (int i = 0; i < 64; ++i) {
+      const auto drift = i % 2 ? s.period / 4 : 0;
+      s.frame(i % 2 ? 1 : 3, 0, drift);
+      ordinary.frame(i % 2 ? 1 : 3, 0, drift);
+      unaligned |= s.pace.issued_depth() != s.pace.later() || s.target != ordinary.target;
+    }
+    check(!unaligned, "off-grid display feedback cannot confirm high-refresh pacing");
+    s.warm();
+    s.now -= 3 * s.period;
+    check(!s.frame(2), "backwards time invalidates a hold");
+  }
+  struct Recovery {
+    unsigned gap;
+    bool idle;
+  };
+  for (auto [gap, idle] : {Recovery{1, false}, {2, false}, {3, false}, {2, true}}) {
+    // First force one ordinary step, then arm a hold. Vary the request
+    // gap when 16 safe replies recover the step. Also test the earlier
+    // recovery after four safe replies and a four-tick queue gap.
+    constexpr unsigned kFull = 33;
+    const unsigned lag = idle ? 4 : 3, recover = kFull + (idle ? 3 : 15) + lag;
+    const uint64_t advance = idle ? 2 * k144 : k144 / 2;
+    FramePace ordinary, smooth;
+    uint64_t glass[2][4]{}, asked = 1000000000;
+    bool recovered = true, armed = false;
+    for (unsigned i = 1; i <= 80; ++i) {
+      unsigned ticks = i <= 6 ? 2 : i < kFull ? (i % 2 ? 3 : 1) : 1;
+      if (i == recover) ticks = gap;
+      if (i == recover + 1 && gap > 1) ticks = 2;
+      const auto previous = glass[1][(i - 1) % lag];
+      asked += ticks * k144;
+      const uint64_t given = idle && i >= recover ? asked : asked - advance;
+      for (unsigned j : {0u, 1u}) {
+        auto& pace = j ? smooth : ordinary;
+        auto& due = glass[j][i % lag];
+        if (i > lag) pace.shown(i - lag, due, 0, 0, false, 0, k144);
+        due = pace.not_before(i, asked, given, k144 / 10, k144, j != 0) + k144 / 4;
+        if (i <= 3) due += k144;
+        pace.returned(i, given + (i < kFull ? advance : k144 / 10));
+      }
+      if (i == kFull - 1) armed = smooth.later() == 1 && smooth.issued_depth() == 2;
+      if (i == recover && gap > 1)
+        check(glass[1][i % lag] == previous + k144, "recovery leaves a distinct refresh for the next picture");
+      if (i >= kFull) {
+        const bool carry = i < recover || gap == 1 || (i == recover && gap == 2);
+        recovered &= ordinary.later() == unsigned(i < recover) && smooth.later() == ordinary.later() &&
+                     glass[1][i % lag] == glass[0][i % lag] + (carry ? k144 : 0);
+      }
+    }
+    check(armed, "a half-rate hold can coexist with an ordinary delivery step");
+    check(recovered, "ordinary depth recovers on schedule and the carry drains at the first available gap");
+  }
+  {
+    Stream heavy(k144);
+    for (int i = 0; i < 24; ++i) heavy.frame(k144 / 2, k144 / 8, 1);
+    const unsigned cap = FramePace::most(k144);
+    bool limited = heavy.pace.later() == cap;
+    for (int i = 0; i < 64; ++i) {
+      heavy.beat += (i % 2 ? 3 : 1) * k144;
+      const uint64_t target = heavy.beat + k144 + kLead;
+      const auto t = heavy.pace.not_before(++heavy.swap, target, heavy.beat, kLead, k144, true);
+      limited &= t + k144 / 4 == target + cap * k144 && heavy.pace.issued_depth() == cap;
+    }
+    check(limited, "half-rate smoothing cannot exceed the maximum queue depth");
+  }
+  {
+    HalfStream s;
+    s.warm();
+    const auto before = s.target;
+    const auto early = s.now + s.period / 2 + s.period;
+    const auto due = s.pace.not_before(++s.swap, early, s.now, s.period / 10, s.period, true) + s.period / 4;
+    s.now += s.period;
+    check(due == before + s.period && !s.frame(2) && s.target == before + 2 * s.period,
+          "a repeated queue timestamp drains the hold without reusing a refresh");
+  }
+  {
+    FramePace queue;
+    uint64_t time = 1000000000, last = 0;
+    uint64_t issued[4]{}, sent[4]{};
+    bool bounded = true;
+    unsigned held = 0;
+    for (unsigned i = 1; i < 4096; ++i) {
+      const unsigned at = i % 4;
+      if (i > 4) queue.shown(i - 4, issued[at], issued[at] - sent[at], k144 / 8, false, 0, k144);
+      const unsigned phase = i % 128;
+      const unsigned ticks = phase < 64 ? (i % 2 ? 1 : 3) : phase < 96 ? 1 : phase == 96 ? 5 : 2;
+      time += ticks * k144;
+      sent[at] = time - kLead - k144;
+      issued[at] = queue.not_before(i, time, sent[at], kLead, k144, true) + k144 / 4;
+      bounded &= issued[at] >= last + k144 && issued[at] >= time && issued[at] <= time + k144 &&
+                 issued[at] == time + queue.issued_depth() * k144 && queue.later() == 0;
+      held += issued[at] > time;
+      last = issued[at];
+    }
+    check(bounded && held, "delayed feedback across half speed, full speed and pauses preserves order");
+  }
+}
+
 }  // namespace
 
 int main() {
+  half_rate_tests();
   {
     using namespace idroid::gpulink;
     Shown out[kShownMax]{};
-    for (unsigned flags : {0u, kTimeline, kTransit, kTimeline | kTransit}) {
+    for (unsigned flags = 0; flags <= (kTimeline | kTransit | kPanelPeriod); ++flags) {
       const unsigned stride = shown_stride(flags);
       const unsigned count = (kScalars - 1) / stride;
       Reply rp{};
       rp.out[0] = count;
       rp.scalars_out = 1 + count * stride;
       for (unsigned i = 1; i < rp.scalars_out; ++i) rp.out[i] = i;
+      const uint64_t panel = (flags & kPanelPeriod) ? k144 : 0;
+      for (unsigned i = 0; i < count; ++i) rp.out[1 + stride * i] |= panel << 32;
       const auto& last = out[count - 1];
       const unsigned start = 1 + (count - 1) * stride;
       check(read_shown(rp, out, kShownMax) == int(count) && last.swap == start &&
+                last.panel_period_ns == panel &&
                 last.glass_ns == start + 1 && last.lead_ns == start + 2 &&
-                last.budget == (flags ? start + 3 : 0) &&
+                last.budget == (stride >= 4 ? start + 3 : 0) &&
                 last.delivery == ((flags & kTransit) ? start + 4 : 0),
             "decode a full batch of presentation feedback");
       --rp.scalars_out;

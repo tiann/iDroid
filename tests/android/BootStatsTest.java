@@ -79,8 +79,9 @@ public class BootStatsTest {
             throw new AssertionError("GPU after tweak flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--dynamic-island", "always", "--gpu", "@host")))
             throw new AssertionError("GPU after the Dynamic Island's mode");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--home-cores", "--adaptive-phase", "--no-frame-pace",
-                "--direct-lookup", "--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder"}) {
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--home-cores", "--adaptive-phase",
+                "--smooth-half-rate", "--no-frame-pace", "--direct-lookup", "--avc-decoder",
+                "--hevc-decoder", "--vp9-decoder", "--av1-decoder"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
                 throw new AssertionError("GPU host after " + flag);
@@ -196,7 +197,7 @@ public class BootStatsTest {
                 || !"always".equals(BootStats.resolveDynamicIslandMode("off",
                         java.util.Arrays.asList("--no-frame-pace", "--dynamic-island", "always")))
                 || !"activities".equals(BootStats.resolveDynamicIslandMode("always",
-                        java.util.Arrays.asList("--adaptive-phase", "--dynamic-island", "activities")))
+                        java.util.Arrays.asList("--smooth-half-rate", "--adaptive-phase", "--dynamic-island", "activities")))
                 || BootStats.dynamicIslandOverride(java.util.Arrays.asList("--only", "--dynamic-island")) != null
                 || !"always".equals(BootStats.dynamicIslandOverride(java.util.Arrays.asList("--dynamic-island", "always"))))
             throw new AssertionError("dynamic island mode resolution");

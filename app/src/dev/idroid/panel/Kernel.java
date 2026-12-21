@@ -267,6 +267,11 @@ final class Kernel {
             return State.FAILED;
         }
         cmd.addAll(gpu);
+        if (device.ios() && !cpuDisplay && !safe && program.isEmpty() && !gpu.contains("backboardd")
+                && panelPrefs.getBoolean(Gpu.HALF_RATE_PACING, Gpu.DEFAULT_HALF_RATE_PACING)
+                && !extra.contains("--smooth-half-rate") && !extra.contains("--no-frame-pace")
+                && !extra.contains("--glass-lead") && !extra.contains("--adaptive-phase"))
+            cmd.add("--smooth-half-rate");
         if (device == Device.PHONE) {
             // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
             // wallpapers the same). Use the resolved scale, including Battery Saver and

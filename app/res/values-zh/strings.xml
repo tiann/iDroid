@@ -293,6 +293,8 @@
     <string name="settings_mac_top_handle_detail">在菜单栏顶部居中显示下拉快捷键条。若同时关闭此项与悬浮键盘按钮，需回设置重新开启其一才能打开屏幕键盘。</string>
     <string name="mac_bar_handle_desc">展开 Mac 控制栏</string>
     <string name="settings_refresh">刷新率</string>
+    <string name="settings_half_rate_pacing">额外缓冲 1 刷（实验）</string>
+    <string name="settings_half_rate_pacing_detail">使用 GPU 且刷新率达到 120 Hz 时，可改善半刷新率下的画面抖动。生效期间，画面和操作反馈可能连续多帧晚一次刷新。</string>
     <string name="settings_refresh_auto">自动</string>
     <string name="settings_refresh_auto_detail">自动：按此屏幕的刷新率绘制</string>
     <string name="settings_refresh_60">60 Hz</string>
