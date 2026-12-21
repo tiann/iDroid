@@ -78,7 +78,6 @@ public final class SettingsActivity extends Activity {
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
     private android.graphics.drawable.Drawable revealRestoreBg;
-    private android.widget.Switch rebuildIcons;
     private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private String lastMacDisplayDesc = "";
     private ImageView back;
@@ -95,8 +94,6 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
-                if (rebuildIcons != null && (IconCache.REBUILD + Device.current(this).model).equals(key)
-                        && rebuildIcons.isChecked() != prefs.getBoolean(key, false)) render();
                 if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
@@ -850,6 +847,8 @@ public final class SettingsActivity extends Activity {
         if (titleRes == R.string.phone_immersive) summaryRes = R.string.phone_immersive_detail;
         else if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
         else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
+        else if (titleRes == R.string.settings_lock_screen) summaryRes = R.string.settings_lock_screen_detail;
+        else if (titleRes == R.string.settings_unlock_animation) summaryRes = R.string.settings_unlock_animation_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
@@ -1074,6 +1073,14 @@ public final class SettingsActivity extends Activity {
                         "dynamic island notch " + searchTranslations(islandRes),
                         R.drawable.ic_ui_home_display, indigo);
             }
+            indexSetting(R.string.settings_lock_screen,
+                    "lock screen cover sheet passcode wake sleep side button return entry "
+                            + "锁屏 锁定 密码 唤醒 返回 进入 鎖定畫面 密碼",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.settings_unlock_animation,
+                    "unlock animation lock screen cover sheet home screen zoom return entry "
+                            + "解锁 动画 锁屏 主屏幕 缩放 返回 进入", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1303,9 +1310,6 @@ public final class SettingsActivity extends Activity {
                 "text logs preview 文本 日志 预览", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
         if (ios) {
-            indexSetting(R.string.rebuild_icons,
-                    "rebuild repair icons cache wrong placeholders 重建 修复 图标 缓存", Page.SUPPORT,
-                    R.drawable.ic_ui_home_diagnostics, cyan);
             indexSetting(R.string.net_check,
                     "network check connectivity 网络 检查 联网", Page.SUPPORT,
                     R.drawable.ic_ui_home_diagnostics, cyan);
@@ -1595,6 +1599,16 @@ public final class SettingsActivity extends Activity {
                 });
             });
             ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
+            ui.switchRow(group(null), getString(R.string.settings_lock_screen),
+                    getString(R.string.settings_lock_screen_detail),
+                    panelPrefs.getBoolean(UnlockAnimation.LOCK_PREF, false),
+                    (button, checked) -> panelPrefs.edit()
+                            .putBoolean(UnlockAnimation.LOCK_PREF, checked).apply());
+            ui.switchRow(group(null), getString(R.string.settings_unlock_animation),
+                    getString(R.string.settings_unlock_animation_detail),
+                    panelPrefs.getBoolean(UnlockAnimation.PREF, false),
+                    (button, checked) -> panelPrefs.edit()
+                            .putBoolean(UnlockAnimation.PREF, checked).apply());
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
@@ -1882,15 +1896,9 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting || logsFinished) applyLogsResult(logsDetail);
         g = group(getString(R.string.settings_developer_diagnostics));
-        if (current.ios()) {
+        if (current.ios())
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String key = IconCache.REBUILD + current.model;
-            rebuildIcons = ui.switchRow(g, getString(R.string.rebuild_icons), getString(R.string.rebuild_icons_detail),
-                    prefs.getBoolean(key, false),
-                    (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
-        }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
