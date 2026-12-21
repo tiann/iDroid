@@ -116,7 +116,7 @@ The in-app setup guide checks your device automatically. See
    - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
 3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
    newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
+   (by default there is no lock screen, and the side button does not lock; Settings → Display and graphics → Lock Screen turns the guest's own Lock Screen on, locking iOS when you leave iDroid and waking it to the Cover Sheet when you return — swipe up to unlock, with no guest passcode, so Android's lock remains the protection).
 
 ### External keyboards
 

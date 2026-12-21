@@ -232,7 +232,11 @@ final class Kernel {
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
         Runnable guestPrep = () -> {
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill);
+            // A safe boot leaves the Lock Screen off, so recovery is never behind a
+            // passcode the user may not be able to type.
+            boolean lockScreen = device == Device.PHONE && !safe
+                    && panelPrefs.getBoolean(UnlockAnimation.LOCK_PREF, false);
+            GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -320,19 +324,6 @@ final class Kernel {
             cmd.add("--serial");
             cmd.add(customSerial);
         }
-        String repairKey = IconCache.REBUILD + device.model;
-        boolean repair = IconCache.eligible(device.ios(), program, gpu, extra)
-                && panelPrefs.getBoolean(repairKey, false);
-        if (repair) {
-            try {
-                File discarded = IconCache.prepare(home, cmd);
-                if (discarded != null && !FirmwareInstall.deleteTree(discarded))
-                    Log.w(TAG, "Cannot remove old icon cache " + discarded);
-            } catch (IOException e) {
-                Log.w(TAG, "Cannot rebuild icons", e);
-                repair = false;
-            }
-        }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
@@ -359,8 +350,6 @@ final class Kernel {
                 boot.gpu = requestsGpu;
                 boot.serviceGpu = gpu.contains("--gpu-only");
             }
-            if (repair && !panelPrefs.edit().remove(repairKey).commit())
-                Log.w(TAG, "Cannot clear icon rebuild request");
             ExitReport.watch(c, process);
             activeMacPanelSpec = macPanelSpec;
             saveMacPanelSpec(c, macPanelSpec);
