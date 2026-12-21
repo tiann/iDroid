@@ -2,8 +2,47 @@
 package dev.idroid.panel;
 
 public final class PhoneDisplayTest {
+    private static void islandPosition() {
+        for (int scale : new int[]{2, 3}) {
+            PhoneDisplay p = new PhoneDisplay(390, scale, false, 1200, 2670);
+            // Xiaomi 15, reported cutout includes the space above the circular hole.
+            if (p.islandLift(1200, 2670, 566, 0, 634, 140) != 10
+                    || p.islandLift(1200, 2670, 566, 36, 634, 104) != 10
+                    || p.islandLift(1200, 2670, 566, 50, 634, 118) != 5
+                    || p.islandLift(1200, 2670, 566, 0, 634, 90) != 10)
+                throw new AssertionError("unexpected lift at " + scale);
+            if (p.islandLift(1200, 2670, 566, 80, 634, 148) != 0
+                    || p.islandLift(1200, 2670, 560, 0, 640, 0) != 0
+                    || p.islandLift(1200, 2670, 566, 0, 634, 60) != 0
+                    || p.islandLift(1200, 2670, 50, 0, 118, 140) != 0
+                    || p.islandLift(1200, 2670, 320, 0, 880, 140) != 0
+                    || p.islandLift(1200, 2400, 566, 0, 634, 140) != 0
+                    || p.islandLift(2670, 1200, 566, 0, 634, 140) != 0)
+                throw new AssertionError("unsuitable cutout or panel");
+            if (!p.spec().equals((390 * scale) + "x" + (868 * scale) + "@" + scale))
+                throw new AssertionError("changed panel geometry");
+        }
+        // The stock 390 x 844 pt layout at 3x has no --phone-display option: effective()
+        // returns null, and the resolved display still gives the cutout its lift.
+        PhoneDisplay stock = new PhoneDisplay(390, 3, false, 1080, 2336);
+        java.util.List<String> none = java.util.Collections.emptyList();
+        if (!stock.standard() || stock.effective(none) != null)
+            throw new AssertionError("stock layout: " + stock.spec());
+        PhoneDisplay kept = stock.effectiveOrResolved(none);
+        if (kept != stock || kept.islandLift(1080, 2336, 510, 0, 570, 120) != 10
+                || kept.islandLift(1080, 2336, 510, 30, 570, 90) != 10)
+            throw new AssertionError("stock 3x layout skips cutout alignment");
+        if (stock.effectiveOrResolved(java.util.Arrays.asList("--panel", "1170x2532@460")) != null
+                || PhoneDisplay.panelOverride(java.util.Arrays.asList("--only", "--panel"))
+                || PhoneDisplay.panelOverride(java.util.Arrays.asList("/bin/example", "--panel", "1170x2532@460")))
+            throw new AssertionError("explicit --panel override");
+        PhoneDisplay override = stock.effectiveOrResolved(java.util.Arrays.asList("--phone-display", "780x1688@2"));
+        if (override == null || !override.spec().equals("780x1688@2")) throw new AssertionError("phone display override");
+    }
+
     public static void main(String[] args) throws Exception {
         navigationBar();
+        islandPosition();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
         float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);

@@ -25,6 +25,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-ar
   guest/maps/MapSnapshot.m -o "$O/idroid-map-snapshot.dylib"
 codesign -f -s - "$O/idroid-map-snapshot.dylib"
 
+# Position the Dynamic Island independently of the rest of the phone panel.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall -Werror \
+  -dynamiclib -install_name /usr/libexec/idroid-island.dylib -framework UIKit -framework Foundation \
+  guest/panel/IslandPosition.m -o "$O/idroid-island.dylib"
+codesign -f -s - "$O/idroid-island.dylib"
+
 app="$O/share/Payload/Install.app"
 ext="$app/PlugIns/Share.appex"
 mkdir -p "$ext"

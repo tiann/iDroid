@@ -202,14 +202,15 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
-        PhoneDisplay display = null, lighter = null;
+        PhoneDisplay display = null, lighter = null, resolved = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
             int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
-                display = Device.phoneDisplay(c, points, quality).effective(extra);
+                resolved = Device.phoneDisplay(c, points, quality);
+                display = resolved.effective(extra);
                 // Drawn on the CPU, every pixel is the processor's to draw and the link's to
                 // carry: the same layout at 2x has 4/9 of 3x's. --phone-display in
                 // ikernel.args still decides either.
@@ -347,11 +348,17 @@ final class Kernel {
         }
         try {
             LogShare.beforeBoot(home);
-            process = new ProcessBuilder(cmd)
-                    .directory(home)
-                    .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+            ProcessBuilder builder = new ProcessBuilder(cmd);
+            if (device == Device.PHONE && !safe && !"off".equals(islandMode)) {
+                // The stock layout has no --phone-display option, so effective() returns null
+                // for it; keep the resolved geometry for the cutout offset and still skip an
+                // explicit --panel override.
+                PhoneDisplay island = display != null ? display : resolved.effectiveOrResolved(extra);
+                int lift = Device.islandLift(c, island);
+                if (lift > 0) builder.environment().put("IDROID_ISLAND_LIFT", Integer.toString(lift));
+            }
+            process = builder.directory(home).redirectErrorStream(true)
+                    .redirectOutput(new File(home, "ikernel.log")).start();
             if (enableIap) carPlayBluetoothBoot = thisBoot;
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();

@@ -575,7 +575,10 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
-// The strings added to a program's environment, into `out` (room for 19): the --system-env
+// Explicit entries, the panel, an island offset and adapter, and the JVM option.
+constexpr size_t kGuestEnvMax = std::size(g_guest_env) + 4;
+
+// The strings added to a program's environment, into `out`: the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -596,6 +599,22 @@ int guest_env(const char* gpath, const char** out) {
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
     return n;
+  }
+  // Only SpringBoard owns the island. Keep developer overrides and the
+  // optional tweak loader in control of library loading when present.
+  if (identity::phone() && iokit::g_dynamic_island && !(g_tweaks_enabled && g_sileo_enabled) &&
+      std::string_view(gpath) == "/System/Library/CoreServices/SpringBoard.app/SpringBoard") {
+    const char* lift = getenv("IDROID_ISLAND_LIFT");
+    if (lift && ((lift[0] >= '1' && lift[0] <= '9' && lift[1] == 0) || !strcmp(lift, "10"))) {
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-island.dylib", true, host) == 0 && access(host, R_OK) == 0) {
+        static const std::string offset = std::string("IDROID_ISLAND_LIFT=") + lift;
+        out[n++] = offset.c_str();
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-island.dylib";
+      }
+    }
   }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
@@ -2550,7 +2569,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   char** argv = copy_strings(a[3]);
   const char* spawn_path = canonical;
-  const char* added[20];
+  const char* added[kGuestEnvMax];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -2972,7 +2991,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
-  const char* added[20];
+  const char* added[kGuestEnvMax];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   prepare_exec_replace();
@@ -2982,7 +3001,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[22];
+  const char* env[kGuestEnvMax + 2];  // PATH and the terminating null
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);

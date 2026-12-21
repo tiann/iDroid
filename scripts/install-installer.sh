@@ -17,6 +17,9 @@ dput "$B" "$D/root/usr/libexec/idroid-installd"
 if [ -f build/guest-installer/idroid-map-snapshot.dylib ]; then
   dput build/guest-installer/idroid-map-snapshot.dylib "$D/root/usr/libexec/idroid-map-snapshot.dylib"
 fi
+if [ -f build/guest-installer/idroid-island.dylib ]; then
+  dput build/guest-installer/idroid-island.dylib "$D/root/usr/libexec/idroid-island.dylib"
+fi
 if [ -f build/guest-installer/idroid-sensors.dylib ]; then
   dput build/guest-installer/idroid-sensors.dylib "$D/root/usr/libexec/idroid-sensors.dylib"
 fi

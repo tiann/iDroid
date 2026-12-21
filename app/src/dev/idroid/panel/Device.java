@@ -208,6 +208,28 @@ enum Device {
         }
     }
 
+    // Both bounds and cutout use the logical coordinates of the current Android display.
+    @SuppressWarnings("deprecation")
+    static int islandLift(Context c, PhoneDisplay phone) {
+        if (phone == null || android.os.Build.VERSION.SDK_INT < 29) return 0;
+        android.content.SharedPreferences panel = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (panel.getBoolean(MainActivity.STATUS_ROOM, false) || panel.getBoolean(MainActivity.NAV_BAR, false)
+                || panel.getBoolean(MainActivity.BOTTOM_ROOM, false)
+                || c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(PhoneDisplay.PIXEL_PERFECT, false)) return 0;
+        android.view.Display display = c.getSystemService(android.hardware.display.DisplayManager.class)
+                .getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        if (display == null || display.getRotation() != android.view.Surface.ROTATION_0) return 0;
+        android.view.DisplayCutout cutout = display.getCutout();
+        if (cutout == null) return 0;
+        java.util.List<android.graphics.Rect> holes = cutout.getBoundingRects();
+        if (holes.size() != 1) return 0;
+        android.graphics.Rect hole = holes.get(0);
+        android.graphics.Point bounds = new android.graphics.Point();
+        display.getRealSize(bounds);
+        return phone.islandLift(bounds.x, bounds.y, hole.left, hole.top, hole.right, hole.bottom);
+    }
+
     /** Display metrics {widthPixels, heightPixels, densityDpi} for a specific display (or resources fallback). */
     @SuppressWarnings("deprecation")
     private static int[] displayMetrics(Context c, android.view.Display disp) {

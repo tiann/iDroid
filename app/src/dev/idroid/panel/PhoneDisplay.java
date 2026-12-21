@@ -87,6 +87,19 @@ final class PhoneDisplay {
                 && fittedWidth < width && (width - fittedWidth) * 0.5f <= width / 390f;
     }
 
+    // In a 390 x 868 pt layout the compact island occupies y=14..51 pt.
+    // Report a lift in guest points, keeping a minimum 4 pt margin above it.
+    // The framebuffer and safe areas keep their original origin and scale.
+    int islandLift(int w, int h, int left, int top, int right, int bottom) {
+        if (w <= 0 || h <= w || left < 0 || right > w || left >= right || top < 0 || bottom <= top
+                || right - left < w / 50 || right - left > w / 10 || bottom > h / 10
+                || bottom - top < (right - left) / 2 || bottom - top > 3 * (right - left)
+                || Math.abs(left + right - w) > w / 24
+                || Math.abs(w * ((float) height / width) - h) > w / 320f) return 0;
+        float hole = (top + bottom) * .5f * height / (scale * (float) h);
+        return hole < 12 ? 0 : Math.max(0, Math.min(10, Math.round(32.5f - hole)));
+    }
+
     /** View pixels to drawing pixels on one axis, including a surface still at its old size. */
     static float surfaceScale(int view, int surface) {
         return view > 0 && surface > 0 && view != surface ? (float) surface / view : 1f;
@@ -134,6 +147,19 @@ final class PhoneDisplay {
     /** Whether args carries a real --phone-display option before the guest executable. */
     static boolean overrides(java.util.List<String> args) {
         return scan(args).display;
+    }
+
+    /** Whether args carries a real --panel option before the guest executable. */
+    static boolean panelOverride(java.util.List<String> args) {
+        return scan(args).panel;
+    }
+
+    /** effective(), keeping this resolved display when the options leave the stock layout
+     * implicit (effective() returns null for it). Null for an explicit --panel override. */
+    PhoneDisplay effectiveOrResolved(java.util.List<String> args) {
+        PhoneDisplay chosen = effective(args);
+        if (chosen != null) return chosen;
+        return panelOverride(args) ? null : this;
     }
 
     PhoneDisplay effective(java.util.List<String> args) {
