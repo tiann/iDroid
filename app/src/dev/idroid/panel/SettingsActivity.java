@@ -1676,6 +1676,14 @@ public final class SettingsActivity extends Activity {
                         return;
                     }
                     button.setChecked(false);
+                    if (!current.installed(this)) {
+                        Dialogs.builder(this)
+                                .setTitle(R.string.settings_liveexec32)
+                                .setMessage(R.string.settings_liveexec32_need_ios)
+                                .setPositiveButton(android.R.string.ok, null)
+                                .show();
+                        return;
+                    }
                     Dialogs.builder(this)
                             .setTitle(R.string.settings_liveexec32_confirm)
                             .setMessage(R.string.settings_liveexec32_warning)
@@ -1689,6 +1697,138 @@ public final class SettingsActivity extends Activity {
                                 }
                             }).show();
                 });
+        if (lc32On && lc32There) {
+            row(lc32Group, getString(R.string.liveexec32_logs_title),
+                    getString(R.string.liveexec32_logs_detail),
+                    v -> showLiveExec32Logs(root));
+            row(lc32Group, getString(R.string.liveexec32_reassemble_title),
+                    getString(R.string.liveexec32_reassemble_detail),
+                    v -> reassembleLiveExec32(home, root));
+        }
+    }
+
+    private void showLiveExec32Logs(java.io.File root) {
+        java.util.List<LiveExec32Runtime.LogEntry> entries = LiveExec32Runtime.listRecentLogs(root, 30);
+        if (entries.isEmpty()) {
+            Dialogs.builder(this)
+                    .setTitle(R.string.liveexec32_logs_title)
+                    .setMessage(R.string.liveexec32_logs_empty)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT);
+        CharSequence[] items = new CharSequence[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            LiveExec32Runtime.LogEntry e = entries.get(i);
+            items[i] = e.appLabel + " · " + e.file.getName() + "\n"
+                    + fmt.format(new java.util.Date(e.lastModified)) + " · " + android.text.format.Formatter.formatShortFileSize(this, e.size);
+        }
+        Dialogs.builder(this)
+                .setTitle(R.string.liveexec32_logs_title)
+                .setItems(items, (dialog, which) -> showLiveExec32LogDetail(entries.get(which)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showLiveExec32LogDetail(LiveExec32Runtime.LogEntry entry) {
+        String text;
+        try {
+            text = LiveExec32Runtime.readLogTail(entry.file, 64 * 1024);
+        } catch (IOException e) {
+            String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+            Dialogs.builder(this)
+                    .setTitle(entry.appLabel)
+                    .setMessage(getString(R.string.liveexec32_logs_read_failed, msg))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        if (text.isEmpty()) text = getString(R.string.liveexec32_logs_empty);
+        final String copyText = text;
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextColor(WHITE);
+        tv.setTextIsSelectable(true);
+        android.widget.HorizontalScrollView hScroll = new android.widget.HorizontalScrollView(this);
+        hScroll.addView(tv);
+        Dialogs.builder(this)
+                .setTitle(entry.appLabel + " · " + entry.file.getName())
+                .setView(hScroll)
+                .setNeutralButton(R.string.gpu_copy, (dialog, which) -> {
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(entry.appLabel, copyText));
+                        android.widget.Toast.makeText(this, R.string.phantom_copied, android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+    }
+
+    /** Re-extracts bundled LiveExec32 and reassembles offline from the cached iOS 10.3.3 ramdisk. */
+    private void reassembleLiveExec32(java.io.File home, java.io.File root) {
+        if (!GuestFiles.hasBundledLiveExec32(this)) {
+            Dialogs.builder(this)
+                    .setTitle(R.string.liveexec32_reassemble_title)
+                    .setMessage(getString(R.string.liveexec32_reassemble_failed,
+                            getString(R.string.settings_liveexec32_not_bundled)))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        if (!LiveExec32Runtime.ramdiskReady(home)) {
+            Dialogs.builder(this)
+                    .setTitle(R.string.liveexec32_reassemble_title)
+                    .setMessage(R.string.liveexec32_reassemble_no_ramdisk)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.liveexec32_reassemble_title)
+                .setMessage(R.string.liveexec32_reassemble_working)
+                .setCancelable(false)
+                .show();
+        java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        java.io.File ramdisk = LiveExec32Runtime.ramdiskFile(home);
+        java.io.File bundleStage = LiveExec32Runtime.bundleStageDir(home);
+        new Thread(() -> {
+            String error = null;
+            try {
+                String stamp = GuestFiles.bundledLiveExec32Stamp(this);
+                GuestFiles.extractBundledLiveExec32(this, bundleStage);
+                LiveExec32Runtime.assemble(fwprep, bundleStage, ramdisk, root);
+                if (stamp != null && !stamp.isEmpty()) {
+                    LiveExec32Runtime.writeBundleStamp(root, stamp);
+                }
+            } catch (IOException e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            } finally {
+                LiveExec32Runtime.deleteRecursively(bundleStage);
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                if (failure == null) {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.liveexec32_reassemble_title)
+                            .setMessage(R.string.liveexec32_reassemble_done)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    render();
+                } else {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.liveexec32_reassemble_title)
+                            .setMessage(getString(R.string.liveexec32_reassemble_failed, failure))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                }
+            });
+        }, "liveexec32-reassemble").start();
     }
 
     /** Extracts bundled LiveExec32, fetches only Apple's ~24 MB iOS 10.3.3 ramdisk if needed, and assembles. */
@@ -1735,9 +1875,13 @@ public final class SettingsActivity extends Activity {
                 }
                 if (cancelled.get()) throw new java.io.InterruptedIOException("cancelled");
                 runOnUiThread(() -> progress.setMessage(getString(R.string.settings_liveexec32_unpacking)));
+                String stamp = GuestFiles.bundledLiveExec32Stamp(this);
                 GuestFiles.extractBundledLiveExec32(this, bundleStage);
                 if (new java.io.File(root, "sbin/launchd").exists()) {
                     LiveExec32Runtime.assemble(fwprep, bundleStage, ramdisk, root);
+                    if (stamp != null && !stamp.isEmpty()) {
+                        LiveExec32Runtime.writeBundleStamp(root, stamp);
+                    }
                 }
             } catch (java.io.IOException e) {
                 error = e.getMessage() != null ? e.getMessage() : e.toString();

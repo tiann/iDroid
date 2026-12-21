@@ -71,7 +71,7 @@ jobs:
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
-            liveexec32/sources.lock liveexec32/patches scripts/build-liveexec32.sh)
+            liveexec32/sources.lock liveexec32/patches scripts/build-liveexec32.sh scripts/liveexec32-sources.sh)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -126,7 +126,7 @@ jobs:
         id: liveexec32
         with:
           path: build/liveexec32
-          key: liveexec32-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('liveexec32/sources.lock', 'liveexec32/patches/**', 'scripts/build-liveexec32.sh') }}
+          key: liveexec32-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('liveexec32/sources.lock', 'liveexec32/patches/**', 'scripts/build-liveexec32.sh', 'scripts/liveexec32-sources.sh') }}
 
       - name: LiveExec32 32-bit runtime
         if: steps.liveexec32.outputs.cache-hit != 'true'

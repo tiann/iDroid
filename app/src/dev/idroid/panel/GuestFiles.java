@@ -93,18 +93,33 @@ final class GuestFiles {
         boolean enableLiveExec32 = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(LiveExec32Runtime.ENABLED + device.model, false);
         File home = root.getParentFile();
-        if (enableLiveExec32 && !LiveExec32Runtime.isInstalled(root)
-                && hasBundledLiveExec32(c) && LiveExec32Runtime.ramdiskReady(home)) {
-            File stage = LiveExec32Runtime.bundleStageDir(home);
-            try {
-                extractBundledLiveExec32(c, stage);
-                File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-                LiveExec32Runtime.assemble(fwprep, stage, LiveExec32Runtime.ramdiskFile(home), root);
-            } catch (IOException e) {
-                Log.w(TAG, "cannot assemble LiveExec32 runtime", e);
-            } finally {
-                LiveExec32Runtime.deleteRecursively(stage);
+        if (enableLiveExec32 && hasBundledLiveExec32(c) && LiveExec32Runtime.ramdiskReady(home)) {
+            String stamp = bundledLiveExec32Stamp(c);
+            boolean needInstall = !LiveExec32Runtime.isInstalled(root);
+            boolean needUpgrade = !needInstall && LiveExec32Runtime.needsUpgrade(root, stamp);
+            if (needInstall || needUpgrade) {
+                File stage = LiveExec32Runtime.bundleStageDir(home);
+                try {
+                    extractBundledLiveExec32(c, stage);
+                    File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+                    LiveExec32Runtime.assemble(fwprep, stage, LiveExec32Runtime.ramdiskFile(home), root);
+                    if (stamp != null && !stamp.isEmpty()) {
+                        LiveExec32Runtime.writeBundleStamp(root, stamp);
+                    }
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot assemble LiveExec32 runtime", e);
+                } finally {
+                    LiveExec32Runtime.deleteRecursively(stage);
+                }
             }
+        }
+    }
+
+    static String bundledLiveExec32Stamp(Context c) {
+        try (InputStream in = c.getAssets().open("liveexec32/manifest.txt")) {
+            return LiveExec32Runtime.computeBundleStamp(in);
+        } catch (IOException e) {
+            return null;
         }
     }
 

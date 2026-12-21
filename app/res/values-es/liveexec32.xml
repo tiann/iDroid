@@ -11,4 +11,15 @@
     <string name="settings_liveexec32_download_failed">No se pudo configurar LiveExec32. El soporte de 32 bits sigue desactivado.\n\n%1$s</string>
     <string name="settings_liveexec32_not_bundled">Este APK se compiló sin el entorno LiveExec32 integrado.</string>
     <string name="ipa_liveexec32_prepare_failed">LiveExec32 no pudo preparar esta app de 32 bits: %1$s</string>
+    <string name="settings_liveexec32_need_ios">Instala iOS primero antes de activar las apps de 32 bits (LiveExec32).</string>
+    <string name="liveexec32_logs_title">Registros de apps de 32 bits</string>
+    <string name="liveexec32_logs_detail">Ver los registros recientes de LiveExec32 de apps de 32 bits</string>
+    <string name="liveexec32_logs_empty">Todavía no hay registros de apps de 32 bits.</string>
+    <string name="liveexec32_logs_read_failed">No se pudo leer el registro: %1$s</string>
+    <string name="liveexec32_reassemble_title">Reensamblar entorno</string>
+    <string name="liveexec32_reassemble_detail">Reconstruir LiveExec32.app sin conexión desde el paquete integrado y el ramdisk iOS 10.3.3 en caché</string>
+    <string name="liveexec32_reassemble_working">Reensamblando el entorno LiveExec32…</string>
+    <string name="liveexec32_reassemble_done">Entorno LiveExec32 reensamblado.</string>
+    <string name="liveexec32_reassemble_no_ramdisk">Falta el ramdisk iOS 10.3.3 en caché o no es válido. Vuelve a activar LiveExec32 con conexión para descargarlo.</string>
+    <string name="liveexec32_reassemble_failed">No se pudo reensamblar el entorno LiveExec32.\n\n%1$s</string>
 </resources>

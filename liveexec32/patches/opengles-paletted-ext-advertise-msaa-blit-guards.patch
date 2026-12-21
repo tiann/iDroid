@@ -1,0 +1,1044 @@
+From 1a3605e97f0ab515c1c2aa1b6e0b016bc574cb86 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:03:31 -0700
+Subject: [PATCH] OpenGLES: advertise PVRTC1/paletted textures, add paletted
+ decoder, ES3 MSAA blit, and GLES guards
+
+---
+ HostFrameworks/OpenGLES/OpenGLES.mm | 813 +++++++++++++++++++++++++++-
+ 1 file changed, 801 insertions(+), 12 deletions(-)
+
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index 9b620c1..94a023b 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -13,13 +13,16 @@
+ #include <pthread.h>
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <mutex>
+ #include <new>
+ #include <string>
++#include <thread>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -33,6 +36,7 @@
+ @interface EAGLContext (LC32EAGLCompatibility)
+ - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
+                     fromDrawable:(id<EAGLDrawable>)drawable;
++- (BOOL)lc32_presentRenderbuffer:(NSUInteger)target;
+ @end
+ 
+ @interface LC32EAGLContextStateLifetime : NSObject {
+@@ -1006,6 +1010,9 @@ struct ClientArrayContextState {
+ 
+ std::mutex clientArrayStateMutex;
+ std::unordered_map<uintptr_t, ClientArrayContextState> clientArrayStates;
++std::mutex singleSampleMsaaMutex;
++std::unordered_map<uintptr_t, std::unordered_set<GLuint>>
++    singleSampleMsaaRenderbuffers;
+ static const void *clientArrayStateLifetimeKey =
+     &clientArrayStateLifetimeKey;
+ static const void *auxiliarySharegroupStateLifetimeKey =
+@@ -1017,6 +1024,65 @@ void RemoveClientArrayState(uintptr_t contextKey) {
+     clientArrayStates.erase(contextKey);
+ }
+ 
++void RemoveSingleSampleMsaaState(uintptr_t contextKey) {
++    std::lock_guard<std::mutex> lock(singleSampleMsaaMutex);
++    singleSampleMsaaRenderbuffers.erase(contextKey);
++}
++
++bool IgnoreGLErrorsEnabled() {
++    static const bool enabled = []() {
++        const char *value = getenv("LC32_IGNORE_GL_ERRORS");
++        return value && strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++bool FixTextureMinFilterEnabled() {
++    static const bool enabled = []() {
++        const char *value = getenv("LC32_FIX_TEXTURE_MIN_FILTER");
++        return value && strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++int ConfiguredLimitFps() {
++    static const int fps = []() -> int {
++        const char *value = getenv("LC32_LIMIT_FPS");
++        if(!value || !*value) return 0;
++        char *end = nullptr;
++        const long parsed = strtol(value, &end, 10);
++        if(end == value || *end != '\0' || parsed <= 0) return 0;
++        return static_cast<int>(std::min<long>(parsed, 240));
++    }();
++    return fps;
++}
++
++GLenum RewriteTextureMinFilter(GLenum value) {
++    switch(value) {
++        case GL_NEAREST_MIPMAP_NEAREST:
++            return GL_NEAREST;
++        case GL_LINEAR_MIPMAP_NEAREST:
++        case GL_NEAREST_MIPMAP_LINEAR:
++        case GL_LINEAR_MIPMAP_LINEAR:
++            return GL_LINEAR;
++        default:
++            return value;
++    }
++}
++
++GLfloat RewriteTextureMinFilterFloat(GLfloat value) {
++    if(!(value >= 0.0f && value <= 65535.0f)) return value;
++    const GLenum asEnum = static_cast<GLenum>(value);
++    const GLenum rewritten = RewriteTextureMinFilter(asEnum);
++    return rewritten != asEnum ? static_cast<GLfloat>(rewritten) : value;
++}
++
++GLfixed RewriteTextureMinFilterFixed(GLfixed value) {
++    const GLenum asEnum = static_cast<GLenum>(value);
++    const GLenum rewritten = RewriteTextureMinFilter(asEnum);
++    return rewritten != asEnum ? static_cast<GLfixed>(rewritten) : value;
++}
++
+ uintptr_t CurrentGLContextKey() {
+     EAGLContext *context = EAGLContext.currentContext;
+     const uintptr_t contextKey = reinterpret_cast<uintptr_t>(
+@@ -1081,6 +1147,139 @@ void BindDrawableRenderbuffer(GLuint buffer) {
+     else glBindRenderbuffer(GL_RENDERBUFFER, buffer);
+ }
+ 
++void ClearSingleSampleMsaaRenderbuffers(GLsizei count, const GLuint *names) {
++    if(count <= 0 || !names || !EAGLContext.currentContext) return;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(singleSampleMsaaMutex);
++    auto it = singleSampleMsaaRenderbuffers.find(contextKey);
++    if(it == singleSampleMsaaRenderbuffers.end()) return;
++    for(GLsizei i = 0; i < count; ++i) {
++        it->second.erase(names[i]);
++    }
++    if(it->second.empty()) {
++        singleSampleMsaaRenderbuffers.erase(it);
++    }
++}
++
++void MarkBoundRenderbufferSingleSampleMsaa(GLenum target) {
++    if(target != GL_RENDERBUFFER || !EAGLContext.currentContext) return;
++    GLint rb = 0;
++    glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb);
++    if(rb <= 0) return;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(singleSampleMsaaMutex);
++    singleSampleMsaaRenderbuffers[contextKey].insert(static_cast<GLuint>(rb));
++}
++
++void ClearBoundRenderbufferSingleSampleMsaa(GLenum target) {
++    if(target != GL_RENDERBUFFER || !EAGLContext.currentContext) return;
++    GLint rb = 0;
++    glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb);
++    if(rb <= 0) return;
++    const GLuint name = static_cast<GLuint>(rb);
++    ClearSingleSampleMsaaRenderbuffers(1, &name);
++}
++
++bool IsRenderbufferSingleSampleMsaa(GLuint rb) {
++    if(!rb || !EAGLContext.currentContext) return false;
++    const uintptr_t contextKey = CurrentGLContextKey();
++    std::lock_guard<std::mutex> lock(singleSampleMsaaMutex);
++    auto it = singleSampleMsaaRenderbuffers.find(contextKey);
++    return it != singleSampleMsaaRenderbuffers.end() &&
++           it->second.find(rb) != it->second.end();
++}
++
++void ClearFreshDrawableRenderbuffer(GLuint rb) {
++    if(!rb || !EAGLContext.currentContext) return;
++    for(int i = 0; i < 16; ++i) {
++        const GLenum err = glGetError();
++        if(err == GL_NO_ERROR) break;
++        SetBridgeError(err);
++    }
++    const bool es1 = CurrentContextIsES1();
++    const bool es3 = CurrentContextIsES3();
++    GLint prevFbo = 0;
++    GLint prevReadFbo = 0;
++    GLint prevDrawFbo = 0;
++    if(es3) {
++#ifdef GL_READ_FRAMEBUFFER_BINDING
++        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
++        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
++#else
++        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
++#endif
++    } else if(es1) {
++        glGetIntegerv(GL_FRAMEBUFFER_BINDING_OES, &prevFbo);
++    } else {
++        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
++    }
++    GLfloat prevClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
++    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearColor);
++    glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
++    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
++
++    GLuint tempFbo = 0;
++    if(es1) glGenFramebuffersOES(1, &tempFbo);
++    else glGenFramebuffers(1, &tempFbo);
++    if(tempFbo) {
++        if(es1) {
++            glBindFramebufferOES(GL_FRAMEBUFFER_OES, tempFbo);
++            glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES,
++                GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, rb);
++            if(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) ==
++               GL_FRAMEBUFFER_COMPLETE_OES) {
++                if(prevScissor) glDisable(GL_SCISSOR_TEST);
++                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++                glClear(GL_COLOR_BUFFER_BIT);
++                glClearColor(prevClearColor[0], prevClearColor[1],
++                    prevClearColor[2], prevClearColor[3]);
++                glColorMask(prevColorMask[0], prevColorMask[1],
++                    prevColorMask[2], prevColorMask[3]);
++                if(prevScissor) glEnable(GL_SCISSOR_TEST);
++            }
++            glBindFramebufferOES(GL_FRAMEBUFFER_OES,
++                static_cast<GLuint>(prevFbo));
++            glDeleteFramebuffersOES(1, &tempFbo);
++        } else {
++            glBindFramebuffer(GL_FRAMEBUFFER, tempFbo);
++            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                GL_RENDERBUFFER, rb);
++            if(glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
++               GL_FRAMEBUFFER_COMPLETE) {
++                if(prevScissor) glDisable(GL_SCISSOR_TEST);
++                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++                glClear(GL_COLOR_BUFFER_BIT);
++                glClearColor(prevClearColor[0], prevClearColor[1],
++                    prevClearColor[2], prevClearColor[3]);
++                glColorMask(prevColorMask[0], prevColorMask[1],
++                    prevColorMask[2], prevColorMask[3]);
++                if(prevScissor) glEnable(GL_SCISSOR_TEST);
++            }
++            if(es3) {
++#ifdef GL_READ_FRAMEBUFFER
++                glBindFramebuffer(GL_READ_FRAMEBUFFER,
++                    static_cast<GLuint>(prevReadFbo));
++                glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
++                    static_cast<GLuint>(prevDrawFbo));
++#else
++                glBindFramebuffer(GL_FRAMEBUFFER,
++                    static_cast<GLuint>(prevFbo));
++#endif
++            } else {
++                glBindFramebuffer(GL_FRAMEBUFFER,
++                    static_cast<GLuint>(prevFbo));
++            }
++            glDeleteFramebuffers(1, &tempFbo);
++        }
++    }
++    for(int i = 0; i < 16; ++i) {
++        if(glGetError() == GL_NO_ERROR) break;
++    }
++}
++
+ BOOL ReconcileDrawableStorage(EAGLContext *context, NSUInteger target,
+         id<EAGLDrawable> drawable, CAEAGLLayer *layer, BOOL result) {
+     // Only guest-owned contexts have their GL object lifetimes tracked below.
+@@ -1137,6 +1336,10 @@ BOOL ReconcileDrawableStorage(EAGLContext *context, NSUInteger target,
+             if(layer) [buffers setObject:layer forKey:@(buffer)];
+         }
+     }
++    if(result) {
++        ClearSingleSampleMsaaRenderbuffers(1, &buffer);
++        if(drawable) ClearFreshDrawableRenderbuffer(buffer);
++    }
+     return result;
+ }
+ 
+@@ -2606,10 +2809,8 @@ bool ExtensionListContains(const char *extensions, const char *target) {
+     return false;
+ }
+ 
+-bool ContextSupportsPVRTC() {
+-    static constexpr const char *kPvrtcExtension =
+-        "GL_IMG_texture_compression_pvrtc";
+-    if(!EAGLContext.currentContext) return false;
++bool ContextSupportsExtension(const char *extensionName) {
++    if(!extensionName || !EAGLContext.currentContext) return false;
+     if(CurrentContextIsES3()) {
+         GLint count = 0;
+         glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+@@ -2617,7 +2818,7 @@ bool ContextSupportsPVRTC() {
+             const GLubyte *ext = glGetStringi(
+                 GL_EXTENSIONS, static_cast<GLuint>(i));
+             if(ext && strcmp(reinterpret_cast<const char *>(ext),
+-                             kPvrtcExtension) == 0) {
++                             extensionName) == 0) {
+                 return true;
+             }
+         }
+@@ -2625,7 +2826,307 @@ bool ContextSupportsPVRTC() {
+     }
+     const GLubyte *extensions = glGetString(GL_EXTENSIONS);
+     return ExtensionListContains(
+-        reinterpret_cast<const char *>(extensions), kPvrtcExtension);
++        reinterpret_cast<const char *>(extensions), extensionName);
++}
++
++constexpr const char *kPvrtcExtension = "GL_IMG_texture_compression_pvrtc";
++constexpr const char *kPalettedExtension = "GL_OES_compressed_paletted_texture";
++
++bool ContextSupportsPVRTC() {
++    return ContextSupportsExtension(kPvrtcExtension);
++}
++
++bool ContextSupportsPaletted() {
++    return ContextSupportsExtension(kPalettedExtension);
++}
++
++std::vector<const char *> MissingAdvertisedExtensions() {
++    std::vector<const char *> missing;
++    if(!EAGLContext.currentContext) return missing;
++    if(!ContextSupportsPVRTC()) missing.push_back(kPvrtcExtension);
++    if(!ContextSupportsPaletted()) missing.push_back(kPalettedExtension);
++    return missing;
++}
++
++bool BuildAugmentedExtensionsString(std::string &out) {
++    const GLubyte *raw = glGetString(GL_EXTENSIONS);
++    if(!raw) return false;
++    out = reinterpret_cast<const char *>(raw);
++    const char *const advertised[] = {kPvrtcExtension, kPalettedExtension};
++    for(const char *ext : advertised) {
++        if(!ExtensionListContains(out.c_str(), ext)) {
++            if(!out.empty() && out.back() != ' ') out.push_back(' ');
++            out.append(ext);
++        }
++    }
++    return true;
++}
++
++const GLubyte *QueryAugmentedStringi(GLenum name, GLuint index) {
++    if(name == GL_EXTENSIONS && CurrentContextIsES3()) {
++        GLint nativeCount = 0;
++        glGetIntegerv(GL_NUM_EXTENSIONS, &nativeCount);
++        if(nativeCount < 0) nativeCount = 0;
++        if(index >= static_cast<GLuint>(nativeCount)) {
++            const std::vector<const char *> extra = MissingAdvertisedExtensions();
++            const size_t extraIdx =
++                static_cast<size_t>(index) - static_cast<size_t>(nativeCount);
++            if(extraIdx < extra.size()) {
++                return reinterpret_cast<const GLubyte *>(extra[extraIdx]);
++            }
++        }
++    }
++    return glGetStringi(name, index);
++}
++
++// Clean-room GL_OES_compressed_paletted_texture (0x8B90..0x8B99) decoder.
++constexpr GLenum kPalette4Rgb8Oes = 0x8B90u;
++constexpr GLenum kPalette4Rgba8Oes = 0x8B91u;
++constexpr GLenum kPalette4R5G6B5Oes = 0x8B92u;
++constexpr GLenum kPalette4Rgba4Oes = 0x8B93u;
++constexpr GLenum kPalette4Rgb5A1Oes = 0x8B94u;
++constexpr GLenum kPalette8Rgb8Oes = 0x8B95u;
++constexpr GLenum kPalette8Rgba8Oes = 0x8B96u;
++constexpr GLenum kPalette8R5G6B5Oes = 0x8B97u;
++constexpr GLenum kPalette8Rgba4Oes = 0x8B98u;
++constexpr GLenum kPalette8Rgb5A1Oes = 0x8B99u;
++
++struct PalettedFormatInfo {
++    size_t indexBits;
++    size_t paletteEntries;
++    size_t entryBytes;
++    bool hasAlpha;
++};
++
++bool GetPalettedFormatInfo(GLenum format, PalettedFormatInfo &info) {
++    switch(format) {
++        case kPalette4Rgb8Oes:
++            info = {4u, 16u, 3u, false};
++            return true;
++        case kPalette4Rgba8Oes:
++            info = {4u, 16u, 4u, true};
++            return true;
++        case kPalette4R5G6B5Oes:
++            info = {4u, 16u, 2u, false};
++            return true;
++        case kPalette4Rgba4Oes:
++            info = {4u, 16u, 2u, true};
++            return true;
++        case kPalette4Rgb5A1Oes:
++            info = {4u, 16u, 2u, true};
++            return true;
++        case kPalette8Rgb8Oes:
++            info = {8u, 256u, 3u, false};
++            return true;
++        case kPalette8Rgba8Oes:
++            info = {8u, 256u, 4u, true};
++            return true;
++        case kPalette8R5G6B5Oes:
++            info = {8u, 256u, 2u, false};
++            return true;
++        case kPalette8Rgba4Oes:
++            info = {8u, 256u, 2u, true};
++            return true;
++        case kPalette8Rgb5A1Oes:
++            info = {8u, 256u, 2u, true};
++            return true;
++        default:
++            return false;
++    }
++}
++
++std::vector<GLint> BuildAugmentedCompressedTextureFormats() {
++    std::vector<GLint> formats;
++    if(!EAGLContext.currentContext) return formats;
++    GLint count = 0;
++    glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &count);
++    if(count > 0 && count < 4096) {
++        formats.resize(static_cast<size_t>(count));
++        glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, formats.data());
++    }
++    static constexpr GLenum kAdvertisedFormats[] = {
++        kCompressedRgbPvrtc4bppV1Img,
++        kCompressedRgbPvrtc2bppV1Img,
++        kCompressedRgbaPvrtc4bppV1Img,
++        kCompressedRgbaPvrtc2bppV1Img,
++        kPalette4Rgb8Oes,
++        kPalette4Rgba8Oes,
++        kPalette4R5G6B5Oes,
++        kPalette4Rgba4Oes,
++        kPalette4Rgb5A1Oes,
++        kPalette8Rgb8Oes,
++        kPalette8Rgba8Oes,
++        kPalette8R5G6B5Oes,
++        kPalette8Rgba4Oes,
++        kPalette8Rgb5A1Oes,
++    };
++    for(GLenum fmt : kAdvertisedFormats) {
++        const GLint value = static_cast<GLint>(fmt);
++        if(std::find(formats.begin(), formats.end(), value) == formats.end()) {
++            formats.push_back(value);
++        }
++    }
++    return formats;
++}
++
++template<typename T>
++T ConvertStateInt(GLint value) {
++    return static_cast<T>(value);
++}
++
++template<>
++GLboolean ConvertStateInt<GLboolean>(GLint value) {
++    return value != 0 ? GL_TRUE : GL_FALSE;
++}
++
++template<typename T>
++bool TryDispatchAugmentedStateGetter(const LC32OpenGLESCall &call) {
++    if(call.slotCount != 2 || !EAGLContext.currentContext) return false;
++    const GLenum pname = SlotU32(call, 0);
++    if(pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
++        const std::vector<GLint> formats =
++            BuildAugmentedCompressedTextureFormats();
++        const T value = ConvertStateInt<T>(static_cast<GLint>(formats.size()));
++        WriteGuestArray(SlotU32(call, 1), &value, 1);
++        return true;
++    }
++    if(pname == GL_COMPRESSED_TEXTURE_FORMATS) {
++        const std::vector<GLint> formats =
++            BuildAugmentedCompressedTextureFormats();
++        std::vector<T> converted;
++        converted.reserve(formats.size());
++        for(GLint fmt : formats) converted.push_back(ConvertStateInt<T>(fmt));
++        WriteGuestArray(SlotU32(call, 1), converted.data(), converted.size());
++        return true;
++    }
++#ifdef GL_NUM_EXTENSIONS
++    if(pname == GL_NUM_EXTENSIONS && CurrentContextIsES3()) {
++        GLint nativeCount = 0;
++        glGetIntegerv(GL_NUM_EXTENSIONS, &nativeCount);
++        if(nativeCount < 0) nativeCount = 0;
++        const GLint total = nativeCount +
++            static_cast<GLint>(MissingAdvertisedExtensions().size());
++        const T value = ConvertStateInt<T>(total);
++        WriteGuestArray(SlotU32(call, 1), &value, 1);
++        return true;
++    }
++#endif
++    return false;
++}
++
++uint8_t Expand6To8(uint32_t value) {
++    return static_cast<uint8_t>((value << 2) | (value >> 4));
++}
++
++void DecodePaletteEntry(GLenum format, const uint8_t *entry,
++                        uint8_t (&rgba)[4]) {
++    switch(format) {
++        case kPalette4Rgb8Oes:
++        case kPalette8Rgb8Oes:
++            rgba[0] = entry[0];
++            rgba[1] = entry[1];
++            rgba[2] = entry[2];
++            rgba[3] = 255u;
++            break;
++        case kPalette4Rgba8Oes:
++        case kPalette8Rgba8Oes:
++            rgba[0] = entry[0];
++            rgba[1] = entry[1];
++            rgba[2] = entry[2];
++            rgba[3] = entry[3];
++            break;
++        case kPalette4R5G6B5Oes:
++        case kPalette8R5G6B5Oes: {
++            const uint16_t v = static_cast<uint16_t>(entry[0]) |
++                               (static_cast<uint16_t>(entry[1]) << 8);
++            rgba[0] = Expand5To8((v >> 11) & 0x1Fu);
++            rgba[1] = Expand6To8((v >> 5) & 0x3Fu);
++            rgba[2] = Expand5To8(v & 0x1Fu);
++            rgba[3] = 255u;
++            break;
++        }
++        case kPalette4Rgba4Oes:
++        case kPalette8Rgba4Oes: {
++            const uint16_t v = static_cast<uint16_t>(entry[0]) |
++                               (static_cast<uint16_t>(entry[1]) << 8);
++            rgba[0] = Expand4To8((v >> 12) & 0x0Fu);
++            rgba[1] = Expand4To8((v >> 8) & 0x0Fu);
++            rgba[2] = Expand4To8((v >> 4) & 0x0Fu);
++            rgba[3] = Expand4To8(v & 0x0Fu);
++            break;
++        }
++        case kPalette4Rgb5A1Oes:
++        case kPalette8Rgb5A1Oes: {
++            const uint16_t v = static_cast<uint16_t>(entry[0]) |
++                               (static_cast<uint16_t>(entry[1]) << 8);
++            rgba[0] = Expand5To8((v >> 11) & 0x1Fu);
++            rgba[1] = Expand5To8((v >> 6) & 0x1Fu);
++            rgba[2] = Expand5To8((v >> 1) & 0x1Fu);
++            rgba[3] = (v & 1u) ? 255u : 0u;
++            break;
++        }
++        default:
++            rgba[0] = rgba[1] = rgba[2] = 0u;
++            rgba[3] = 255u;
++            break;
++    }
++}
++
++bool QueryReadColorAttachmentRenderbufferSize(GLuint &rbNameOut,
++                                               GLint &widthOut,
++                                               GLint &heightOut) {
++    rbNameOut = 0;
++    widthOut = 0;
++    heightOut = 0;
++    if(!EAGLContext.currentContext || CurrentContextIsES1()) return false;
++    GLenum fbTarget = GL_FRAMEBUFFER;
++#ifdef GL_READ_FRAMEBUFFER
++    if(CurrentContextIsES3()) {
++        fbTarget = GL_READ_FRAMEBUFFER;
++    }
++#endif
++#ifdef GL_READ_FRAMEBUFFER_APPLE
++    if(!CurrentContextIsES3() &&
++       ContextSupportsExtension("GL_APPLE_framebuffer_multisample")) {
++        fbTarget = GL_READ_FRAMEBUFFER_APPLE;
++    }
++#endif
++    PreservePendingGLErrors();
++    auto drainProbeErrors = []() {
++        for(int i = 0; i < 16; ++i) {
++            if(glGetError() == GL_NO_ERROR) break;
++        }
++    };
++    GLint attachType = GL_NONE;
++    glGetFramebufferAttachmentParameteriv(fbTarget, GL_COLOR_ATTACHMENT0,
++        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachType);
++    if(attachType != GL_RENDERBUFFER) {
++        drainProbeErrors();
++        return false;
++    }
++    GLint attachName = 0;
++    glGetFramebufferAttachmentParameteriv(fbTarget, GL_COLOR_ATTACHMENT0,
++        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachName);
++    if(attachName <= 0) {
++        drainProbeErrors();
++        return false;
++    }
++    rbNameOut = static_cast<GLuint>(attachName);
++
++    GLint prevRb = 0;
++    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRb);
++    if(static_cast<GLuint>(prevRb) != rbNameOut) {
++        glBindRenderbuffer(GL_RENDERBUFFER, rbNameOut);
++    }
++    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH,
++        &widthOut);
++    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT,
++        &heightOut);
++    if(static_cast<GLuint>(prevRb) != rbNameOut) {
++        glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRb));
++    }
++    drainProbeErrors();
++    return widthOut > 0 && heightOut > 0;
+ }
+ 
+ void UploadRgba8WithTightUnpack(bool image, GLenum target, GLint level,
+@@ -2693,6 +3194,105 @@ void UploadPvrtcFallback(bool image, GLenum target, GLint level,
+         width, height, border, rgba.data());
+ }
+ 
++void UploadPalettedFallback(GLenum target, GLint level, GLenum format,
++                            GLsizei width, GLsizei height, GLint border,
++                            const PalettedFormatInfo &info,
++                            size_t imageSize, const void *data) {
++    if(width < 0 || height < 0) {
++        SetBridgeError(GL_INVALID_VALUE);
++        return;
++    }
++    if(width == 0 || height == 0) {
++        if(level >= 0) {
++            UploadRgba8WithTightUnpack(true, target, level, 0, 0,
++                width, height, border, nullptr);
++        } else {
++            SetBridgeError(GL_INVALID_VALUE);
++        }
++        return;
++    }
++    size_t paletteBytes = 0;
++    if(!CheckedByteCount(info.paletteEntries, info.entryBytes, paletteBytes) ||
++       !data || imageSize < paletteBytes) {
++        SetBridgeError(GL_INVALID_VALUE);
++        return;
++    }
++    const int64_t numLevels = (level < 0)
++        ? (1 - static_cast<int64_t>(level))
++        : 1;
++    const size_t remainingAfterPalette = imageSize - paletteBytes;
++    if(numLevels <= 0 ||
++       static_cast<uint64_t>(numLevels) > remainingAfterPalette) {
++        SetBridgeError(GL_INVALID_VALUE);
++        return;
++    }
++
++    struct MipPlan {
++        GLint level;
++        size_t width;
++        size_t height;
++        size_t pixelCount;
++        size_t indexOffset;
++        size_t indexBytes;
++    };
++    std::vector<MipPlan> mips;
++    mips.reserve(static_cast<size_t>(numLevels));
++    size_t curW = static_cast<size_t>(width);
++    size_t curH = static_cast<size_t>(height);
++    size_t offset = paletteBytes;
++    for(int64_t i = 0; i < numLevels; ++i) {
++        size_t pixelCount = 0;
++        size_t rgbaBytes = 0;
++        if(!CheckedByteCount(curW, curH, pixelCount) ||
++           !CheckedByteCount(pixelCount, 4u, rgbaBytes)) {
++            SetBridgeError(GL_INVALID_VALUE);
++            return;
++        }
++        const size_t indexBytes = (info.indexBits == 4u)
++            ? ((pixelCount + 1u) / 2u)
++            : pixelCount;
++        if(offset > imageSize || indexBytes > imageSize - offset) {
++            SetBridgeError(GL_INVALID_VALUE);
++            return;
++        }
++        const GLint dstLevel = (level < 0) ? static_cast<GLint>(i) : level;
++        mips.push_back({dstLevel, curW, curH, pixelCount, offset, indexBytes});
++        offset += indexBytes;
++        curW = std::max<size_t>(1u, curW >> 1);
++        curH = std::max<size_t>(1u, curH >> 1);
++    }
++
++    const uint8_t *bytes = static_cast<const uint8_t *>(data);
++    uint8_t palette[256][4] = {};
++    for(size_t i = 0; i < info.paletteEntries; ++i) {
++        DecodePaletteEntry(format, bytes + i * info.entryBytes, palette[i]);
++    }
++
++    std::vector<uint8_t> rgba;
++    for(const MipPlan &mip : mips) {
++        rgba.resize(mip.pixelCount * 4u);
++        const uint8_t *indices = bytes + mip.indexOffset;
++        uint8_t *dst = rgba.data();
++        if(info.indexBits == 4u) {
++            for(size_t p = 0; p < mip.pixelCount; ++p) {
++                const uint8_t packed = indices[p >> 1];
++                // OES_compressed_paletted_texture: high nibble is even pixel.
++                const size_t idx = (p & 1u)
++                    ? (packed & 0x0Fu)
++                    : ((packed >> 4) & 0x0Fu);
++                memcpy(dst + p * 4u, palette[idx], 4u);
++            }
++        } else {
++            for(size_t p = 0; p < mip.pixelCount; ++p) {
++                memcpy(dst + p * 4u, palette[indices[p]], 4u);
++            }
++        }
++        UploadRgba8WithTightUnpack(true, target, mip.level, 0, 0,
++            static_cast<GLsizei>(mip.width), static_cast<GLsizei>(mip.height),
++            border, rgba.data());
++    }
++}
++
+ // GLSL ES 1.00 fragment shader default float precision injection helpers.
+ bool IsGlslIdentStart(char ch) {
+     const unsigned char c = static_cast<unsigned char>(ch);
+@@ -2914,6 +3514,7 @@ bool PatchFragmentShaderPrecision(std::string &src) {
+ 
+ - (void)dealloc {
+     RemoveClientArrayState(_contextKey);
++    RemoveSingleSampleMsaaState(_contextKey);
+     [super dealloc];
+ }
+ 
+@@ -2939,6 +3540,42 @@ bool PatchFragmentShaderPrecision(std::string &src) {
+     if(storage && normalizedStorage) {
+         method_exchangeImplementations(storage, normalizedStorage);
+     }
++    Method present = class_getInstanceMethod(
++        contextClass, @selector(presentRenderbuffer:));
++    Method pacedPresent = class_getInstanceMethod(
++        contextClass, @selector(lc32_presentRenderbuffer:));
++    if(present && pacedPresent) {
++        method_exchangeImplementations(present, pacedPresent);
++    }
++}
++
++- (BOOL)lc32_presentRenderbuffer:(NSUInteger)target {
++    const int limitFps = ConfiguredLimitFps();
++    if(limitFps > 0 && self.guest_selfOrNull) {
++        using Clock = std::chrono::steady_clock;
++        static std::mutex framePaceMutex;
++        static Clock::time_point nextFrameTime;
++        const auto interval = std::chrono::duration_cast<Clock::duration>(
++            std::chrono::duration<double>(1.0 / static_cast<double>(limitFps)));
++        Clock::time_point sleepTarget;
++        bool shouldSleep = false;
++        {
++            std::lock_guard<std::mutex> lock(framePaceMutex);
++            const auto now = Clock::now();
++            if(nextFrameTime.time_since_epoch().count() == 0 ||
++               now > nextFrameTime + interval) {
++                nextFrameTime = now + interval;
++            } else {
++                sleepTarget = nextFrameTime;
++                shouldSleep = sleepTarget > now;
++                nextFrameTime += interval;
++            }
++        }
++        if(shouldSleep) {
++            std::this_thread::sleep_until(sleepTarget);
++        }
++    }
++    return [self lc32_presentRenderbuffer:target];
+ }
+ 
+ - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
+@@ -3062,6 +3699,12 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpGetStringLength: {
+             REQUIRE(1);
++            if(U(0) == GL_EXTENSIONS) {
++                std::string extensions;
++                if(!BuildAugmentedExtensionsString(extensions)) return 0;
++                const size_t length = extensions.size() + 1;
++                return length <= UINT32_MAX ? static_cast<uint32_t>(length) : 0;
++            }
+             const GLubyte *value = glGetString(U(0));
+             if(!value) return 0;
+             size_t length = strlen(reinterpret_cast<const char *>(value)) + 1;
+@@ -3069,6 +3712,14 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpGetStringCopy: {
+             REQUIRE(3);
++            if(U(0) == GL_EXTENSIONS) {
++                std::string extensions;
++                if(!BuildAugmentedExtensionsString(extensions)) return 0;
++                const size_t length = extensions.size() + 1;
++                if(length > U(2) || length > UINT32_MAX ||
++                   !WriteGuestBytes(U(1), extensions.c_str(), length)) return 0;
++                return static_cast<uint32_t>(length);
++            }
+             const GLubyte *value = glGetString(U(0));
+             if(!value) return 0;
+             size_t length = strlen(reinterpret_cast<const char *>(value)) + 1;
+@@ -3078,6 +3729,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpGetError: {
+             REQUIRE(0);
++            if(IgnoreGLErrorsEnabled()) {
++                bridgeError = GL_NO_ERROR;
++                for(int i = 0; i < 64; ++i) {
++                    if(glGetError() == GL_NO_ERROR) break;
++                }
++                return GL_NO_ERROR;
++            }
+             if(bridgeError != GL_NO_ERROR) {
+                 GLenum result = bridgeError;
+                 bridgeError = GL_NO_ERROR;
+@@ -3086,12 +3744,15 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             return glGetError();
+         }
+         case LC32OpenGLESOpGetIntegerv:
++            if(TryDispatchAugmentedStateGetter<GLint>(call)) return 0;
+             return DispatchStateGetter<GLint>(call,
+                 [](GLenum pname, GLint *values) { glGetIntegerv(pname, values); });
+         case LC32OpenGLESOpGetBooleanv:
++            if(TryDispatchAugmentedStateGetter<GLboolean>(call)) return 0;
+             return DispatchStateGetter<GLboolean>(call,
+                 [](GLenum pname, GLboolean *values) { glGetBooleanv(pname, values); });
+         case LC32OpenGLESOpGetFloatv:
++            if(TryDispatchAugmentedStateGetter<GLfloat>(call)) return 0;
+             return DispatchStateGetter<GLfloat>(call,
+                 [](GLenum pname, GLfloat *values) { glGetFloatv(pname, values); });
+         case LC32OpenGLESOpGetFixedv:
+@@ -3235,6 +3896,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             return DispatchObjectInputArray(call,
+                 [](GLsizei n, const GLuint *v) {
+                     ForgetDrawableRenderbuffers(n, v);
++                    ClearSingleSampleMsaaRenderbuffers(n, v);
+                     if(CurrentContextIsES1()) glDeleteRenderbuffersOES(n, v);
+                     else glDeleteRenderbuffers(n, v);
+                 });
+@@ -3482,6 +4144,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpRenderbufferStorage:
+             REQUIRE(4);
+             ForgetBoundDrawableRenderbuffer(U(0));
++            ClearBoundRenderbufferSingleSampleMsaa(U(0));
+             if(CurrentContextIsES1())
+                 glRenderbufferStorageOES(U(0), U(1), I(2), I(3));
+             else
+@@ -3517,16 +4180,62 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                         glRenderbufferStorage(target, internalformat,
+                             width, height);
+                     }
++                    MarkBoundRenderbufferSingleSampleMsaa(target);
+                 } else if(msaaError != GL_NO_ERROR) {
+                     SetBridgeError(msaaError);
++                } else {
++                    ClearBoundRenderbufferSingleSampleMsaa(target);
+                 }
+             } else {
++                ClearBoundRenderbufferSingleSampleMsaa(target);
+                 glRenderbufferStorageMultisampleAPPLE(target, samples,
+                     internalformat, width, height);
+             }
+             return 0;
+         }
+-        case LC32OpenGLESOpResolveMultisampleFramebufferAPPLE: REQUIRE(0); glResolveMultisampleFramebufferAPPLE(); return 0;
++        case LC32OpenGLESOpResolveMultisampleFramebufferAPPLE: {
++            REQUIRE(0);
++            const bool es3 = CurrentContextIsES3();
++            GLint readFbo = 0;
++            GLint drawFbo = 0;
++#ifdef GL_READ_FRAMEBUFFER_BINDING
++            if(es3) {
++                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
++                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
++            }
++#endif
++            GLuint readRb = 0;
++            GLint readW = 0;
++            GLint readH = 0;
++            const bool haveReadSize =
++                QueryReadColorAttachmentRenderbufferSize(readRb, readW, readH);
++            if(readRb && IsRenderbufferSingleSampleMsaa(readRb)) {
++                if(es3 && readFbo != drawFbo && haveReadSize) {
++                    glBlitFramebuffer(0, 0, readW, readH, 0, 0, readW, readH,
++                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                }
++                return 0;
++            }
++            if(es3) {
++                PreservePendingGLErrors();
++                glResolveMultisampleFramebufferAPPLE();
++                const GLenum resolveError = glGetError();
++                if(resolveError == GL_INVALID_ENUM ||
++                   resolveError == GL_INVALID_OPERATION) {
++                    if(readFbo != drawFbo && haveReadSize) {
++                        glBlitFramebuffer(0, 0, readW, readH, 0, 0, readW, readH,
++                            GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                    } else {
++                        SetBridgeError(resolveError);
++                    }
++                } else if(resolveError != GL_NO_ERROR) {
++                    SetBridgeError(resolveError);
++                }
++                return 0;
++            }
++            glResolveMultisampleFramebufferAPPLE();
++            return 0;
++        }
+         case LC32OpenGLESOpResumeTransformFeedback:
+             REQUIRE(0); glResumeTransformFeedback(); return 0;
+         case LC32OpenGLESOpSampleCoverage: REQUIRE(2); glSampleCoverage(F(0), U(1)); return 0;
+@@ -3541,8 +4250,25 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpStencilMaskSeparate: REQUIRE(2); glStencilMaskSeparate(U(0), U(1)); return 0;
+         case LC32OpenGLESOpStencilOp: REQUIRE(3); glStencilOp(U(0), U(1), U(2)); return 0;
+         case LC32OpenGLESOpStencilOpSeparate: REQUIRE(4); glStencilOpSeparate(U(0), U(1), U(2), U(3)); return 0;
+-        case LC32OpenGLESOpTexParameterf: REQUIRE(3); glTexParameterf(U(0), U(1), F(2)); return 0;
+-        case LC32OpenGLESOpTexParameteri: REQUIRE(3); glTexParameteri(U(0), U(1), I(2)); return 0;
++        case LC32OpenGLESOpTexParameterf: {
++            REQUIRE(3);
++            GLfloat param = F(2);
++            if(FixTextureMinFilterEnabled() && U(1) == GL_TEXTURE_MIN_FILTER) {
++                param = RewriteTextureMinFilterFloat(param);
++            }
++            glTexParameterf(U(0), U(1), param);
++            return 0;
++        }
++        case LC32OpenGLESOpTexParameteri: {
++            REQUIRE(3);
++            GLint param = I(2);
++            if(FixTextureMinFilterEnabled() && U(1) == GL_TEXTURE_MIN_FILTER) {
++                param = static_cast<GLint>(
++                    RewriteTextureMinFilter(static_cast<GLenum>(param)));
++            }
++            glTexParameteri(U(0), U(1), param);
++            return 0;
++        }
+         case LC32OpenGLESOpTexStorage2DEXT:
+             REQUIRE(5); glTexStorage2DEXT(U(0), I(1), U(2), I(3), I(4)); return 0;
+         case LC32OpenGLESOpTexStorage3D:
+@@ -3648,7 +4374,15 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpScalex: REQUIRE(3); glScalex(I(0), I(1), I(2)); return 0;
+         case LC32OpenGLESOpShadeModel: REQUIRE(1); glShadeModel(U(0)); return 0;
+         case LC32OpenGLESOpTexEnvx: REQUIRE(3); glTexEnvx(U(0), U(1), I(2)); return 0;
+-        case LC32OpenGLESOpTexParameterx: REQUIRE(3); glTexParameterx(U(0), U(1), I(2)); return 0;
++        case LC32OpenGLESOpTexParameterx: {
++            REQUIRE(3);
++            GLfixed param = I(2);
++            if(FixTextureMinFilterEnabled() && U(1) == GL_TEXTURE_MIN_FILTER) {
++                param = RewriteTextureMinFilterFixed(param);
++            }
++            glTexParameterx(U(0), U(1), param);
++            return 0;
++        }
+         case LC32OpenGLESOpTranslatef: REQUIRE(3); glTranslatef(F(0), F(1), F(2)); return 0;
+         case LC32OpenGLESOpTranslatex: REQUIRE(3); glTranslatex(I(0), I(1), I(2)); return 0;
+         case LC32OpenGLESOpCurrentPaletteMatrixOES:
+@@ -3670,6 +4404,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         case LC32OpenGLESOpRenderbufferStorageOES:
+             REQUIRE(4);
+             ForgetBoundDrawableRenderbuffer(U(0));
++            ClearBoundRenderbufferSingleSampleMsaa(U(0));
+             glRenderbufferStorageOES(U(0), U(1), I(2), I(3));
+             return 0;
+         default:
+@@ -3908,7 +4643,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpGetStringiLength: {
+             REQUIRE(2);
+-            const GLubyte *value = glGetStringi(U(0), U(1));
++            const GLubyte *value = QueryAugmentedStringi(U(0), U(1));
+             if(!value) return 0;
+             const size_t length =
+                 strlen(reinterpret_cast<const char *>(value)) + 1;
+@@ -3916,7 +4651,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+         }
+         case LC32OpenGLESOpGetStringiCopy: {
+             REQUIRE(4);
+-            const GLubyte *value = glGetStringi(U(0), U(1));
++            const GLubyte *value = QueryAugmentedStringi(U(0), U(1));
+             if(!value) return 0;
+             const size_t length =
+                 strlen(reinterpret_cast<const char *>(value)) + 1;
+@@ -4072,6 +4807,47 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 }
+                 return 0;
+             }
++            PalettedFormatInfo palettedInfo = {};
++            if(!unpackBuffer && GetPalettedFormatInfo(format, palettedInfo)) {
++                const GLenum target = U(0);
++                const GLint level = I(1);
++                const GLsizei width = image ? I(3) : I(4);
++                const GLsizei height = image ? I(4) : I(5);
++                const GLint border = image ? I(5) : 0;
++                const size_t dataSize = static_cast<size_t>(signedSize);
++                if(!image) {
++                    if(!ContextSupportsPaletted()) {
++                        SetBridgeError(GL_INVALID_OPERATION);
++                        return 0;
++                    }
++                    PreservePendingGLErrors();
++                    glCompressedTexSubImage2D(target, level, I(2), I(3),
++                        width, height, format, signedSize, data);
++                    const GLenum error = glGetError();
++                    if(error == GL_INVALID_ENUM) {
++                        SetBridgeError(GL_INVALID_OPERATION);
++                    } else if(error != GL_NO_ERROR) {
++                        SetBridgeError(error);
++                    }
++                    return 0;
++                }
++                if(!ContextSupportsPaletted()) {
++                    UploadPalettedFallback(target, level, format, width,
++                        height, border, palettedInfo, dataSize, data);
++                    return 0;
++                }
++                PreservePendingGLErrors();
++                glCompressedTexImage2D(target, level, format, width, height,
++                    border, signedSize, data);
++                const GLenum error = glGetError();
++                if(error == GL_INVALID_ENUM) {
++                    UploadPalettedFallback(target, level, format, width,
++                        height, border, palettedInfo, dataSize, data);
++                } else if(error != GL_NO_ERROR) {
++                    SetBridgeError(error);
++                }
++                return 0;
++            }
+             if(image) {
+                 glCompressedTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5),
+                     signedSize, data);
+@@ -4744,10 +5520,19 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             if(opcode == LC32OpenGLESOpTexParameterfv) {
+                 std::vector<GLfloat> values;
+                 if(!ReadGuestArray(U(2), count, values)) return 0;
++                if(FixTextureMinFilterEnabled() &&
++                   U(1) == GL_TEXTURE_MIN_FILTER && !values.empty()) {
++                    values[0] = RewriteTextureMinFilterFloat(values[0]);
++                }
+                 glTexParameterfv(U(0), U(1), values.data());
+             } else {
+                 std::vector<GLint> values;
+                 if(!ReadGuestArray(U(2), count, values)) return 0;
++                if(FixTextureMinFilterEnabled() &&
++                   U(1) == GL_TEXTURE_MIN_FILTER && !values.empty()) {
++                    values[0] = static_cast<GLint>(RewriteTextureMinFilter(
++                        static_cast<GLenum>(values[0])));
++                }
+                 glTexParameteriv(U(0), U(1), values.data());
+             }
+             return 0;
+@@ -5640,6 +6425,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+             }
+             std::vector<GLfixed> values;
+             if(!ReadGuestArray(U(2), count, values)) return 0;
++            if(FixTextureMinFilterEnabled() &&
++               U(1) == GL_TEXTURE_MIN_FILTER && !values.empty()) {
++                values[0] = RewriteTextureMinFilterFixed(values[0]);
++            }
+             glTexParameterxv(U(0), U(1), values.data());
+             return 0;
+         }
+-- 
+2.53.0.windows.1

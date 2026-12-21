@@ -1,0 +1,387 @@
+From e2d06b0d7211dfca301fdae9113c74d83406a463 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:03:31 -0700
+Subject: [PATCH] LC32: add case-insensitive filesystem fallback, sandbox dirs,
+ MH_EXECUTE fix, and drop per-chunk fsync (#57, #107)
+
+---
+ HostFrameworks/LC32/LiveExec32Shared.cpp | 106 +++++++++++++-
+ HostFrameworks/LC32/filesystem.cpp       | 167 ++++++++++++++++++++++-
+ HostFrameworks/LC32/log.m                |  15 +-
+ 3 files changed, 283 insertions(+), 5 deletions(-)
+
+diff --git a/HostFrameworks/LC32/LiveExec32Shared.cpp b/HostFrameworks/LC32/LiveExec32Shared.cpp
+index f2257d0..1323c76 100644
+--- a/HostFrameworks/LC32/LiveExec32Shared.cpp
++++ b/HostFrameworks/LC32/LiveExec32Shared.cpp
+@@ -495,6 +495,11 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+         target = 0;
+         LC32_DEBUG_PRINTF("LC32: mapping non-PIE executable at preferred addresses\n");
+     }
++    if(!isDyld && header->filetype == MH_DYLIB) {
++        header->filetype = MH_EXECUTE;
++        fprintf(stderr,
++            "LC32: patched main executable Mach-O filetype MH_DYLIB -> MH_EXECUTE in memory\n");
++    }
+     
+     uintptr_t cur = (uintptr_t)header + sizeof(mach_header);
+     load_command *lc;
+@@ -962,6 +967,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+         return 1;
+     }
+ 
++    signal(SIGPIPE, SIG_IGN);
++
+     const std::string configuredGuestHome =
+         LC32GuestBootstrap::SelectConfiguredHomeDirectory(
+             getenv("LC32_GUEST_HOME"), getenv("LC_HOME_PATH"),
+@@ -1045,6 +1052,21 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+         sharedHandle.fs->addMountpoint(guestHome, guestHome);
+     }
+     setenv("LC32_GUEST_HOME", guestHome.c_str(), 1);
++    if(!guestHome.empty() && guestHome != "/" &&
++            (!configuredGuestHome.empty() || guestHome != "/var/mobile" ||
++             getuid() == 0)) {
++        auto ensureDirectory = [](const std::string &dirPath) {
++            if(mkdir(dirPath.c_str(), 0755) != 0 && errno != EEXIST) {
++                LC32_DEBUG_PRINTF("LC32: mkdir(%s) failed: %s\n",
++                    dirPath.c_str(), strerror(errno));
++            }
++        };
++        ensureDirectory(guestHome + "/Documents");
++        ensureDirectory(guestHome + "/Library");
++        ensureDirectory(guestHome + "/Library/Preferences");
++        ensureDirectory(guestHome + "/Library/Caches");
++        ensureDirectory(guestHome + "/tmp");
++    }
+ 
+     /* Publish the executable only after its load commands have populated the
+      * SDK version. UIKit uses presence of this environment value as the
+@@ -1054,8 +1076,72 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+     u32 execAddr = Dynarmic_map_file(false, 0x11000000, execPath);
+     // Bundle discovery also needs the legacy HOME alias in LiveContainer,
+     // independently of the host SDK or UIKit's native compatibility mode.
+-    const int legacyLayoutError = LC32GuestBootstrap::EnsureLegacyBundleLayout(
++    int legacyLayoutError = LC32GuestBootstrap::EnsureLegacyBundleLayout(
+         configuredGuestHome, execPath, guestExecutableSDKVersion);
++    if(legacyLayoutError == EEXIST && !configuredGuestHome.empty()) {
++        const std::string executablePath(execPath);
++        const std::size_t slash = executablePath.find_last_of('/');
++        if(slash != std::string::npos && slash != 0) {
++            const std::string bundlePath = executablePath.substr(0, slash);
++            const std::string executableName = executablePath.substr(slash + 1);
++            struct stat bundleStat = {};
++            if(bundlePath.size() > 4 &&
++                    bundlePath.compare(bundlePath.size() - 4, 4, ".app") == 0 &&
++                    !executableName.empty() &&
++                    stat(bundlePath.c_str(), &bundleStat) == 0) {
++                auto unlinkIfStaleSymlink = [&](const std::string &aliasPath,
++                        bool skipManagedTarget) {
++                    struct stat linkStat = {};
++                    if(lstat(aliasPath.c_str(), &linkStat) != 0 ||
++                            !S_ISLNK(linkStat.st_mode)) {
++                        return false;
++                    }
++                    if(skipManagedTarget) {
++                        char target[sizeof(
++                            LC32GuestBootstrap::LegacyBundleManagedTarget)];
++                        const ssize_t len = readlink(
++                            aliasPath.c_str(), target, sizeof(target));
++                        if(len == sizeof(
++                                LC32GuestBootstrap::LegacyBundleManagedTarget) - 1 &&
++                                memcmp(target,
++                                    LC32GuestBootstrap::LegacyBundleManagedTarget,
++                                    static_cast<size_t>(len)) == 0) {
++                            return false;
++                        }
++                    }
++                    struct stat targetStat = {};
++                    if(stat(aliasPath.c_str(), &targetStat) == 0 &&
++                            targetStat.st_dev == bundleStat.st_dev &&
++                            targetStat.st_ino == bundleStat.st_ino) {
++                        return false;
++                    }
++                    return unlink(aliasPath.c_str()) == 0;
++                };
++                const bool removedOuter = unlinkIfStaleSymlink(
++                    configuredGuestHome + "/" +
++                        LC32GuestBootstrap::LegacyBundleAliasName,
++                    true);
++                const std::string namedAlias =
++                    configuredGuestHome + "/" + executableName + ".app";
++                const bool removedNamed = unlinkIfStaleSymlink(
++                    namedAlias, false);
++                if(removedOuter || removedNamed) {
++                    legacyLayoutError =
++                        LC32GuestBootstrap::EnsureLegacyBundleLayout(
++                            configuredGuestHome, execPath,
++                            guestExecutableSDKVersion);
++                    if(legacyLayoutError == EEXIST && removedNamed) {
++                        if(symlink(bundlePath.c_str(),
++                                namedAlias.c_str()) == 0) {
++                            legacyLayoutError = 0;
++                        } else {
++                            legacyLayoutError = errno;
++                        }
++                    }
++                }
++            }
++        }
++    }
+     if(legacyLayoutError != 0) {
+         fprintf(stderr, "LC32: could not expose the legacy app bundle in HOME: %s\n",
+             strerror(legacyLayoutError));
+@@ -1083,7 +1169,23 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+     sharedHandle.ucb->MemoryWrite8(commpage + 0x35, 1); // physical CPU
+     sharedHandle.ucb->MemoryWrite8(commpage + 0x36, 1); // logical CPU
+     sharedHandle.ucb->MemoryWrite8(commpage + 0x37, DYN_PAGE_BITS); // kernel page shift
+-    sharedHandle.ucb->MemoryWrite32(commpage + 0x38, 0x40000000u); // max memory size, 1GB
++    uint32_t memoryLimitBytes = 0x40000000u; // default 1 GiB
++    if(const char *memLimitEnv = getenv("LC32_MEMORY_LIMIT_MB")) {
++        if(memLimitEnv[0] != '\0') {
++            char *end = nullptr;
++            unsigned long long limitMB = strtoull(memLimitEnv, &end, 10);
++            if(end != memLimitEnv && *end == '\0') {
++                if(limitMB < 256ULL) {
++                    limitMB = 256ULL;
++                } else if(limitMB > 2048ULL) {
++                    limitMB = 2048ULL;
++                }
++                memoryLimitBytes =
++                    static_cast<uint32_t>(limitMB * 1024ULL * 1024ULL);
++            }
++        }
++    }
++    sharedHandle.ucb->MemoryWrite32(commpage + 0x38, memoryLimitBytes); // max memory size
+     // TODO: mach time stuff
+     //sharedHandle.ucb->MemoryWrite64(commpage + 0x40, 0x4141414141414141); // FIXME
+     //sharedHandle.ucb->MemoryWrite64(commpage + 0x80, 0x41414141); // FIXME
+diff --git a/HostFrameworks/LC32/filesystem.cpp b/HostFrameworks/LC32/filesystem.cpp
+index 2ab4e71..e86b4f1 100644
+--- a/HostFrameworks/LC32/filesystem.cpp
++++ b/HostFrameworks/LC32/filesystem.cpp
+@@ -1,6 +1,10 @@
+ #include <array>
+ #include <cstring>
++#include <dirent.h>
+ #include <errno.h>
++#include <stdlib.h>
++#include <strings.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #include "dynarmic.h"
+ #include "darwin_file_syscalls.h"
+@@ -110,6 +114,128 @@ bool NormalizeGuestAbsolutePath(const char *input, char output[PATH_MAX]) {
+     return true;
+ }
+ 
++bool IsSafeCaseInsensitiveRoot(const std::string &root) {
++    if(root.empty() || root == "/" || root == "/dev" || root == "/System" ||
++            root == "/var" || root == "/private/var") {
++        return false;
++    }
++    if(root.rfind("/dev/", 0) == 0 || root.rfind("/System/", 0) == 0) {
++        return false;
++    }
++    return true;
++}
++
++std::string ResolveCaseInsensitiveHostPath(
++        const std::string &hostPath, const std::string &allowedRoot) {
++    if(hostPath.empty() || !IsSafeCaseInsensitiveRoot(allowedRoot)) {
++        return hostPath;
++    }
++
++    std::string root = allowedRoot;
++    while(root.size() > 1 && root.back() == '/') {
++        root.pop_back();
++    }
++    if(hostPath.size() <= root.size() ||
++            hostPath.compare(0, root.size(), root) != 0 ||
++            hostPath[root.size()] != '/') {
++        return hostPath;
++    }
++
++    const int savedErrno = errno;
++    struct stat st = {};
++    if(lstat(hostPath.c_str(), &st) == 0 || errno != ENOENT) {
++        errno = savedErrno;
++        return hostPath;
++    }
++
++    if(lstat(root.c_str(), &st) != 0) {
++        errno = savedErrno;
++        return hostPath;
++    }
++
++    const bool trailingSlash = hostPath.back() == '/';
++    std::string remainder = hostPath.substr(root.size() + 1);
++    std::vector<std::string> components;
++    size_t cursor = 0;
++    while(cursor < remainder.size()) {
++        while(cursor < remainder.size() && remainder[cursor] == '/') {
++            ++cursor;
++        }
++        const size_t start = cursor;
++        while(cursor < remainder.size() && remainder[cursor] != '/') {
++            ++cursor;
++        }
++        if(cursor > start) {
++            components.emplace_back(remainder, start, cursor - start);
++        }
++    }
++    if(components.empty()) {
++        errno = savedErrno;
++        return hostPath;
++    }
++
++    std::string current = root;
++    bool changedAnyComponent = false;
++    for(size_t i = 0; i < components.size(); ++i) {
++        const std::string &component = components[i];
++        std::string exactCandidate = current + "/" + component;
++        if(lstat(exactCandidate.c_str(), &st) == 0) {
++            current = std::move(exactCandidate);
++            continue;
++        }
++        if(errno != ENOENT) {
++            errno = savedErrno;
++            return hostPath;
++        }
++
++        DIR *dir = opendir(current.c_str());
++        if(dir == nullptr) {
++            for(size_t j = i; j < components.size(); ++j) {
++                current += "/";
++                current += components[j];
++            }
++            break;
++        }
++
++        std::string matchedName;
++        while(struct dirent *entry = readdir(dir)) {
++            if(strcmp(entry->d_name, ".") == 0 ||
++                    strcmp(entry->d_name, "..") == 0) {
++                continue;
++            }
++            if(strcasecmp(entry->d_name, component.c_str()) == 0) {
++                matchedName = entry->d_name;
++                break;
++            }
++        }
++        closedir(dir);
++
++        if(!matchedName.empty()) {
++            current += "/";
++            current += matchedName;
++            changedAnyComponent = true;
++            continue;
++        }
++
++        // Preserve non-existent trailing components so O_CREAT creates inside
++        // the case-matched parent directory.
++        for(size_t j = i; j < components.size(); ++j) {
++            current += "/";
++            current += components[j];
++        }
++        break;
++    }
++
++    if(trailingSlash && !current.empty() && current.back() != '/') {
++        current += "/";
++    }
++    errno = savedErrno;
++    if(!changedAnyComponent || current.size() >= PATH_MAX) {
++        return hostPath;
++    }
++    return current;
++}
++
+ } // anonymous namespace
+ 
+ // Returns true if a target path starts with base
+@@ -207,8 +333,45 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
+     } else if(!NormalizeGuestAbsolutePath(input, normalizedPath)) {
+         return false;
+     }
+-    return pathLeftToRight(
+-        guestmpVec, hostmpVec, normalizedPath, output);
++    if(!pathLeftToRight(
++            guestmpVec, hostmpVec, normalizedPath, output)) {
++        return false;
++    }
++
++    const int savedErrno = errno;
++    struct stat st = {};
++    if(lstat(output, &st) != 0 && errno == ENOENT) {
++        const std::string hostPath(output);
++        std::string bestRoot;
++        for(size_t i = 0; i < hostmpVec.size() && i < guestmpVec.size(); ++i) {
++            const std::string &candidateRoot = hostmpVec[i];
++            if(IsSafeCaseInsensitiveRoot(candidateRoot) &&
++                    hostPath.size() > candidateRoot.size() &&
++                    isSubpath(hostPath, candidateRoot) &&
++                    candidateRoot.size() > bestRoot.size()) {
++                bestRoot = candidateRoot;
++            }
++        }
++        const char *guestHomeEnv = getenv("LC32_GUEST_HOME");
++        if(guestHomeEnv != nullptr && guestHomeEnv[0] == '/') {
++            const std::string guestHomeRoot(guestHomeEnv);
++            if(IsSafeCaseInsensitiveRoot(guestHomeRoot) &&
++                    hostPath.size() > guestHomeRoot.size() &&
++                    isSubpath(hostPath, guestHomeRoot) &&
++                    guestHomeRoot.size() > bestRoot.size()) {
++                bestRoot = guestHomeRoot;
++            }
++        }
++        if(!bestRoot.empty()) {
++            const std::string resolved =
++                ResolveCaseInsensitiveHostPath(hostPath, bestRoot);
++            if(resolved != hostPath && resolved.size() < PATH_MAX) {
++                memcpy(output, resolved.c_str(), resolved.size() + 1);
++            }
++        }
++    }
++    errno = savedErrno;
++    return true;
+ }
+ 
+ bool LC32Filesystem::pathGuestToHost(u32 inputAddr, char *output) {
+diff --git a/HostFrameworks/LC32/log.m b/HostFrameworks/LC32/log.m
+index f092f2a..b216d3d 100644
+--- a/HostFrameworks/LC32/log.m
++++ b/HostFrameworks/LC32/log.m
+@@ -69,6 +69,9 @@ __attribute__((constructor)) void logToFileIfNeeded() {
+     dup2(pfd[1], fileno(stderr));
+ 
+     /* create the logging thread */
++    const char *silenceEnv = getenv("LC32_SILENCE_LOGS");
++    const BOOL silenceLogs =
++        silenceEnv != NULL && strcmp(silenceEnv, "1") == 0;
+     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+         ssize_t rsize;
+         char buf[2048];
+@@ -76,9 +79,19 @@ __attribute__((constructor)) void logToFileIfNeeded() {
+             if (rsize < 2048) {
+                 buf[rsize] = '\0';
+             }
++            if (silenceLogs) {
++                const BOOL isCrashMarker =
++                    strcasestr(buf, "crash") != NULL ||
++                    strcasestr(buf, "fatal") != NULL ||
++                    strcasestr(buf, "abort") != NULL ||
++                    strstr(buf, "Guest error") != NULL ||
++                    strstr(buf, "Exception") != NULL;
++                if (!isCrashMarker) {
++                    continue;
++                }
++            }
+             asl_log(NULL, NULL, ASL_LEVEL_ERR, "%s", buf);
+             [file writeData:[NSData dataWithBytes:buf length:rsize]];
+-            [file synchronizeFile];
+         }
+         [file closeFile];
+     });
+-- 
+2.53.0.windows.1

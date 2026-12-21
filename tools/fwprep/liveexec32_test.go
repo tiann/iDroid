@@ -174,14 +174,23 @@ func makeRuntimeFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	dyld := filepath.Join(rt, "RootFS", "usr", "lib", "dyld")
+	libSystem := filepath.Join(rt, "RootFS", "usr", "lib", "libSystem.B.dylib")
+	libStdCpp := filepath.Join(rt, "RootFS", "usr", "lib", "libstdc++.6.dylib")
 	lc32 := filepath.Join(rt, "RootFS", "System", "Library", "Frameworks", "LC32.framework", "LC32")
-	for _, f := range []string{dyld, lc32} {
+	for _, f := range []string{dyld, libSystem, libStdCpp, lc32} {
 		if err := os.MkdirAll(filepath.Dir(f), 0755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(f, []byte("bin"), 0755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	helpUI := filepath.Join(rt, "Frameworks", "LC32HelpUI.framework", "LC32HelpUI")
+	if err := os.MkdirAll(filepath.Dir(helpUI), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helpUI, []byte("helpui"), 0755); err != nil {
+		t.Fatal(err)
 	}
 	return rt
 }
@@ -261,6 +270,8 @@ func TestLiveExec32PrepareThinArm32(t *testing.T) {
 		"CFBundleIdentifier":           "com.example.game32",
 		"CFBundleExecutable":           "Game",
 		"MinimumOSVersion":             "6.0",
+		"LSMinimumSystemVersion":       "6.0",
+		"UISupportedDevices":           []string{"iPhone5,1"},
 		"UIRequiredDeviceCapabilities": []string{"armv7", "opengles-2"},
 	}, plist.XMLFormat)
 	arm32 := buildTestArm32MachO(cpuSubArmV7, 0x00070100, 0)
@@ -290,12 +301,21 @@ func TestLiveExec32PrepareThinArm32(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(app, "RootFS", "usr", "lib", "dyld")); err != nil {
 		t.Fatal("RootFS was not copied")
 	}
+	if _, err := os.Lstat(filepath.Join(app, "Frameworks", "LC32HelpUI.framework")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("LC32HelpUI.framework should not be copied into standalone prepared app")
+	}
 	updated, err := readPlistDict(filepath.Join(app, "Info.plist"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updated["MinimumOSVersion"] != "15.0" {
 		t.Fatalf("MinimumOSVersion=%v, want 15.0", updated["MinimumOSVersion"])
+	}
+	if updated["LSMinimumSystemVersion"] != "15.0" {
+		t.Fatalf("LSMinimumSystemVersion=%v, want 15.0", updated["LSMinimumSystemVersion"])
+	}
+	if _, exists := updated["UISupportedDevices"]; exists {
+		t.Fatalf("UISupportedDevices should be removed, got %v", updated["UISupportedDevices"])
 	}
 }
 

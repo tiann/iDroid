@@ -17,3 +17,8 @@ mediaplayer-movie-stall-watchdog.patch
 iokit-minimal-guest-framework.patch
 runtime-metal-and-main-runloop-stop-guards.patch
 uikit-register-legacy-nib-classes.patch
+lc32-syscalls-sysctl-ioctl-fcntl-taskinfo.patch
+lc32-fs-case-insensitive-sandbox-mhexecute-log.patch
+opengles-paletted-ext-advertise-msaa-blit-guards.patch
+audiotoolbox-channel-layout-session-components.patch
+frameworks-nserror-lproj-gamekit-movie-stall.patch

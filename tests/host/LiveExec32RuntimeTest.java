@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import com.sun.net.httpserver.HttpServer;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -14,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
@@ -21,12 +23,147 @@ import java.util.zip.ZipOutputStream;
 
 public final class LiveExec32RuntimeTest {
     public static void main(String[] args) throws Exception {
+        testRamdiskUrlHttps();
         testParseRamdiskInfo();
         testParsePrepareOutput();
         testIsInstalled();
+        testBundleStampAndUpgrade();
+        testListRecentLogsAndReadTail();
         testDownloadRamdiskDeflatedAndStored();
+        testDownloadRamdiskRedirectsAndRetry();
         testDownloadRamdiskCacheHitAndMismatch();
         System.out.println("LiveExec32RuntimeTest: OK");
+    }
+
+    private static void testRamdiskUrlHttps() {
+        check(LiveExec32Runtime.RAMDISK_IPSW_URL.startsWith("https://secure-appldnld.apple.com/"),
+                "RAMDISK_IPSW_URL must use verified HTTPS Apple host");
+    }
+
+    private static void testBundleStampAndUpgrade() throws Exception {
+        Path tmp = Files.createTempDirectory("lc32-stamp-");
+        try {
+            File root = tmp.resolve("root").toFile();
+            File manifest = tmp.resolve("manifest.txt").toFile();
+            byte[] data1 = "0755 LiveExec32\n".getBytes(StandardCharsets.UTF_8);
+            Files.write(manifest.toPath(), data1);
+            String stamp1 = LiveExec32Runtime.computeBundleStamp(manifest);
+            String stamp1Stream = LiveExec32Runtime.computeBundleStamp(new ByteArrayInputStream(data1));
+            check(stamp1.equals(stamp1Stream), "file and stream bundle stamps must match");
+            check(stamp1.equals(sha256Hex(data1)), "bundle stamp must be SHA-256 hex");
+            check(LiveExec32Runtime.needsUpgrade(root, stamp1), "missing stamp must trigger upgrade");
+            check(!LiveExec32Runtime.needsUpgrade(root, ""), "empty expected stamp must not upgrade");
+            check(!LiveExec32Runtime.needsUpgrade(root, null), "null expected stamp must not upgrade");
+
+            LiveExec32Runtime.writeBundleStamp(root, stamp1);
+            check(!LiveExec32Runtime.needsUpgrade(root, stamp1), "matching stamp must not upgrade");
+
+            byte[] data2 = "0755 LiveExec32\n0644 Info.plist\n".getBytes(StandardCharsets.UTF_8);
+            String stamp2 = LiveExec32Runtime.computeBundleStamp(new ByteArrayInputStream(data2));
+            check(LiveExec32Runtime.needsUpgrade(root, stamp2), "changed stamp must trigger upgrade");
+        } finally {
+            LiveExec32Runtime.deleteRecursively(tmp.toFile());
+        }
+    }
+
+    private static void testListRecentLogsAndReadTail() throws Exception {
+        Path tmp = Files.createTempDirectory("lc32-logs-");
+        try {
+            File root = tmp.resolve("root").toFile();
+            File apps = new File(root, "private/var/mobile/Containers/Data/Application");
+            File c1 = new File(apps, "UUID-1");
+            File c2 = new File(apps, "UUID-2");
+            new File(c1, "Documents").mkdirs();
+            new File(c2, "Documents").mkdirs();
+            String plistXml = "<?xml version=\"1.0\"?><plist><dict>"
+                    + "<key>MCMMetadataIdentifier</key>\n"
+                    + "<string>com.example.retro32</string></dict></plist>";
+            Files.write(new File(c1, ".com.apple.mobile_container_manager.metadata.plist").toPath(),
+                    plistXml.getBytes(StandardCharsets.UTF_8));
+            // Binary plist placeholder should fall back to container dir name.
+            Files.write(new File(c2, ".com.apple.mobile_container_manager.metadata.plist").toPath(),
+                    new byte[] { 'b', 'p', 'l', 'i', 's', 't', '0', '0' });
+
+            File log1 = new File(c1, "Documents/LiveExec32.log");
+            File old1 = new File(c1, "Documents/LiveExec32.old.log");
+            File log2 = new File(c2, "Documents/LiveExec32.log");
+            Files.write(log1.toPath(), "line1\nline2\n".getBytes(StandardCharsets.UTF_8));
+            Files.write(old1.toPath(), "old-log\n".getBytes(StandardCharsets.UTF_8));
+            Files.write(log2.toPath(), "0123456789abcdef".getBytes(StandardCharsets.UTF_8));
+            log1.setLastModified(3000L);
+            log2.setLastModified(2000L);
+            old1.setLastModified(1000L);
+
+            List<LiveExec32Runtime.LogEntry> all = LiveExec32Runtime.listRecentLogs(root, 10);
+            check(all.size() == 3, "expected 3 log entries, got " + all.size());
+            check("com.example.retro32".equals(all.get(0).appLabel), "expected bundle ID label");
+            check("LiveExec32.log".equals(all.get(0).file.getName()), "newest should be log1");
+            check("UUID-2".equals(all.get(1).appLabel), "expected container dir fallback for binary plist");
+            check("LiveExec32.old.log".equals(all.get(2).file.getName()), "oldest should be old1");
+
+            List<LiveExec32Runtime.LogEntry> capped = LiveExec32Runtime.listRecentLogs(root, 2);
+            check(capped.size() == 2, "expected maxCount cap");
+
+            check("abcdef".equals(LiveExec32Runtime.readLogTail(log2, 6)), "tail read mismatch");
+            check("0123456789abcdef".equals(LiveExec32Runtime.readLogTail(log2, 64)), "full tail mismatch");
+            check("".equals(LiveExec32Runtime.readLogTail(new File(apps, "missing.log"), 64)), "missing tail");
+
+            File utf8Log = new File(c1, "Documents/utf8.log");
+            Files.write(utf8Log.toPath(), "aé".getBytes(StandardCharsets.UTF_8)); // 'a' (1) + 'é' (2) = 3 bytes
+            String partialUtf8 = LiveExec32Runtime.readLogTail(utf8Log, 1);
+            check(!partialUtf8.contains("\uFFFD"), "readLogTail must skip split leading UTF-8 continuation bytes");
+        } finally {
+            LiveExec32Runtime.deleteRecursively(tmp.toFile());
+        }
+    }
+
+    private static void testDownloadRamdiskRedirectsAndRetry() throws Exception {
+        byte[] payload = "Redirect-And-Retry-Mock-Ramdisk".getBytes(StandardCharsets.UTF_8);
+        String wantSha = sha256Hex(payload);
+        byte[] zipBytes = buildZip("058-75249-062.dmg", payload, ZipEntry.DEFLATED);
+        AtomicInteger headCalls = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/redir.ipsw", ex -> {
+            ex.getResponseHeaders().set("Location", "/final.ipsw");
+            ex.sendResponseHeaders(302, -1);
+            ex.close();
+        });
+        server.createContext("/final.ipsw", ex -> {
+            if ("HEAD".equals(ex.getRequestMethod())) {
+                if (headCalls.incrementAndGet() == 1) {
+                    ex.close(); // transient drop triggers retry
+                    return;
+                }
+                ex.getResponseHeaders().set("Content-Length", String.valueOf(zipBytes.length));
+                ex.sendResponseHeaders(200, -1);
+            } else {
+                String range = ex.getRequestHeaders().getFirst("Range");
+                String[] parts = range.substring(6).split("-");
+                int start = Integer.parseInt(parts[0]);
+                int end = Math.min(zipBytes.length - 1, Integer.parseInt(parts[1]));
+                int len = end - start + 1;
+                ex.getResponseHeaders().set("Content-Range",
+                        "bytes " + start + "-" + end + "/" + zipBytes.length);
+                ex.sendResponseHeaders(206, len);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(zipBytes, start, len);
+                }
+            }
+            ex.close();
+        });
+        server.start();
+        Path tmp = Files.createTempDirectory("lc32-redir-");
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/redir.ipsw";
+            File dest = tmp.resolve("058-75249-062.dmg").toFile();
+            LiveExec32Runtime.downloadRamdisk(url, "058-75249-062.dmg", wantSha,
+                    dest, "Test/1.0", null, new AtomicBoolean());
+            check(Arrays.equals(payload, Files.readAllBytes(dest.toPath())), "redirect/retry payload mismatch");
+            check(headCalls.get() >= 2, "expected transient retry on HEAD");
+        } finally {
+            server.stop(0);
+            LiveExec32Runtime.deleteRecursively(tmp.toFile());
+        }
     }
 
     private static void check(boolean ok, String msg) {

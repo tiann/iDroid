@@ -1,0 +1,321 @@
+From 6a1eaf0615ea98b78a868e2f27cc655806642e85 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:03:31 -0700
+Subject: [PATCH] Generator/Foundation/GameKit/MediaPlayer: guard NSError**
+ writeback, generalize lproj localization, fire GK auth handler, and detect
+ frame-0 movie stalls (#39, #54, #102)
+
+---
+ Generator/GenerateShimAPI/main.m              |  2 +-
+ GuestFrameworks/Foundation/Foundation.m       | 95 +++++++++++++++++--
+ GuestFrameworks/GameKit/GKLocalPlayer+LC32.m  | 28 +++++-
+ .../MPMoviePlayerController+LC32Legacy.m      | 79 +++++++++++----
+ 4 files changed, 176 insertions(+), 28 deletions(-)
+
+diff --git a/Generator/GenerateShimAPI/main.m b/Generator/GenerateShimAPI/main.m
+index 0407e89..0445bef 100644
+--- a/Generator/GenerateShimAPI/main.m
++++ b/Generator/GenerateShimAPI/main.m
+@@ -475,7 +475,7 @@ static unsigned LC32KnownStructFloatCount(LC32KnownStruct type) {
+     }
+     if(self.objectOutPointerSignature) {
+         return [NSString stringWithFormat:
+-            @"if(guest_arg%1$d) *guest_arg%1$d = host_arg%1$d ? LC32HostToGuestObject(host_arg%1$d) : nil;",
++            @"if(guest_arg%1$d && host_arg%1$d) *guest_arg%1$d = LC32HostToGuestObject(host_arg%1$d);",
+             self.index];
+     }
+     if(LC32EncodingIsOpaqueCFObjectPointer(self.signature)) {
+diff --git a/GuestFrameworks/Foundation/Foundation.m b/GuestFrameworks/Foundation/Foundation.m
+index 8ca35eb..3f58811 100644
+--- a/GuestFrameworks/Foundation/Foundation.m
++++ b/GuestFrameworks/Foundation/Foundation.m
+@@ -5,6 +5,7 @@
+ #include <pthread.h>
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <strings.h>
+ 
+ const NSErrorDomain NSCocoaErrorDomain = @"NSCocoaErrorDomain";
+ const NSErrorDomain NSPOSIXErrorDomain = @"NSPOSIXErrorDomain";
+@@ -145,6 +146,78 @@ static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
+     return (NSBundle *)CFBundleGetMainBundle();
+ }
+ 
++static NSString *LC32FindLocalizationMatch(
++        NSString *candidate,
++        NSArray<NSString *> *available) {
++    if([candidate length] == 0 || [available count] == 0) return nil;
++
++    for(NSString *entry in available) {
++        if([entry isEqualToString:candidate]) return entry;
++    }
++    for(NSString *entry in available) {
++        if([entry caseInsensitiveCompare:candidate] == NSOrderedSame) {
++            return entry;
++        }
++    }
++    return nil;
++}
++
++static NSString *LC32LegacyLocalizationAlias(NSString *languageCode) {
++    static const struct {
++        const char *code;
++        const char *alias;
++    } aliases[] = {
++        {"en", "English"},
++        {"es", "Spanish"},
++        {"fr", "French"},
++        {"de", "German"},
++        {"ja", "Japanese"},
++        {"it", "Italian"},
++        {"pt", "Portuguese"},
++        {"ru", "Russian"},
++        {"zh", "Chinese"},
++        {"ko", "Korean"},
++        {"nl", "Dutch"},
++    };
++    const char *utf8 = languageCode.UTF8String;
++    if(!utf8) return nil;
++    for(size_t index = 0; index < sizeof(aliases) / sizeof(aliases[0]); ++index) {
++        if(strcasecmp(utf8, aliases[index].code) == 0) {
++            return [NSString stringWithUTF8String:aliases[index].alias];
++        }
++    }
++    return nil;
++}
++
++static NSString *LC32MatchLegacyLocalization(
++        NSArray<NSString *> *candidates,
++        NSArray<NSString *> *available) {
++    if([candidates count] == 0 || [available count] == 0) return nil;
++
++    for(NSString *raw in candidates) {
++        if([raw length] == 0) continue;
++
++        NSString *normalized =
++            [raw stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
++        NSString *probe = normalized;
++        for(;;) {
++            NSString *match = LC32FindLocalizationMatch(probe, available);
++            if(match) return match;
++
++            NSRange dash = [probe rangeOfString:@"-" options:NSBackwardsSearch];
++            if(dash.location == NSNotFound || dash.location == 0) break;
++            probe = [probe substringToIndex:dash.location];
++        }
++
++        NSString *alias = LC32LegacyLocalizationAlias(probe);
++        if(alias) {
++            NSString *match = LC32FindLocalizationMatch(alias, available);
++            if(match) return match;
++        }
++    }
++    return nil;
++}
++
+ + (NSArray<NSString *> *)preferredLocalizationsFromArray:
+         (NSArray<NSString *> *)localizationsArray {
+     static uint64_t hostSelector __attribute__((aligned(8)));
+@@ -156,10 +229,6 @@ static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
+     NSArray<NSString *> *preferred =
+         LC32ReturnBorrowedGuestObject(hostResult);
+ 
+-    if(!LC32GuestUsesPopCapBundleCompatibility()) {
+-        return preferred;
+-    }
+-
+     NSBundle *guestBundle = [NSBundle mainBundle];
+     NSArray<NSString *> *bundleLocalizations =
+         [guestBundle localizations];
+@@ -169,11 +238,19 @@ static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
+         return preferred;
+     }
+ 
+-    /* Some early PopCap titles pass AppleLanguages here instead of the
+-     * bundle's supported localizations.  Newer Foundation can consequently
+-     * select an unsupported device language, while those titles only split
+-     * locale names on underscores and never reach their shipped fallback.
+-     * Keep the workaround inside Foundation's existing PopCap/iOS 6 gate. */
++    NSString *matched = LC32MatchLegacyLocalization(
++        preferred, bundleLocalizations);
++    if(!matched && [bundleLocalizations count] == 0) {
++        matched = LC32MatchLegacyLocalization(preferred, localizationsArray);
++    }
++    if(matched) {
++        return [NSArray arrayWithObject:matched];
++    }
++
++    /* Some legacy titles pass AppleLanguages here instead of the bundle's
++     * supported localizations. Newer Foundation can consequently select an
++     * unsupported device language, leaving titles stuck outside their
++     * shipped fallback. */
+     NSArray<NSString *> *bundlePreferred =
+         [guestBundle preferredLocalizations];
+     return [bundlePreferred count] != 0 ? bundlePreferred : preferred;
+diff --git a/GuestFrameworks/GameKit/GKLocalPlayer+LC32.m b/GuestFrameworks/GameKit/GKLocalPlayer+LC32.m
+index 7357681..7240ca2 100644
+--- a/GuestFrameworks/GameKit/GKLocalPlayer+LC32.m
++++ b/GuestFrameworks/GameKit/GKLocalPlayer+LC32.m
+@@ -1,4 +1,11 @@
+ #import <GameKit/GameKit.h>
++#import <dispatch/dispatch.h>
++#import <objc/runtime.h>
++#if !__has_feature(objc_arc)
++#include <Block.h>
++#endif
++
++static const void *kLC32AuthenticateHandlerKey = &kLC32AuthenticateHandlerKey;
+ 
+ /*
+  * Native GameKit is available to the host, but forwarding a guest block to
+@@ -10,7 +17,26 @@
+ @implementation GKLocalPlayer (LC32BlockCompatibility)
+ 
+ - (void)setAuthenticateHandler:(void (^)(UIViewController *, NSError *))handler {
+-    (void)handler;
++#if __has_feature(objc_arc)
++    void (^copied)(UIViewController *, NSError *) =
++        handler ? [handler copy] : nil;
++#else
++    void (^copied)(UIViewController *, NSError *) =
++        handler ? Block_copy(handler) : nil;
++#endif
++    objc_setAssociatedObject(self, kLC32AuthenticateHandlerKey,
++        copied, OBJC_ASSOCIATION_COPY_NONATOMIC);
++    if(copied) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
++                                                 code:2
++                                             userInfo:nil];
++            copied(nil, error);
++        });
++#if !__has_feature(objc_arc)
++        Block_release(copied);
++#endif
++    }
+ }
+ 
+ - (BOOL)isAuthenticated {
+diff --git a/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m b/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m
+index 8d4603e..f32a7eb 100644
+--- a/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m
++++ b/GuestFrameworks/MediaPlayer/MPMoviePlayerController+LC32Legacy.m
+@@ -4,6 +4,7 @@
+ #import <dispatch/dispatch.h>
+ #import <objc/runtime.h>
+ 
++#include <math.h>
+ #include <stdint.h>
+ 
+ /*
+@@ -42,6 +43,15 @@ static NSUInteger LC32MovieCurrentLoadState(MPMoviePlayerController *player) {
+     return ((NSUInteger (*)(id, SEL))imp)(player, sel);
+ }
+ 
++static NSTimeInterval LC32MovieCurrentPlaybackTime(
++        MPMoviePlayerController *player) {
++    SEL sel = @selector(currentPlaybackTime);
++    if(![player respondsToSelector:sel]) return 0.0;
++    IMP imp = [player methodForSelector:sel];
++    if(!imp) return 0.0;
++    return ((NSTimeInterval (*)(id, SEL))imp)(player, sel);
++}
++
+ @interface LC32MoviePlaybackState : NSObject {
+ @private
+     uint64_t _generation;
+@@ -259,6 +269,28 @@ static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
+     }
+ }
+ 
++static void LC32PostMovieWatchdogFinishBurst(
++        MPMoviePlayerController *player,
++        LC32MoviePlaybackState *state,
++        uint64_t generation) {
++    if(![state markTriggeredForGeneration:generation]) return;
++
++    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++    [center postNotificationName:LC32MovieLoadStateDidChangeNotification
++                          object:player];
++    if([state currentGeneration] != generation) return;
++    [center postNotificationName:LC32MovieReadyForDisplayDidChangeNotification
++                          object:player];
++    if([state currentGeneration] != generation) return;
++    [center postNotificationName:LC32MovieContentPreloadDidFinishNotification
++                          object:player];
++    if([state currentGeneration] != generation) return;
++    [center postNotificationName:MPMoviePlayerPlaybackDidFinishNotification
++                          object:player
++                        userInfo:@{MPMoviePlayerPlaybackDidFinishReasonUserInfoKey:
++                            @(MPMovieFinishReasonPlaybackEnded)}];
++}
++
+ - (void)lc32_play {
+     LC32MoviePlaybackState *state = LC32GetMoviePlaybackState(self, YES);
+     const uint64_t generation = [state beginPlaySessionForPlayer:self];
+@@ -267,6 +299,10 @@ static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
+         LC32OrigPlay(self, @selector(play));
+     }
+ 
++    const NSTimeInterval rawInitialTime = LC32MovieCurrentPlaybackTime(self);
++    const NSTimeInterval initialTime =
++        isfinite(rawInitialTime) ? rawInitialTime : 0.0;
++
+     if(![state shouldFireForGeneration:generation]) return;
+ 
+     dispatch_after(
+@@ -278,26 +314,35 @@ static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
+             if((loadState & (LC32MovieLoadStatePlayable |
+                              LC32MovieLoadStatePlaythroughOK)) != 0 ||
+                self.playbackState == MPMoviePlaybackStatePlaying) {
+-                [state markReadyOrPlayable];
++                const NSTimeInterval currentTime =
++                    LC32MovieCurrentPlaybackTime(self);
++                if(isfinite(currentTime) &&
++                   currentTime > initialTime + 0.05) {
++                    [state markReadyOrPlayable];
++                    return;
++                }
++
++                /* Playable or Playing while currentPlaybackTime has not moved
++                 * past frame 0: re-check once after +1.5s (4.0s total) and
++                 * finish the movie if it is still stalled. */
++                dispatch_after(
++                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
++                    dispatch_get_main_queue(), ^{
++                        if(![state shouldFireForGeneration:generation]) return;
++                        const NSTimeInterval laterTime =
++                            LC32MovieCurrentPlaybackTime(self);
++                        if(isfinite(laterTime) &&
++                           laterTime > initialTime + 0.05) {
++                            [state markReadyOrPlayable];
++                            return;
++                        }
++                        LC32PostMovieWatchdogFinishBurst(
++                            self, state, generation);
++                    });
+                 return;
+             }
+ 
+-            if(![state markTriggeredForGeneration:generation]) return;
+-
+-            NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+-            [center postNotificationName:LC32MovieLoadStateDidChangeNotification
+-                                  object:self];
+-            if([state currentGeneration] != generation) return;
+-            [center postNotificationName:LC32MovieReadyForDisplayDidChangeNotification
+-                                  object:self];
+-            if([state currentGeneration] != generation) return;
+-            [center postNotificationName:LC32MovieContentPreloadDidFinishNotification
+-                                  object:self];
+-            if([state currentGeneration] != generation) return;
+-            [center postNotificationName:MPMoviePlayerPlaybackDidFinishNotification
+-                                  object:self
+-                                userInfo:@{MPMoviePlayerPlaybackDidFinishReasonUserInfoKey:
+-                                    @(MPMovieFinishReasonPlaybackEnded)}];
++            LC32PostMovieWatchdogFinishBurst(self, state, generation);
+         });
+ }
+ 
+-- 
+2.53.0.windows.1

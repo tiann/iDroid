@@ -18,7 +18,9 @@ import java.nio.file.attribute.FileTime;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -54,6 +56,7 @@ final class LogShare {
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
+            liveExec32Logs(out, new File(home, "root"));
         });
     }
 
@@ -307,5 +310,24 @@ final class LogShare {
         String prefix = "crash/" + dir.getParentFile().getParentFile().getParentFile().getName() + "/";  // mobile/, root/
         for (int i = 0; i < Math.min(files.length, CRASH_REPORTS); i++)
             tail(out, prefix + files[i].getName(), files[i], CRASH_TAIL);
+    }
+
+    private static final int LIVEEXEC32_LOGS = 20;
+    private static final long LIVEEXEC32_LOG_TAIL = 512L * 1024L;
+
+    /** The newest LiveExec32 per-app logs across app data containers. */
+    private static void liveExec32Logs(ZipOutputStream out, File root) throws IOException {
+        Set<String> seen = new HashSet<>();
+        for (LiveExec32Runtime.LogEntry entry : LiveExec32Runtime.listRecentLogs(root, LIVEEXEC32_LOGS)) {
+            String safeLabel = entry.appLabel.replaceAll("[^A-Za-z0-9._-]", "_");
+            if (safeLabel.isEmpty() || ".".equals(safeLabel) || "..".equals(safeLabel)) safeLabel = "app";
+            String fileName = entry.file.getName();
+            String zipPath = "liveexec32/" + safeLabel + "/" + fileName;
+            int n = 2;
+            while (!seen.add(zipPath)) {
+                zipPath = "liveexec32/" + safeLabel + "-" + (n++) + "/" + fileName;
+            }
+            tail(out, zipPath, entry.file, LIVEEXEC32_LOG_TAIL);
+        }
     }
 }

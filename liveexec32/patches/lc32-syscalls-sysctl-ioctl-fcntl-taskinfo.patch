@@ -1,0 +1,813 @@
+From 19a6feaeb3867a400f8578c1457218ef8ab6b76f Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:03:31 -0700
+Subject: [PATCH] LC32: harden ioctl/fcntl/setrlimit/SIGPIPE/task_info, spoof
+ sysctl and fix kern.boottime ABI (#31, #40)
+
+---
+ HostFrameworks/LC32/dynarmic_callbacks.cpp |  57 +-
+ HostFrameworks/LC32/dynarmic_syscalls.cpp  | 571 +++++++++++++++++++--
+ 2 files changed, 580 insertions(+), 48 deletions(-)
+
+diff --git a/HostFrameworks/LC32/dynarmic_callbacks.cpp b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+index d080c15..6173d69 100644
+--- a/HostFrameworks/LC32/dynarmic_callbacks.cpp
++++ b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+@@ -2,6 +2,7 @@
+ #include "dynarmic_syscalls.h"
+ #include "darwin_file_syscalls.h"
+ #include "crash_exception.h"
++#include <sys/resource.h>
+ 
+ namespace {
+ static kern_return_t WaitForGuestSemaphore(
+@@ -17,10 +18,29 @@ static kern_return_t WaitForGuestSemaphore(
+         ? Clock::now() + std::chrono::seconds(timeout->tv_sec) +
+             std::chrono::nanoseconds(timeout->tv_nsec)
+         : Clock::time_point{};
++    static const uint32_t mainThreadWakeMs = [] {
++        const char *env = getenv("LC32_MACH_SEMAPHORE_WAKE_MS");
++        if (env == nullptr || env[0] == '\0') {
++            return 0u;
++        }
++        char *end = nullptr;
++        unsigned long parsed = strtoul(env, &end, 10);
++        if (end == env || *end != '\0' || parsed == 0) {
++            return 0u;
++        }
++        return static_cast<uint32_t>(std::min<unsigned long>(parsed, 60000UL));
++    }();
+     for (;;) {
+         bool threadStateInterrupted = false;
+         const kern_return_t result = debugger_aware_host_wait([&] {
+-            if (timeout == nullptr) return semaphore_wait_trap(semaphore);
++            if (timeout == nullptr) {
++                if (mainThreadWakeMs > 0 && pthread_main_np() != 0) {
++                    return semaphore_timedwait_trap(
++                        semaphore, mainThreadWakeMs / 1000u,
++                        (mainThreadWakeMs % 1000u) * 1000000u);
++                }
++                return semaphore_wait_trap(semaphore);
++            }
+             const auto remaining = std::max(
+                 std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     deadline - Clock::now()).count(), int64_t{0});
+@@ -2134,7 +2154,6 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+             case SYS_setgid:
+             case SYS_setegid:
+             case SYS_seteuid:
+-            case SYS_setrlimit:
+             case SYS_mknod:
+             case SYS_reboot:
+             case SYS_chroot:
+@@ -2163,6 +2182,40 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                 cpu->Regs()[0] =
+                     return_with_carry_direct(EPERM, true);
+                 break;
++            case SYS_setrlimit: {
++                static_assert(sizeof(struct rlimit) == 16,
++                    "unexpected Darwin rlimit layout");
++                const int resource = static_cast<int>(cpu->Regs()[0]);
++                const u32 guestRlp = cpu->Regs()[1];
++                if (guestRlp == 0) {
++                    cpu->Regs()[0] = return_with_carry_direct(EFAULT, true);
++                    break;
++                }
++                struct rlimit guestLimit = {};
++                if (!read_guest_memory_with_permissions(
++                        guestRlp, &guestLimit, sizeof(guestLimit),
++                        PROT_READ)) {
++                    cpu->Regs()[0] = return_with_carry_direct(EFAULT, true);
++                    break;
++                }
++                if (resource == RLIMIT_CORE) {
++                    cpu->Regs()[0] = return_with_carry_direct(0, false);
++                    break;
++                }
++                if (resource == RLIMIT_NOFILE) {
++                    struct rlimit hostLimit = {};
++                    if (getrlimit(RLIMIT_NOFILE, &hostLimit) == 0) {
++                        struct rlimit target = hostLimit;
++                        target.rlim_cur = std::min(
++                            guestLimit.rlim_cur, hostLimit.rlim_max);
++                        (void)setrlimit(RLIMIT_NOFILE, &target);
++                    }
++                    cpu->Regs()[0] = return_with_carry_direct(0, false);
++                    break;
++                }
++                cpu->Regs()[0] = return_with_carry_direct(0, false);
++                break;
++            }
+             case SYS_abort_with_payload: {
+                 u32 reasonFlagsHigh = 0;
+                 if (!read_guest_memory_with_permissions(
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.cpp b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+index 4d91717..aff924f 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.cpp
++++ b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+@@ -7,15 +7,34 @@
+ #include <poll.h>
+ #include <net/if.h>
+ #include <sys/sockio.h>
++#include <termios.h>
+ 
+ /* Darwin keeps some record-lock fcntl commands as SPI, so public SDKs may
+  * omit their names even though the syscall ABI remains available. */
+ #ifndef F_SETLKWTIMEOUT
+ #define F_SETLKWTIMEOUT 10
+ #endif
++#ifndef F_GETPROTECTIONCLASS
++#define F_GETPROTECTIONCLASS 63
++#endif
++#ifndef F_SETPROTECTIONCLASS
++#define F_SETPROTECTIONCLASS 64
++#endif
+ #ifndef F_GETLKPID
+ #define F_GETLKPID 66
+ #endif
++#ifndef F_SETNOSIGPIPE
++#define F_SETNOSIGPIPE 73
++#endif
++#ifndef F_GETNOSIGPIPE
++#define F_GETNOSIGPIPE 74
++#endif
++#ifndef F_SINGLE_WRITER
++#define F_SINGLE_WRITER 76
++#endif
++#ifndef F_BARRIERFSYNC
++#define F_BARRIERFSYNC 85
++#endif
+ #ifndef F_OFD_SETLK
+ #define F_OFD_SETLK 90
+ #endif
+@@ -37,6 +56,9 @@
+ #ifndef F_GETCONFINED
+ #define F_GETCONFINED 96
+ #endif
++#ifndef F_GETPATH_NOFIRMLINK
++#define F_GETPATH_NOFIRMLINK 102
++#endif
+ 
+ extern "C" kern_return_t host_get_io_main(
+     host_t host, io_main_t *io_main) __attribute__((weak_import));
+@@ -185,6 +207,165 @@ static int CompleteGuestSysctlStorage(
+     return 0;
+ }
+ 
++static bool LC32SysctlSpoofEnabled() {
++    const char *disable = getenv("LC32_DISABLE_SYSCTL_SPOOF");
++    return !(disable != nullptr && disable[0] != '\0' &&
++             strcmp(disable, "0") != 0);
++}
++
++static uint64_t LC32ConfiguredMemoryLimitBytes() {
++    const char *env = getenv("LC32_MEMORY_LIMIT_MB");
++    uint64_t limitMB = 1024;
++    if (env != nullptr && env[0] != '\0') {
++        char *end = nullptr;
++        unsigned long long parsed = strtoull(env, &end, 10);
++        if (end != env && *end == '\0') {
++            limitMB = std::min<uint64_t>(
++                std::max<uint64_t>(parsed, 256), 2048);
++        }
++    }
++    return limitMB * 1024ULL * 1024ULL;
++}
++
++static bool LC32IsHostIPad() {
++    static const bool isIPad = [] {
++        char machine[64] = {};
++        size_t size = sizeof(machine);
++        if (sysctlbyname("hw.machine", machine, &size, nullptr, 0) == 0) {
++            return strstr(machine, "iPad") != nullptr;
++        }
++        return false;
++    }();
++    return isIPad;
++}
++
++static int WriteGuestSysctlValue(
++        const void *data, size_t dataSize,
++        u32 guest_oldp, u32 guest_oldlenp) {
++    if (guest_oldp && !guest_oldlenp) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    if (dataSize > UINT32_MAX) {
++        return return_with_carry_direct(EOVERFLOW, true);
++    }
++
++    u32 guestCapacity = 0;
++    if (guest_oldp && Dynarmic_mem_1read(
++            guest_oldlenp, sizeof(guestCapacity),
++            reinterpret_cast<char *>(&guestCapacity)) != 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++
++    u32 requiredLength = static_cast<u32>(dataSize);
++    if (guest_oldlenp && Dynarmic_mem_1write(
++            guest_oldlenp, sizeof(requiredLength),
++            reinterpret_cast<char *>(&requiredLength)) != 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    if (!guest_oldp) {
++        return return_with_carry_direct(0, false);
++    }
++    if (guestCapacity < requiredLength) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    if (dataSize != 0 && !write_guest_memory_with_permissions(
++            guest_oldp, data, dataSize, PROT_WRITE)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    return return_with_carry_direct(0, false);
++}
++
++static bool HandleGuestSysctlByName(
++        const char *name, u32 guest_oldp, u32 guest_oldlenp,
++        u32 guest_newp, size_t newlen, int *outResult) {
++    if (name == nullptr || guest_newp != 0 || newlen != 0) {
++        return false;
++    }
++
++    if (strcmp(name, "kern.boottime") == 0) {
++        struct timeval hostBoottime = {};
++        size_t hostLength = sizeof(hostBoottime);
++        if (sysctlbyname("kern.boottime", &hostBoottime, &hostLength,
++                nullptr, 0) != 0) {
++            const int savedErrno = errno;
++            *outResult = return_with_carry_direct(
++                savedErrno != 0 ? savedErrno : EIO, true);
++            return true;
++        }
++        static_assert(sizeof(timeval_32) == 8,
++            "unexpected ARM32 timeval layout");
++        timeval_32 guestBoottime = {
++            static_cast<int32_t>(hostBoottime.tv_sec),
++            static_cast<int32_t>(hostBoottime.tv_usec),
++        };
++        *outResult = WriteGuestSysctlValue(
++            &guestBoottime, sizeof(guestBoottime), guest_oldp, guest_oldlenp);
++        return true;
++    }
++
++    if (!LC32SysctlSpoofEnabled()) {
++        return false;
++    }
++
++    if (strcmp(name, "hw.machine") == 0) {
++        const char *value = LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2";
++        *outResult = WriteGuestSysctlValue(
++            value, strlen(value) + 1, guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.model") == 0) {
++        const char *value = LC32IsHostIPad() ? "P101AP" : "N42AP";
++        *outResult = WriteGuestSysctlValue(
++            value, strlen(value) + 1, guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.cputype") == 0) {
++        const int32_t value = 12; // CPU_TYPE_ARM
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.cpusubtype") == 0) {
++        const int32_t value = 11; // CPU_SUBTYPE_ARM_V7S
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.cpu64bit_capable") == 0) {
++        const int32_t value = 0;
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.memsize") == 0) {
++        const uint64_t value = LC32ConfiguredMemoryLimitBytes();
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "hw.physmem") == 0 || strcmp(name, "hw.usermem") == 0) {
++        const uint32_t value = static_cast<uint32_t>(
++            std::min<uint64_t>(LC32ConfiguredMemoryLimitBytes(),
++                512ULL * 1024ULL * 1024ULL));
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "kern.osversion") == 0) {
++        const char value[] = "14G60";
++        *outResult = WriteGuestSysctlValue(
++            value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "kern.osrelease") == 0) {
++        const char value[] = "16.7.0";
++        *outResult = WriteGuestSysctlValue(
++            value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    return false;
++}
++
+ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+         u32 guest_oldlenp, u32 guest_newp, size_t newlen) {
+     // TODO: fake stuff like CPU architecture and KERN_USRSTACK32
+@@ -198,6 +379,29 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+         return return_with_carry_direct(EFAULT, true);
+     }
+ 
++    if(namelen == 2 && !guest_newp && newlen == 0) {
++        const char *mappedName = nullptr;
++        if(host_name[0] == CTL_KERN) {
++            if(host_name[1] == KERN_BOOTTIME) mappedName = "kern.boottime";
++            else if(host_name[1] == KERN_OSRELEASE) mappedName = "kern.osrelease";
++            else if(host_name[1] == KERN_OSVERSION) mappedName = "kern.osversion";
++        } else if(host_name[0] == CTL_HW) {
++            if(host_name[1] == HW_MACHINE) mappedName = "hw.machine";
++            else if(host_name[1] == HW_MODEL) mappedName = "hw.model";
++            else if(host_name[1] == HW_PHYSMEM) mappedName = "hw.physmem";
++            else if(host_name[1] == HW_USERMEM) mappedName = "hw.usermem";
++            else if(host_name[1] == HW_MEMSIZE) mappedName = "hw.memsize";
++        }
++        if(mappedName != nullptr) {
++            int spoofResult = 0;
++            if(HandleGuestSysctlByName(
++                    mappedName, guest_oldp, guest_oldlenp,
++                    guest_newp, newlen, &spoofResult)) {
++                return spoofResult;
++            }
++        }
++    }
++
+     /*
+      * KERN_PROC returns a kinfo_proc whose layout contains pointers, longs,
+      * timevals, and other ABI-sized fields.  Forwarding an armv7 caller's
+@@ -310,6 +514,13 @@ int guest___sysctlbyname(u32 guest_name, u_int namelen, u32 guest_oldp,
+         return return_with_carry_direct(EFAULT, true);
+     }
+ 
++    int spoofResult = 0;
++    if(HandleGuestSysctlByName(
++            host_name.data(), guest_oldp, guest_oldlenp,
++            guest_newp, newlen, &spoofResult)) {
++        return spoofResult;
++    }
++
+     GuestSysctlStorage storage;
+     const int prepareError = PrepareGuestSysctlStorage(
+         guest_oldp, guest_oldlenp, guest_newp, newlen, storage);
+@@ -1648,6 +1859,15 @@ guest_mach_msg_trap(u32 guest_msg,
+             static_assert(sizeof(TaskInfoReply32) == 72,
+                 "unexpected 32-bit TASK_BASIC_INFO_32 reply layout");
+ 
++            struct __attribute__((packed, aligned(4))) TaskInfoReplyHeader32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                mach_msg_type_number_t task_info_outCnt;
++            };
++            static_assert(sizeof(TaskInfoReplyHeader32) == 40,
++                "unexpected 32-bit task_info reply header layout");
++
+             if (send_size != sizeof(TaskInfoRequest32)) {
+                 if (rcv_size < sizeof(mig_reply_error_t)) {
+                     host_header->msgh_size = sizeof(mig_reply_error_t);
+@@ -1664,55 +1884,159 @@ guest_mach_msg_trap(u32 guest_msg,
+ 
+             auto *request = reinterpret_cast<TaskInfoRequest32 *>(
+                 host_header);
+-            const bool validBasicInfoRequest =
+-                request->flavor == TASK_BASIC_INFO_32 &&
+-                request->task_info_outCnt >= TASK_BASIC_INFO_32_COUNT;
+-            if (!validBasicInfoRequest) {
+-                if (rcv_size < sizeof(mig_reply_error_t)) {
+-                    host_header->msgh_size = sizeof(mig_reply_error_t);
++            if (request->flavor == TASK_BASIC_INFO_32 &&
++                    request->task_info_outCnt >= TASK_BASIC_INFO_32_COUNT) {
++                if (rcv_size < sizeof(TaskInfoReply32)) {
++                    host_header->msgh_size = sizeof(TaskInfoReply32);
+                     result = MACH_RCV_TOO_LARGE;
+-                } else {
++                    break;
++                }
++
++                task_basic_info_32_data_t basicInfo = {};
++                mach_msg_type_number_t basicInfoCount =
++                    TASK_BASIC_INFO_32_COUNT;
++                kern_return_t kr = task_info(
++                    request->Head.msgh_request_port,
++                    TASK_BASIC_INFO_32,
++                    reinterpret_cast<task_info_t>(&basicInfo),
++                    &basicInfoCount);
++                if (kr == KERN_SUCCESS &&
++                        basicInfoCount != TASK_BASIC_INFO_32_COUNT) {
++                    kr = KERN_FAILURE;
++                }
++                if (kr != KERN_SUCCESS) {
+                     auto *error = reinterpret_cast<mig_reply_error_t *>(
+                         host_header);
+                     host_header->msgh_size = sizeof(*error);
+                     error->NDR = NDR_record;
+-                    error->RetCode = KERN_INVALID_ARGUMENT;
++                    error->RetCode = kr;
++                    break;
+                 }
++
++                auto *reply = reinterpret_cast<TaskInfoReply32 *>(host_header);
++                reply->NDR = NDR_record;
++                reply->RetCode = KERN_SUCCESS;
++                reply->task_info_outCnt = TASK_BASIC_INFO_32_COUNT;
++                memcpy(reply->task_info_out, &basicInfo, sizeof(basicInfo));
++                host_header->msgh_size = sizeof(*reply);
+                 break;
+             }
+-            if (rcv_size < sizeof(TaskInfoReply32)) {
+-                host_header->msgh_size = sizeof(TaskInfoReply32);
+-                result = MACH_RCV_TOO_LARGE;
++            if (request->flavor == MACH_TASK_BASIC_INFO &&
++                    request->task_info_outCnt >= MACH_TASK_BASIC_INFO_COUNT) {
++                static_assert(sizeof(mach_task_basic_info_data_t) == 48,
++                    "unexpected MACH_TASK_BASIC_INFO layout");
++                static_assert(MACH_TASK_BASIC_INFO_COUNT == 12,
++                    "unexpected MACH_TASK_BASIC_INFO_COUNT");
++                constexpr mach_msg_size_t replySize =
++                    sizeof(TaskInfoReplyHeader32) +
++                    MACH_TASK_BASIC_INFO_COUNT * sizeof(integer_t);
++                if (rcv_size < replySize) {
++                    host_header->msgh_size = replySize;
++                    result = MACH_RCV_TOO_LARGE;
++                    break;
++                }
++
++                mach_task_basic_info_data_t basicInfo = {};
++                mach_msg_type_number_t basicInfoCount =
++                    MACH_TASK_BASIC_INFO_COUNT;
++                kern_return_t kr = task_info(
++                    request->Head.msgh_request_port,
++                    MACH_TASK_BASIC_INFO,
++                    reinterpret_cast<task_info_t>(&basicInfo),
++                    &basicInfoCount);
++                if (kr == KERN_SUCCESS &&
++                        basicInfoCount != MACH_TASK_BASIC_INFO_COUNT) {
++                    kr = KERN_FAILURE;
++                }
++                if (kr != KERN_SUCCESS) {
++                    auto *error = reinterpret_cast<mig_reply_error_t *>(
++                        host_header);
++                    host_header->msgh_size = sizeof(*error);
++                    error->NDR = NDR_record;
++                    error->RetCode = kr;
++                    break;
++                }
++
++                const uint64_t memLimit = LC32ConfiguredMemoryLimitBytes();
++                basicInfo.virtual_size = std::min<mach_vm_size_t>(
++                    basicInfo.virtual_size, memLimit);
++                basicInfo.resident_size = std::min<mach_vm_size_t>(
++                    basicInfo.resident_size, memLimit);
++                basicInfo.resident_size_max = std::min<mach_vm_size_t>(
++                    basicInfo.resident_size_max, memLimit);
++
++                auto *reply = reinterpret_cast<TaskInfoReplyHeader32 *>(
++                    host_header);
++                reply->NDR = NDR_record;
++                reply->RetCode = KERN_SUCCESS;
++                reply->task_info_outCnt = MACH_TASK_BASIC_INFO_COUNT;
++                memcpy(reply + 1, &basicInfo, sizeof(basicInfo));
++                host_header->msgh_size = replySize;
+                 break;
+             }
++            if (request->flavor == TASK_VM_INFO &&
++                    request->task_info_outCnt > 0) {
++                task_vm_info_data_t vmInfo = {};
++                mach_msg_type_number_t vmInfoCount = TASK_VM_INFO_COUNT;
++                kern_return_t kr = task_info(
++                    request->Head.msgh_request_port,
++                    TASK_VM_INFO,
++                    reinterpret_cast<task_info_t>(&vmInfo),
++                    &vmInfoCount);
++                if (kr != KERN_SUCCESS) {
++                    auto *error = reinterpret_cast<mig_reply_error_t *>(
++                        host_header);
++                    host_header->msgh_size = sizeof(*error);
++                    error->NDR = NDR_record;
++                    error->RetCode = kr;
++                    break;
++                }
++                const mach_msg_type_number_t boundedHostCount =
++                    std::min<mach_msg_type_number_t>(
++                        vmInfoCount, TASK_VM_INFO_COUNT);
++                const mach_msg_type_number_t copyWords =
++                    std::min<mach_msg_type_number_t>(
++                        boundedHostCount, request->task_info_outCnt);
++                const mach_msg_size_t replySize =
++                    static_cast<mach_msg_size_t>(
++                        sizeof(TaskInfoReplyHeader32) +
++                        copyWords * sizeof(integer_t));
++                if (rcv_size < replySize) {
++                    host_header->msgh_size = replySize;
++                    result = MACH_RCV_TOO_LARGE;
++                    break;
++                }
+ 
+-            task_basic_info_32_data_t basicInfo = {};
+-            mach_msg_type_number_t basicInfoCount =
+-                TASK_BASIC_INFO_32_COUNT;
+-            kern_return_t kr = task_info(
+-                request->Head.msgh_request_port,
+-                TASK_BASIC_INFO_32,
+-                reinterpret_cast<task_info_t>(&basicInfo),
+-                &basicInfoCount);
+-            if (kr == KERN_SUCCESS &&
+-                    basicInfoCount != TASK_BASIC_INFO_32_COUNT) {
+-                kr = KERN_FAILURE;
++                const uint64_t memLimit = LC32ConfiguredMemoryLimitBytes();
++                vmInfo.virtual_size = std::min<mach_vm_size_t>(
++                    vmInfo.virtual_size, memLimit);
++                vmInfo.resident_size = std::min<mach_vm_size_t>(
++                    vmInfo.resident_size, memLimit);
++                vmInfo.resident_size_peak = std::min<mach_vm_size_t>(
++                    vmInfo.resident_size_peak, memLimit);
++                vmInfo.phys_footprint = std::min<mach_vm_size_t>(
++                    vmInfo.phys_footprint, memLimit);
++                vmInfo.page_size = static_cast<integer_t>(DYN_PAGE_SIZE);
++
++                auto *reply = reinterpret_cast<TaskInfoReplyHeader32 *>(
++                    host_header);
++                reply->NDR = NDR_record;
++                reply->RetCode = KERN_SUCCESS;
++                reply->task_info_outCnt = copyWords;
++                memcpy(reply + 1, &vmInfo, copyWords * sizeof(integer_t));
++                host_header->msgh_size = replySize;
++                break;
+             }
+-            if (kr != KERN_SUCCESS) {
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++            } else {
+                 auto *error = reinterpret_cast<mig_reply_error_t *>(
+                     host_header);
+                 host_header->msgh_size = sizeof(*error);
+                 error->NDR = NDR_record;
+-                error->RetCode = kr;
+-                break;
++                error->RetCode = KERN_INVALID_ARGUMENT;
+             }
+-
+-            auto *reply = reinterpret_cast<TaskInfoReply32 *>(host_header);
+-            reply->NDR = NDR_record;
+-            reply->RetCode = KERN_SUCCESS;
+-            reply->task_info_outCnt = TASK_BASIC_INFO_32_COUNT;
+-            memcpy(reply->task_info_out, &basicInfo, sizeof(basicInfo));
+-            host_header->msgh_size = sizeof(*reply);
+             break;
+         }
+         case 3605: // thread_suspend
+@@ -4257,6 +4581,9 @@ int guest_setxattr(u32 guest_path, u32 guest_name, u32 guest_value,
+ 
+ int guest_sigaction(int sig, u32 guest_act, u32 guest_oact) {
+     static sigaction_32 host_actions[SIGUSR2 + 1];
++    if (sig < 0 || sig > SIGUSR2) {
++        return return_with_carry_direct(EINVAL, true);
++    }
+     if (guest_oact) {
+         Dynarmic_mem_1write(guest_oact, sizeof(sigaction_32), (char *)&host_actions[sig]);
+     }
+@@ -4264,6 +4591,9 @@ int guest_sigaction(int sig, u32 guest_act, u32 guest_oact) {
+         LC32_DEBUG_PRINTF("LC32: sigaction: 0x%08x -> ", host_actions[sig]._sa_handler);
+         Dynarmic_mem_1read(guest_act, sizeof(sigaction_32), (char *)&host_actions[sig]);
+         LC32_DEBUG_PRINTF("LC32: 0x%08x\n", host_actions[sig]._sa_handler);
++        if (sig == SIGPIPE && host_actions[sig]._sa_handler == 1u) {
++            signal(SIGPIPE, SIG_IGN);
++        }
+     }
+     return 0;
+ }
+@@ -4664,6 +4994,102 @@ int guest_ioctl(int fildes, u32 request, u32 guest_r2) {
+             //case BIOCFLUSH:
+             //case BIOCPROMISC:
+             return syscallRetCarry(SYS_ioctl, fildes, request, guest_r2, 0,0,0,0);
++        case 0x20006601u: // FIOCLEX
++        case 0x20006602u: // FIONCLEX
++            return syscallRetCarry(SYS_ioctl, fildes, request, 0, 0, 0, 0, 0);
++        case 0x8004667eu: { // FIONBIO
++            static_assert(sizeof(int) == 4, "unexpected int size for FIONBIO");
++            int val = 0;
++            if (guest_r2 == 0 || !read_guest_memory_with_permissions(
++                    guest_r2, &val, sizeof(val), PROT_READ)) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            return syscallRetCarry(SYS_ioctl, fildes, FIONBIO, &val, 0, 0, 0, 0);
++        }
++        case 0x4004667fu: { // FIONREAD
++            static_assert(sizeof(int) == 4, "unexpected int size for FIONREAD");
++            if (guest_r2 == 0) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            int val = 0;
++            const int result = syscallRetCarry(
++                SYS_ioctl, fildes, FIONREAD, &val, 0, 0, 0, 0);
++            if (threadHandle.cpsr->hasCarry()) {
++                return result;
++            }
++            if (!write_guest_memory_with_permissions(
++                    guest_r2, &val, sizeof(val), PROT_WRITE)) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            return result;
++        }
++        case 0x40087468u: { // TIOCGWINSZ
++            static_assert(sizeof(struct winsize) == 8,
++                "unexpected Darwin winsize layout");
++            if (guest_r2 == 0) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            struct winsize ws = {};
++            const int result = syscallRetCarry(
++                SYS_ioctl, fildes, TIOCGWINSZ, &ws, 0, 0, 0, 0);
++            if (threadHandle.cpsr->hasCarry()) {
++                if (result == ENOTTY && isatty(fildes) == 1) {
++                    ws.ws_row = 24;
++                    ws.ws_col = 80;
++                    ws.ws_xpixel = 0;
++                    ws.ws_ypixel = 0;
++                    if (!write_guest_memory_with_permissions(
++                            guest_r2, &ws, sizeof(ws), PROT_WRITE)) {
++                        return return_with_carry_direct(EFAULT, true);
++                    }
++                    return return_with_carry_direct(0, false);
++                }
++                return result;
++            }
++            if (!write_guest_memory_with_permissions(
++                    guest_r2, &ws, sizeof(ws), PROT_WRITE)) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            return result;
++        }
++        case 0x402c7413u: { // TIOCGETA (ARM32 struct termios = 44 bytes)
++            struct Termios32 {
++                uint32_t c_iflag;
++                uint32_t c_oflag;
++                uint32_t c_cflag;
++                uint32_t c_lflag;
++                uint8_t c_cc[20];
++                uint32_t c_ispeed;
++                uint32_t c_ospeed;
++            };
++            static_assert(sizeof(Termios32) == 44,
++                "unexpected ARM32 termios layout");
++            if (guest_r2 == 0) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            struct termios hostTermios = {};
++            const int result = syscallRetCarry(
++                SYS_ioctl, fildes, TIOCGETA, &hostTermios, 0, 0, 0, 0);
++            if (threadHandle.cpsr->hasCarry()) {
++                return result;
++            }
++            Termios32 guestTermios = {};
++            guestTermios.c_iflag = static_cast<uint32_t>(hostTermios.c_iflag);
++            guestTermios.c_oflag = static_cast<uint32_t>(hostTermios.c_oflag);
++            guestTermios.c_cflag = static_cast<uint32_t>(hostTermios.c_cflag);
++            guestTermios.c_lflag = static_cast<uint32_t>(hostTermios.c_lflag);
++            const size_t ccCopy = std::min(
++                sizeof(guestTermios.c_cc), sizeof(hostTermios.c_cc));
++            memcpy(guestTermios.c_cc, hostTermios.c_cc, ccCopy);
++            guestTermios.c_ispeed = static_cast<uint32_t>(hostTermios.c_ispeed);
++            guestTermios.c_ospeed = static_cast<uint32_t>(hostTermios.c_ospeed);
++            if (!write_guest_memory_with_permissions(
++                    guest_r2, &guestTermios, sizeof(guestTermios),
++                    PROT_WRITE)) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            return result;
++        }
+         case LC32_SIOCGIFCONF32:
+             return guest_siocgifconf32(fildes, guest_r2);
+         case SIOCGIFFLAGS:
+@@ -4690,12 +5116,24 @@ int guest_ioctl(int fildes, u32 request, u32 guest_r2) {
+         case 0x80046804: // FIXME?
+             return -1;
+     }
+-    printf("Unhandled ioctl request: %d (0x%x)\n", request, request);
+-    SetPendingGuestCrashMessage(
+-        "Unhandled ioctl request %u (0x%x)", request, request);
+-    Dynarmic_current_user_callbacks()->ExceptionRaised(
+-        0xDEADDEAD, Dynarmic::A32::Exception::Yield);
+-    return -1;
++    {
++        static std::mutex warnMutex;
++        static std::unordered_set<u32> loggedRequests;
++        bool shouldLog = false;
++        {
++            std::lock_guard<std::mutex> lock(warnMutex);
++            if (loggedRequests.size() < 128 &&
++                    loggedRequests.insert(request).second) {
++                shouldLog = true;
++            }
++        }
++        if (shouldLog) {
++            fprintf(stderr,
++                "LC32: unhandled ioctl request 0x%x (fd=%d), returning ENOTTY\n",
++                request, fildes);
++        }
++    }
++    return return_with_carry_direct(ENOTTY, true);
+ }
+ 
+ int guest_pthread_sigmask(int how, u32 guest_set, u32 guest_oldset) {
+@@ -4923,6 +5361,7 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
+         case F_OFD_GETLKPID:
+             return GuestFcntlGetLock(fildes, cmd, guest_r2);
+         case F_FULLFSYNC:
++        case F_BARRIERFSYNC:
+             return debugger_aware_host_wait(
+                 [&] {
+                     return syscallRetCarry(
+@@ -4930,6 +5369,30 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
+                         guest_r2, 0, 0, 0, 0);
+                 },
+                 return_with_carry_direct(EINTR, true));
++        case F_SETNOSIGPIPE:
++        case F_SINGLE_WRITER: {
++            const int result = syscallRetCarry(
++                SYS_fcntl, fildes, cmd, guest_r2, 0, 0, 0, 0);
++            if (threadHandle.cpsr->hasCarry() &&
++                    (result == EINVAL || result == ENOTSUP ||
++                     result == EOPNOTSUPP || result == ENOSYS)) {
++                return return_with_carry_direct(0, false);
++            }
++            return result;
++        }
++        case F_GETNOSIGPIPE: {
++            const int result = syscallRetCarry(
++                SYS_fcntl, fildes, cmd, 0, 0, 0, 0, 0);
++            if (threadHandle.cpsr->hasCarry() &&
++                    (result == EINVAL || result == ENOTSUP ||
++                     result == EOPNOTSUPP || result == ENOSYS)) {
++                return return_with_carry_direct(0, false);
++            }
++            return result;
++        }
++        case F_GETPROTECTIONCLASS:
++        case F_SETPROTECTIONCLASS:
++            return return_with_carry_direct(0, false);
+         case F_ADDFILESIGS:
+         case F_ADDFILESIGS_RETURN:
+         {
+@@ -4985,9 +5448,14 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
+         case F_CHECK_LV:
+             return 0;
+         // r2 is a pointer
+-        case F_GETPATH: {
++        case F_GETPATH:
++        case F_GETPATH_NOFIRMLINK: {
+             char host_r2[PATH_MAX] = {};
+             int result = syscallRetCarry(SYS_fcntl, fildes, cmd, host_r2, 0,0,0,0);
++            if(threadHandle.cpsr->hasCarry() && cmd == F_GETPATH_NOFIRMLINK &&
++                    (result == EINVAL || result == ENOTSUP || result == ENOSYS)) {
++                result = syscallRetCarry(SYS_fcntl, fildes, F_GETPATH, host_r2, 0,0,0,0);
++            }
+             if(threadHandle.cpsr->hasCarry()) {
+                 return result;
+             }
+@@ -5041,13 +5509,24 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
+             Dynarmic_mem_1write(guest_r2, sizeof(struct log2phys), (char *)&host_r2);
+             return result;
+         }
+-        default:
+-            printf("Unhandled fcntl command: %d\n", cmd);
+-            SetPendingGuestCrashMessage(
+-                "Unhandled fcntl command %d", cmd);
+-            Dynarmic_current_user_callbacks()->ExceptionRaised(
+-                0xDEADDEAD, Dynarmic::A32::Exception::Yield);
+-            return syscallRetCarry(SYS_fcntl, fildes, cmd, guest_r2, 0,0,0,0);
++        default: {
++            static std::mutex warnMutex;
++            static std::unordered_set<int> loggedCommands;
++            bool shouldLog = false;
++            {
++                std::lock_guard<std::mutex> lock(warnMutex);
++                if (loggedCommands.size() < 128 &&
++                        loggedCommands.insert(cmd).second) {
++                    shouldLog = true;
++                }
++            }
++            if (shouldLog) {
++                fprintf(stderr,
++                    "LC32: unhandled fcntl command %d (fd=%d), returning EINVAL\n",
++                    cmd, fildes);
++            }
++            return return_with_carry_direct(EINVAL, true);
++        }
+     }
+ }
+ 
+-- 
+2.53.0.windows.1

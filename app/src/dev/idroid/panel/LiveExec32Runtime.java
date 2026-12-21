@@ -9,7 +9,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -19,7 +22,11 @@ import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
@@ -40,12 +47,32 @@ final class LiveExec32Runtime {
     static final String DOWNLOADS_DIR_NAME = "liveexec32-downloads";
     static final String BUNDLE_STAGE_DIR_NAME = "liveexec32-bundle";
     static final String INSTALLING_MARKER = ".liveexec32-installing";
+    static final String BUNDLE_STAMP_NAME = ".idroid-bundle-stamp";
+
+    private static final int MAX_HTTP_ATTEMPTS = 3;
+    private static final int MAX_HTTP_REDIRECTS = 5;
+    private static final Pattern MCM_IDENTIFIER =
+            Pattern.compile("<key>MCMMetadataIdentifier</key>\\s*<string>([^<]+)</string>");
 
     static final String RAMDISK_IPSW_URL =
-            "http://appldnld.apple.com/ios10.3.3/091-23384-20170719-CA966D80-6977-11E7-9F96-3E9100BA0AE3/iPhone_4.0_32bit_10.3.3_14G60_Restore.ipsw";
+            "https://secure-appldnld.apple.com/ios10.3.3/091-23384-20170719-CA966D80-6977-11E7-9F96-3E9100BA0AE3/iPhone_4.0_32bit_10.3.3_14G60_Restore.ipsw";
     static final String RAMDISK_MEMBER = "058-75249-062.dmg";
     static final String RAMDISK_SHA256 =
             "d50dff8eae1a17cc91369929fdea4dc0cdf815c6b8e11f5809cc16629f3f1a44";
+
+    static final class LogEntry {
+        final String appLabel;
+        final File file;
+        final long lastModified;
+        final long size;
+
+        LogEntry(String appLabel, File file, long lastModified, long size) {
+            this.appLabel = appLabel;
+            this.file = file;
+            this.lastModified = lastModified;
+            this.size = size;
+        }
+    }
 
     static final class RamdiskInfo {
         final String member, sha256, payloadSha256, url;
@@ -120,6 +147,121 @@ final class LiveExec32Runtime {
         return isInstalled(new File(home, "root"));
     }
 
+    static String computeBundleStamp(File manifestFile) throws IOException {
+        return sha256File(manifestFile);
+    }
+
+    static String computeBundleStamp(InputStream in) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
+        byte[] buf = new byte[16384];
+        for (int n; (n = in.read(buf)) != -1; ) {
+            digest.update(buf, 0, n);
+        }
+        return toHex(digest.digest());
+    }
+
+    static void writeBundleStamp(File root, String stamp) throws IOException {
+        if (stamp == null || stamp.trim().isEmpty()) return;
+        File rt = runtimeDir(root);
+        if (!rt.isDirectory() && !rt.mkdirs()) {
+            throw new IOException("cannot create " + rt);
+        }
+        File target = new File(rt, BUNDLE_STAMP_NAME);
+        File tmp = new File(rt, BUNDLE_STAMP_NAME + ".tmp");
+        try {
+            Files.write(tmp.toPath(), (stamp.trim() + "\n").getBytes(StandardCharsets.UTF_8));
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        }
+    }
+
+    static boolean needsUpgrade(File root, String expectedStamp) {
+        if (expectedStamp == null || expectedStamp.trim().isEmpty()) return false;
+        File stampFile = new File(runtimeDir(root), BUNDLE_STAMP_NAME);
+        if (!stampFile.isFile()) return true;
+        try {
+            String actual = new String(Files.readAllBytes(stampFile.toPath()), StandardCharsets.UTF_8).trim();
+            return !expectedStamp.trim().equalsIgnoreCase(actual);
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    static List<LogEntry> listRecentLogs(File root, int maxCount) {
+        List<LogEntry> found = new ArrayList<>();
+        if (root == null || maxCount <= 0) return found;
+        File containers = new File(root, "private/var/mobile/Containers/Data/Application");
+        File[] dirs = containers.listFiles(File::isDirectory);
+        if (dirs == null) return found;
+        for (File dir : dirs) {
+            File docs = new File(dir, "Documents");
+            if (!docs.isDirectory()) continue;
+            String label = null;
+            for (String name : new String[] { "LiveExec32.log", "LiveExec32.old.log" }) {
+                File log = new File(docs, name);
+                if (!log.isFile()) continue;
+                if (label == null) label = resolveContainerLabel(dir);
+                found.add(new LogEntry(label, log, log.lastModified(), log.length()));
+            }
+        }
+        found.sort((a, b) -> {
+            int cmp = Long.compare(b.lastModified, a.lastModified);
+            return cmp != 0 ? cmp : a.file.getPath().compareTo(b.file.getPath());
+        });
+        if (found.size() > maxCount) {
+            return new ArrayList<>(found.subList(0, maxCount));
+        }
+        return found;
+    }
+
+    private static String resolveContainerLabel(File containerDir) {
+        File meta = new File(containerDir, ".com.apple.mobile_container_manager.metadata.plist");
+        if (meta.isFile() && meta.length() > 0 && meta.length() <= 65536L) {
+            try {
+                byte[] bytes = Files.readAllBytes(meta.toPath());
+                if (bytes.length >= 6 && bytes[0] == 'b' && bytes[1] == 'p' && bytes[2] == 'l'
+                        && bytes[3] == 'i' && bytes[4] == 's' && bytes[5] == 't') {
+                    return containerDir.getName();
+                }
+                String xml = new String(bytes, StandardCharsets.UTF_8);
+                Matcher m = MCM_IDENTIFIER.matcher(xml);
+                if (m.find()) {
+                    String id = m.group(1).trim();
+                    if (!id.isEmpty()) return id;
+                }
+            } catch (IOException ignored) {
+                // Fall back to container directory name.
+            }
+        }
+        return containerDir.getName();
+    }
+
+    static String readLogTail(File file, int maxBytes) throws IOException {
+        if (file == null || !file.isFile() || maxBytes <= 0) return "";
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long len = raf.length();
+            long start = Math.max(0L, len - maxBytes);
+            int toRead = (int) (len - start);
+            byte[] buf = new byte[toRead];
+            raf.seek(start);
+            raf.readFully(buf);
+            int offset = 0;
+            if (start > 0) {
+                while (offset < buf.length && offset < 3 && (buf[offset] & 0xc0) == 0x80) {
+                    offset++;
+                }
+            }
+            return new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
+        }
+    }
+
     static void deleteRecursively(File f) {
         if (f == null || !Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS)) return;
         if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
@@ -169,7 +311,7 @@ final class LiveExec32Runtime {
             throw new IOException("cannot create " + parent);
         }
 
-        long archiveSize = probeContentLength(ipswUrl, userAgent);
+        long archiveSize = probeContentLength(ipswUrl, userAgent, cancelled);
         if (archiveSize < 22) throw new IOException("invalid remote IPSW size: " + archiveSize);
 
         long tailLen = Math.min(archiveSize, 65557L);
@@ -306,105 +448,204 @@ final class LiveExec32Runtime {
         return null;
     }
 
-    private static long probeContentLength(String url, String userAgent) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestMethod("HEAD");
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(30000);
-        c.setRequestProperty("User-Agent", userAgent);
-        try {
-            int code = c.getResponseCode();
-            if (code == 200 || code == 206) {
-                long len = c.getContentLengthLong();
-                if (len > 0) return len;
+    private static boolean isRedirect(int code) {
+        return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+    }
+
+    private static HttpURLConnection openWithRedirects(String url, String method, String userAgent,
+            String rangeHeader, AtomicBoolean cancelled) throws IOException {
+        String current = url;
+        String currentMethod = method;
+        for (int hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+            if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+            URI parsedUri;
+            URL parsed;
+            try {
+                parsedUri = new URI(current);
+                parsed = parsedUri.toURL();
+            } catch (URISyntaxException | IllegalArgumentException e) {
+                throw new IOException("invalid HTTP URL: " + current, e);
             }
-        } finally {
-            c.disconnect();
+            String protocol = parsed.getProtocol();
+            if (!"http".equalsIgnoreCase(protocol) && !"https".equalsIgnoreCase(protocol)) {
+                throw new IOException("unsupported redirect scheme: " + protocol);
+            }
+            HttpURLConnection c = (HttpURLConnection) parsed.openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod(currentMethod);
+            c.setConnectTimeout(20000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", userAgent);
+            if (rangeHeader != null) {
+                c.setRequestProperty("Range", rangeHeader);
+            }
+            int code;
+            try {
+                code = c.getResponseCode();
+            } catch (IOException e) {
+                c.disconnect();
+                throw e;
+            }
+            if (isRedirect(code)) {
+                String location = c.getHeaderField("Location");
+                c.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("HTTP " + code + " redirect without Location header");
+                }
+                if (hop == MAX_HTTP_REDIRECTS) {
+                    throw new IOException("too many HTTP redirects (" + MAX_HTTP_REDIRECTS + ")");
+                }
+                try {
+                    current = parsedUri.resolve(location.trim()).toURL().toString();
+                } catch (IllegalArgumentException e) {
+                    throw new IOException("invalid redirect URL: " + location, e);
+                }
+                if (code == 303 && !"GET".equals(currentMethod) && !"HEAD".equals(currentMethod)) {
+                    currentMethod = "GET";
+                }
+                continue;
+            }
+            return c;
+        }
+        throw new IOException("too many HTTP redirects (" + MAX_HTTP_REDIRECTS + ")");
+    }
+
+    private static void sleepBackoff(int attempt, AtomicBoolean cancelled) throws InterruptedIOException {
+        if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+        long delayMs = 1000L << (attempt - 1); // 1s after attempt 1, 2s after attempt 2
+        try {
+            Thread.sleep(delayMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("cancelled");
+        }
+    }
+
+    private static long probeContentLength(String url, String userAgent, AtomicBoolean cancelled) throws IOException {
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= MAX_HTTP_ATTEMPTS; attempt++) {
+            HttpURLConnection c = null;
+            try {
+                c = openWithRedirects(url, "HEAD", userAgent, null, cancelled);
+                int code = c.getResponseCode();
+                if (code == 200 || code == 206) {
+                    long len = c.getContentLengthLong();
+                    if (len > 0) return len;
+                }
+                break;
+            } catch (InterruptedIOException e) {
+                throw e;
+            } catch (IOException e) {
+                lastError = e;
+                if (attempt < MAX_HTTP_ATTEMPTS) sleepBackoff(attempt, cancelled);
+            } finally {
+                if (c != null) c.disconnect();
+            }
         }
         // Fallback: GET bytes=0-0 and parse Content-Range total size.
-        HttpURLConnection r = (HttpURLConnection) new URL(url).openConnection();
-        r.setConnectTimeout(20000);
-        r.setReadTimeout(30000);
-        r.setRequestProperty("User-Agent", userAgent);
-        r.setRequestProperty("Range", "bytes=0-0");
-        try {
-            int code = r.getResponseCode();
-            String cr = r.getHeaderField("Content-Range");
-            if (code == 206 && cr != null) {
-                int slash = cr.lastIndexOf('/');
-                if (slash > 0) return Long.parseLong(cr.substring(slash + 1).trim());
+        for (int attempt = 1; attempt <= MAX_HTTP_ATTEMPTS; attempt++) {
+            HttpURLConnection r = null;
+            try {
+                r = openWithRedirects(url, "GET", userAgent, "bytes=0-0", cancelled);
+                int code = r.getResponseCode();
+                String cr = r.getHeaderField("Content-Range");
+                if (code == 206 && cr != null) {
+                    int slash = cr.lastIndexOf('/');
+                    if (slash > 0) return Long.parseLong(cr.substring(slash + 1).trim());
+                }
+                throw new IOException("server did not report Content-Range (HTTP " + code + ")");
+            } catch (InterruptedIOException e) {
+                throw e;
+            } catch (NumberFormatException e) {
+                throw new IOException("invalid Content-Range header", e);
+            } catch (IOException e) {
+                lastError = e;
+                if (attempt < MAX_HTTP_ATTEMPTS) sleepBackoff(attempt, cancelled);
+            } finally {
+                if (r != null) r.disconnect();
             }
-            throw new IOException("server did not report Content-Range (HTTP " + code + ")");
-        } catch (NumberFormatException e) {
-            throw new IOException("invalid Content-Range header", e);
-        } finally {
-            r.disconnect();
         }
+        throw lastError != null ? lastError : new IOException("unable to probe remote IPSW size");
     }
 
     private static byte[] fetchRange(String url, long start, long end, String userAgent,
             AtomicBoolean cancelled, Progress progress, long before, long total) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(30000);
-        c.setRequestProperty("User-Agent", userAgent);
-        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
-        try {
-            int code = c.getResponseCode();
-            if (code != 206 && !(code == 200 && start == 0)) {
-                throw new IOException(new URL(url).getHost() + " answered " + code);
-            }
-            ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(end - start + 1, 1 << 20));
-            byte[] buf = new byte[16384];
-            long want = end - start + 1;
-            long got = 0;
-            try (InputStream in = c.getInputStream()) {
-                while (got < want) {
-                    if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
-                    int toRead = (int) Math.min(buf.length, want - got);
-                    int n = in.read(buf, 0, toRead);
-                    if (n < 0) break;
-                    out.write(buf, 0, n);
-                    got += n;
-                    if (progress != null) progress.at(before + got, total);
+        String range = "bytes=" + start + "-" + end;
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= MAX_HTTP_ATTEMPTS; attempt++) {
+            HttpURLConnection c = null;
+            try {
+                c = openWithRedirects(url, "GET", userAgent, range, cancelled);
+                int code = c.getResponseCode();
+                if (code != 206 && !(code == 200 && start == 0)) {
+                    throw new IOException(c.getURL().getHost() + " answered " + code);
                 }
+                ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(end - start + 1, 1 << 20));
+                byte[] buf = new byte[16384];
+                long want = end - start + 1;
+                long got = 0;
+                try (InputStream in = c.getInputStream()) {
+                    while (got < want) {
+                        if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+                        int toRead = (int) Math.min(buf.length, want - got);
+                        int n = in.read(buf, 0, toRead);
+                        if (n < 0) break;
+                        out.write(buf, 0, n);
+                        got += n;
+                        if (progress != null) progress.at(before + got, total);
+                    }
+                }
+                if (got != want) throw new IOException("short HTTP range read: " + got + " of " + want);
+                return out.toByteArray();
+            } catch (InterruptedIOException e) {
+                throw e;
+            } catch (IOException e) {
+                lastError = e;
+                if (attempt < MAX_HTTP_ATTEMPTS) sleepBackoff(attempt, cancelled);
+            } finally {
+                if (c != null) c.disconnect();
             }
-            if (got != want) throw new IOException("short HTTP range read: " + got + " of " + want);
-            return out.toByteArray();
-        } finally {
-            c.disconnect();
         }
+        throw lastError != null ? lastError : new IOException("HTTP range fetch failed");
     }
 
     private static void downloadRangeToFile(String url, long start, long end, long want, File outFile,
             String userAgent, AtomicBoolean cancelled, Progress progress) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(30000);
-        c.setRequestProperty("User-Agent", userAgent);
-        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
-        try {
-            int code = c.getResponseCode();
-            if (code != 206) {
-                throw new IOException(new URL(url).getHost() + " answered " + code + " for range request");
-            }
-            byte[] buf = new byte[65536];
-            long got = 0;
-            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(outFile)) {
-                while (got < want) {
-                    if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
-                    int toRead = (int) Math.min(buf.length, want - got);
-                    int n = in.read(buf, 0, toRead);
-                    if (n < 0) break;
-                    out.write(buf, 0, n);
-                    got += n;
-                    if (progress != null) progress.at(got, want);
+        String range = "bytes=" + start + "-" + end;
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= MAX_HTTP_ATTEMPTS; attempt++) {
+            HttpURLConnection c = null;
+            try {
+                c = openWithRedirects(url, "GET", userAgent, range, cancelled);
+                int code = c.getResponseCode();
+                if (code != 206) {
+                    throw new IOException(c.getURL().getHost() + " answered " + code + " for range request");
                 }
+                byte[] buf = new byte[65536];
+                long got = 0;
+                try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(outFile)) {
+                    while (got < want) {
+                        if (cancelled != null && cancelled.get()) throw new InterruptedIOException("cancelled");
+                        int toRead = (int) Math.min(buf.length, want - got);
+                        int n = in.read(buf, 0, toRead);
+                        if (n < 0) break;
+                        out.write(buf, 0, n);
+                        got += n;
+                        if (progress != null) progress.at(got, want);
+                    }
+                }
+                if (got != want) throw new IOException("short ramdisk download: " + got + " of " + want);
+                return;
+            } catch (InterruptedIOException e) {
+                throw e;
+            } catch (IOException e) {
+                lastError = e;
+                if (attempt < MAX_HTTP_ATTEMPTS) sleepBackoff(attempt, cancelled);
+            } finally {
+                if (c != null) c.disconnect();
             }
-            if (got != want) throw new IOException("short ramdisk download: " + got + " of " + want);
-        } finally {
-            c.disconnect();
         }
+        throw lastError != null ? lastError : new IOException("ramdisk download failed");
     }
 
     private static void inflateAndVerify(File compFile, File destFile, ZipEntryMeta meta,

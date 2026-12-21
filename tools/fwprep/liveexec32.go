@@ -635,6 +635,29 @@ func validateLiveExec32Runtime(runtimeDir string) (string, machoSliceInfo, error
 			return "", machoSliceInfo{}, fmt.Errorf("missing required runtime file: %s", p)
 		}
 	}
+	mustNonEmptyLib := []string{
+		filepath.Join(runtimeDir, "RootFS", "usr", "lib", "libSystem.B.dylib"),
+		filepath.Join(runtimeDir, "RootFS", "usr", "lib", "libstdc++.6.dylib"),
+	}
+	for _, p := range mustNonEmptyLib {
+		st, err := os.Lstat(p)
+		if err != nil {
+			return "", machoSliceInfo{}, fmt.Errorf("missing required runtime library: %s", p)
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil || !liveExec32SymlinkSafe(runtimeDir, p, target) {
+				return "", machoSliceInfo{}, fmt.Errorf("unsafe runtime library symlink: %s", p)
+			}
+			st, err = os.Stat(p)
+			if err != nil {
+				return "", machoSliceInfo{}, fmt.Errorf("broken runtime library symlink: %s", p)
+			}
+		}
+		if !st.Mode().IsRegular() || st.Size() == 0 {
+			return "", machoSliceInfo{}, fmt.Errorf("invalid or empty required runtime library: %s", p)
+		}
+	}
 	_, slices, err := readMachOFile(filepath.Join(runtimeDir, exeName))
 	if err != nil {
 		return "", machoSliceInfo{}, err
@@ -868,6 +891,12 @@ func updateAppInfoPlist(info map[string]any, runtimeMinOS string) error {
 	if orig, ok := info["MinimumOSVersion"].(string); !ok || !isValidVersion(orig) || compareVersions(orig, runtimeMinOS) < 0 {
 		info["MinimumOSVersion"] = runtimeMinOS
 	}
+	delete(info, "UISupportedDevices")
+	if lsMin, ok := info["LSMinimumSystemVersion"].(string); ok {
+		if !isValidVersion(lsMin) || compareVersions(lsMin, runtimeMinOS) < 0 {
+			info["LSMinimumSystemVersion"] = runtimeMinOS
+		}
+	}
 	archKeys := map[string]bool{
 		"armv6": true, "armv7": true, "armv7s": true, "arm64": true, "arm64e": true,
 	}
@@ -993,6 +1022,9 @@ func liveExec32Prepare(runtimeDir, appDir string) (status, detail string, err er
 		return "", "", err
 	}
 	for _, e := range rtFwEntries {
+		if e.Name() == "LC32HelpUI.framework" {
+			continue
+		}
 		if _, err := os.Lstat(filepath.Join(appFw, e.Name())); err == nil {
 			return "", "", fmt.Errorf("framework collision: %s", e.Name())
 		}
@@ -1026,6 +1058,9 @@ func liveExec32Prepare(runtimeDir, appDir string) (status, detail string, err er
 		return "", "", err
 	}
 	for _, e := range rtFwEntries {
+		if e.Name() == "LC32HelpUI.framework" {
+			continue
+		}
 		if err := copyTreePreserveLinks(filepath.Join(rtFw, e.Name()), filepath.Join(appFw, e.Name())); err != nil {
 			return "", "", err
 		}

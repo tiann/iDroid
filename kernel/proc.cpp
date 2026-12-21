@@ -1427,9 +1427,88 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->stopped = 0;
   guest_signals_on_exec(th);
   set_lc32_shim(exe.is_lc32_shim);
-  // Configure LiveExec32/Dynarmic JIT mapping mode automatically before dyld runs static
-  // constructors unless the caller already provided an explicit override.
+  // Configure LiveExec32/Dynarmic runtime environment from optional global.env and JIT
+  // mapping mode automatically before dyld runs static constructors unless the caller
+  // already provided an explicit override.
   if (exe.is_lc32_shim) {
+    char env_host[path::kMax];
+    if (path::resolve("/private/var/idroid/lc32-env/global.env", true, env_host) == 0) {
+      int efd = open(env_host, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      if (efd >= 0) {
+        struct stat est;
+        if (fstat(efd, &est) == 0 && S_ISREG(est.st_mode)) {
+          constexpr size_t kMaxEnvFile = 16384;
+          char buf[kMaxEnvFile + 1];
+          size_t total = 0;
+          while (total < kMaxEnvFile) {
+            ssize_t r = read(efd, buf + total, kMaxEnvFile - total);
+            if (r < 0) {
+              if (errno == EINTR) continue;
+              break;
+            }
+            if (r == 0) break;
+            total += static_cast<size_t>(r);
+          }
+          buf[total] = '\0';
+          char* line = buf;
+          while (line < buf + total) {
+            char* nl = strchr(line, '\n');
+            if (nl) *nl = '\0';
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
+              line[--len] = '\0';
+            }
+            while (*line == ' ' || *line == '\t') ++line;
+            if (*line && *line != '#') {
+              const char* eq = strchr(line, '=');
+              if (eq && eq > line) {
+                size_t klen = static_cast<size_t>(eq - line);
+                bool key_ok = true;
+                for (size_t k = 0; k < klen; ++k) {
+                  char ch = line[k];
+                  if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_')) {
+                    key_ok = false;
+                    break;
+                  }
+                }
+                bool allowed = key_ok &&
+                               ((klen >= 5 && strncmp(line, "LC32_", 5) == 0) ||
+                                (klen >= 16 && strncmp(line, "CLASSIC_OVERRIDE", 16) == 0) ||
+                                (klen >= 9 && strncmp(line, "DYNARMIC_", 9) == 0) ||
+                                (klen >= 20 && strncmp(line, "NATIVE_GUEST_THREADS", 20) == 0));
+                if (allowed) {
+                  bool exists = false;
+                  for (int i = 0; i < nenv; ++i) {
+                    if (strncmp(envp[i], line, klen) == 0 && envp[i][klen] == '=') {
+                      exists = true;
+                      break;
+                    }
+                  }
+                  if (!exists) {
+                    char* dup = strdup(line);
+                    if (dup) {
+                      char** new_envp = static_cast<char**>(
+                          realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+                      if (new_envp) {
+                        envp = new_envp;
+                        envp[nenv++] = dup;
+                        envp[nenv] = nullptr;
+                      } else {
+                        free(dup);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (!nl) break;
+            line = nl + 1;
+          }
+        }
+        close(efd);
+      }
+    }
     bool has_dual_mapped = false;
     for (int i = 0; i < nenv; ++i) {
       if (strncmp(envp[i], "DYNARMIC_DUAL_MAPPED=", 21) == 0) {

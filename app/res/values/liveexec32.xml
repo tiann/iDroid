@@ -11,4 +11,15 @@
     <string name="settings_liveexec32_download_failed">Could not set up LiveExec32. 32-bit app support stays off.\n\n%1$s</string>
     <string name="settings_liveexec32_not_bundled">This APK was built without the bundled LiveExec32 runtime.</string>
     <string name="ipa_liveexec32_prepare_failed">LiveExec32 could not prepare this 32-bit app: %1$s</string>
+    <string name="settings_liveexec32_need_ios">Install iOS first before enabling 32-bit apps (LiveExec32).</string>
+    <string name="liveexec32_logs_title">32-bit app logs</string>
+    <string name="liveexec32_logs_detail">View recent LiveExec32 logs from 32-bit apps</string>
+    <string name="liveexec32_logs_empty">No 32-bit app logs yet.</string>
+    <string name="liveexec32_logs_read_failed">Could not read log: %1$s</string>
+    <string name="liveexec32_reassemble_title">Reassemble runtime</string>
+    <string name="liveexec32_reassemble_detail">Rebuild LiveExec32.app offline from the bundled runtime and cached iOS 10.3.3 ramdisk</string>
+    <string name="liveexec32_reassemble_working">Reassembling LiveExec32 runtime…</string>
+    <string name="liveexec32_reassemble_done">LiveExec32 runtime reassembled.</string>
+    <string name="liveexec32_reassemble_no_ramdisk">Cached iOS 10.3.3 ramdisk is missing or invalid. Re-enable LiveExec32 while online to download it.</string>
+    <string name="liveexec32_reassemble_failed">Could not reassemble LiveExec32 runtime.\n\n%1$s</string>
 </resources>

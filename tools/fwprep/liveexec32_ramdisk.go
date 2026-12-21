@@ -3,7 +3,7 @@
 // Clean-room IMG3 unwrapper and on-device LiveExec32 assembly from:
 //   1. The open-source LiveExec32 payload bundled in idroid.apk (assets/liveexec32/)
 //   2. Apple's unmodified iOS 10.3.3 32-bit restore ramdisk (058-75249-062.dmg),
-//      fetched on-device directly from appldnld.apple.com.
+//      fetched on-device directly from secure-appldnld.apple.com.
 //
 // No Apple binaries are ever stored in this repository or in idroid.apk.
 package main
@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	lc32RamdiskIPSWURL         = "http://appldnld.apple.com/ios10.3.3/091-23384-20170719-CA966D80-6977-11E7-9F96-3E9100BA0AE3/iPhone_4.0_32bit_10.3.3_14G60_Restore.ipsw"
+	lc32RamdiskIPSWURL         = "https://secure-appldnld.apple.com/ios10.3.3/091-23384-20170719-CA966D80-6977-11E7-9F96-3E9100BA0AE3/iPhone_4.0_32bit_10.3.3_14G60_Restore.ipsw"
 	lc32RamdiskComponent       = "058-75249-062.dmg"
 	lc32RamdiskComponentSHA256 = "d50dff8eae1a17cc91369929fdea4dc0cdf815c6b8e11f5809cc16629f3f1a44"
 	lc32RamdiskPayloadSHA256   = "3564d16366b053503107288be6cb335b2283cf14838ab64a88017c17a2a6a1bc"
