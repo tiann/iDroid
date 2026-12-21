@@ -58,6 +58,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * still stands, still, for a second or so. Then iOS takes it away, moving: the frames that
  * come after the word are that, and when they stop (or after a while, if the Home Screen
  * keeps moving) the Home Screen is there.
+ *
+ * Coming back to a running guest can play a short unlock transition instead (UnlockAnimation,
+ * off unless Settings asks for it): the picture the panel already has, enlarged a little and
+ * settling into its rectangle. The rectangle touches are read against never moves; only
+ * where the picture is drawn does, for less than half a second, and a touch ends it.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener, MouseState.Output {
     /**
@@ -281,6 +286,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private static volatile long layerFramesAtBoot;
     private boolean waking;            // main thread: the touch under way is the side button
+    private boolean wakingPressed;     // main thread: that touch pressed it (not an automatic wake)
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private volatile boolean failed;  // the boot ended: the word and its reason are the screen, and the layer is hidden
     private final Object drawLock = new Object();  // one drawing at a time: the link's thread, the main one, a boot's
@@ -291,6 +297,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
+    private final UnlockAnimation.Gate unlockGate = new UnlockAnimation.Gate();  // guarded by lock
+    private long unlockStart;          // guarded by lock; when the unlock transition began, 0 while none plays
+    private boolean unlockLayerPlaced; // guarded by lock; the GPU layer still carries the transition's rectangle
+    private final RectF visualScreen = new RectF();  // guarded by lock; where the picture is drawn, screen while no transition plays
     private boolean orientationSynced; // guarded by lock; resynced orientation once Home Screen appeared
     private static volatile BootStats orientationSyncedBoot;  // boot whose first Home Screen resync ran
     private boolean orientationResyncPosted;  // guarded by lock; orientationResync is yet to run
@@ -330,7 +340,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean ticking;           // main thread: a frame callback is pending
     private final Choreographer.FrameCallback tick = nanos -> {
         ticking = false;
-        draw();
+        boolean unlock;
+        synchronized (lock) { unlock = unlockStart != 0 || unlockLayerPlaced; }
+        boolean placed = draw();
+        // The GPU's layer is placed, not drawn: an unlock transition moves it each frame.
+        // A draw places it where it starts or ends the transition; where the draw could
+        // not (no surface yet), the state either side of it still owes the layer a place.
+        // An arm still waiting for its picture places nothing.
+        synchronized (lock) { unlock |= unlockStart != 0 || unlockLayerPlaced; }
+        if (unlock && !placed) placeLayer();
         keepMoving();
     };
 
@@ -412,6 +430,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         status = line;
         statusDetail = detail;
         failed = true;  // the layer stays the guest's: failed hides it in draw and placeLayer
+        synchronized (lock) {
+            unlockGate.cancel();
+            unlockStart = 0;
+        }
         draw();
     }
 
@@ -427,6 +449,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void setLink(PanelLink link) {
+        if (this.link != link) panelKnown = false;  // until the new link reports power
         if (mac && this.link != link) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
         int q;
         synchronized (lock) {
@@ -701,6 +724,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * null. The GPU layer is parented to the view that draws, so it follows onto that display.
      */
     void setExternalSurface(SurfaceView view, int width, int height) {
+        if (view != null) cancelUnlockAnimation();  // the transition is the phone panel's alone
         SurfaceHolder holder = view != null ? view.getHolder() : null;
         SurfaceView activeView;
         android.view.Surface activeSurface;
@@ -964,33 +988,206 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onLayout = r;
     }
 
-    /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */
-    private void placeLayer() {
-        int l, t, w, h, q;
-        float alpha;
+    /**
+     * The user has come back to the panel, or unlocked Android with it in front: play the
+     * unlock transition once the running guest's picture is there to settle. Main thread.
+     * A boot in progress keeps its own animation, and a watch, a Mac and an iPad (whose
+     * panel the fingers can zoom) have no such transition.
+     */
+    void armUnlockAnimation() {
         synchronized (lock) {
-            // SurfaceView stretches its surface to the view. Across rotation they
-            // can have opposite aspect ratios. Keep screen in view pixels for
-            // touches and zoom, and map both edges into the layer's parent.
-            float sx = 1, sy = 1;
-            if (!watch && !mac) {
-                sx = PhoneDisplay.surfaceScale(layoutWidth, surfaceWidth);
-                sy = PhoneDisplay.surfaceScale(layoutHeight, surfaceHeight);
-            }
-            l = Math.round(screen.left * sx);
-            t = Math.round(screen.top * sy);
-            w = Math.round(screen.right * sx) - l;
-            h = Math.round(screen.bottom * sy) - t;
-            q = quarterTurns;
-            alpha = shown(SystemClock.uptimeMillis());
+            if (watch || mac || zoomButton != null || failed || externalHolder != null
+                    || splashStart != 0) return;
+            unlockGate.arm(SystemClock.uptimeMillis());
         }
-        // A failure keeps the layer hidden here too: a relayout or a power update must not
-        // bring it back over the reason.
-        DisplayLink.alpha(this, failed ? 0 : alpha);
-        DisplayLink.panel(this, l, t, w, h, q, panelOn);
+        draw();
+        placeLayer();
+        keepMoving();
     }
 
-    private void draw() {
+    // Main thread: the Lock Screen setting's wanted state, and whether the panel's
+    // power state has been reported at all (a recreated panel's initial lit is a
+    // guess, not knowledge, and pressing on it could wake a locked guest).
+    private final UnlockAnimation.LockGate lockGate = new UnlockAnimation.LockGate();
+    private boolean panelKnown;
+    private final Handler sideButtonHandler = new Handler(Looper.getMainLooper());
+
+    /**
+     * The user is leaving: iOS should lock, where Settings asks for its Lock Screen.
+     * The press happens now if the panel is known lit, or when its state lands if it
+     * is not known yet; a dark panel is never pressed, since the button toggles and
+     * pressing it would wake iOS behind the user's back. Main thread.
+     */
+    void lockGuest() {
+        wantGuestLocked(true);
+    }
+
+    /**
+     * The user is back: iOS should wake to its Lock Screen, where Settings asks for
+     * it. As lockGuest, in the other direction. Main thread.
+     */
+    void wakeGuest() {
+        wantGuestLocked(false);
+    }
+
+    /** A lock/wake want is still settling; its link must stay up to hear the report. */
+    boolean guestLockPending() {
+        return lockGate.pending();
+    }
+
+    /** The Lock Screen setting went off: no wanted state, no press on the next report. */
+    void cancelGuestLock() {
+        lockGate.cancel();
+    }
+
+    private void wantGuestLocked(boolean locking) {
+        long now = SystemClock.uptimeMillis();
+        boolean known, on;
+        synchronized (lock) {
+            if (watch || mac || zoomButton != null || failed || externalHolder != null
+                    || splashStart != 0) {
+                lockGate.cancel();  // a booting or failed guest is not pressed
+                return;
+            }
+            // A guest still reconnecting is not a reason to drop the want: record it
+            // against an unknown panel and let the first power report decide, or a
+            // quick return finds iOS still locked behind a dark panel.
+            known = panelKnown && up(now) && link != null;
+            on = panelOn;
+        }
+        if (lockGate.want(locking, known, on, now)) pressSideButton();
+    }
+
+    /** A panel power report landed: press if the guest is on the wrong side. Main thread. */
+    private void reconcileGuestLock() {
+        synchronized (lock) {
+            if (failed || splashStart != 0 || externalHolder != null) {
+                lockGate.cancel();
+                return;
+            }
+        }
+        if (lockGate.reconcile(panelKnown, panelOn, SystemClock.uptimeMillis()))
+            pressSideButton();
+    }
+
+    private void pressSideButton() {
+        PanelLink l;
+        synchronized (lock) {
+            l = link;
+        }
+        if (l == null) return;
+        cancelUnlockAnimation();
+        l.key(PanelLink.USAGE_POWER, true);
+        // Released on the main looper, not the view: a view detached inside the press
+        // (task swiped away) must not leave the guest holding its side button.
+        sideButtonHandler.postDelayed(() -> l.key(PanelLink.USAGE_POWER, false),
+                UnlockAnimation.SIDE_BUTTON_MS);
+        // A press iOS did not take brings no power report to reconcile on; look again
+        // once it should have landed. A confirmed press has cleared the want by then.
+        sideButtonHandler.postDelayed(this::reconcileGuestLock,
+                UnlockAnimation.SIDE_BUTTON_RETRY_MS + 100);
+    }
+
+    /** No transition after all: a touch, the panel going dark, another display taking it. */
+    void cancelUnlockAnimation() {
+        boolean playing;
+        synchronized (lock) {
+            unlockGate.cancel();
+            playing = unlockStart != 0 || unlockLayerPlaced;
+            unlockStart = 0;
+        }
+        if (playing) {
+            placeLayer();
+            draw();
+        }
+    }
+
+    /**
+     * Whether the picture is there to settle: iOS up, its boot animation gone, panel lit,
+     * and a picture actually committed, on the GPU's layer or in the link's frame. Holds lock.
+     */
+    private boolean unlockReadyLocked(long now, boolean layerOnScreen) {
+        return panelOn && !failed && externalHolder == null && splashStart == 0
+                && !screen.isEmpty() && (frame != null || layerOnScreen)
+                && up(now) && shown(now) >= 1f;
+    }
+
+    /** Starts an armed transition whose picture has arrived. Holds lock. */
+    private void maybeStartUnlockLocked(long now, boolean layerOnScreen) {
+        if (unlockStart == 0 && unlockGate.tryStart(now, unlockReadyLocked(now, layerOnScreen)))
+            unlockStart = now;
+    }
+
+    /** Where the picture is drawn at `now`: the panel's rectangle, enlarged while it settles. Holds lock. */
+    private void visualScreenLocked(long now, RectF out) {
+        out.set(screen);
+        if (unlockStart == 0) return;
+        float progress = UnlockAnimation.progress(unlockStart, now);
+        if (progress >= 1f) {
+            unlockStart = 0;
+            return;
+        }
+        float scale = UnlockAnimation.scale(progress);
+        float halfWidth = screen.width() * scale / 2f;
+        float halfHeight = screen.height() * scale / 2f;
+        out.set(screen.centerX() - halfWidth, screen.centerY() - halfHeight,
+                screen.centerX() + halfWidth, screen.centerY() + halfHeight);
+    }
+
+    /** How much of the picture shows at `now` while it settles, 1 where no transition plays. Holds lock. */
+    private float unlockAlphaLocked(long now) {
+        if (unlockStart == 0) return 1f;
+        float progress = UnlockAnimation.progress(unlockStart, now);
+        if (progress >= 1f) {
+            unlockStart = 0;
+            return 1f;
+        }
+        return UnlockAnimation.alpha(progress);
+    }
+
+    /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */
+    private void placeLayer() {
+        // Serialized with drawing (drawLock, then lock): a placement that read the unlock
+        // transition's enlarged rectangle must submit it before a cancellation restores the
+        // panel's own, never after, or the layer would stay enlarged with nothing owing it
+        // another place. Draw already holds drawLock; synchronized is reentrant.
+        synchronized (drawLock) {
+            int l, t, w, h, q, clipL, clipT, clipR, clipB;
+            float alpha;
+            synchronized (lock) {
+                long now = SystemClock.uptimeMillis();
+                // SurfaceView stretches its surface to the view. Across rotation they
+                // can have opposite aspect ratios. Keep screen in view pixels for
+                // touches and zoom, and map both edges into the layer's parent.
+                float sx = 1, sy = 1;
+                if (!watch && !mac) {
+                    sx = PhoneDisplay.surfaceScale(layoutWidth, surfaceWidth);
+                    sy = PhoneDisplay.surfaceScale(layoutHeight, surfaceHeight);
+                }
+                visualScreenLocked(now, visualScreen);
+                l = Math.round(visualScreen.left * sx);
+                t = Math.round(visualScreen.top * sy);
+                w = Math.round(visualScreen.right * sx) - l;
+                h = Math.round(visualScreen.bottom * sy) - t;
+                // The picture may be enlarged for the unlock transition, but it is clipped to
+                // the panel's own rectangle, as the CPU path clips its bitmap.
+                clipL = Math.round(screen.left * sx);
+                clipT = Math.round(screen.top * sy);
+                clipR = Math.round(screen.right * sx);
+                clipB = Math.round(screen.bottom * sy);
+                q = quarterTurns;
+                alpha = shown(now) * unlockAlphaLocked(now);
+                unlockLayerPlaced = unlockStart != 0;
+            }
+            // A failure keeps the layer hidden here too: a relayout or a power update must not
+            // bring it back over the reason.
+            DisplayLink.alpha(this, failed ? 0 : alpha);
+            DisplayLink.panel(this, l, t, w, h, q, panelOn, clipL, clipT, clipR, clipB);
+        }
+    }
+
+    /** Draws the panel; true where it also placed the GPU layer for the unlock transition. */
+    private boolean draw() {
         synchronized (drawLock) {  // the link's thread, the main one and a boot's all draw
             float alpha;
             boolean byFrame;
@@ -1000,7 +1197,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean layerOnScreen = DisplayLink.onScreen(this);
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
-                if (target == null) return;
+                if (target == null) return false;
                 if (layerOnScreen) frame = null;
                 showTrackpad = externalHolder != null && surfaceReady;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
@@ -1015,13 +1212,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             float shown;
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
-                if (target == null) return;
+                if (target == null) return false;
                 showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
                 now = SystemClock.uptimeMillis();
                 shown = iosShown(now);
+                // A boot that has begun its own animation is not an entry to settle from.
+                if (splashStart != 0) unlockGate.cancel();
+                maybeStartUnlockLocked(now, layerOnScreen);
                 boolean empty = !failed && frame == null && splashStart == 0;
                 needCanvas = !empty || !surfaceCleared;
-                alpha = shown(now);
+                alpha = shown(now) * unlockAlphaLocked(now);
                 if (!failed && alpha > 0f && !orientationSynced) {
                     orientationSynced = true;
                     orientationResyncPosted = true;
@@ -1057,33 +1257,40 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             } else {
                                 // The frames the link brings are under the animation, which fades off them;
                                 // the GPU's layer is over it and fades in instead (placeLayer), the animation
-                                // whole under it.
+                                // whole under it. An unlock transition enlarges the same picture inside
+                                // the panel's rectangle, which clips it as the screen's edge would.
+                                long drawnAt = SystemClock.uptimeMillis();
+                                float unlockAlpha = unlockAlphaLocked(drawnAt);
+                                visualScreenLocked(drawnAt, visualScreen);
                                 if (frame != null && panelOn && shown > 0) {
+                                    bitmapPaint.setAlpha((int) (255 * unlockAlpha));
                                     if (quarterTurns == 0) {
-                                        c.drawBitmap(frame, null, screen, bitmapPaint);
+                                        c.drawBitmap(frame, null, visualScreen, bitmapPaint);
                                     } else {
                                         frameMatrix.reset();
                                         frameMatrix.postTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
                                         frameMatrix.postRotate(quarterTurns == 1 ? 270f : (quarterTurns == 2 ? 180f : 90f));
                                         float rw = (quarterTurns & 1) != 0 ? frame.getHeight() : frame.getWidth();
                                         float rh = (quarterTurns & 1) != 0 ? frame.getWidth() : frame.getHeight();
-                                        frameMatrix.postScale(screen.width() / rw, screen.height() / rh);
-                                        frameMatrix.postTranslate(screen.centerX(), screen.centerY());
+                                        frameMatrix.postScale(visualScreen.width() / rw, visualScreen.height() / rh);
+                                        frameMatrix.postTranslate(visualScreen.centerX(), visualScreen.centerY());
                                         c.drawBitmap(frame, frameMatrix, bitmapPaint);
                                     }
+                                    bitmapPaint.setAlpha(255);
                                 }
                                 if (frame != null && panelOn && shown > 0 && canPose() && cursorVisible && cursorBitmap != null
                                         && cursorPanelW > 0 && cursorPanelH > 0 && cursorW > 0 && cursorH > 0) {
-                                    float sx = screen.width() / cursorPanelW;
-                                    float sy = screen.height() / cursorPanelH;
+                                    float sx = visualScreen.width() / cursorPanelW;
+                                    float sy = visualScreen.height() / cursorPanelH;
                                     RectF dst = new RectF(
-                                            screen.left + cursorX * sx,
-                                            screen.top + cursorY * sy,
-                                            screen.left + (cursorX + cursorW) * sx,
-                                            screen.top + (cursorY + cursorH) * sy);
-                                    if (shown < 1f) {
+                                            visualScreen.left + cursorX * sx,
+                                            visualScreen.top + cursorY * sy,
+                                            visualScreen.left + (cursorX + cursorW) * sx,
+                                            visualScreen.top + (cursorY + cursorH) * sy);
+                                    float cursorAlpha = shown * unlockAlpha;
+                                    if (cursorAlpha < 1f) {
                                         Paint cp = new Paint(bitmapPaint);
-                                        cp.setAlpha((int) (255 * shown));
+                                        cp.setAlpha((int) (255 * cursorAlpha));
                                         c.drawBitmap(cursorBitmap, null, dst, cp);
                                     } else {
                                         c.drawBitmap(cursorBitmap, null, dst, bitmapPaint);
@@ -1119,6 +1326,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // ready: the reason is the screen.
             DisplayLink.alpha(this, failed ? 0 : alpha);
             refreshControls();
+            // A draw that starts, moves or ends the unlock transition places the GPU layer
+            // itself, so its geometry never lags a frame or stays enlarged after a
+            // failure, respring or expiry that no tick saw.
+            boolean placeUnlock;
+            synchronized (lock) { placeUnlock = unlockStart != 0 || unlockLayerPlaced; }
+            if (placeUnlock) placeLayer();
+            return placeUnlock;
         }
     }
 
@@ -1346,14 +1560,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (hadFrame) draw();
     }
 
-    /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
+    /** Keeps the picture moving while an animation tells its story or fades, or may soon start. */
     private void keepMoving() {
         boolean moving;
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean up = up(now);
-            moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up && !bootShown
-                    : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000));
+            // An armed unlock transition waits for the link to reconnect, but not for a boot.
+            boolean unlock = unlockStart != 0 || unlockLayerPlaced || unlockGate.expire(now);
+            moving = (surfaceReady || externalHolder != null) && (unlock
+                    || (splashStart == 0 ? !up && !bootShown
+                    : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000)));
         }
         if (moving && !ticking) {
             ticking = true;
@@ -1574,6 +1791,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             if (source != link) return;
             panelOn = on;
+            if (!on) {  // a dark panel has nothing to settle, and waking it is a touch's work
+                unlockGate.cancel();
+                unlockStart = 0;
+            }
             // Keep the maximum reported rate until clearFailure resets it.
             if (hz > requestedHz) requestedHz = hz;
         }
@@ -1582,7 +1803,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
         refreshControls();
         post(() -> {
-            if (source == link) keepScreenOn(panelOn);
+            if (source != link) return;
+            panelKnown = true;
+            keepScreenOn(panelOn);
+            reconcileGuestLock();
         });
     }
 
@@ -1753,6 +1977,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 // tablet's current orientation only when the marker was actually replaced.
                 respringResync = true;
                 orientationResyncPosted = true;
+                unlockGate.cancel();  // SpringBoard is starting again: its picture, not a settle
+                unlockStart = 0;
             }
             if (!isReady) {
                 orientationSynced = false;
@@ -1760,6 +1986,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 orientationResyncPosted = false;
                 orientationResyncGen++;
                 readyStamp = 0;
+                unlockGate.cancel();
+                unlockStart = 0;
             } else if (markerStamp != 0) {
                 readyStamp = markerStamp;
             }
@@ -2330,6 +2558,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        // A finger ends the settle at once: the touch is read against the panel's own
+        // rectangle, so the picture must be back in it before the touch is placed.
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN
+                || e.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) cancelUnlockAnimation();
         if (remote != null) {
             int key = remote.touch(e.getActionMasked(), e.getX(), e.getY(),
                     e.getEventTime() - e.getDownTime(), ViewConfiguration.getLongPressTimeout());
@@ -2453,13 +2685,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_DOWN && !panelOn) {
             waking = true;
             refreshControls();
-            link.key(PanelLink.USAGE_POWER, true);
+            // An automatic wake is already pressing (returning with the Lock Screen
+            // on): a tap's press on top of it would toggle iOS back to sleep.
+            wakingPressed = !lockGate.wantsAwake();
+            if (wakingPressed) link.key(PanelLink.USAGE_POWER, true);
         }
         if (waking) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 waking = false;
                 refreshControls();
-                link.key(PanelLink.USAGE_POWER, false);
+                if (wakingPressed) link.key(PanelLink.USAGE_POWER, false);
+                wakingPressed = false;
             }
             return true;
         }

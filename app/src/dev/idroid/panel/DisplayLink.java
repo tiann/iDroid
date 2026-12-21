@@ -51,10 +51,16 @@ final class DisplayLink {
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
-    /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
+    /**
+     * The panel's rectangle on that surface, its quarter-turn rotation from portrait, and
+     * whether it is on. The picture is clipped to the clip rectangle: the panel's own
+     * rectangle where the picture is enlarged past it for the unlock transition.
+     */
     static synchronized void panel(PanelView view, int left, int top, int width, int height,
-                                   int quarterTurns, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
+                                   int quarterTurns, boolean on,
+                                   int clipLeft, int clipTop, int clipRight, int clipBottom) {
+        if (view == owner) setPanel(left, top, width, height, quarterTurns, on,
+                clipLeft, clipTop, clipRight, clipBottom);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -166,7 +172,8 @@ final class DisplayLink {
 
     private static native boolean listeningNative(String path);
 
-    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
+    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on,
+                                        int clipLeft, int clipTop, int clipRight, int clipBottom);
 
     private static native void setCursorImage(int width, int height, byte[] rgba);
 

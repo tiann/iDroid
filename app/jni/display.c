@@ -85,7 +85,9 @@ static ANativeWindow* g_window;      // the host window of g_parent (null when g
 static ASurfaceControl* g_parent;    // what the layer lies on
 static int g_parent_owned;           // g_parent is ours (a window host layer), not the view's
 static struct Layer* g_layer;
-static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
+static int g_left, g_top, g_width, g_height;  // where the picture lies on the surface
+static int g_clip_left, g_clip_top, g_clip_right, g_clip_bottom;  // the panel's own rectangle
+static int g_quarter_turns;                   // the picture's rotation from portrait
 static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
@@ -838,10 +840,16 @@ static void cursor_look(struct CursorLook* c) {
   const double dt = g_top + (double)g_cursor_y * sy;
   const double dr = g_left + (double)(g_cursor_x + g_cursor_w) * sx;
   const double db = g_top + (double)(g_cursor_y + g_cursor_h) * sy;
-  const double pl = g_left < 0 ? 0.0 : (double)g_left;
-  const double pt = g_top < 0 ? 0.0 : (double)g_top;
-  const double pr = (double)(g_left + g_width);
-  const double pb = (double)(g_top + g_height);
+  double pl = g_left < 0 ? 0.0 : (double)g_left;
+  double pt = g_top < 0 ? 0.0 : (double)g_top;
+  double pr = (double)(g_left + g_width);
+  double pb = (double)(g_top + g_height);
+  if (g_clip_right > g_clip_left && g_clip_bottom > g_clip_top) {
+    if (pl < g_clip_left) pl = g_clip_left;
+    if (pt < g_clip_top) pt = g_clip_top;
+    if (pr > g_clip_right) pr = g_clip_right;
+    if (pb > g_clip_bottom) pb = g_clip_bottom;
+  }
   const double cl = dl < pl ? pl : dl;
   const double ct = dt < pt ? pt : dt;
   const double cr = dr > pr ? pr : dr;
@@ -916,8 +924,8 @@ static void clip_panel(struct Look* look) {
   }
   ARect* s = &look->source;
   int swap = look->transform & ANATIVEWINDOW_TRANSFORM_ROTATE_90;
-  int x = clipped_pixels(d->left, d->right, swap ? s->bottom : s->right);
-  int y = clipped_pixels(d->top, d->bottom, swap ? s->right : s->bottom);
+  int x = clipped_pixels(d->left, d->right, swap ? s->bottom - s->top : s->right - s->left);
+  int y = clipped_pixels(d->top, d->bottom, swap ? s->right - s->left : s->bottom - s->top);
   switch (look->transform) {
     case ANATIVEWINDOW_TRANSFORM_ROTATE_90:  s->bottom -= x; s->left += y; break;
     case ANATIVEWINDOW_TRANSFORM_ROTATE_180: s->right -= x; s->bottom -= y; break;
@@ -935,12 +943,51 @@ static void look_now(struct Look* look) {
   look->has_buffer = g_on_screen;
   look->visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
   if (look->visible) look->alpha = g_alpha;
-  if (g_on_screen && g_width > 0 && g_height > 0) {
-    look->placed = 1;
-    look->source = (ARect){0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
-    look->dest = (ARect){g_left, g_top, g_left + g_width, g_top + g_height};
-    look->transform = g_transform;
-    clip_panel(look);
+  if (g_on_screen && g_width > 0 && g_height > 0 && g_frame_width > 0 && g_frame_height > 0) {
+    const int l = g_left, t = g_top, r = g_left + g_width, b = g_top + g_height;
+    int cl = l, ct = t, cr = r, cb = b;
+    if (g_clip_right > g_clip_left && g_clip_bottom > g_clip_top) {
+      if (cl < g_clip_left) cl = g_clip_left;
+      if (ct < g_clip_top) ct = g_clip_top;
+      if (cr > g_clip_right) cr = g_clip_right;
+      if (cb > g_clip_bottom) cb = g_clip_bottom;
+    }
+    if (cr > cl && cb > ct) {
+      // The picture may lie enlarged past the panel's rectangle (the unlock transition);
+      // crop the source to the part inside it, as the CPU path clips its bitmap. The
+      // fractions are of the destination, turned back into the frame's own axes.
+      int64_t sx0_num, sx1_num, sx_den, sy0_num, sy1_num, sy_den;
+      switch (g_quarter_turns & 3) {
+        case 1:  // the frame turned 270 degrees: destination x is frame y, y is frame x back
+          sx0_num = b - cb; sx1_num = b - ct; sx_den = g_height;
+          sy0_num = cl - l; sy1_num = cr - l; sy_den = g_width;
+          break;
+        case 2:
+          sx0_num = r - cr; sx1_num = r - cl; sx_den = g_width;
+          sy0_num = b - cb; sy1_num = b - ct; sy_den = g_height;
+          break;
+        case 3:  // the frame turned 90 degrees: destination x is frame y back, y is frame x
+          sx0_num = ct - t; sx1_num = cb - t; sx_den = g_height;
+          sy0_num = r - cr; sy1_num = r - cl; sy_den = g_width;
+          break;
+        default:
+          sx0_num = cl - l; sx1_num = cr - l; sx_den = g_width;
+          sy0_num = ct - t; sy1_num = cb - t; sy_den = g_height;
+          break;
+      }
+      look->placed = 1;
+      look->source = (ARect){
+          (int32_t)(sx0_num * g_frame_width / sx_den),
+          (int32_t)(sy0_num * g_frame_height / sy_den),
+          (int32_t)((sx1_num * g_frame_width + sx_den - 1) / sx_den),
+          (int32_t)((sy1_num * g_frame_height + sy_den - 1) / sy_den)};
+      look->dest = (ARect){cl, ct, cr, cb};
+      look->transform = g_transform;
+      clip_panel(look);
+    } else {
+      look->visible = 0;
+      look->alpha = 0;
+    }
   }
   if (g_cursor_control) cursor_look(&look->cursor);
 }
@@ -1499,14 +1546,18 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   pthread_mutex_unlock(&g_lock);
 }
 
-// The panel's rectangle on the surface, in its pixels, and whether the panel is on.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
-                                                                   jint width, jint height, jint quarter_turns,
-                                                                   jboolean on) {
+// Where the picture lies on the surface, in its pixels, the panel's own rectangle it is
+// clipped to, and whether the panel is on.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(
+    JNIEnv* env, jclass cls, jint left, jint top, jint width, jint height, jint quarter_turns,
+    jboolean on, jint clip_left, jint clip_top, jint clip_right, jint clip_bottom) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
+  g_clip_left = clip_left, g_clip_top = clip_top;
+  g_clip_right = clip_right, g_clip_bottom = clip_bottom;
+  g_quarter_turns = quarter_turns;
   g_transform = transform_for_quarter_turns(quarter_turns);
   g_shown = on;
   if (!on) pace(0, 0, 0);

@@ -55,7 +55,68 @@ static void expect(int fd, uint32_t seq) {
   assert(p.magic == kDisplayReleased && p.a == seq && p.b == 0);
 }
 
+static void check_rect(ARect got, int l, int t, int r, int b) {
+  assert(got.left == l && got.top == t && got.right == r && got.bottom == b);
+}
+
+static void test_look_clip(void) {
+  g_on_screen = 1;
+  g_shown = 1;
+  g_hidden = 0;
+  g_alpha = 1;
+  g_frame_width = 100;
+  g_frame_height = 200;
+  g_left = -10;
+  g_top = -30;
+  g_width = 130;
+  g_height = 260;
+  g_clip_left = 0;
+  g_clip_top = 0;
+  g_clip_right = 100;
+  g_clip_bottom = 200;
+  g_cursor_control = NULL;
+
+  const int sources[4][4] = {
+      {7, 23, 85, 177},
+      {11, 15, 89, 170},
+      {15, 23, 93, 177},
+      {11, 30, 89, 185},
+  };
+  for (int q = 0; q < 4; ++q) {
+    g_quarter_turns = q;
+    g_transform = transform_for_quarter_turns(q);
+    struct Look look;
+    look_now(&look);
+    assert(look.visible && look.placed);
+    check_rect(look.dest, 0, 0, 100, 200);
+    check_rect(look.source, sources[q][0], sources[q][1], sources[q][2], sources[q][3]);
+  }
+
+  g_quarter_turns = 0;
+  g_transform = transform_for_quarter_turns(0);
+  g_layer = (struct Layer*)1;
+  g_cursor_control = (ASurfaceControl*)1;
+  g_cursor_visible = 1;
+  g_cursor_panel_w = 100;
+  g_cursor_panel_h = 200;
+  g_cursor_x = 0;
+  g_cursor_y = 20;
+  g_cursor_w = 20;
+  g_cursor_h = 20;
+  g_cursor_img_w = 20;
+  g_cursor_img_h = 20;
+  struct Look look;
+  look_now(&look);
+  assert(look.cursor.shown);
+  check_rect(look.cursor.dest, 0, 0, 16, 22);
+  check_rect(look.cursor.source, 8, 3, 20, 20);
+  g_layer = NULL;
+  g_cursor_control = NULL;
+  g_cursor_visible = 0;
+}
+
 int main(void) {
+  test_look_clip();
   int pair[2];
   uint32_t gen = connect_pair(pair);
   int held = eventfd(0, EFD_CLOEXEC), ready = eventfd(1, EFD_CLOEXEC);
