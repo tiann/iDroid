@@ -19,6 +19,8 @@ PREBUILT_TESTS="
   bluetoothtest
   credtest
   deviceidtest
+  displaygeometrytest
+  displayreleasetest
   gpuperftest
   iokittest
   keventdeletetest
@@ -28,6 +30,7 @@ PREBUILT_TESTS="
   proclifecycle
   procsignaltest
   scalertest
+  scalertransfertest
   semtest
   stattest
   threadinfotest
@@ -114,6 +117,9 @@ HOST_TESTS="
   displayrefreshtest
   displaygatetest
   displayeventstest
+  displaygeometrytest
+  displayreleasetest
+  scalertransfertest
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
@@ -283,6 +289,15 @@ if [ -x "$CXX" ]; then
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
   link_test displayeventstest tests/host/displayeventstest.cpp
+  # The app's display code, included whole; section GC drops its JNI entry points, and the
+  # release test counts worker starts through a wrapped pthread_create.
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/displaygeometrytest.c -o build/host/displaygeometrytest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=pthread_create \
+    tests/host/displayreleasetest.c -o build/host/displayreleasetest
+  link_test scalertransfertest tests/host/scalertransfertest.cpp "$OBJ/scaler.o"
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
