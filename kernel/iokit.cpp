@@ -2159,8 +2159,9 @@ bool prop_bytes(const Value& v, std::string* out) {
   }
 }
 
-// OOL replies keep their bytes alive until the reply is copied (synchronously).
-std::vector<uint8_t> g_ool;
+// OOL replies keep their bytes alive until the reply is copied (synchronously, by the thread that
+// serves the request): one buffer per thread, as guest threads call IOKit at the same time.
+thread_local std::vector<uint8_t> g_ool;
 
 void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
   g_ool = bytes;

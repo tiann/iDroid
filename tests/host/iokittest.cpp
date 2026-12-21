@@ -2744,6 +2744,37 @@ int main() {
   uint32_t pedNode = (!ports.empty() && ports[0] >= 0x4000) ? (ports[0] - 0x4000) : 0;
   expect("IOPlatformExpertDevice found", pedNode != 0 ? 1 : 0, 1);
 
+  // Out-of-line replies from several threads: each thread's reply bytes must stay its own from
+  // the time serve() returns until the caller has copied them (as the mach message send does).
+  {
+    std::vector<std::pair<uint32_t, std::string>> distinct;
+    for (uint32_t n = 1; n < 64 && distinct.size() < 4; ++n) {
+      std::string ool;
+      if (ask(2811, n, "", nullptr, mig::Kobj::kIoObject, nullptr, &ool) != 0 || ool.empty()) continue;
+      bool seen = false;
+      for (const auto& d : distinct) seen = seen || d.second == ool;
+      if (!seen) distinct.push_back({n, ool});
+    }
+    expect("ool threads: found nodes with different property bytes", distinct.size() >= 2 ? 1 : 0, 1);
+    const char* env = getenv("IOKITTEST_OOL_ITERS");
+    const int iters = env ? atoi(env) : 20000;
+    std::atomic<int> bad{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (const auto& d : distinct) {
+      threads.emplace_back([&, node = d.first, want = d.second] {
+        while (!go.load()) std::this_thread::yield();
+        for (int i = 0; i < iters && bad.load() == 0; ++i) {
+          std::string ool;
+          if (ask(2811, node, "", nullptr, mig::Kobj::kIoObject, nullptr, &ool) != 0 || ool != want) ++bad;
+        }
+      });
+    }
+    go = true;
+    for (auto& t : threads) t.join();
+    expect("ool threads: every reply keeps its own bytes", bad.load(), 0);
+  }
+
   expect("IOPlatformExpertDevice class", ask(2800, pedNode, "", &payload), 0);
   checkStr("IOPlatformExpertDevice class name", cstrFrom(payload), "IOPlatformExpertDevice");
   std::string supReq;
