@@ -6332,12 +6332,34 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   0x33 SEPControl -> a length (u32) and that many bytes (below);
           //   0x13 ContextGetExternalForm(id), no output: the external form is the
           //   identifier itself, which the library copies once the call succeeds;
+          //   0x12 and 0x25 ContextCreateWithExternalForm(id) -> valid (u32), flag (u8),
+          //   and for 0x25 a tracking word (u32);
           //   0x03 ContextVerifyPolicy(id, policy, ...) -> whether it is satisfied (u32)
-          //   and the requirement that would satisfy it (acm.h).
+          //   and the requirement that would satisfy it (acm.h);
+          //   0x0b ContextVerifyAclConstraint and 0x20 ...ForOperation -> verdict (u32)
+          //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
+            case 0x12: case 0x25: {
+              bool non_zero = false;
+              if (!acm::external_form_request(inband.data(), inband.size(), non_zero)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              const uint32_t need = static_cast<uint8_t>(inband[4]) == 0x25 ? 9u : 5u;
+              if (inband_out < need) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = need;
+              obytes.assign(inband_out, 0);
+              const uint32_t valid = non_zero ? 1u : 0u;
+              memcpy(obytes.data(), &valid, 4);
+              if (need == 9u && non_zero) {
+                const uint32_t tracking = 1u;
+                memcpy(obytes.data() + 5, &tracking, 4);
+              }
+              break;
+            }
             case 0x19:
               if (acm::absent_env_variable(inband.data(), inband.size())) {
                 out.ret = kIOReturnNotFound;
@@ -6358,6 +6380,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               inband_out = sizeof acm::kUnsatisfiedPasscode;
               obytes.assign(inband_out, 0);
               memcpy(obytes.data(), acm::kUnsatisfiedPasscode, inband_out);
+              break;
+            }
+            case 0x0b: case 0x20: {
+              const uint8_t cmd = static_cast<uint8_t>(inband[4]);
+              const auto verdict = acm::verify_acl_constraint(inband.data(), inband.size(), cmd == 0x20);
+              if (verdict == acm::AclVerdict::kInvalid) {
+                ILOG(kMissing, "ACM command %#x: invalid ACL request (%zu bytes)", cmd, inband.size());
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              const uint32_t* words = acm::kUnsatisfiedPasscode;
+              uint32_t bytes = static_cast<uint32_t>(sizeof acm::kUnsatisfiedPasscode);
+              if (verdict == acm::AclVerdict::kSatisfied) {
+                words = acm::kSatisfiedEmpty;
+                bytes = static_cast<uint32_t>(sizeof acm::kSatisfiedEmpty);
+              } else if (verdict == acm::AclVerdict::kUnsatisfiedDenied) {
+                words = acm::kUnsatisfiedEmpty;
+                bytes = static_cast<uint32_t>(sizeof acm::kUnsatisfiedEmpty);
+              }
+              if (inband_out < bytes) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = bytes;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), words, inband_out);
               break;
             }
             case 0x33: {
