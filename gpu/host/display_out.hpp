@@ -78,21 +78,23 @@ class DisplayOut {
     return gate_.wait_until_showing(timeout);
   }
 
-  // Registers the release-signal callback used by DisplayPace when throttling swaps.
-  void set_release_callback(DisplayPace::ReleaseFn fn, void* ctx) {
-    pace_.set_release_callback(fn, ctx);
+  // Registers the release-signal and admission callbacks used by DisplayPace when throttling swaps.
+  void set_release_callback(DisplayPace::ReleaseFn fn, void* ctx, DisplayPace::AdmitFn admit = nullptr) {
+    pace_.set_release_callback(fn, ctx, admit);
   }
 
   // Schedules a swap surface release on the physical display's live period when
   // Android caps it below the guest's nominal rate. Returns true if deferred;
   // returns false when the caller should signal immediately (native refresh,
-  // first frame after idle, or hidden/disconnected).
+  // first frame after idle, hidden/disconnected, or closing/unready port).
   bool defer_release(uint64_t guest_period_ns, uint64_t name, uint64_t value) {
     return pace_.defer_release(guest_period_ns, name, value);
   }
 
-  // Flushes any queued paced releases for `name` before its event port is destroyed.
-  void flush_release(uint64_t name) { pace_.flush_name(name); }
+  // Serializes event-port teardown with paced release admission and flushes any queued
+  // releases for `name` before its port is removed.
+  void begin_unname(uint64_t name) { pace_.begin_unname(name); }
+  void end_unname(uint64_t name) { pace_.end_unname(name); }
 
   // A second's count, for the log: frames sent, and since the start. A present shows the
   // layer again. `swap`, where nonzero, is the id of the swap the present is of: the frame the
