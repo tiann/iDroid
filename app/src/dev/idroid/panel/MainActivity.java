@@ -1366,6 +1366,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        startGeneration++;
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
         if (displayManager != null) {
@@ -1385,6 +1386,7 @@ public final class MainActivity extends Activity {
         syncDisplayRefreshRate(startDisplay);
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
+        final int generation = startGeneration;
         // Seed the phone's ringer position before starting the boot thread so
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
@@ -1422,7 +1424,9 @@ public final class MainActivity extends Activity {
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (MicLink.available(app)) {
                 runOnUiThread(() -> {
-                    if (link != startLink || linkRetiring) return;  // onStop retired this connection
+                    // onStop retired this connection, or a quick restart superseded
+                    // this boot thread (same link kept up for a settling lock).
+                    if (link != startLink || linkRetiring || generation != startGeneration) return;
                     mic = new MicLink(this);
                     mic.focus(resumed && hasWindowFocus() && !isInPictureInPictureMode());
                 });
@@ -1702,6 +1706,7 @@ public final class MainActivity extends Activity {
     // The link is only being kept up for a settling lock (see onStop): boot
     // callbacks from it are stale, as if onStop had retired it at once.
     private boolean linkRetiring;
+    private int startGeneration;  // main thread: bumped each onStart; boot callbacks capture it
 
     private final Runnable stopLinkWhenLockSettles = () -> {
         if (!started && !isDestroyed()) stopLink();
@@ -1722,8 +1727,11 @@ public final class MainActivity extends Activity {
         if (panel != null) {
             panel.cancelUnlockAnimation();
             // Leaving for another app locks iOS, where its Lock Screen is asked for.
-            // Picture-in-picture is still in front of the user, so it is not leaving.
-            if (lockScreen() && !isInPictureInPictureMode()) panel.lockGuest();
+            // Picture-in-picture is still in front of the user, so it is not leaving,
+            // and neither is recreation (rotation, theme): the replacement activity
+            // is the same visit, and a lock press here would land under it.
+            if (lockScreen() && !isInPictureInPictureMode() && !isChangingConfigurations())
+                panel.lockGuest();
         }
         unregisterUnlockReceiver();
         bluetooth.stop();
