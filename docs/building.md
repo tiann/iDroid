@@ -29,9 +29,14 @@ Environment variables used by the scripts:
 
 The repository carries a `.gitattributes` that keeps shell scripts, Python scripts, patches
 (`gpu/patches/`) and the ABI test records in LF, so a Windows checkout with the default
-`core.autocrlf=true` does not put a CR in a shebang line or a patch hunk. A clone made before
-that file existed may have CRLF in those files: set `git config core.autocrlf false`, then run
-`git add --renormalize .` and review `git status` and `git diff --cached` before you commit.
+`core.autocrlf=true` does not put a CR in a shebang line or a patch hunk.
+
+A clone made before that file existed may still have CRLF in those files, and
+`git add --renormalize .` does not fix that: it only re-applies the conversion to the index and
+leaves the working-tree files as they are. After pulling the attributes, save any local work,
+then make a fresh clone or add a new worktree (`git worktree add ../idroid-lf <branch>`), and
+check with `git ls-files --eol` that the covered files show `w/lf`. No configuration change or
+normalization commit is needed.
 
 ## Building the APK
 

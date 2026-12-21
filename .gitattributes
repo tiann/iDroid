@@ -8,6 +8,7 @@ gpu/patches/*/series text eol=lf
 Dockerfile text eol=lf
 docker/* text eol=lf
 
-# Records the ABI tests compare byte for byte.
+# Plain-text records read by scripts/abi-compare.py: LF keeps them identical on every
+# checkout and their diffs clean.
 tests/abi/expected/* text eol=lf
 tests/abi/deviations.txt text eol=lf
