@@ -80,7 +80,8 @@ final class WifiLink {
     private final Object lock = new Object();
     private final LinkedHashMap<Network, NetEntry> wifiNetworks = new LinkedHashMap<>();
     // Callbacks can arrive before the initial active-network query returns.
-    // Remember losses as well as additions until the seed is complete.
+    // Only a committed update or a loss supersedes the seed. A callback
+    // still waiting for Android has no replacement snapshot to publish.
     private HashSet<Network> observedDuringSeed = new HashSet<>();
     private byte[] last;
     private byte[] lastScans;
@@ -332,7 +333,6 @@ final class WifiLink {
     private void onWifiAvailable(ConnectivityManager cm, Network network) {
         synchronized (lock) {
             if (!started) return;
-            if (observedDuringSeed != null) observedDuringSeed.add(network);
         }
         NetworkCapabilities caps = null;
         LinkProperties props = null;
@@ -343,6 +343,7 @@ final class WifiLink {
         }
         synchronized (lock) {
             if (!started) return;
+            if (observedDuringSeed != null) observedDuringSeed.add(network);
             NetEntry e = wifiNetworks.remove(network);
             if (e == null) e = new NetEntry();
             if (caps != null) e.caps = caps;
@@ -356,7 +357,6 @@ final class WifiLink {
         boolean needProps;
         synchronized (lock) {
             if (!started) return;
-            if (observedDuringSeed != null) observedDuringSeed.add(network);
             NetEntry cur = wifiNetworks.get(network);
             needProps = cur == null || cur.props == null;
         }
@@ -369,6 +369,7 @@ final class WifiLink {
         }
         synchronized (lock) {
             if (!started) return;
+            if (observedDuringSeed != null) observedDuringSeed.add(network);
             NetEntry e = wifiNetworks.remove(network);
             if (e == null) e = new NetEntry();
             e.caps = caps;
@@ -382,7 +383,6 @@ final class WifiLink {
         boolean needCaps;
         synchronized (lock) {
             if (!started) return;
-            if (observedDuringSeed != null) observedDuringSeed.add(network);
             NetEntry cur = wifiNetworks.get(network);
             needCaps = cur == null || cur.caps == null;
         }
@@ -395,6 +395,7 @@ final class WifiLink {
         }
         synchronized (lock) {
             if (!started) return;
+            if (observedDuringSeed != null) observedDuringSeed.add(network);
             NetEntry e = wifiNetworks.remove(network);
             if (e == null) e = new NetEntry();
             e.props = props;

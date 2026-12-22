@@ -621,6 +621,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 3: {  // HOST_SCHED_INFO: min_timeout, min_quantum (ms)
+      if (cap < 2) return 0;
       int32_t v[2] = {1, 1};
       memcpy(out, v, 8);
       return 2;
@@ -632,10 +633,12 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 11: {  // HOST_CAN_HAS_DEBUGGER
+      if (cap < 1) return 0;
       out[0] = 0;
       return 1;
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
+      if (cap < 2) return 0;
       out[0] = 0x0100000C;
       out[1] = 2;
       return 2;
@@ -1001,6 +1004,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
@@ -1019,6 +1026,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
         n = r.simple(KERN_FAILURE);
+        return 0;
+      }
+      if (!got && rq.id == gen::MIG_host_info && (flavor == 3 || flavor == 11 || flavor == 12)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
       // reply: NDR, RetCode, count, data

@@ -217,6 +217,31 @@ public class WifiReplay {
             throw new AssertionError("leaked or removed the wrong callback");
     }
 
+    // The callback has started but has not supplied anything yet. The initial
+    // network query should still reach the guest while the callback is blocked.
+    static void seedDuringAvailable() throws Exception {
+        CountDownLatch querying = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        FutureTask<Void> callback = new FutureTask<>(() -> {
+            app.cm.callback.onAvailable(wifi);
+            return null;
+        });
+        app.cm.duringRegister = () -> {
+            app.cm.duringSeed = () -> { querying.countDown(); await(resume); };
+            new Thread(callback).start();
+            await(querying);
+        };
+        LocalSocket s;
+        try {
+            WifiLink.start(app);
+            s = snapshot(true);
+        } finally {
+            resume.countDown();
+            callback.get(5, TimeUnit.SECONDS);
+        }
+        report(s, true);
+    }
+
     public static void main(String[] args) throws Exception {
         app.cm.active = wifi;
         app.wm.level = -60;
@@ -256,6 +281,8 @@ public class WifiReplay {
             app.cm.duringSeed = () -> app.cm.callback.onLost(wifi);
             WifiLink.start(app);
             snapshot(false);
+            WifiLink.stop();
+            seedDuringAvailable();
             WifiLink.stop();
             restartDuringRegistration();
         } finally {

@@ -56,6 +56,11 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
+        if (device == Device.TV) {
+            // Interrupted boots can otherwise send PreBoard into hardware recovery.
+            new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
+            timeZone(root, device);
+        }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).

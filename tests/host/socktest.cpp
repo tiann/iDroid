@@ -7,6 +7,9 @@
 // connection an urgent byte and a normal one are sent, and the guest's recv(MSG_OOB) must
 // return the urgent one, as XNU's does.
 //   scripts/test-host.sh
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -863,9 +866,35 @@ static void socket_buffer_sizes() {
         phantom == 0);
 }
 
+static thread_local unsigned route_opens;
+extern "C" FILE* __real_fopen(const char*, const char*);
+extern "C" FILE* __wrap_fopen(const char* path, const char* mode) {
+  if (!strcmp(path, "/proc/net/route") || !strcmp(path, "/proc/net/ipv6_route")) ++route_opens;
+  return __real_fopen(path, mode);
+}
+
+static void route_fallback() {
+  // With no source address, use the interface list even when proc_net is off limits.
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0 || !list) return;
+  freeifaddrs(list);
+  route_opens = 0;
+  unsigned index = trap::net_guest_ifindex_to_host(4);
+  printf("  (en0 host index %u, %u route table opens)\n", index, route_opens);
+#ifdef __ANDROID__
+  const uid_t app_id = getuid() % 100000;
+  if (android_get_device_api_level() >= 29 && app_id >= 10000 && app_id <= 19999) {
+    check("no proc_net route reads from an Android app", route_opens == 0);
+    return;
+  }
+#endif
+  check("route table fallback outside the Android app sandbox", route_opens > 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  route_fallback();
   loopback_handoff();
   check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
   unsigned lo = if_nametoindex("lo");

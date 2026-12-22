@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Darwin Internet sockets and Network.framework's network path queries.
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -78,7 +81,8 @@ NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
   if (!route.addr || !dns_publisher_alive()) return route;
   char file[path::kMax + 32];
-  snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  int flen = snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  if (flen < 0 || static_cast<size_t>(flen) >= sizeof file) return route;
   if (FILE* f = fopen(file, "rb")) {
     uint32_t entry[4];
     while (fread(entry, sizeof entry, 1, f) == 1) {
@@ -881,6 +885,17 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
   return static_cast<ssize_t>(std::min<size_t>(dst_cap, 20 + cap_icmp_len));
 }
 
+// Android 10 and later deny ordinary app UIDs access to /proc/net.
+// Keep the route-table fallback for shell, root and standalone Linux.
+bool proc_routes_allowed() {
+#ifdef __ANDROID__
+  static const int api = android_get_device_api_level();
+  const uid_t app_id = getuid() % 100000;  // Android's per-user UID range
+  if (api >= 29 && app_id >= 10000 && app_id <= 19999) return false;
+#endif
+  return true;
+}
+
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
 // and multicast traffic on en0 are not misrouted to a point-to-point TUN overlay.
@@ -911,7 +926,8 @@ uint32_t default_host_ifindex() {
         }
       }
     }
-    if (best <= 1) {
+    const bool probe_routes = best <= 1 && proc_routes_allowed();
+    if (probe_routes) {
       if (FILE* rf = fopen("/proc/net/route", "r")) {
         char line[256];
         (void)fgets(line, sizeof line, rf);
@@ -930,7 +946,7 @@ uint32_t default_host_ifindex() {
         fclose(rf);
       }
     }
-    if (best <= 1) {
+    if (probe_routes && best <= 1) {
       if (FILE* rf6 = fopen("/proc/net/ipv6_route", "r")) {
         char line[256];
         while (fgets(line, sizeof line, rf6)) {
@@ -3733,7 +3749,8 @@ NecpDescriptor* necp_descriptor(int fd) {
 // network-dns snapshots never override a later network or Private DNS change.
 bool dns_publisher_alive() {
   char lock_path[path::kMax + 32];
-  snprintf(lock_path, sizeof lock_path, "%s/../network-dns.lock", path::root());
+  int llen = snprintf(lock_path, sizeof lock_path, "%s/../network-dns.lock", path::root());
+  if (llen < 0 || static_cast<size_t>(llen) >= sizeof lock_path) return false;
   int fd = open(lock_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   struct flock fl{};
@@ -3755,7 +3772,8 @@ bool network_v4_matches_source() {
   uint32_t src = net_ipv4_source();
   if (src == 0) return false;
   char v4_path[path::kMax + 32];
-  snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
+  int vlen = snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
+  if (vlen < 0 || static_cast<size_t>(vlen) >= sizeof v4_path) return false;
   FILE* f = fopen(v4_path, "rb");
   if (!f) return false;
   uint32_t rec[4];
@@ -3781,7 +3799,8 @@ size_t read_host_dns4_list(uint32_t out[4]) {
   if (!dns_publisher_alive() || !network_v4_matches_source()) return 0;
   size_t n = 0;
   char dns_path[path::kMax + 32];
-  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  int dlen = snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (dlen < 0 || static_cast<size_t>(dlen) >= sizeof dns_path) return 0;
   FILE* f = fopen(dns_path, "r");
   if (!f) return 0;
   char line[128];
@@ -4236,7 +4255,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   // and a stale file left after panel exit must not override Private DNS either.
   // Only a standalone root without the app's file uses /etc/resolv.conf.
   char dns_path[path::kMax + 32];
-  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  int dlen = snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (dlen < 0 || static_cast<size_t>(dlen) >= sizeof dns_path) return;
   if (access(dns_path, F_OK) == 0) {
     if (dns_publisher_alive()) {
       if (FILE* f = fopen(dns_path, "r")) {

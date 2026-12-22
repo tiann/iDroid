@@ -521,6 +521,43 @@ its actual routes before each write. Android controls encoding and
 transmission to the physical headset. This covers media playback only.
 There is no call audio, microphone, AVRCP or LE Audio support.
 
+#### Wireless iAP2 over Bluetooth
+
+On Android 16 or later, add `--carplay-bluetooth` to the phone's
+`ikernel.args` and restart the guest. The option requires the existing
+Nearby devices permission, a regular iPhone boot and a head unit already
+paired with Android. It enables the Bluetooth transport only. Display
+output and the switch to a wireless network require separate support.
+
+1. Open **Settings → Bluetooth** in the guest. A foreground Classic inquiry
+   following panel input opens a secure Wireless iAP service for up to
+   45 seconds. Start a connection from the head unit as the page opens.
+2. The panel watches for that connection alongside ordinary discovery.
+   An active headset keeps its one-interval reporting delay. The accessory
+   can still appear when an existing link prevents radio discovery.
+   Tap its row while the page is in front. The selection must follow a
+   successful report and match the same socket and peer.
+3. Guest confirmation or a saved association still goes through
+   `bluetoothd`. The panel sends a separate `S` marker on the paging socket
+   before the name and class. After the controller's `?` it rechecks the
+   bond and the secure RFCOMM socket and replies with `S` and the observed
+   encryption key size. Android 16 may have established the encrypted
+   link before the panel registered for broadcasts. In that case the
+   panel sends zero for unknown and the controller reports the size
+   query as unsupported.
+
+After an accepted inquiry (`I`), a separate socket (`J`) keeps the
+selection window open past Inquiry Complete. Controller reset or
+power-off closes that socket, the listener and any unselected connection.
+The listener also closes on selection, timeout and loss of focus.
+
+The selected connection advertises only the Wireless iAP accessory service over
+SDP. The guest opens RFCOMM channel 1 with credit-based flow control.
+The panel passes the byte stream through unchanged. A bounded socket
+reader hands data and EOF to the sink thread. Closing the channel,
+losing focus or ending the boot retires the stream. `BluetoothSinkTest`
+exercises the protocol and reader with in-memory packets.
+
 #### Low energy discovery
 
 To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow

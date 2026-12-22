@@ -253,6 +253,13 @@ fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
+# Tag names and overridden version names can hide the packaging revision.
+# Exclude all tags so even an exact tag gives the full object ID. An unpacked
+# archive inside another checkout must not pick up its parent's revision.
+if [ -e .git ] && revision=$(git describe --always --exclude='*' --abbrev=64 --dirty 2>/dev/null); then
+  printf '%s\n' "$revision" > "$O/assets/revision.txt"
+  (cd "$O" && zip -q base.apk assets/revision.txt)
+fi
 "$ZIPALIGN" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
