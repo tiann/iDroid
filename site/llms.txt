@@ -59,6 +59,15 @@ Chosen in the setup guide or added later in Settings → Device. They are instal
 - [Install IPA apps](https://idroid.run/install-ipa/): what can be installed, from Android or from inside iOS, and what an install's errors mean.
 - [Guides](https://idroid.run/docs/): how to use iDroid. In Chinese: https://idroid.run/zh/docs/
 - [Install and first start](https://idroid.run/docs/install/): the setup guide step by step, lifting Android's child-process limit, the first boot.
+- [Storage, firmware, systems](https://idroid.run/docs/storage/): IPSW files, updates, switching and deleting.
+- [Gestures and display](https://idroid.run/docs/controls/): Home, back, the floating button and picture settings.
+- [Files and clipboard](https://idroid.run/docs/files/): move files and text between Android and iOS.
+- [Camera, sound, Bluetooth](https://idroid.run/docs/hardware/): permissions, and what to check.
+- [Keyboards, mice, controllers](https://idroid.run/docs/accessories/): connect them to Android and use them in iOS.
+- [macOS](https://idroid.run/docs/macos/): sign in, trackpad, external display and apps.
+- [Apple TV, HomeView, iPad, Watch](https://idroid.run/docs/tv/): how each one is controlled.
+- [Network problems](https://idroid.run/docs/network/): no internet in iOS, or in one app.
+- [How it works](https://idroid.run/docs/how-it-works/): iOS on Android without an emulator.
 - [iOS does not start or closes](https://idroid.run/docs/startup/): what to try, by symptom.
 - [GPU support and drawing problems](https://idroid.run/docs/gpu/): what the GPU check means and the driver choices.
 - [Share logs and report a problem](https://idroid.run/docs/logs/): when to take logs, what is in them, where to send them.

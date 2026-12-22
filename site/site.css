@@ -398,7 +398,7 @@ footer .flinks a:hover { color: var(--text); }
   .stat .n { font-size: 28px; }
 }
 
-/* the guides: their menu beside the text, above it on a narrow screen */
+/* the guides: their menu beside the text, below it on a narrow screen */
 .docs .wrap { max-width: var(--max); display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 0 56px; align-items: start; }
 .docmenu { position: sticky; top: 92px; font-size: 15px; }
 .docmenu p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
@@ -411,7 +411,7 @@ footer .flinks a:hover { color: var(--text); }
 .docs pre code { background: none; border: 0; padding: 0; }
 .docs h2 { scroll-margin-top: 84px; }
 @media (max-width: 860px) {
-  .docs .wrap { display: block; }
-  .docmenu { position: static; margin: 0 0 32px; padding: 0 0 8px; border-bottom: 1px solid var(--line); }
+  .docs .wrap { grid-template-columns: minmax(0, 1fr); }
+  .docmenu { position: static; order: 1; margin: 56px 0 0; padding: 32px 0 0; border-top: 1px solid var(--line); }
   .docmenu ul { margin-bottom: 16px; }
 }
