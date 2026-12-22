@@ -87,6 +87,22 @@
         <span class="en">Open an app.<br>You're in <button class="sysname" type="button" data-widest="HomeView."><span><b>iOS</b>.</span></button></span>
         <span class="zh">打开 App，<br>就是 <button class="sysname" type="button" data-widest="HomeView。"><span><b>iOS</b>。</span></button></span>
       </h1>
+      <script>
+      // The first time, the system's name is typed, once. Here and not in systems.js, so that it is
+      // not seen whole before; without scripts, or with less motion asked for, it is just there.
+      (function () {
+        var w = document.querySelector(".sysname > span"), b = w && w.firstChild;
+        if (!w || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        w.classList.add("typed");
+        [].slice.call(b.textContent + w.lastChild.data).forEach(function (c, i, all) {
+          var l = document.createElement("i");
+          l.textContent = c; l.style.setProperty("--n", i);
+          if (i === all.length - 1) { l.className = "end"; w.replaceChild(l, w.lastChild); return; }
+          if (i === 0) b.textContent = "";
+          b.appendChild(l);
+        });
+      })();
+      </script>
       <div class="pick" role="group" aria-label="Choose a system" data-zh-aria-label="选择系统">
         <button type="button" data-sys="ios" aria-pressed="true">iOS</button>
         <button type="button" data-sys="ipados" aria-pressed="false">iPadOS</button>
@@ -112,15 +128,28 @@
         <span class="en">Open source</span><span class="zh">开源</span>
       </div>
     </div>
-    <div class="stage">
-      <div class="phone" role="group" aria-label="A demo of iOS inside iDroid">
-        <div class="screen"><img src="/idroid-boot.svg" alt=""></div>
+    <div class="stage" data-sys="ios">
+      <div class="stand">
+        <div class="phone" role="group" aria-label="A demo of iOS inside iDroid">
+          <div class="screen"><img src="/idroid-boot.svg" alt=""></div>
+        </div>
+        <!-- The other systems' devices, as outlines with a sketch of each: the project's own drawing. -->
+        <div class="device" aria-hidden="true">
+          <svg data-for="ipados" viewBox="0 0 280 420"><g class="f"><rect x="34" y="40" width="100" height="70" rx="14"/><rect x="146" y="40" width="100" height="70" rx="14"/><rect x="34" y="138" width="38" height="38" rx="10"/><rect x="92" y="138" width="38" height="38" rx="10"/><rect x="150" y="138" width="38" height="38" rx="10"/><rect x="208" y="138" width="38" height="38" rx="10"/><rect x="34" y="204" width="38" height="38" rx="10"/><rect x="92" y="204" width="38" height="38" rx="10"/><rect x="150" y="204" width="38" height="38" rx="10"/><rect x="208" y="204" width="38" height="38" rx="10"/></g><rect class="p" x="50" y="350" width="180" height="50" rx="18"/><g class="g"><rect x="62" y="360" width="30" height="30" rx="8"/><rect x="104" y="360" width="30" height="30" rx="8"/><rect x="146" y="360" width="30" height="30" rx="8"/><rect x="188" y="360" width="30" height="30" rx="8"/></g></svg>
+          <svg data-for="macos" viewBox="0 0 304 189"><path class="p" d="M0 0h304v13H0z"/><rect class="p" x="42" y="30" width="176" height="106" rx="8"/><g class="g"><circle cx="53" cy="41" r="3"/><circle cx="63" cy="41" r="3"/><circle cx="73" cy="41" r="3"/></g><g class="f"><rect x="50" y="54" width="42" height="74" rx="4"/><rect x="102" y="58" width="104" height="8" rx="4"/><rect x="102" y="76" width="80" height="8" rx="4"/><rect x="102" y="94" width="94" height="8" rx="4"/></g><rect class="p" x="72" y="156" width="160" height="25" rx="8"/><g class="g"><rect x="80" y="161" width="15" height="15" rx="4"/><rect x="101" y="161" width="15" height="15" rx="4"/><rect x="122" y="161" width="15" height="15" rx="4"/><rect x="143" y="161" width="15" height="15" rx="4"/><rect x="164" y="161" width="15" height="15" rx="4"/><rect x="185" y="161" width="15" height="15" rx="4"/><rect x="206" y="161" width="15" height="15" rx="4"/></g></svg>
+          <svg data-for="watchos" viewBox="0 0 184 224"><circle class="r" cx="92" cy="112" r="72" pathLength="60" stroke-dasharray="1 4"/><path class="h" d="M92 112 60 84M92 112l34-44"/><circle class="g" cx="92" cy="112" r="6"/><g class="f"><circle cx="28" cy="30" r="13"/><circle cx="156" cy="30" r="13"/><circle cx="28" cy="194" r="13"/><circle cx="156" cy="194" r="13"/></g></svg>
+          <svg data-for="tvos" viewBox="0 0 308 172"><rect class="p" x="16" y="14" width="276" height="66" rx="8"/><g class="f"><rect x="84" y="98" width="60" height="34" rx="6"/><rect x="154" y="98" width="60" height="34" rx="6"/><rect x="224" y="98" width="60" height="34" rx="6"/><rect x="16" y="146" width="60" height="26" rx="6"/><rect x="84" y="146" width="60" height="26" rx="6"/><rect x="154" y="146" width="60" height="26" rx="6"/><rect x="224" y="146" width="60" height="26" rx="6"/></g><rect class="g" x="11" y="94" width="67" height="41" rx="8"/></svg>
+          <svg data-for="homeview" viewBox="0 0 250 250"><circle class="r" cx="82" cy="86" r="48" pathLength="60" stroke-dasharray="1 4"/><path class="h" d="M82 86V56M82 86l20 12"/><g class="f"><rect x="150" y="38" width="76" height="42" rx="12"/><rect x="150" y="92" width="76" height="42" rx="12"/></g><g class="g"><rect x="34" y="166" width="38" height="38" rx="11"/></g><g class="f"><rect x="84" y="166" width="38" height="38" rx="11"/><rect x="134" y="166" width="38" height="38" rx="11"/><rect x="184" y="166" width="38" height="38" rx="11"/></g></svg>
+        </div>
       </div>
+      <div class="notes">
+      <p class="demo-note drawn" hidden><span class="en">A sketch of the device. The demo you can touch is iOS: choose iOS to go back to it.</span><span class="zh">这是设备示意图。可以操作的演示只有 iOS，选 iOS 就能回到演示。</span></p>
       <p class="demo-note">
         <span class="en">iDroid's boot animation, then iOS. Tap and swipe the phone, try its side buttons: it's a demo of what the app gives you.</span>
         <span class="zh">先是 iDroid 的开机动画，然后是 iOS。点一点、滑一滑，按按侧边的按键：这是演示，真正的 iOS 在 App 里。</span>
         <br><button class="replay" type="button" hidden><span class="en">↻ Replay boot</span><span class="zh">↻ 重新开机</span></button>
       </p>
+      </div>
     </div>
   </div>
 </header>
