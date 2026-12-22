@@ -679,14 +679,18 @@ public final class SetupActivity extends Activity {
                 copy.setText(R.string.phantom_copied);
             });
             body.addView(row);
-            // The monitor flag cannot distinguish a stock cap from one raised via device_config.
-            text(body, getString(R.string.phantom_adb_verify, getString(R.string.phantom_did_adb)), 15, WHITE);
-            code("adb shell \"dumpsys activity settings | grep max_phantom_processes\"");
-            button(body, getString(R.string.phantom_did_adb), v -> {
-                Setup.phantomLiftedWithAdb(this);
-                render();
-            });
-            text(body, getString(R.string.phantom_adb_note), 13, GREY);
+            // Android 12: the monitor flag cannot distinguish a stock cap from one raised via
+            // device_config, so the user checks and tells. From 13 on the commands turn the flag
+            // off, and this page turns green by itself.
+            if (guide.takesWord()) {
+                text(body, getString(R.string.phantom_adb_verify, getString(R.string.phantom_did_adb)), 15, WHITE);
+                code("adb shell \"dumpsys activity settings | grep max_phantom_processes\"");
+                button(body, getString(R.string.phantom_did_adb), v -> {
+                    Setup.phantomLiftedWithAdb(this);
+                    render();
+                });
+                text(body, getString(R.string.phantom_adb_note), 13, GREY);
+            }
         }
 
         boolean battery = Setup.batteryUnrestricted(this);
