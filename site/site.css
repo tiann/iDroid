@@ -12,6 +12,7 @@
   --green-dim: #1f6b42;
   --radius: 18px;
   --max: 1120px;
+  --glide: cubic-bezier(.3, .9, .3, 1);
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -85,15 +86,35 @@ h1 em { font-style: normal; color: var(--green); }
   font: inherit; letter-spacing: inherit; color: var(--text); cursor: pointer; white-space: nowrap;
 }
 .sysname::after { content: attr(data-widest); height: 0; visibility: hidden; }
-.sysname b { font-weight: inherit; color: var(--green); text-decoration: underline dotted 3px var(--green-dim); text-underline-offset: .16em; }
-.sysname:hover b { text-decoration-color: var(--green); }
-.pick { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
-.pick button {
-  padding: 5px 13px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg2);
-  color: var(--muted); font: inherit; font-size: 15px; cursor: pointer; transition: color .2s, border-color .2s;
+.sysname > span { position: relative; }
+.sysname b { display: inline-block; position: relative; font-weight: inherit; color: var(--green); }
+.sysname b.roll { clip-path: inset(-.05em 0 -.12em 0); }
+.sysname b > span { display: inline-block; }
+.sysname b > .old { position: absolute; left: 0; top: 0; }
+/* Its first appearance, typed letter by letter with a caret. */
+.typed i { position: relative; font-style: normal; animation: typed .01s calc(.5s + var(--n) * .16s) both; }
+.typed i::after, .typed i:first-child::before {
+  content: ""; position: absolute; top: .16em; bottom: .1em; right: -.05em; width: .055em; background: var(--green);
+  visibility: hidden; animation: caret .16s calc(.5s + var(--n) * .16s);
 }
-.pick button:hover { color: var(--text); border-color: var(--green-dim); }
-.pick button[aria-pressed="true"] { color: var(--green); border-color: var(--green); }
+.typed b i:first-child::before { right: auto; left: 0; animation: caret .5s 0s; }
+.typed .end::after { animation: caret-end 1.5s calc(.5s + var(--n) * .16s); }
+@keyframes typed { from { color: transparent; } }
+@keyframes caret { from, to { visibility: visible; } }
+@keyframes caret-end { 0%, 33%, 67%, 99% { visibility: visible; } 34%, 66%, 100% { visibility: hidden; } }
+/* The systems to choose from; .at is the mark that slides under the chosen one (systems.js). */
+.pick {
+  position: relative; display: flex; flex-wrap: wrap; gap: 2px; width: fit-content; max-width: 100%; margin: 0 0 12px; padding: 4px;
+  border: 1px solid var(--line); border-radius: 16px; background: var(--bg2);
+}
+.pick button {
+  position: relative; padding: 5px 13px; border: 0; border-radius: 12px; background: none;
+  color: var(--muted); font: inherit; font-size: 15px; cursor: pointer; transition: color .25s;
+}
+.pick button:hover { color: var(--text); }
+.pick button[aria-pressed="true"] { color: #04140a; background: var(--green); }
+.pick .at { position: absolute; left: 0; top: 0; border-radius: 12px; background: var(--green); transition: transform .45s var(--glide), width .45s var(--glide); }
+.pick .at ~ button[aria-pressed="true"] { background: none; }
 .sysname:focus-visible, .pick button:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; border-radius: 10px; }
 .picked { display: block; width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0 0 22px; color: var(--muted); font-size: 15px; }
 /* What a link leads to stays clear of the bar at the top. */
@@ -128,6 +149,47 @@ h1 em { font-style: normal; color: var(--green); }
   width: 12px; height: 12px; border-radius: 50%; background: #111; box-shadow: inset 0 0 0 2px #1b1b1b; z-index: 20;
 }
 .phone .screen > img { width: 92%; }
+
+/* what stands where the phone does for another system: its device's outline, grown out of the phone's */
+.stand { position: relative; display: grid; place-items: center; }
+/* Both notes keep their room, so that nothing moves when one takes the other's place. */
+.notes { display: grid; justify-items: center; }
+.notes > * { grid-area: 1 / 1; }
+.notes > [hidden] { display: block; visibility: hidden; }
+.stand .phone { transition: opacity .25s, visibility .25s; }
+.stage:not([data-sys="ios"]) .phone { opacity: 0; visibility: hidden; }
+.device {
+  --w: min(300px, 70vw); --h: calc(min(300px, 70vw) * 19.5 / 9); --r: 46px; --foot: 0; --rise: 0px;
+  position: absolute; left: 50%; top: 50%; translate: -50% -50%; width: var(--w); height: var(--h); border-radius: var(--r);
+  background: linear-gradient(145deg, #2a312c, #0d100e 60%);
+  box-shadow: 0 0 0 1px #2c352f, 0 40px 80px -20px rgba(0, 0, 0, .8), 0 0 120px -30px rgba(61, 220, 132, .35);
+  transition: width .55s var(--glide), height .55s var(--glide), border-radius .55s var(--glide), opacity .25s, visibility .25s;
+}
+.device::after { /* a stand, or a laptop's base */
+  content: ""; position: absolute; left: 50%; top: 100%; translate: -50% 0; width: calc(var(--foot) * 1%); height: var(--rise);
+  border-radius: 0 0 10px 10px; background: linear-gradient(#2c352f, #171c18); transition: width .55s var(--glide), height .55s var(--glide);
+}
+.device::before { /* a watch's crown */
+  content: ""; position: absolute; left: 100%; top: 26%; width: 9px; height: 40px; border-radius: 0 5px 5px 0; background: #2c352f; opacity: 0; transition: opacity .25s;
+}
+.device svg {
+  position: absolute; inset: 8px; width: calc(100% - 16px); height: calc(100% - 16px); border-radius: calc(var(--r) - 8px);
+  background: linear-gradient(160deg, #10291b, #070a08); opacity: 0; transition: opacity .3s;
+}
+.device .f { fill: #2a5a3f; }
+.device .p { fill: #193123; stroke: var(--green-dim); }
+.device .g { fill: var(--green); }
+.device .r { fill: none; stroke: var(--green-dim); stroke-width: 7; }
+.device .h { fill: none; stroke: var(--text); stroke-width: 6; stroke-linecap: round; }
+[data-sys="ios"] .device { opacity: 0; visibility: hidden; }
+[data-sys="ipados"] .device { --w: 300px; --h: 440px; --r: 26px; }
+[data-sys="macos"] .device { --w: 300px; --h: 193px; --r: 14px; --foot: 107; --rise: 11px; }
+[data-sys="watchos"] .device { --w: 200px; --h: 240px; --r: 58px; }
+[data-sys="watchos"] .device::before { opacity: 1; }
+[data-sys="tvos"] .device { --w: 320px; --h: 186px; --r: 10px; --foot: 34; --rise: 9px; }
+[data-sys="homeview"] .device { --w: 266px; --h: 266px; --r: 40px; --foot: 52; --rise: 20px; }
+[data-sys="ipados"] [data-for="ipados"], [data-sys="macos"] [data-for="macos"], [data-sys="watchos"] [data-for="watchos"],
+[data-sys="tvos"] [data-for="tvos"], [data-sys="homeview"] [data-for="homeview"] { opacity: 1; transition-delay: .15s; }
 
 /* stats */
 .stats { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg2); }
@@ -267,6 +329,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .reveal { opacity: 1; transform: none; transition: none; }
+  .pick .at, .stand .phone, .device, .device::before, .device::after, .device svg { transition: none; }
 }
 
 /* responsive */
@@ -274,7 +337,7 @@ footer p { margin: 6px 0; max-width: 60em; }
   nav .links .md { display: none; }
 }
 @media (max-width: 960px) {
-  .hero .wrap { grid-template-columns: 1fr; }
+  .hero .wrap { grid-template-columns: minmax(0, 1fr); }
   .stage { margin-top: 16px; }
   .stats .wrap { grid-template-columns: repeat(2, 1fr); }
   .stat:nth-child(3) { border-left: 0; padding-left: 0; }
