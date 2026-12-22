@@ -1087,15 +1087,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         long now = SystemClock.uptimeMillis();
         boolean known, on;
         synchronized (lock) {
-            if (watch || mac || zoomButton != null || failed || externalHolder != null
-                    || splashStart != 0) {
-                lockGate.cancel();  // a booting or failed guest is not pressed
+            if (watch || mac || zoomButton != null || failed || externalHolder != null) {
+                lockGate.cancel();  // a failed guest is not pressed
                 return;
             }
-            // A guest still reconnecting is not a reason to drop the want: record it
-            // against an unknown panel and let the first power report decide, or a
-            // quick return finds iOS still locked behind a dark panel.
-            known = panelKnown && up(now) && link != null;
+            // A guest still reconnecting (or under the boot splash, which a slow
+            // reattachment to a running guest also shows) is not a reason to drop the
+            // want: record it against an unknown panel and let the first power report
+            // or the splash ending decide, or a quick return finds iOS still locked
+            // behind a dark panel. No press is made under the splash itself.
+            known = panelKnown && up(now) && link != null && splashStart == 0;
             on = panelOn;
         }
         if (lockGate.want(locking, known, on, now)) pressSideButton();
@@ -1103,13 +1104,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** A panel power report landed: press if the guest is on the wrong side. Main thread. */
     private void reconcileGuestLock() {
+        reconcileGuestLock(true);
+    }
+
+    /**
+     * As reconcileGuestLock; freshReport is false for the press retry timer, whose
+     * look at the last report must not settle a want a still-landing press the other
+     * way is about to undo. Under the boot splash the want is kept, not cancelled --
+     * a slow reattachment to a running, dark guest shows the splash too, and its
+     * wake must survive it -- except that a dark report with a wake wanted presses
+     * at once: that guest is running and locked, not booting. Main thread.
+     */
+    private void reconcileGuestLock(boolean freshReport) {
         synchronized (lock) {
-            if (failed || splashStart != 0 || externalHolder != null) {
+            if (failed || externalHolder != null) {
                 lockGate.cancel();
                 return;
             }
+            if (splashStart != 0 && !(freshReport && panelKnown && !panelOn
+                    && lockGate.wantsAwake()))
+                return;  // kept: the splash ending reconciles again
         }
-        if (lockGate.reconcile(panelKnown, panelOn, SystemClock.uptimeMillis()))
+        if (lockGate.reconcile(panelKnown, panelOn, SystemClock.uptimeMillis(), freshReport))
             pressSideButton();
     }
 
@@ -1127,7 +1143,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 UnlockAnimation.SIDE_BUTTON_MS);
         // A press iOS did not take brings no power report to reconcile on; look again
         // once it should have landed. A confirmed press has cleared the want by then.
-        sideButtonHandler.postDelayed(this::reconcileGuestLock,
+        sideButtonHandler.postDelayed(() -> reconcileGuestLock(false),
                 UnlockAnimation.SIDE_BUTTON_RETRY_MS + 100);
     }
 
@@ -1648,7 +1664,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         } else if (splashStart != 0) {
             if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000))
                 splashFade = now;
-            if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) splashStart = splashFade = 0;
+            if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) {
+                splashStart = splashFade = 0;
+                // A lock/wake want recorded under the splash decides now.
+                sideButtonHandler.post(() -> reconcileGuestLock(false));
+            }
         }
         // The panel disappears several seconds before launchd finishes Power Off.
         // Replaying the intro here makes the shutdown look like another boot.

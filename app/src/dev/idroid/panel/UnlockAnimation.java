@@ -58,7 +58,9 @@ final class UnlockAnimation {
         boolean want(boolean lock, boolean panelKnown, boolean panelOn, long now) {
             wanted = lock;
             wantedAt = now;
-            return reconcile(panelKnown, panelOn, now);
+            // The state read here may predate a press still landing, so it is not a
+            // fresh report: it must not settle the want (see reconcile).
+            return reconcile(panelKnown, panelOn, now, false);
         }
 
         /**
@@ -69,6 +71,18 @@ final class UnlockAnimation {
          * and the report after it is the one that decides.
          */
         boolean reconcile(boolean panelKnown, boolean panelOn, long now) {
+            return reconcile(panelKnown, panelOn, now, true);
+        }
+
+        /**
+         * As reconcile, with freshReport false for the retry timer (and want): the
+         * panel state it reads is the last report, which may predate a press the
+         * other way that is still landing, however long iOS takes over it. Such a
+         * look must not settle a want that state happens to match; only a report
+         * landing after the press, or the want timeout, resolves it. A same-direction
+         * press that brought no report may still press again.
+         */
+        boolean reconcile(boolean panelKnown, boolean panelOn, long now, boolean freshReport) {
             if (wanted == null) return false;
             if (now - wantedAt > LOCK_WANT_TIMEOUT_MS) {
                 cancel();
@@ -77,7 +91,8 @@ final class UnlockAnimation {
             if (!panelKnown) return false;
             boolean settling = inFlight != null && now - pressedAt < SIDE_BUTTON_RETRY_MS;
             if (panelOn != wanted) {  // locked is dark, awake is lit: already there
-                if (settling && inFlight != wanted) return false;
+                if (inFlight != null && inFlight != wanted && (settling || !freshReport))
+                    return false;  // a press the other way may yet move it: wait for its report
                 wanted = null;
                 inFlight = null;
                 return false;

@@ -1407,14 +1407,14 @@ public final class MainActivity extends Activity {
             // decision with boot so an old failure cannot stop a newer guest.
             synchronized (Kernel.class) {
                 if (Kernel.needsSetup(app)) {
-                    runOnUiThread(() -> openSetup(startLink));
+                    runOnUiThread(() -> openSetup(startLink, generation));
                     return;
                 }
                 Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
                     BackgroundService.stop();
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
-                    runOnUiThread(() -> showBootFailure(startLink, state, gpu));
+                    runOnUiThread(() -> showBootFailure(startLink, generation, state, gpu));
                     return;
                 }
                 BackgroundService.start(app);
@@ -1426,7 +1426,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     // onStop retired this connection, or a quick restart superseded
                     // this boot thread (same link kept up for a settling lock).
-                    if (link != startLink || linkRetiring || generation != startGeneration) return;
+                    if (!bootCallbackCurrent(startLink, generation)) return;
                     mic = new MicLink(this);
                     mic.focus(resumed && hasWindowFocus() && !isInPictureInPictureMode());
                 });
@@ -1468,16 +1468,27 @@ public final class MainActivity extends Activity {
         if (Device.current(this).ios()) SendToAndroid.start(this);
     }
 
-    private void openSetup(PanelLink startLink) {
-        if (link != startLink || isFinishing() || isDestroyed()) return;
+    /**
+     * A boot thread's callback still owns the activity: same link (onStop may keep it
+     * up while a lock settles, so identity alone is not enough), not retiring, no
+     * newer start, and the activity still started and alive. Main thread.
+     */
+    private boolean bootCallbackCurrent(PanelLink startLink, int generation) {
+        return link == startLink && !linkRetiring && generation == startGeneration
+                && started && !isFinishing() && !isDestroyed();
+    }
+
+    private void openSetup(PanelLink startLink, int generation) {
+        if (!bootCallbackCurrent(startLink, generation)) return;
         startActivity(new android.content.Intent(this, SetupActivity.class)
                 .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                         | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
         finish();
     }
 
-    private void showBootFailure(PanelLink startLink, Kernel.State state, boolean gpu) {
-        if (link != startLink || isFinishing() || isDestroyed()) return;
+    private void showBootFailure(PanelLink startLink, int generation,
+            Kernel.State state, boolean gpu) {
+        if (!bootCallbackCurrent(startLink, generation)) return;
         Device device = Device.current(this);
         String detail;
         if (state == Kernel.State.NO_FIRMWARE)

@@ -138,6 +138,25 @@ public class UnlockAnimationTest {
                 "leave before the wake lands: still dark, no press");
         check(quickBack.reconcile(true, true, 900), "wake lands lit, wanted locked: press");
 
+        // The sleep report can take longer than the retry wait: the timer's look at
+        // the stale lit state must not discard the wake, and the eventual dark report
+        // still presses. The mirror image holds too.
+        UnlockAnimation.LockGate lateSleep = new UnlockAnimation.LockGate();
+        check(lateSleep.want(true, true, true, 0), "leave presses to lock");
+        check(!lateSleep.want(false, true, true, 400), "return before the sleep lands");
+        check(!lateSleep.reconcile(true, true, retry + 100, false),
+                "retry timer sees stale lit: wake kept, no press");
+        check(lateSleep.pending() && lateSleep.wantsAwake(), "wake still pending");
+        check(lateSleep.reconcile(true, false, retry + 2000),
+                "late sleep report dark, wanted awake: press");
+        UnlockAnimation.LockGate lateWake = new UnlockAnimation.LockGate();
+        check(lateWake.want(false, true, false, 0), "return presses to wake");
+        check(!lateWake.want(true, true, false, 400), "leave before the wake lands");
+        check(!lateWake.reconcile(true, false, retry + 100, false),
+                "retry timer sees stale dark: lock kept, no press");
+        check(lateWake.reconcile(true, true, retry + 2000),
+                "late wake report lit, wanted locked: press");
+
         // A press iOS did not take may press again once it should have landed, and
         // cancelling (setting off) drops the want entirely.
         UnlockAnimation.LockGate ignored = new UnlockAnimation.LockGate();
