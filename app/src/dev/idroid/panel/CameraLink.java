@@ -124,6 +124,7 @@ final class CameraLink implements Closeable {
     private int oesTexId;
     private SurfaceTexture glSurfaceTexture;
     private Surface glSurface;
+    private CameraCharacteristics glCameraInfo;
     private int glSrcW;
     private int glSrcH;
     private int glOutW = CameraGlTransform.UNIFIED_WIDTH;
@@ -131,8 +132,7 @@ final class CameraLink implements Closeable {
     private int glSensorOrientation;
     private boolean glSending;
     private boolean glStillSending;
-    private boolean glPreviewPending;
-    private long glPendingTimestampNs;
+    private final CameraGlTransform.PendingPreview glPendingPreview = new CameraGlTransform.PendingPreview();
     private boolean glLoggedFirstFrame;
     private byte[] glPreviewBuf;
     private byte[] glStillBuf;
@@ -644,6 +644,7 @@ final class CameraLink implements Closeable {
             int rawDegrees,
             boolean tryPairedStill) {
         CameraCharacteristics info = source.info;
+        glCameraInfo = info;
         Size still = tryPairedStill
                 ? (client.sentStill != null ? client.sentStill : source.still)
                 : null;
@@ -859,11 +860,12 @@ final class CameraLink implements Closeable {
         if (frameTs <= 0) frameTs = System.nanoTime();
 
         boolean isStill = stillReader == null && client.pendingPreviewShots > 0 && !glStillSending;
-        if (!isStill && glSending) {
+        if (isStill) {
+            // Keep pending preview metadata aligned with the newly updated OES texture.
+            glPendingPreview.onTextureReplaced(glStMatrix, frameTs);
+        } else if (glSending) {
             // Keep one replaceable latest preview while the socket sender is busy.
-            System.arraycopy(glStMatrix, 0, glPendingStMatrix, 0, 16);
-            glPendingTimestampNs = frameTs;
-            glPreviewPending = true;
+            glPendingPreview.stash(glStMatrix, frameTs);
             return;
         }
 
@@ -929,9 +931,8 @@ final class CameraLink implements Closeable {
                         if (packet == glStillBuf) glStillSending = false;
                     } else if (packet == glPreviewBuf) {
                         glSending = false;
-                        if (glPreviewPending) {
-                            glPreviewPending = false;
-                            long pendingTs = glPendingTimestampNs;
+                        if (glPendingPreview.consume(glPendingStMatrix)) {
+                            long pendingTs = glPendingPreview.timestampNs();
                             renderAndSendGlFrame(client, opened, glPendingStMatrix, pendingTs, false, true);
                         }
                     }
@@ -944,8 +945,8 @@ final class CameraLink implements Closeable {
         glLoggedFirstFrame = false;
         glSending = false;
         glStillSending = false;
-        glPreviewPending = false;
-        glPendingTimestampNs = 0L;
+        glPendingPreview.clear();
+        glCameraInfo = null;
         glPreviewBuf = null;
         glStillBuf = null;
         if (glSurface != null) {
@@ -1158,11 +1159,24 @@ final class CameraLink implements Closeable {
 
     private void setTorch(boolean on) {
         handler.post(() -> {
-            if (session == null) return;
+            if (session == null || camera == null) return;
             if (torchOn != on) {
                 torchOn = on;
                 try {
-                    session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), null, handler);
+                    if (glSurface != null) {
+                        CaptureRequest.Builder builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                        builder.addTarget(glSurface);
+                        if (glCameraInfo != null) {
+                            applyGlCaptureDefaults(builder, glCameraInfo);
+                        } else if (torchOn) {
+                            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+                        }
+                        session.setRepeatingRequest(builder.build(), null, handler);
+                    } else if (reader != null) {
+                        session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), null, handler);
+                    } else {
+                        return;
+                    }
                 } catch (CameraAccessException | IllegalStateException e) {
                     releaseCamera();  // or the reopening would undo a later request
                     lose();

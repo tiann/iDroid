@@ -169,4 +169,50 @@ final class CameraGlTransform {
         float v = (0.5f * r - 0.418688f * g - 0.081312f * b) * (224f / 255f) + (128f / 255f);
         return Math.round(Math.max(16f / 255f, Math.min(240f / 255f, v)) * 255f);
     }
+
+    /**
+     * Tracks the single replaceable pending preview metadata slot while the GL socket sender is
+     * busy, keeping the transform matrix and timestamp aligned with the current OES texture if a
+     * shutter capture replaces that texture before the sender drains.
+     */
+    static final class PendingPreview {
+        private boolean pending;
+        private long timestampNs;
+        private final float[] stMatrix = new float[16];
+
+        void stash(float[] matrix, long tsNs) {
+            if (matrix != null && matrix.length >= 16) {
+                System.arraycopy(matrix, 0, stMatrix, 0, 16);
+            }
+            timestampNs = tsNs;
+            pending = true;
+        }
+
+        void onTextureReplaced(float[] matrix, long tsNs) {
+            if (!pending) return;
+            stash(matrix, tsNs);
+        }
+
+        boolean consume(float[] outMatrix) {
+            if (!pending) return false;
+            pending = false;
+            if (outMatrix != null && outMatrix.length >= 16) {
+                System.arraycopy(stMatrix, 0, outMatrix, 0, 16);
+            }
+            return true;
+        }
+
+        long timestampNs() {
+            return timestampNs;
+        }
+
+        boolean isPending() {
+            return pending;
+        }
+
+        void clear() {
+            pending = false;
+            timestampNs = 0L;
+        }
+    }
 }

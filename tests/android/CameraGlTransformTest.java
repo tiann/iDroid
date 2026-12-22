@@ -230,6 +230,44 @@ public final class CameraGlTransformTest {
         checkEq(CameraGlTransform.UNIFIED_HEIGHT, szBad[1], "invalid outH");
     }
 
+    private static void testPendingPreviewMetadataAcrossShutterCapture() {
+        CameraGlTransform.PendingPreview slot = new CameraGlTransform.PendingPreview();
+        float[] out = new float[16];
+
+        // No pending preview: shutter capture replacing OES texture must not mark one pending.
+        float[] matC = makeStMatrix(90, false, false);
+        slot.onTextureReplaced(matC, 300L);
+        checkEq(0, slot.isPending() ? 1 : 0, "shutter with no pending preview");
+        checkEq(0, slot.consume(out) ? 1 : 0, "consume empty pending preview");
+
+        // Normal stash and consume returns frame B's metadata and clears pending state.
+        float[] matB = makeStMatrix(0, false, false);
+        slot.stash(matB, 200L);
+        checkEq(1, slot.isPending() ? 1 : 0, "stashed frame B pending");
+        checkEq(1, slot.consume(out) ? 1 : 0, "consume frame B");
+        checkEq(200, (int) slot.timestampNs(), "frame B timestamp");
+        checkNear(matB[0], out[0], "frame B m[0]");
+        checkNear(matB[5], out[5], "frame B m[5]");
+        checkEq(0, slot.isPending() ? 1 : 0, "cleared after consume");
+
+        // Pending preview B followed by shutter capture C before sender finishes: drained preview
+        // renders the updated OES texture (C), so metadata must also be C's.
+        slot.stash(matB, 200L);
+        slot.onTextureReplaced(matC, 300L);
+        checkEq(1, slot.isPending() ? 1 : 0, "still pending after shutter C");
+        checkEq(1, slot.consume(out) ? 1 : 0, "consume after shutter C");
+        checkEq(300, (int) slot.timestampNs(), "updated timestamp matches texture C");
+        checkNear(matC[1], out[1], "updated m[1] matches texture C");
+        checkNear(matC[4], out[4], "updated m[4] matches texture C");
+
+        // clear() drops pending state and resets timestamp.
+        slot.stash(matB, 400L);
+        slot.clear();
+        checkEq(0, slot.isPending() ? 1 : 0, "cleared pending state");
+        checkEq(0, (int) slot.timestampNs(), "cleared timestamp");
+        checkEq(0, slot.consume(out) ? 1 : 0, "consume after clear");
+    }
+
     public static void main(String[] args) {
         testNormalizeRotation();
         testDetectStMatrixRotationAndMirror();
@@ -237,6 +275,7 @@ public final class CameraGlTransformTest {
         testAspectAndRotationCompensation();
         testGlOutputSizeAnd16x9Framing();
         testBt601VideoRange420v();
+        testPendingPreviewMetadataAcrossShutterCapture();
         if (failures != 0) {
             System.err.println(failures + " CameraGlTransformTest failure(s)");
             System.exit(1);

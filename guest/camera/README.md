@@ -11,7 +11,9 @@ Android camera access.
 
 The bridge opens a `TEMPLATE_PREVIEW` `SurfaceTexture` stream and renders
 frames offscreen in `GlNv12Renderer` (GLES3 dual-PBO readback with GLES2
-synchronous fallback) to `1280x960` BT.601 `420v` NV12 while pairing a
+synchronous fallback) to BT.601 `420v` NV12 fitted within a `1280x960`
+output bound (preserving the rotated source aspect ratio, e.g. `1280x720` for
+a 16:9 source, aligned to `W % 4 == 0` and `H % 2 == 0`) while pairing a
 high-resolution `ImageReader` (`YUV_420_888`) stream for still capture when
 supported. If paired capture is rejected before handshake, it retries preview-only
 GL capture; if SurfaceTexture/GL initialization fails or a single-stream GL
