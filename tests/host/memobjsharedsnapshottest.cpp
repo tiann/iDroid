@@ -32,12 +32,22 @@ struct Hold {
 }  // namespace idroid::memobj
 
 static void* shared_handoff_mmap(void*, size_t, int, int, int, off_t);
+static bool shorten_write;
+static ssize_t shared_handoff_pwrite(int fd, const void* src, size_t n, off_t off) {
+  if (shorten_write) {
+    shorten_write = false;
+    return pwrite(fd, src, n / 2, off);
+  }
+  return pwrite(fd, src, n, off);
+}
+#define pwrite shared_handoff_pwrite
 #define mmap shared_handoff_mmap
 #ifndef MEMOBJ_SNAPSHOT_SOURCE
 #define MEMOBJ_SNAPSHOT_SOURCE "../../kernel/memobj.cpp"
 #endif
 #include MEMOBJ_SNAPSHOT_SOURCE
 #undef mmap
+#undef pwrite
 
 static constexpr uint64_t kSource = 0x402000000ull;
 static constexpr uint64_t kDest = 0x402100000ull;
@@ -137,7 +147,73 @@ static void* shared_handoff_mmap(void* addr, size_t len, int prot, int flags, in
   return result;
 }
 
+static void test_code_ranges() {
+  const uint64_t p = vm::kPage, a = kSource;
+  auto generation = [] { return memobj::g_maps_gen.load(std::memory_order_acquire); };
+  memobj::PrivateCode code{{{a, a + 6 * p}, {a + 6 * p, a + 9 * p}}, generation(), getpid()};
+  check(!code.covers(a + 5 * p, a + 7 * p, generation()),
+        "shared extraction rejects a request crossing adjacent RX mappings");
+  memobj::bump_maps_gen(a + p, a + 2 * p);
+  memobj::bump_maps_gen(a + 5 * p, a + 6 * p);
+  check(code.covers(a + 2 * p, a + 5 * p, generation()) &&
+            !code.covers(a + p, a + 3 * p, generation()) &&
+            !code.covers(a + 4 * p, a + 6 * p, generation()),
+        "shared extraction keeps only the unchanged middle of a private RX mapping");
+  memobj::bump_maps_gen(a + 3 * p, a + 4 * p);
+  check(!code.covers(a + 2 * p, a + 5 * p, generation()),
+        "shared extraction rechecks a request spanning a changed page");
+  check(code.covers(a + 7 * p, a + 8 * p, generation()) &&
+            !code.covers(a + 3 * p, a + 4 * p, generation()),
+        "a hit in another mapping does not validate an overwritten page");
+  memobj::bump_maps_gen();
+  check(!code.covers(a + 2 * p, a + 3 * p, generation()),
+        "shared extraction discards a range after an unlocated change");
+  code = {{{a, a + p}}, generation(), getpid()};
+  for (uint64_t i = 0; i <= memobj::kMapsChanges; ++i) memobj::bump_maps_gen(a + p, a + 2 * p);
+  check(!code.covers(a, a + p, generation()), "shared extraction rejects an expired change log");
+
+  // Force the text fallback and distinguish real RX pages from a hole
+  // and a readable page in the middle of the same allocation.
+  void* src = mmap(reinterpret_cast<void*>(a), 5 * p, PROT_READ | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (src == MAP_FAILED || mprotect(reinterpret_cast<void*>(a + p), p, PROT_READ) ||
+      munmap(reinterpret_cast<void*>(a + 3 * p), p))
+    fatal("prepare split private code");
+  const bool query = memobj::procmap_query_enabled().exchange(false);
+  code.refresh();
+  memobj::procmap_query_enabled().store(query);
+  check(code.covers(a, a + p, generation()) && code.covers(a + 4 * p, a + 5 * p, generation()) &&
+            !code.covers(a + p, a + 2 * p, generation()) &&
+            !code.covers(a + 3 * p, a + 4 * p, generation()),
+        "the text snapshot covers disjoint private RX pages but not data or holes");
+  munmap(src, 5 * p);
+  memobj::bump_maps_gen(a, a + 5 * p);
+}
+
+static void test_short_code_write() {
+  uint64_t len = vm::kPage;
+  void* src = mmap(reinterpret_cast<void*>(kSource), len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (src == MAP_FAILED) fatal("map code write source");
+  memset(src, 0x3a, len);
+  if (mprotect(src, len, PROT_READ | PROT_EXEC)) fatal("protect code write source");
+  memobj::bump_maps_gen(kSource, kSource + len);
+  uint32_t port = 0;
+  shorten_write = true;
+  int kr = memobj::make_entry(&len, kSource, PROT_READ | PROT_EXEC, 0, &port);
+  const auto* bytes = static_cast<const uint8_t*>(src);
+  // A noexec backing directory can refuse extraction before the first write.
+  check(((kr == 0 && port && !shorten_write) || (kr == 2 && !port && shorten_write)) &&
+            std::all_of(bytes, bytes + vm::kPage, [](uint8_t c) { return c == 0x3a; }),
+        "a short backing write preserves every byte of the extracted code page");
+  shorten_write = false;
+  vm::release(kSource, vm::kPage);
+  if (port) ipc::port_deallocate(port);
+  memobj::collect_unlocked();
+}
+
 int main() {
+  test_code_ranges();
   const char* base = getenv("TMPDIR");
   if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char root[256];
@@ -147,6 +223,7 @@ int main() {
   shm::init();
   memobj::init();
   memobj::g_test_local_lock = &memobj::g_local_lock;
+  test_short_code_write();
   for (bool before : {true, false}) {
     g_before_mmap = before;
     for (bool split : {false, true}) {

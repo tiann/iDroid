@@ -1117,7 +1117,8 @@ int main() {
     src_insn[0] = 0x528002a0u;
     src_insn[1] = 0xd65f03c0u;
     __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
-    check(mprotect(reinterpret_cast<void*>(code_src), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+    // Use the guest protection path so the RW note from map_anon is invalidated.
+    check(vm::protect(code_src, vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "exec entry: mark source page RX");
 
     using Fn = int (*)();
@@ -1353,7 +1354,7 @@ int main() {
     mix_code[1] = 0xd65f03c0u;  // ret
     mix_data[0] = 0x12345678u;
     __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
-    check(mprotect(reinterpret_cast<void*>(mix_base), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+    check(vm::protect(mix_base, vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "multi-VMA make_entry: mark page 0 RX while page 1 stays RW");
 
     uint64_t mix_sz = 2 * vm::kPage;
@@ -2230,6 +2231,33 @@ int main() {
         fatal("orphan gc: %s make_entry failed", what);
       return p;
     };
+    // A stream of small shared buffers can drop each port right after mapping.
+    // Starting with one orphan, scan after 63, 127 and 191 mapped survivors.
+    // The fourth batch of 64 should no longer cost another walk of every pid.
+    {
+      constexpr int kBurst = 256;
+      scan_count.store(0, std::memory_order_relaxed);
+      for (int i = 0; i < kBurst; ++i) {
+        uint32_t p = make_named(vm::kPage, "mapped burst");
+        uint64_t eid = 0;
+        entry_of(p, &eid);
+        uint64_t va = mapped_base + static_cast<uint64_t>(i) * (2 * vm::kPage);
+        if (memobj::map_entry(eid, &va, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
+          fatal("orphan gc: burst map_entry failed");
+        ipc::port_deallocate(p);
+      }
+      check(scan_count.load(std::memory_order_relaxed) == 3 &&
+                count_mem_files(path::shm_dir()) == base_files + kBurst,
+            "orphan gc: back off after confirming many small buffers are still mapped");
+      for (int i = 0; i < kBurst; ++i)
+        vm::release(mapped_base + static_cast<uint64_t>(i) * (2 * vm::kPage), vm::kPage);
+      ipc::port_deallocate(make_named(32ull << 20, "burst byte trigger"));
+      uint32_t wake = make_named(vm::kPage, "burst wake");
+      check(scan_count.load(std::memory_order_relaxed) == 4 &&
+                count_mem_files(path::shm_dir()) == base_files + 1,
+            "orphan gc: byte pressure still reclaims the entire unmapped burst");
+      ipc::port_deallocate(wake);
+    }
     // The triggering allocation can reuse both the path and the inode
     // number on ext4. Watch the original file across collection instead.
     auto open_entry = [](uint64_t eid) {
