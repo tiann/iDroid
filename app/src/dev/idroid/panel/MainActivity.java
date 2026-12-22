@@ -1783,6 +1783,7 @@ public final class MainActivity extends Activity {
         if (volume != null) volume.stop();
         if (sound != null && !(visible == this && BackgroundService.keepAudio(sound))) sound.stop();
         if (panel != null && panel.guestLockPending()) {
+            // A lock asked for above is still settling (a quick wake-and-leave): the
             // link must stay up to hear the power report and press if iOS finished
             // waking behind the user, or the pending lock is stranded on a dead link
             // and iOS stays unlocked. Bounded; onStart cancels it if the user returns.

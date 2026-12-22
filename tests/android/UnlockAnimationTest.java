@@ -200,6 +200,17 @@ public class UnlockAnimationTest {
         check(splashLeave.want(true, true, true, 1000),
                 "leave before splash fades, known lit: lock press, no report needed");
 
+        // Leaving during a disconnect under the splash records the lock against an
+        // unknown panel (no press consumed by the dead link); the lit reconnect
+        // report then presses.
+        UnlockAnimation.LockGate disconnected = new UnlockAnimation.LockGate();
+        check(!disconnected.want(true, false, true, 0),
+                "disconnected under splash: lock recorded, no press");
+        check(disconnected.pending() && disconnected.wantsLocked(),
+                "disconnected: lock still pending");
+        check(disconnected.reconcile(true, true, 1500),
+                "lit reconnect report: lock press");
+
         // The link kept up for a settling lock retires only once no want is pending
         // or the whole reconciliation window has passed, so the late wake report
         // above (5000 ms, past the old fixed deadline) still reaches the gate.

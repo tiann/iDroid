@@ -1098,8 +1098,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // behind a dark panel. But a guest already confirmed running (ready)
             // under the splash has a known power state: leaving again before the
             // splash fades must press from it, since no further report may come and
-            // the destroyed surface cannot finish the splash to reconcile later.
-            known = panelKnown && link != null && (splashStart == 0 ? up(now) : ready);
+            // the destroyed surface cannot finish the splash to reconcile later. A
+            // disconnected panel's retained state does not count: its press would be
+            // dropped silently, so the want stays pending for the reconnect report.
+            known = panelKnown && link != null
+                    && (splashStart == 0 ? up(now) : connected && ready);
             on = panelOn;
         }
         if (lockGate.want(locking, known, on, now)) pressSideButton();
