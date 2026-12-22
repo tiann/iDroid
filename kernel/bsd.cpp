@@ -427,6 +427,10 @@ template<class F>
 int change_fd(int fd, F change) {
   {
     Hold hold(g_open_lock);
+    if (fd >= 0 && fd == g_collector_fd) {
+      errno = EBADF;
+      return -1;
+    }
     for (int pending : g_pending_opens) {
       if (pending == fd) {
         errno = EBADF;
@@ -2513,6 +2517,10 @@ void open_after_fork(bool child) {
   if (child) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
+    if (g_collector_fd >= 0) {
+      close(g_collector_fd);
+      g_collector_fd = -1;
+    }
     // A concurrent dup3 may already have installed its pipe while the old
     // socket lingers. Only the child knows which slot it actually inherited.
     for (int fd : g_pending_pipe_dups) note_exec_pipe(fd);
@@ -2598,6 +2606,7 @@ Sys checked_truncate(const char* name, int64_t length) {
 bool is_open_receiver(int fd) {
   if (fd < fileport::kPrivate) return false;
   Hold hold(g_open_lock);
+  if (fd >= 0 && fd == g_collector_fd) return true;
   for (int pending : g_pending_opens)
     if (pending == fd) return true;
   return false;
