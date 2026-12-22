@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Tue, 22 Dec 2026 17:09:01 +0000
+Subject: [PATCH] bundle: answer the texture mipmap generation query
+
+Signed-off-by: Lancy <i@lancy.me>
+---
+ guest/bundle/src/RgfxTexture.mm | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 669aad840caf300c7e7930d813fb6c9fe75ff660..5ae6ae1916196c0fce7616b239d1f0df83be94d1 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -2116,6 +2116,13 @@ - (NSUInteger)depth
+ 	return _desc.depth;
+ }
+ 
++// AppleMetalGLRenderer asks this before drawing. Native Metal on M5 answers NO
++// even for mipmapped RGBA8 render targets. Explicit blit generation is separate.
++- (BOOL)canGenerateMipmapLevels
++{
++	return NO;
++}
++
+ - (NSUInteger)mipmapLevelCount
+ {
+ 	return _desc.mipmap_level_count;
