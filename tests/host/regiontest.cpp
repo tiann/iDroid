@@ -124,6 +124,17 @@ void test_reader() {
 }
 
 void test_entry_maps() {
+  std::vector<int32_t> pids{11, 17, 23, 31};
+  const auto original = pids;
+  prioritize_map_scan(pids.data(), 4, 31, 2, 4);
+  check(pids == original, "a tie preserves process order");
+  prioritize_map_scan(pids.data(), 4, 99, 3, 4);
+  check(pids == original, "a missing creator is never added to the scan");
+  prioritize_map_scan(pids.data(), 4, 31, 3, 4);
+  check(pids == std::vector<int32_t>{31, 11, 17, 23}, "scan a majority creator first, keeping every peer");
+  prioritize_map_scan(pids.data(), 4, 31, 4, 4);
+  check(pids == std::vector<int32_t>{31, 11, 17, 23}, "a creator already at the front stays there");
+
   const std::string prefix = "/.ikernel-shm/mem-";
   const std::string text = prefix + "27 (deleted)\n" + std::string(2048, 'x') + prefix + "4095\n" +
                            prefix + "0\n" + prefix + "4096\n" + prefix + std::string(80, '9') + "\n" + prefix + "1023";

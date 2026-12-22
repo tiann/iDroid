@@ -511,9 +511,10 @@ void finish_collect_locked(uint64_t claim_token, bool complete, const bool* exam
   *used_out = used;
 }
 
-bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, int32_t self, size_t local) {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
+  prioritize_map_scan(pids, n, self, local, remaining);
   bool complete = true;
   for (int k = 0; k < n && complete && remaining; ++k) {
     char p[64];
@@ -538,6 +539,8 @@ void collect_unlocked(uint64_t claim_token = 0) {
   uint32_t cand_gen[kEntries] = {};
   int freed = 0;
   int used = 0;
+  const int32_t self = getpid();
+  size_t local = 0;
   size_t remaining = 0;
   {
     shm::Hold h(g->lock);
@@ -556,6 +559,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
         cand[i] = true;
         examined[i] = true;
         cand_gen[i] = g->entries[i].gen;
+        if (g->entries[i].owner == self) ++local;
         ++remaining;
       }
     }
@@ -567,7 +571,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
-  const bool complete = scan_mapped_entries(cand, remaining);
+  const bool complete = scan_mapped_entries(cand, remaining, self, local);
   {
     shm::Hold h(g->lock);
     if (complete) {

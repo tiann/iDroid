@@ -5,9 +5,19 @@
 #include <cerrno>
 #include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 namespace idroid::memobj {
+
+// A burst of shared extracts often leaves most candidates mapped in the
+// allocating process, which may be last in the process table. Check it
+// first in that case. Ownership is only a hint about scan order.
+inline void prioritize_map_scan(int32_t* pids, int count, int32_t self, size_t local, size_t total) {
+  if (count < 2 || local <= total / 2) return;
+  auto* at = std::find(pids, pids + count, self);
+  if (at != pids + count) std::rotate(pids, at, at + 1);
+}
 
 // A mapping rules out a backing immediately. An unseen backing needs EOF
 // from every process before the collector may consider freeing it.
