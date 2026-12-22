@@ -1,0 +1,2529 @@
+From 47f992741a2d1eeae6ead5c31e5d5fc277caa997 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:49:58 -0700
+Subject: [PATCH 40/40] Security/TCC: add per-app persistent Keychain,
+ MediaPlayer dlopen/TCC/seek, CADisplayLink 60Hz clamp, TCC-safe stubs &
+ dead-SDK sync
+
+---
+ .../AddressBookUI+LC32Constants.m             |   6 +-
+ .../AddressBookUI/AddressBookUI+LC32Stubs.m   | 130 +++++
+ .../AssetsLibrary+LC32Constants.m             |   4 +-
+ .../AssetsLibrary/AssetsLibrary+LC32Stubs.m   | 149 +++++
+ .../CoreBluetooth+LC32Constants.m             |   4 +-
+ .../CoreBluetooth/CoreBluetooth+LC32Stubs.m   | 273 +++++++++
+ GuestFrameworks/EventKit/EventKit+LC32Stubs.m | 290 ++++++++++
+ .../GameKit/GameKit+LC32LegacyBlocks.m        |  45 +-
+ .../NewsstandKit/NewsstandKit+LC32Constants.m | 110 +++-
+ GuestFrameworks/Social/Social.m               | 226 +++++++-
+ GuestMakefile/Makefile                        |  39 ++
+ HostFrameworks/Foundation/Foundation.mm       |  25 +
+ HostFrameworks/Security/Security.mm           | 526 ++++++++++++++++++
+ HostFrameworks/UIKit/GuestSelectorHooks.mm    |  52 +-
+ HostFrameworks/UIKit/LegacyMoviePlayer.mm     | 287 +++++++++-
+ 15 files changed, 2136 insertions(+), 30 deletions(-)
+ create mode 100644 GuestFrameworks/AddressBookUI/AddressBookUI+LC32Stubs.m
+ create mode 100644 GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Stubs.m
+ create mode 100644 GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Stubs.m
+ create mode 100644 GuestFrameworks/EventKit/EventKit+LC32Stubs.m
+
+diff --git a/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Constants.m b/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Constants.m
+index 8af14cd..f7b7692 100644
+--- a/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Constants.m
++++ b/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Constants.m
+@@ -2,9 +2,8 @@
+ #import <Foundation/Foundation+LC32.h>
+ 
+ /*
+- * Keep guest exports at stable ARM32 addresses while binding each object to
+- * the native framework constant. This preserves native key/identifier
+- * identity when a guest collection crosses the bridge.
++ * Keep guest exports at stable ARM32 addresses without loading the host
++ * AddressBookUI framework (avoids contacts TCC prompts/aborts).
+  */
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@@ -34,7 +33,6 @@ LC32_CONST_STR_DECL(NSString *const ABPersonSocialProfilesProperty)
+ LC32_CONST_STR_DECL(NSString *const ABPersonUrlAddressesProperty)
+ 
+ __attribute__((constructor)) static void LC32InitializeAddressBookUIConstants(void) {
+-    LC32LoadHostFramework("AddressBookUI");
+     LC32_CONST_STR_INIT(ABPersonBirthdayProperty);
+     LC32_CONST_STR_INIT(ABPersonDatesProperty);
+     LC32_CONST_STR_INIT(ABPersonDepartmentNameProperty);
+diff --git a/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Stubs.m b/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Stubs.m
+new file mode 100644
+index 0000000..4ed3b84
+--- /dev/null
++++ b/GuestFrameworks/AddressBookUI/AddressBookUI+LC32Stubs.m
+@@ -0,0 +1,130 @@
++#import <Foundation/Foundation.h>
++#import <UIKit/UIKit.h>
++#include <stdint.h>
++
++/*
++ * Guest-only TCC-safe compatibility stubs for removed/deprecated
++ * AddressBookUI view controllers.  Compiled under MRC.
++ */
++
++@interface ABPeoplePickerNavigationController : UINavigationController {
++@private
++    id _peoplePickerDelegate;
++    const void *_addressBook;
++    NSArray *_displayedProperties;
++    NSPredicate *_predicateForEnablingPerson;
++    NSPredicate *_predicateForSelectionOfPerson;
++    NSPredicate *_predicateForSelectionOfProperty;
++}
++
++@property(nonatomic, assign) id peoplePickerDelegate;
++@property(nonatomic, assign) const void *addressBook;
++@property(nonatomic, copy) NSArray *displayedProperties;
++@property(nonatomic, copy) NSPredicate *predicateForEnablingPerson;
++@property(nonatomic, copy) NSPredicate *predicateForSelectionOfPerson;
++@property(nonatomic, copy) NSPredicate *predicateForSelectionOfProperty;
++
++@end
++
++@implementation ABPeoplePickerNavigationController
++
++@synthesize peoplePickerDelegate = _peoplePickerDelegate;
++@synthesize addressBook = _addressBook;
++@synthesize displayedProperties = _displayedProperties;
++@synthesize predicateForEnablingPerson = _predicateForEnablingPerson;
++@synthesize predicateForSelectionOfPerson = _predicateForSelectionOfPerson;
++@synthesize predicateForSelectionOfProperty = _predicateForSelectionOfProperty;
++
++- (void)dealloc {
++    _peoplePickerDelegate = nil;
++    _addressBook = NULL;
++    [_displayedProperties release];
++    [_predicateForEnablingPerson release];
++    [_predicateForSelectionOfPerson release];
++    [_predicateForSelectionOfProperty release];
++    [super dealloc];
++}
++
++@end
++
++@interface ABPersonViewController : UIViewController {
++@private
++    id _personViewDelegate;
++    const void *_addressBook;
++    const void *_displayedPerson;
++    NSArray *_displayedProperties;
++    BOOL _allowsEditing;
++    BOOL _allowsActions;
++    BOOL _shouldShowLinkedPeople;
++}
++
++@property(nonatomic, assign) id personViewDelegate;
++@property(nonatomic, assign) const void *addressBook;
++@property(nonatomic, assign) const void *displayedPerson;
++@property(nonatomic, copy) NSArray *displayedProperties;
++@property(nonatomic, assign) BOOL allowsEditing;
++@property(nonatomic, assign) BOOL allowsActions;
++@property(nonatomic, assign) BOOL shouldShowLinkedPeople;
++
++- (void)setHighlightedItemForProperty:(int32_t)property
++                       withIdentifier:(int32_t)identifier;
++
++@end
++
++@implementation ABPersonViewController
++
++@synthesize personViewDelegate = _personViewDelegate;
++@synthesize addressBook = _addressBook;
++@synthesize displayedPerson = _displayedPerson;
++@synthesize displayedProperties = _displayedProperties;
++@synthesize allowsEditing = _allowsEditing;
++@synthesize allowsActions = _allowsActions;
++@synthesize shouldShowLinkedPeople = _shouldShowLinkedPeople;
++
++- (void)dealloc {
++    _personViewDelegate = nil;
++    _addressBook = NULL;
++    _displayedPerson = NULL;
++    [_displayedProperties release];
++    [super dealloc];
++}
++
++- (void)setHighlightedItemForProperty:(int32_t)property
++                       withIdentifier:(int32_t)identifier {
++    (void)property;
++    (void)identifier;
++}
++
++@end
++
++@interface ABNewPersonViewController : UIViewController {
++@private
++    id _newPersonViewDelegate;
++    const void *_addressBook;
++    const void *_displayedPerson;
++    const void *_parentGroup;
++}
++
++@property(nonatomic, assign) id newPersonViewDelegate;
++@property(nonatomic, assign) const void *addressBook;
++@property(nonatomic, assign) const void *displayedPerson;
++@property(nonatomic, assign) const void *parentGroup;
++
++@end
++
++@implementation ABNewPersonViewController
++
++@synthesize newPersonViewDelegate = _newPersonViewDelegate;
++@synthesize addressBook = _addressBook;
++@synthesize displayedPerson = _displayedPerson;
++@synthesize parentGroup = _parentGroup;
++
++- (void)dealloc {
++    _newPersonViewDelegate = nil;
++    _addressBook = NULL;
++    _displayedPerson = NULL;
++    _parentGroup = NULL;
++    [super dealloc];
++}
++
++@end
+diff --git a/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Constants.m b/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Constants.m
+index 99ded22..500711e 100644
+--- a/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Constants.m
++++ b/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Constants.m
+@@ -3,7 +3,8 @@
+ 
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ 
+-/* Bind guest proxies to the native framework's canonical object constants. */
++/* Keep guest exports at stable ARM32 addresses without loading the host
++ * AssetsLibrary framework (avoids photo-library TCC prompts/aborts). */
+ #define LC32_ASSETSLIBRARY_OBJECT_CONSTANTS(X) \
+     X(ALAssetLibraryDeletedAssetGroupsKey) \
+     X(ALAssetLibraryInsertedAssetGroupsKey) \
+@@ -35,7 +36,6 @@ LC32_ASSETSLIBRARY_OBJECT_CONSTANTS(LC32_DECLARE_OBJECT_CONSTANT)
+ 
+ __attribute__((constructor))
+ static void LC32InitializeAssetsLibraryObjectConstants(void) {
+-    LC32LoadHostFramework("AssetsLibrary");
+ #define LC32_INITIALIZE_OBJECT_CONSTANT(name) LC32_CONST_STR_INIT(name);
+     LC32_ASSETSLIBRARY_OBJECT_CONSTANTS(LC32_INITIALIZE_OBJECT_CONSTANT)
+ #undef LC32_INITIALIZE_OBJECT_CONSTANT
+diff --git a/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Stubs.m b/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Stubs.m
+new file mode 100644
+index 0000000..4b01c63
+--- /dev/null
++++ b/GuestFrameworks/AssetsLibrary/AssetsLibrary+LC32Stubs.m
+@@ -0,0 +1,149 @@
++#import <Foundation/Foundation.h>
++#include <Block.h>
++
++/*
++ * Guest-only TCC-safe compatibility stub for ALAssetsLibrary.
++ * Reports denied authorization and invokes failure/completion blocks
++ * asynchronously without touching the host Photo Library.  Compiled under MRC.
++ */
++
++enum {
++    LC32ALAuthorizationStatusDenied = 2,
++    LC32ALAssetsLibraryAccessUserDeniedError = -3311,
++};
++
++static NSError *LC32AssetsLibraryDeniedError(void) {
++    return [NSError errorWithDomain:@"ALAssetsLibraryErrorDomain"
++                               code:LC32ALAssetsLibraryAccessUserDeniedError
++                           userInfo:@{
++        NSLocalizedDescriptionKey: @"User denied access to photo library"
++    }];
++}
++
++static void LC32InvokeFailureBlock(void (^failureBlock)(NSError *error)) {
++    if(!failureBlock) return;
++    void (^copied)(NSError *) = Block_copy(failureBlock);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(LC32AssetsLibraryDeniedError());
++        Block_release(copied);
++    });
++}
++
++static void LC32InvokeWriteCompletionBlock(
++        void (^completionBlock)(NSURL *assetURL, NSError *error)) {
++    if(!completionBlock) return;
++    void (^copied)(NSURL *, NSError *) = Block_copy(completionBlock);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(nil, LC32AssetsLibraryDeniedError());
++        Block_release(copied);
++    });
++}
++
++@interface ALAssetsLibrary : NSObject
++
+++ (NSInteger)authorizationStatus;
+++ (void)disableSharedPhotoStreamsSupport;
++- (void)enumerateGroupsWithTypes:(NSUInteger)types
++                      usingBlock:(void (^)(id group, BOOL *stop))enumerationBlock
++                    failureBlock:(void (^)(NSError *error))failureBlock;
++- (void)assetForURL:(NSURL *)assetURL
++        resultBlock:(void (^)(id asset))resultBlock
++       failureBlock:(void (^)(NSError *error))failureBlock;
++- (void)groupForURL:(NSURL *)groupURL
++        resultBlock:(void (^)(id group))resultBlock
++       failureBlock:(void (^)(NSError *error))failureBlock;
++- (void)addAssetsGroupAlbumWithName:(NSString *)name
++                        resultBlock:(void (^)(id group))resultBlock
++                       failureBlock:(void (^)(NSError *error))failureBlock;
++- (void)writeImageToSavedPhotosAlbum:(const void *)imageRef
++                         orientation:(NSInteger)orientation
++                     completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock;
++- (void)writeImageToSavedPhotosAlbum:(const void *)imageRef
++                            metadata:(NSDictionary *)metadata
++                     completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock;
++- (void)writeImageDataToSavedPhotosAlbum:(NSData *)imageData
++                                metadata:(NSDictionary *)metadata
++                         completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock;
++- (void)writeVideoAtPathToSavedPhotosAlbum:(NSURL *)videoPathURL
++                           completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock;
++- (BOOL)videoAtPathIsCompatibleWithSavedPhotosAlbum:(NSURL *)videoPathURL;
++
++@end
++
++@implementation ALAssetsLibrary
++
+++ (NSInteger)authorizationStatus {
++    return LC32ALAuthorizationStatusDenied;
++}
++
+++ (void)disableSharedPhotoStreamsSupport {
++}
++
++- (void)enumerateGroupsWithTypes:(NSUInteger)types
++                      usingBlock:(void (^)(id group, BOOL *stop))enumerationBlock
++                    failureBlock:(void (^)(NSError *error))failureBlock {
++    (void)types;
++    (void)enumerationBlock;
++    LC32InvokeFailureBlock(failureBlock);
++}
++
++- (void)assetForURL:(NSURL *)assetURL
++        resultBlock:(void (^)(id asset))resultBlock
++       failureBlock:(void (^)(NSError *error))failureBlock {
++    (void)assetURL;
++    (void)resultBlock;
++    LC32InvokeFailureBlock(failureBlock);
++}
++
++- (void)groupForURL:(NSURL *)groupURL
++        resultBlock:(void (^)(id group))resultBlock
++       failureBlock:(void (^)(NSError *error))failureBlock {
++    (void)groupURL;
++    (void)resultBlock;
++    LC32InvokeFailureBlock(failureBlock);
++}
++
++- (void)addAssetsGroupAlbumWithName:(NSString *)name
++                        resultBlock:(void (^)(id group))resultBlock
++                       failureBlock:(void (^)(NSError *error))failureBlock {
++    (void)name;
++    (void)resultBlock;
++    LC32InvokeFailureBlock(failureBlock);
++}
++
++- (void)writeImageToSavedPhotosAlbum:(const void *)imageRef
++                         orientation:(NSInteger)orientation
++                     completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock {
++    (void)imageRef;
++    (void)orientation;
++    LC32InvokeWriteCompletionBlock(completionBlock);
++}
++
++- (void)writeImageToSavedPhotosAlbum:(const void *)imageRef
++                            metadata:(NSDictionary *)metadata
++                     completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock {
++    (void)imageRef;
++    (void)metadata;
++    LC32InvokeWriteCompletionBlock(completionBlock);
++}
++
++- (void)writeImageDataToSavedPhotosAlbum:(NSData *)imageData
++                                metadata:(NSDictionary *)metadata
++                         completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock {
++    (void)imageData;
++    (void)metadata;
++    LC32InvokeWriteCompletionBlock(completionBlock);
++}
++
++- (void)writeVideoAtPathToSavedPhotosAlbum:(NSURL *)videoPathURL
++                           completionBlock:(void (^)(NSURL *assetURL, NSError *error))completionBlock {
++    (void)videoPathURL;
++    LC32InvokeWriteCompletionBlock(completionBlock);
++}
++
++- (BOOL)videoAtPathIsCompatibleWithSavedPhotosAlbum:(NSURL *)videoPathURL {
++    (void)videoPathURL;
++    return NO;
++}
++
++@end
+diff --git a/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Constants.m b/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Constants.m
+index 86c2e93..2443e1c 100644
+--- a/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Constants.m
++++ b/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Constants.m
+@@ -3,7 +3,8 @@
+ 
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ 
+-/* Bind guest proxies to the native framework's canonical object constants. */
++/* Keep guest exports at stable ARM32 addresses without loading the host
++ * CoreBluetooth framework (avoids TCC prompts/aborts in legacy apps). */
+ #define LC32_COREBLUETOOTH_OBJECT_CONSTANTS(X) \
+     X(CBATTErrorDomain) \
+     X(CBAdvertisementDataIsConnectable) \
+@@ -44,7 +45,6 @@ LC32_COREBLUETOOTH_OBJECT_CONSTANTS(LC32_DECLARE_OBJECT_CONSTANT)
+ 
+ __attribute__((constructor))
+ static void LC32InitializeCoreBluetoothObjectConstants(void) {
+-    LC32LoadHostFramework("CoreBluetooth");
+ #define LC32_INITIALIZE_OBJECT_CONSTANT(name) LC32_CONST_STR_INIT(name);
+     LC32_COREBLUETOOTH_OBJECT_CONSTANTS(LC32_INITIALIZE_OBJECT_CONSTANT)
+ #undef LC32_INITIALIZE_OBJECT_CONSTANT
+diff --git a/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Stubs.m b/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Stubs.m
+new file mode 100644
+index 0000000..65fe7bc
+--- /dev/null
++++ b/GuestFrameworks/CoreBluetooth/CoreBluetooth+LC32Stubs.m
+@@ -0,0 +1,273 @@
++#import <Foundation/Foundation.h>
++
++/*
++ * Guest-only TCC-safe compatibility stubs for CoreBluetooth managers.
++ * Reports PoweredOff without loading the host framework or triggering
++ * Bluetooth permission aborts.  Compiled under MRC.
++ */
++
++enum {
++    LC32CBManagerStatePoweredOff = 4,
++    LC32CBPeripheralManagerAuthorizationStatusDenied = 2,
++};
++
++@interface CBCentralManager : NSObject {
++@private
++    id _delegate;
++    dispatch_queue_t _queue;
++}
++
++@property(nonatomic, assign) id delegate;
++@property(nonatomic, readonly) NSInteger state;
++@property(nonatomic, readonly) BOOL isScanning;
++
+++ (BOOL)supportsFeatures:(NSUInteger)features;
++- (instancetype)initWithDelegate:(id)delegate queue:(dispatch_queue_t)queue;
++- (instancetype)initWithDelegate:(id)delegate
++                           queue:(dispatch_queue_t)queue
++                         options:(NSDictionary *)options;
++- (void)scanForPeripheralsWithServices:(NSArray *)serviceUUIDs
++                               options:(NSDictionary *)options;
++- (void)stopScan;
++- (void)connectPeripheral:(id)peripheral options:(NSDictionary *)options;
++- (void)cancelPeripheralConnection:(id)peripheral;
++- (void)retrievePeripherals:(NSArray *)peripheralUUIDs;
++- (void)retrieveConnectedPeripherals;
++- (NSArray *)retrievePeripheralsWithIdentifiers:(NSArray *)identifiers;
++- (NSArray *)retrieveConnectedPeripheralsWithServices:(NSArray *)serviceUUIDs;
++- (void)registerForConnectionEventsWithOptions:(NSDictionary *)options;
++
++@end
++
++@implementation CBCentralManager
++
++@synthesize delegate = _delegate;
++
+++ (BOOL)supportsFeatures:(NSUInteger)features {
++    (void)features;
++    return NO;
++}
++
++- (void)lc32_notifyState {
++    id delegate = _delegate;
++    if(!delegate) return;
++    SEL selector = @selector(centralManagerDidUpdateState:);
++    if(![delegate respondsToSelector:selector]) return;
++    dispatch_queue_t targetQueue = _queue ? _queue : dispatch_get_main_queue();
++    dispatch_async(targetQueue, ^{
++        if(self->_delegate == delegate && [delegate respondsToSelector:selector]) {
++            [delegate performSelector:selector withObject:self];
++        }
++    });
++}
++
++- (instancetype)init {
++    return [self initWithDelegate:nil queue:NULL options:nil];
++}
++
++- (instancetype)initWithDelegate:(id)delegate queue:(dispatch_queue_t)queue {
++    return [self initWithDelegate:delegate queue:queue options:nil];
++}
++
++- (instancetype)initWithDelegate:(id)delegate
++                           queue:(dispatch_queue_t)queue
++                         options:(NSDictionary *)options {
++    (void)options;
++    self = [super init];
++    if(self) {
++        _delegate = delegate;
++        if(queue) {
++            dispatch_retain(queue);
++            _queue = queue;
++        }
++        [self lc32_notifyState];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    if(_queue) {
++        dispatch_release(_queue);
++        _queue = NULL;
++    }
++    [super dealloc];
++}
++
++- (NSInteger)state {
++    return LC32CBManagerStatePoweredOff;
++}
++
++- (BOOL)isScanning {
++    return NO;
++}
++
++- (void)scanForPeripheralsWithServices:(NSArray *)serviceUUIDs
++                               options:(NSDictionary *)options {
++    (void)serviceUUIDs;
++    (void)options;
++}
++
++- (void)stopScan {
++}
++
++- (void)connectPeripheral:(id)peripheral options:(NSDictionary *)options {
++    (void)peripheral;
++    (void)options;
++}
++
++- (void)cancelPeripheralConnection:(id)peripheral {
++    (void)peripheral;
++}
++
++- (void)retrievePeripherals:(NSArray *)peripheralUUIDs {
++    (void)peripheralUUIDs;
++}
++
++- (void)retrieveConnectedPeripherals {
++}
++
++- (NSArray *)retrievePeripheralsWithIdentifiers:(NSArray *)identifiers {
++    (void)identifiers;
++    return @[];
++}
++
++- (NSArray *)retrieveConnectedPeripheralsWithServices:(NSArray *)serviceUUIDs {
++    (void)serviceUUIDs;
++    return @[];
++}
++
++- (void)registerForConnectionEventsWithOptions:(NSDictionary *)options {
++    (void)options;
++}
++
++@end
++
++@interface CBPeripheralManager : NSObject {
++@private
++    id _delegate;
++    dispatch_queue_t _queue;
++}
++
++@property(nonatomic, assign) id delegate;
++@property(nonatomic, readonly) NSInteger state;
++@property(nonatomic, readonly) BOOL isAdvertising;
++
+++ (NSInteger)authorizationStatus;
++- (instancetype)initWithDelegate:(id)delegate queue:(dispatch_queue_t)queue;
++- (instancetype)initWithDelegate:(id)delegate
++                           queue:(dispatch_queue_t)queue
++                         options:(NSDictionary *)options;
++- (void)startAdvertising:(NSDictionary *)advertisementData;
++- (void)stopAdvertising;
++- (void)setDesiredConnectionLatency:(NSInteger)latency forCentral:(id)central;
++- (void)addService:(id)service;
++- (void)removeService:(id)service;
++- (void)removeAllServices;
++- (void)respondToRequest:(id)request withResult:(NSInteger)result;
++- (BOOL)updateValue:(NSData *)value
++    forCharacteristic:(id)characteristic
++ onSubscribedCentrals:(NSArray *)centrals;
++
++@end
++
++@implementation CBPeripheralManager
++
++@synthesize delegate = _delegate;
++
+++ (NSInteger)authorizationStatus {
++    return LC32CBPeripheralManagerAuthorizationStatusDenied;
++}
++
++- (void)lc32_notifyState {
++    id delegate = _delegate;
++    if(!delegate) return;
++    SEL selector = @selector(peripheralManagerDidUpdateState:);
++    if(![delegate respondsToSelector:selector]) return;
++    dispatch_queue_t targetQueue = _queue ? _queue : dispatch_get_main_queue();
++    dispatch_async(targetQueue, ^{
++        if(self->_delegate == delegate && [delegate respondsToSelector:selector]) {
++            [delegate performSelector:selector withObject:self];
++        }
++    });
++}
++
++- (instancetype)init {
++    return [self initWithDelegate:nil queue:NULL options:nil];
++}
++
++- (instancetype)initWithDelegate:(id)delegate queue:(dispatch_queue_t)queue {
++    return [self initWithDelegate:delegate queue:queue options:nil];
++}
++
++- (instancetype)initWithDelegate:(id)delegate
++                           queue:(dispatch_queue_t)queue
++                         options:(NSDictionary *)options {
++    (void)options;
++    self = [super init];
++    if(self) {
++        _delegate = delegate;
++        if(queue) {
++            dispatch_retain(queue);
++            _queue = queue;
++        }
++        [self lc32_notifyState];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    if(_queue) {
++        dispatch_release(_queue);
++        _queue = NULL;
++    }
++    [super dealloc];
++}
++
++- (NSInteger)state {
++    return LC32CBManagerStatePoweredOff;
++}
++
++- (BOOL)isAdvertising {
++    return NO;
++}
++
++- (void)startAdvertising:(NSDictionary *)advertisementData {
++    (void)advertisementData;
++}
++
++- (void)stopAdvertising {
++}
++
++- (void)setDesiredConnectionLatency:(NSInteger)latency forCentral:(id)central {
++    (void)latency;
++    (void)central;
++}
++
++- (void)addService:(id)service {
++    (void)service;
++}
++
++- (void)removeService:(id)service {
++    (void)service;
++}
++
++- (void)removeAllServices {
++}
++
++- (void)respondToRequest:(id)request withResult:(NSInteger)result {
++    (void)request;
++    (void)result;
++}
++
++- (BOOL)updateValue:(NSData *)value
++    forCharacteristic:(id)characteristic
++ onSubscribedCentrals:(NSArray *)centrals {
++    (void)value;
++    (void)characteristic;
++    (void)centrals;
++    return NO;
++}
++
++@end
+diff --git a/GuestFrameworks/EventKit/EventKit+LC32Stubs.m b/GuestFrameworks/EventKit/EventKit+LC32Stubs.m
+new file mode 100644
+index 0000000..19a024c
+--- /dev/null
++++ b/GuestFrameworks/EventKit/EventKit+LC32Stubs.m
+@@ -0,0 +1,290 @@
++#import <Foundation/Foundation.h>
++#include <Block.h>
++
++/*
++ * Guest-only TCC-safe compatibility stub for EKEventStore.
++ * Reports denied authorization and denies access asynchronously without
++ * invoking the host EventKit daemon or triggering TCC aborts.
++ * Compiled under MRC.
++ */
++
++enum {
++    LC32EKAuthorizationStatusDenied = 2,
++    LC32EKErrorEventStoreNotAuthorized = 29,
++};
++
++static NSError *LC32EventKitDeniedError(void) {
++    return [NSError errorWithDomain:@"EKErrorDomain"
++                               code:LC32EKErrorEventStoreNotAuthorized
++                           userInfo:@{
++        NSLocalizedDescriptionKey: @"Access to calendars and reminders is denied"
++    }];
++}
++
++@interface EKEventStore : NSObject
++
+++ (NSInteger)authorizationStatusForEntityType:(NSUInteger)entityType;
++- (instancetype)initWithAccessToEntityTypes:(NSUInteger)entityTypes;
++- (instancetype)initWithSources:(NSArray *)sources;
++- (void)requestAccessToEntityType:(NSUInteger)entityType
++                       completion:(void (^)(BOOL granted, NSError *error))completion;
++- (NSString *)eventStoreIdentifier;
++- (NSArray *)sources;
++- (NSArray *)delegateSources;
++- (id)sourceWithIdentifier:(NSString *)identifier;
++- (NSArray *)calendars;
++- (NSArray *)calendarsForEntityType:(NSUInteger)entityType;
++- (id)defaultCalendarForNewEvents;
++- (id)defaultCalendarForNewReminders;
++- (id)calendarWithIdentifier:(NSString *)identifier;
++- (id)calendarItemWithIdentifier:(NSString *)identifier;
++- (NSArray *)calendarItemsWithExternalIdentifier:(NSString *)externalIdentifier;
++- (id)eventWithIdentifier:(NSString *)identifier;
++- (NSArray *)eventsMatchingPredicate:(NSPredicate *)predicate;
++- (void)enumerateEventsMatchingPredicate:(NSPredicate *)predicate
++                              usingBlock:(void (^)(id event, BOOL *stop))block;
++- (NSPredicate *)predicateForEventsWithStartDate:(NSDate *)startDate
++                                         endDate:(NSDate *)endDate
++                                       calendars:(NSArray *)calendars;
++- (NSPredicate *)predicateForRemindersInCalendars:(NSArray *)calendars;
++- (NSPredicate *)predicateForIncompleteRemindersWithDueDateStarting:(NSDate *)startDate
++                                                             ending:(NSDate *)endDate
++                                                          calendars:(NSArray *)calendars;
++- (NSPredicate *)predicateForCompletedRemindersWithCompletionDateStarting:(NSDate *)startDate
++                                                                   ending:(NSDate *)endDate
++                                                                calendars:(NSArray *)calendars;
++- (id)fetchRemindersMatchingPredicate:(NSPredicate *)predicate
++                           completion:(void (^)(NSArray *reminders))completion;
++- (void)cancelFetchRequest:(id)fetchIdentifier;
++- (BOOL)saveEvent:(id)event span:(NSInteger)span error:(NSError **)error;
++- (BOOL)saveEvent:(id)event
++             span:(NSInteger)span
++           commit:(BOOL)commit
++            error:(NSError **)error;
++- (BOOL)removeEvent:(id)event span:(NSInteger)span error:(NSError **)error;
++- (BOOL)removeEvent:(id)event
++               span:(NSInteger)span
++             commit:(BOOL)commit
++              error:(NSError **)error;
++- (BOOL)saveCalendar:(id)calendar commit:(BOOL)commit error:(NSError **)error;
++- (BOOL)removeCalendar:(id)calendar commit:(BOOL)commit error:(NSError **)error;
++- (BOOL)saveReminder:(id)reminder commit:(BOOL)commit error:(NSError **)error;
++- (BOOL)removeReminder:(id)reminder commit:(BOOL)commit error:(NSError **)error;
++- (BOOL)commit:(NSError **)error;
++- (void)reset;
++- (void)refreshSourcesIfNecessary;
++
++@end
++
++@implementation EKEventStore
++
+++ (NSInteger)authorizationStatusForEntityType:(NSUInteger)entityType {
++    (void)entityType;
++    return LC32EKAuthorizationStatusDenied;
++}
++
++- (instancetype)initWithAccessToEntityTypes:(NSUInteger)entityTypes {
++    (void)entityTypes;
++    return [super init];
++}
++
++- (instancetype)initWithSources:(NSArray *)sources {
++    (void)sources;
++    return [super init];
++}
++
++- (void)requestAccessToEntityType:(NSUInteger)entityType
++                       completion:(void (^)(BOOL granted, NSError *error))completion {
++    (void)entityType;
++    if(!completion) return;
++    void (^copied)(BOOL, NSError *) = Block_copy(completion);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(NO, nil);
++        Block_release(copied);
++    });
++}
++
++- (NSString *)eventStoreIdentifier {
++    return @"lc32.eventstore";
++}
++
++- (NSArray *)sources {
++    return @[];
++}
++
++- (NSArray *)delegateSources {
++    return @[];
++}
++
++- (id)sourceWithIdentifier:(NSString *)identifier {
++    (void)identifier;
++    return nil;
++}
++
++- (NSArray *)calendars {
++    return @[];
++}
++
++- (NSArray *)calendarsForEntityType:(NSUInteger)entityType {
++    (void)entityType;
++    return @[];
++}
++
++- (id)defaultCalendarForNewEvents {
++    return nil;
++}
++
++- (id)defaultCalendarForNewReminders {
++    return nil;
++}
++
++- (id)calendarWithIdentifier:(NSString *)identifier {
++    (void)identifier;
++    return nil;
++}
++
++- (id)calendarItemWithIdentifier:(NSString *)identifier {
++    (void)identifier;
++    return nil;
++}
++
++- (NSArray *)calendarItemsWithExternalIdentifier:(NSString *)externalIdentifier {
++    (void)externalIdentifier;
++    return @[];
++}
++
++- (id)eventWithIdentifier:(NSString *)identifier {
++    (void)identifier;
++    return nil;
++}
++
++- (NSArray *)eventsMatchingPredicate:(NSPredicate *)predicate {
++    (void)predicate;
++    return @[];
++}
++
++- (void)enumerateEventsMatchingPredicate:(NSPredicate *)predicate
++                              usingBlock:(void (^)(id event, BOOL *stop))block {
++    (void)predicate;
++    (void)block;
++}
++
++- (NSPredicate *)predicateForEventsWithStartDate:(NSDate *)startDate
++                                         endDate:(NSDate *)endDate
++                                       calendars:(NSArray *)calendars {
++    (void)startDate;
++    (void)endDate;
++    (void)calendars;
++    return [NSPredicate predicateWithValue:NO];
++}
++
++- (NSPredicate *)predicateForRemindersInCalendars:(NSArray *)calendars {
++    (void)calendars;
++    return [NSPredicate predicateWithValue:NO];
++}
++
++- (NSPredicate *)predicateForIncompleteRemindersWithDueDateStarting:(NSDate *)startDate
++                                                             ending:(NSDate *)endDate
++                                                          calendars:(NSArray *)calendars {
++    (void)startDate;
++    (void)endDate;
++    (void)calendars;
++    return [NSPredicate predicateWithValue:NO];
++}
++
++- (NSPredicate *)predicateForCompletedRemindersWithCompletionDateStarting:(NSDate *)startDate
++                                                                   ending:(NSDate *)endDate
++                                                                calendars:(NSArray *)calendars {
++    (void)startDate;
++    (void)endDate;
++    (void)calendars;
++    return [NSPredicate predicateWithValue:NO];
++}
++
++- (id)fetchRemindersMatchingPredicate:(NSPredicate *)predicate
++                           completion:(void (^)(NSArray *reminders))completion {
++    (void)predicate;
++    if(completion) {
++        void (^copied)(NSArray *) = Block_copy(completion);
++        dispatch_async(dispatch_get_main_queue(), ^{
++            copied(@[]);
++            Block_release(copied);
++        });
++    }
++    return nil;
++}
++
++- (void)cancelFetchRequest:(id)fetchIdentifier {
++    (void)fetchIdentifier;
++}
++
++- (BOOL)saveEvent:(id)event span:(NSInteger)span error:(NSError **)error {
++    return [self saveEvent:event span:span commit:YES error:error];
++}
++
++- (BOOL)saveEvent:(id)event
++             span:(NSInteger)span
++           commit:(BOOL)commit
++            error:(NSError **)error {
++    (void)event;
++    (void)span;
++    (void)commit;
++    if(error) *error = LC32EventKitDeniedError();
++    return NO;
++}
++
++- (BOOL)removeEvent:(id)event span:(NSInteger)span error:(NSError **)error {
++    return [self removeEvent:event span:span commit:YES error:error];
++}
++
++- (BOOL)removeEvent:(id)event
++               span:(NSInteger)span
++             commit:(BOOL)commit
++              error:(NSError **)error {
++    (void)event;
++    (void)span;
++    (void)commit;
++    if(error) *error = LC32EventKitDeniedError();
++    return NO;
++}
++
++- (BOOL)saveCalendar:(id)calendar commit:(BOOL)commit error:(NSError **)error {
++    (void)calendar;
++    (void)commit;
++    if(error) *error = LC32EventKitDeniedError();
++    return NO;
++}
++
++- (BOOL)removeCalendar:(id)calendar commit:(BOOL)commit error:(NSError **)error {
++    (void)calendar;
++    (void)commit;
++    if(error) *error = LC32EventKitDeniedError();
++    return NO;
++}
++
++- (BOOL)saveReminder:(id)reminder commit:(BOOL)commit error:(NSError **)error {
++    (void)reminder;
++    (void)commit;
++    if(error) *error = LC32EventKitDeniedError();
++    return NO;
++}
++
++- (BOOL)removeReminder:(id)reminder commit:(BOOL)commit error:(NSError **)error {
++    (void)reminder;
++    (void)commit;
++    if(error) *error = LC32EventKitDeniedError();
++    return NO;
++}
++
++- (BOOL)commit:(NSError **)error {
++    (void)error;
++    return YES;
++}
++
++- (void)reset {
++}
++
++- (void)refreshSourcesIfNecessary {
++}
++
++@end
+diff --git a/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m b/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m
+index 01d2b2c..cd3cf5d 100644
+--- a/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m
++++ b/GuestFrameworks/GameKit/GameKit+LC32LegacyBlocks.m
+@@ -14,10 +14,34 @@
+  * descriptor, and the wrapper's copy helper preserves its normal lifetime.
+  */
+ 
++static void LC32GameKitInvokeNotAuthenticated(
++        void (^completionHandler)(NSError *error)) {
++    if(!completionHandler) return;
++#if __has_feature(objc_arc)
++    void (^copied)(NSError *) = [completionHandler copy];
++#else
++    void (^copied)(NSError *) = Block_copy(completionHandler);
++#endif
++    dispatch_async(dispatch_get_main_queue(), ^{
++        NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
++                                             code:2
++                                         userInfo:nil];
++        copied(error);
++#if !__has_feature(objc_arc)
++        Block_release(copied);
++#endif
++    });
++}
++
+ @implementation GKAchievement (LC32LegacyBlockCompatibility)
+ 
+ - (void)reportAchievementWithCompletionHandler:
+         (void (^)(NSError *error))completionHandler {
++    if(![GKLocalPlayer localPlayer].isAuthenticated) {
++        LC32GameKitInvokeNotAuthenticated(completionHandler);
++        return;
++    }
++
+     void (^typedHandler)(NSError *) = nil;
+     if(completionHandler) {
+         typedHandler = ^(NSError *error) {
+@@ -58,21 +82,7 @@
+ - (void)reportScoreWithCompletionHandler:
+         (void (^)(NSError *error))completionHandler {
+     if(![GKLocalPlayer localPlayer].isAuthenticated) {
+-        if(!completionHandler) return;
+-#if __has_feature(objc_arc)
+-        void (^copied)(NSError *) = [completionHandler copy];
+-#else
+-        void (^copied)(NSError *) = Block_copy(completionHandler);
+-#endif
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
+-                                                 code:2
+-                                             userInfo:nil];
+-            copied(error);
+-#if !__has_feature(objc_arc)
+-            Block_release(copied);
+-#endif
+-        });
++        LC32GameKitInvokeNotAuthenticated(completionHandler);
+         return;
+     }
+ 
+@@ -91,6 +101,11 @@
+ 
+ - (void)authenticateWithCompletionHandler:
+         (void (^)(NSError *error))completionHandler {
++    if(!self.isAuthenticated) {
++        LC32GameKitInvokeNotAuthenticated(completionHandler);
++        return;
++    }
++
+     void (^typedHandler)(NSError *) = nil;
+     if(completionHandler) {
+         typedHandler = ^(NSError *error) {
+diff --git a/GuestFrameworks/NewsstandKit/NewsstandKit+LC32Constants.m b/GuestFrameworks/NewsstandKit/NewsstandKit+LC32Constants.m
+index f571410..45cabe5 100644
+--- a/GuestFrameworks/NewsstandKit/NewsstandKit+LC32Constants.m
++++ b/GuestFrameworks/NewsstandKit/NewsstandKit+LC32Constants.m
+@@ -1,15 +1,121 @@
+ #import <NewsstandKit/NewsstandKit.h>
+ #import <Foundation/Foundation+LC32.h>
+ 
+-/* Preserve the native notification object's identity across the bridge. */
++/*
++ * Keep guest exports at stable ARM32 addresses without loading the removed
++ * host NewsstandKit framework, and provide guest-only compatibility stubs.
++ * Compiled under MRC.
++ */
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ 
+ LC32_CONST_STR_DECL(NSString *const NKIssueDownloadCompletedNotification)
+ 
+ __attribute__((constructor)) static void LC32InitializeNewsstandKitConstants(void) {
+-    LC32LoadHostFramework("NewsstandKit");
+     LC32_CONST_STR_INIT(NKIssueDownloadCompletedNotification);
+ }
+ 
++@implementation NKLibrary
++
+++ (NKLibrary *)sharedLibrary {
++    static NKLibrary *sLibrary = nil;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        sLibrary = [[NKLibrary alloc] init];
++    });
++    return sLibrary;
++}
++
++- (NSArray *)issues {
++    return @[];
++}
++
++- (NSArray *)downloadingAssets {
++    return @[];
++}
++
++- (NKIssue *)currentlyReadingIssue {
++    return nil;
++}
++
++- (void)setCurrentlyReadingIssue:(NKIssue *)issue {
++    (void)issue;
++}
++
++- (NKIssue *)issueWithName:(NSString *)name {
++    (void)name;
++    return nil;
++}
++
++- (NKIssue *)addIssueWithName:(NSString *)name date:(NSDate *)date {
++    (void)name;
++    (void)date;
++    return nil;
++}
++
++- (void)removeIssue:(NKIssue *)issue {
++    (void)issue;
++}
++
++@end
++
++@implementation NKIssue
++
++- (NSArray *)downloadingAssets {
++    return @[];
++}
++
++- (NSURL *)contentURL {
++    return nil;
++}
++
++- (NKIssueContentStatus)status {
++    return NKIssueContentStatusNone;
++}
++
++- (NSString *)name {
++    return nil;
++}
++
++- (NSDate *)date {
++    return nil;
++}
++
++- (NKAssetDownload *)addAssetWithRequest:(NSURLRequest *)request {
++    (void)request;
++    return nil;
++}
++
++@end
++
++@implementation NKAssetDownload
++
++- (NKIssue *)issue {
++    return nil;
++}
++
++- (NSString *)identifier {
++    return nil;
++}
++
++- (NSDictionary *)userInfo {
++    return nil;
++}
++
++- (void)setUserInfo:(NSDictionary *)userInfo {
++    (void)userInfo;
++}
++
++- (NSURLRequest *)URLRequest {
++    return nil;
++}
++
++- (NSURLConnection *)downloadWithDelegate:
++        (id<NSURLConnectionDownloadDelegate>)delegate {
++    (void)delegate;
++    return nil;
++}
++
++@end
++
+ #pragma clang diagnostic pop
+diff --git a/GuestFrameworks/Social/Social.m b/GuestFrameworks/Social/Social.m
+index a7b36e7..066e6b2 100644
+--- a/GuestFrameworks/Social/Social.m
++++ b/GuestFrameworks/Social/Social.m
+@@ -1,12 +1,234 @@
+-#import <Social/Social.h>
++#import <Foundation/Foundation.h>
++#import <UIKit/UIKit.h>
++#include <Block.h>
+ 
+ /*
+  * These legacy service identifiers are weak imports in old applications.
+  * Modern simulator runtimes no longer export them, but the identifiers are
+- * plain API constants and remain meaningful to the generated Social shims.
++ * plain API constants and remain meaningful to legacy Social callers.
+  */
+ NSString * const SLServiceTypeFacebook = @"com.apple.social.facebook";
+ NSString * const SLServiceTypeTwitter = @"com.apple.social.twitter";
+ NSString * const SLServiceTypeSinaWeibo = @"com.apple.social.sinaweibo";
+ NSString * const SLServiceTypeTencentWeibo = @"com.apple.social.tencentweibo";
+ NSString * const SLServiceTypeLinkedIn = @"com.apple.social.linkedin";
++
++/*
++ * Guest-only compatibility stubs for removed Social.framework classes.
++ * Compiled under MRC to match default GuestMakefile flags.
++ */
++
++typedef void (^LC32SLComposeViewControllerCompletionHandler)(NSInteger result);
++typedef void (^LC32SLRequestHandler)(NSData *responseData,
++                                      NSHTTPURLResponse *urlResponse,
++                                      NSError *error);
++
++@interface SLComposeViewController : UIViewController {
++@private
++    NSString *_serviceType;
++    LC32SLComposeViewControllerCompletionHandler _completionHandler;
++}
++
++@property(nonatomic, readonly) NSString *serviceType;
++@property(nonatomic, copy)
++    LC32SLComposeViewControllerCompletionHandler completionHandler;
++
+++ (BOOL)isAvailableForServiceType:(NSString *)serviceType;
+++ (instancetype)composeViewControllerForServiceType:(NSString *)serviceType;
++- (BOOL)setInitialText:(NSString *)text;
++- (BOOL)addImage:(UIImage *)image;
++- (BOOL)removeAllImages;
++- (BOOL)addURL:(NSURL *)url;
++- (BOOL)removeAllURLs;
++
++@end
++
++@implementation SLComposeViewController
++
+++ (BOOL)isAvailableForServiceType:(NSString *)serviceType {
++    (void)serviceType;
++    return NO;
++}
++
+++ (instancetype)composeViewControllerForServiceType:(NSString *)serviceType {
++    (void)serviceType;
++    return nil;
++}
++
++- (void)dealloc {
++    [_serviceType release];
++    if(_completionHandler) {
++        Block_release(_completionHandler);
++        _completionHandler = NULL;
++    }
++    [super dealloc];
++}
++
++- (NSString *)serviceType {
++    return _serviceType;
++}
++
++- (LC32SLComposeViewControllerCompletionHandler)completionHandler {
++    return _completionHandler;
++}
++
++- (void)setCompletionHandler:
++        (LC32SLComposeViewControllerCompletionHandler)completionHandler {
++    if(_completionHandler == completionHandler) return;
++    if(_completionHandler) {
++        Block_release(_completionHandler);
++        _completionHandler = NULL;
++    }
++    if(completionHandler) {
++        _completionHandler = Block_copy(completionHandler);
++    }
++}
++
++- (BOOL)setInitialText:(NSString *)text {
++    (void)text;
++    return NO;
++}
++
++- (BOOL)addImage:(UIImage *)image {
++    (void)image;
++    return NO;
++}
++
++- (BOOL)removeAllImages {
++    return YES;
++}
++
++- (BOOL)addURL:(NSURL *)url {
++    (void)url;
++    return NO;
++}
++
++- (BOOL)removeAllURLs {
++    return YES;
++}
++
++@end
++
++@interface SLRequest : NSObject {
++@private
++    NSString *_serviceType;
++    NSInteger _requestMethod;
++    NSURL *_URL;
++    NSDictionary *_parameters;
++    id _account;
++}
++
++@property(nonatomic, retain) id account;
++@property(nonatomic, readonly) NSInteger requestMethod;
++@property(nonatomic, readonly) NSURL *URL;
++@property(nonatomic, readonly) NSDictionary *parameters;
++
+++ (instancetype)requestForServiceType:(NSString *)serviceType
++                        requestMethod:(NSInteger)requestMethod
++                                  URL:(NSURL *)url
++                           parameters:(NSDictionary *)parameters;
++- (void)addMultipartData:(NSData *)data
++                withName:(NSString *)name
++                    type:(NSString *)type
++                filename:(NSString *)filename;
++- (void)addMultipartData:(NSData *)data
++                withName:(NSString *)name
++                    type:(NSString *)type;
++- (NSURLRequest *)preparedURLRequest;
++- (void)performRequestWithHandler:(LC32SLRequestHandler)handler;
++
++@end
++
++@implementation SLRequest
++
+++ (instancetype)requestForServiceType:(NSString *)serviceType
++                        requestMethod:(NSInteger)requestMethod
++                                  URL:(NSURL *)url
++                           parameters:(NSDictionary *)parameters {
++    return [[[self alloc] initWithServiceType:serviceType
++                                requestMethod:requestMethod
++                                          URL:url
++                                   parameters:parameters] autorelease];
++}
++
++- (instancetype)initWithServiceType:(NSString *)serviceType
++                        requestMethod:(NSInteger)requestMethod
++                                  URL:(NSURL *)url
++                           parameters:(NSDictionary *)parameters {
++    self = [super init];
++    if(self) {
++        _serviceType = [serviceType copy];
++        _requestMethod = requestMethod;
++        _URL = [url retain];
++        _parameters = [parameters copy];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    [_serviceType release];
++    [_URL release];
++    [_parameters release];
++    [_account release];
++    [super dealloc];
++}
++
++- (id)account {
++    return _account;
++}
++
++- (void)setAccount:(id)account {
++    if(_account == account) return;
++    [_account release];
++    _account = [account retain];
++}
++
++- (NSInteger)requestMethod {
++    return _requestMethod;
++}
++
++- (NSURL *)URL {
++    return _URL;
++}
++
++- (NSDictionary *)parameters {
++    return _parameters;
++}
++
++- (void)addMultipartData:(NSData *)data
++                withName:(NSString *)name
++                    type:(NSString *)type
++                filename:(NSString *)filename {
++    (void)data;
++    (void)name;
++    (void)type;
++    (void)filename;
++}
++
++- (void)addMultipartData:(NSData *)data
++                withName:(NSString *)name
++                    type:(NSString *)type {
++    (void)data;
++    (void)name;
++    (void)type;
++}
++
++- (NSURLRequest *)preparedURLRequest {
++    return nil;
++}
++
++- (void)performRequestWithHandler:(LC32SLRequestHandler)handler {
++    if(!handler) return;
++    LC32SLRequestHandler copied = Block_copy(handler);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        NSError *error = [NSError errorWithDomain:@"SLRequestErrorDomain"
++                                             code:-1
++                                         userInfo:@{
++            NSLocalizedDescriptionKey: @"Social integration is unavailable"
++        }];
++        copied(nil, nil, error);
++        Block_release(copied);
++    });
++}
++
++@end
+diff --git a/GuestMakefile/Makefile b/GuestMakefile/Makefile
+index 1caf37f..a0120fa 100644
+--- a/GuestMakefile/Makefile
++++ b/GuestMakefile/Makefile
+@@ -233,6 +233,39 @@ Twitter_FILES = $(filter-out \
+   $(GENERATED_FRAMEWORKS_ROOT)/Twitter/TWRequest.m, \
+   $(call framework_sources,Twitter))
+ 
++# TCC-safe and removed legacy frameworks implemented as guest-only shims.
++CoreBluetooth_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBCentralManager.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBPeripheralManager.m, \
++  $(call framework_sources,CoreBluetooth))
++
++AssetsLibrary_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/AssetsLibrary/ALAssetsLibrary.m, \
++  $(call framework_sources,AssetsLibrary))
++
++EventKit_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/EventKit/EKEventStore.m, \
++  $(call framework_sources,EventKit))
++
++AddressBookUI_FRAMEWORKS = LC32 UIKit Foundation
++AddressBookUI_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/AddressBookUI/ABPeoplePickerNavigationController.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/AddressBookUI/ABPersonViewController.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/AddressBookUI/ABNewPersonViewController.m, \
++  $(call framework_sources,AddressBookUI))
++
++Social_FRAMEWORKS = LC32 UIKit Foundation
++Social_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/Social/SLComposeViewController.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/Social/SLRequest.m, \
++  $(call framework_sources,Social))
++
++NewsstandKit_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKLibrary.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKIssue.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKAssetDownload.m, \
++  $(call framework_sources,NewsstandKit))
++
+ # These SDK headers require ARC for weak Objective-C properties.
+ MapKit_CFLAGS = -fobjc-arc
+ StoreKit_CFLAGS = -fobjc-arc
+@@ -324,6 +357,12 @@ iAd.all.framework.variables: | \
+ Twitter: | UIKit Foundation
+ Twitter.all.framework.variables: | \
+   UIKit.all.framework.variables Foundation.all.framework.variables
++AddressBookUI: | UIKit Foundation
++AddressBookUI.all.framework.variables: | \
++  UIKit.all.framework.variables Foundation.all.framework.variables
++Social: | UIKit Foundation
++Social.all.framework.variables: | \
++  UIKit.all.framework.variables Foundation.all.framework.variables
+ endif
+ 
+ # Exclude linking against CoreFoundation and Foundation for themselves
+diff --git a/HostFrameworks/Foundation/Foundation.mm b/HostFrameworks/Foundation/Foundation.mm
+index b7daa7d..dffe65d 100644
+--- a/HostFrameworks/Foundation/Foundation.mm
++++ b/HostFrameworks/Foundation/Foundation.mm
+@@ -78,6 +78,31 @@ BOOL LC32ShouldSubstituteMissingArchivedClass(NSString *className) {
+         "VGVungle",
+         "FLStat",
+         "Crittercism",
++        "Localytics",
++        "MPAd",
++        "MPInterstitial",
++        "MoPub",
++        "AdColony",
++        "RevMob",
++        "MMAd",
++        "MMSDK",
++        "Millennial",
++        "ALSdk",
++        "ALInterstitial",
++        "AppLovin",
++        "Heyzap",
++        "HZInterstitial",
++        "TestFlight",
++        "Crashlytics",
++        "Fabric",
++        "GANTracker",
++        "GAI",
++        "SLSession",
++        "Scoreloop",
++        "CrystalSession",
++        "PHAPIRequest",
++        "MCAdView",
++        "MCBrowserViewController",
+     };
+     for(size_t i = 0; i < sizeof(kDeadSDKPrefixes) / sizeof(kDeadSDKPrefixes[0]); ++i) {
+         const char *prefix = kDeadSDKPrefixes[i];
+diff --git a/HostFrameworks/Security/Security.mm b/HostFrameworks/Security/Security.mm
+index 609e11e..c08655d 100644
+--- a/HostFrameworks/Security/Security.mm
++++ b/HostFrameworks/Security/Security.mm
+@@ -6,6 +6,9 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
+ 
+ extern "C" CFDictionaryRef SecTrustCopyInfo(SecTrustRef trust)
+     __attribute__((weak_import));
+@@ -68,23 +71,546 @@ private:
+     bool active;
+ };
+ 
++bool LC32UseHostKeychain() {
++    const char *env = getenv("LC32_USE_HOST_KEYCHAIN");
++    return env && env[0] != '\0' && strcmp(env, "0") != 0;
++}
++
++CFTypeRef LC32RetainCFObject(id obj) {
++    if(!obj) return nullptr;
++#if __has_feature(objc_arc)
++    return (__bridge_retained CFTypeRef)obj;
++#else
++    return CFRetain((__bridge CFTypeRef)obj);
++#endif
++}
++
++NSString *LC32KeychainGuestHome() {
++    const char *guestHome = getenv("LC32_GUEST_HOME");
++    if(guestHome && guestHome[0] != '\0') {
++        return [NSString stringWithUTF8String:guestHome];
++    }
++    const char *home = getenv("HOME");
++    if(home && home[0] != '\0') {
++        return [NSString stringWithUTF8String:home];
++    }
++    return NSHomeDirectory();
++}
++
++NSString *LC32KeychainFilePath() {
++    NSString *home = LC32KeychainGuestHome();
++    if(!home || home.length == 0) return nil;
++    NSString *prefsDir =
++        [home stringByAppendingPathComponent:@"Library/Preferences"];
++    return [prefsDir stringByAppendingPathComponent:@".lc32_keychain.plist"];
++}
++
++NSString *LC32KeychainAppScope() {
++    const char *guestExec = getenv("LC32_GUEST_EXECUTABLE");
++    if(guestExec && guestExec[0] != '\0') {
++        NSString *execPath = [NSString stringWithUTF8String:guestExec];
++        NSBundle *bundle = [NSBundle bundleWithPath:
++            execPath.stringByDeletingLastPathComponent];
++        NSString *bundleID = bundle.bundleIdentifier;
++        if(bundleID && bundleID.length > 0) {
++            return [NSString stringWithFormat:@"bid:%@", bundleID];
++        }
++        return [NSString stringWithFormat:@"exec:%@",
++            [execPath stringByStandardizingPath]];
++    }
++    NSString *mainID = NSBundle.mainBundle.bundleIdentifier;
++    if(mainID && mainID.length > 0) {
++        return [NSString stringWithFormat:@"bid:%@", mainID];
++    }
++    return @"default";
++}
++
++BOOL LC32IsKeychainControlKey(NSString *key) {
++    if(!key) return YES;
++    static NSSet<NSString *> *sControlKeys = nil;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        sControlKeys = [[NSSet alloc] initWithObjects:
++            (__bridge NSString *)kSecAttrAccessGroup,
++            (__bridge NSString *)kSecAttrAccessControl,
++            (__bridge NSString *)kSecReturnData,
++            (__bridge NSString *)kSecReturnAttributes,
++            (__bridge NSString *)kSecReturnRef,
++            (__bridge NSString *)kSecReturnPersistentRef,
++            (__bridge NSString *)kSecMatchLimit,
++            (__bridge NSString *)kSecMatchCaseInsensitive,
++            (__bridge NSString *)kSecMatchPolicy,
++            (__bridge NSString *)kSecMatchIssuers,
++            (__bridge NSString *)kSecMatchEmailAddressIfPresent,
++            (__bridge NSString *)kSecMatchSubjectContains,
++            (__bridge NSString *)kSecMatchTrustedOnly,
++            (__bridge NSString *)kSecMatchValidOnDate,
++            @"m_SearchList",
++            (__bridge NSString *)kSecMatchItemList,
++            @"u_NoAuthUI",
++            @"u_OpPrompt",
++            @"u_AuthUI",
++            @"u_AuthCtx",
++            @"u_ItemList",
++            nil];
++    });
++    return [sControlKeys containsObject:key];
++}
++
++id LC32SanitizePlistValue(id value) {
++    if(!value) return nil;
++    if([value isKindOfClass:[NSString class]] ||
++       [value isKindOfClass:[NSData class]] ||
++       [value isKindOfClass:[NSNumber class]] ||
++       [value isKindOfClass:[NSDate class]]) {
++        return [value copy];
++    }
++    if([value isKindOfClass:[NSArray class]]) {
++        NSMutableArray *sanitized = [NSMutableArray array];
++        for(id element in (NSArray *)value) {
++            id clean = LC32SanitizePlistValue(element);
++            if(clean) {
++                [sanitized addObject:clean];
++#if !__has_feature(objc_arc)
++                [clean release];
++#endif
++            }
++        }
++        return [sanitized copy];
++    }
++    if([value isKindOfClass:[NSDictionary class]]) {
++        NSMutableDictionary *sanitized = [NSMutableDictionary dictionary];
++        for(id key in (NSDictionary *)value) {
++            if(![key isKindOfClass:[NSString class]]) continue;
++            id clean = LC32SanitizePlistValue(((NSDictionary *)value)[key]);
++            if(clean) {
++                sanitized[key] = clean;
++#if !__has_feature(objc_arc)
++                [clean release];
++#endif
++            }
++        }
++        return [sanitized copy];
++    }
++    return nil;
++}
++
++NSMutableDictionary *LC32SanitizeItemDictionary(NSDictionary *source) {
++    NSMutableDictionary *result = [NSMutableDictionary dictionary];
++    if(!source) return result;
++    for(id rawKey in source) {
++        if(![rawKey isKindOfClass:[NSString class]]) continue;
++        NSString *key = (NSString *)rawKey;
++        if(LC32IsKeychainControlKey(key)) continue;
++        if([key isEqualToString:(__bridge NSString *)kSecAttrSynchronizable]) {
++            id val = source[key];
++            if([val isKindOfClass:[NSString class]] &&
++               [(NSString *)val isEqualToString:
++                   (__bridge NSString *)kSecAttrSynchronizableAny]) {
++                continue;
++            }
++        }
++        id clean = LC32SanitizePlistValue(source[key]);
++        if(clean) {
++            result[key] = clean;
++#if !__has_feature(objc_arc)
++            [clean release];
++#endif
++        }
++    }
++    return result;
++}
++
++NSDictionary *LC32BuildMatchCriteria(NSDictionary *query) {
++    NSMutableDictionary *criteria = LC32SanitizeItemDictionary(query);
++    [criteria removeObjectForKey:(__bridge NSString *)kSecValueData];
++    [criteria removeObjectForKey:(__bridge NSString *)kSecValueRef];
++    [criteria removeObjectForKey:(__bridge NSString *)kSecValuePersistentRef];
++    return criteria;
++}
++
++BOOL LC32ValuesEqual(id a, id b) {
++    if(a == b) return YES;
++    if(!a || !b) return NO;
++    return [a isEqual:b];
++}
++
++NSArray<NSString *> *LC32PrimaryKeyAttributesForClass(NSString *secClass) {
++    if([secClass isEqualToString:(__bridge NSString *)kSecClassGenericPassword]) {
++        return @[
++            (__bridge NSString *)kSecAttrService,
++            (__bridge NSString *)kSecAttrAccount,
++        ];
++    }
++    if([secClass isEqualToString:(__bridge NSString *)kSecClassInternetPassword]) {
++        return @[
++            (__bridge NSString *)kSecAttrAccount,
++            (__bridge NSString *)kSecAttrServer,
++            (__bridge NSString *)kSecAttrProtocol,
++            (__bridge NSString *)kSecAttrAuthenticationType,
++            (__bridge NSString *)kSecAttrPort,
++            (__bridge NSString *)kSecAttrPath,
++            (__bridge NSString *)kSecAttrSecurityDomain,
++        ];
++    }
++    if([secClass isEqualToString:(__bridge NSString *)kSecClassKey]) {
++        return @[
++            (__bridge NSString *)kSecAttrApplicationLabel,
++            (__bridge NSString *)kSecAttrApplicationTag,
++            (__bridge NSString *)kSecAttrKeyType,
++            (__bridge NSString *)kSecAttrKeySizeInBits,
++            (__bridge NSString *)kSecAttrEffectiveKeySize,
++            (__bridge NSString *)kSecAttrKeyClass,
++        ];
++    }
++    if([secClass isEqualToString:(__bridge NSString *)kSecClassCertificate]) {
++        return @[
++            (__bridge NSString *)kSecAttrCertificateType,
++            (__bridge NSString *)kSecAttrIssuer,
++            (__bridge NSString *)kSecAttrSerialNumber,
++        ];
++    }
++    if([secClass isEqualToString:(__bridge NSString *)kSecClassIdentity]) {
++        return @[
++            (__bridge NSString *)kSecAttrLabel,
++            (__bridge NSString *)kSecAttrApplicationLabel,
++            (__bridge NSString *)kSecAttrApplicationTag,
++        ];
++    }
++    return @[];
++}
++
++BOOL LC32ItemsHaveSamePrimaryKey(NSDictionary *a, NSDictionary *b) {
++    NSString *classKey = (__bridge NSString *)kSecClass;
++    NSString *classA = a[classKey];
++    NSString *classB = b[classKey];
++    if(!LC32ValuesEqual(classA, classB)) return NO;
++    NSArray<NSString *> *keys = LC32PrimaryKeyAttributesForClass(classA);
++    for(NSString *key in keys) {
++        if(!LC32ValuesEqual(a[key], b[key])) return NO;
++    }
++    return YES;
++}
++
++BOOL LC32ItemMatchesCriteria(NSDictionary *item, NSDictionary *criteria) {
++    for(NSString *key in criteria) {
++        if(!LC32ValuesEqual(item[key], criteria[key])) return NO;
++    }
++    return YES;
++}
++
++NSData *LC32MakePersistentRef(NSDictionary *item) {
++    NSString *classKey = (__bridge NSString *)kSecClass;
++    NSString *secClass = item[classKey];
++    if(!secClass) return nil;
++    NSMutableDictionary *refDict = [NSMutableDictionary dictionary];
++    refDict[classKey] = secClass;
++    for(NSString *key in LC32PrimaryKeyAttributesForClass(secClass)) {
++        if(item[key]) refDict[key] = item[key];
++    }
++    return [NSPropertyListSerialization
++        dataWithPropertyList:refDict
++                      format:NSPropertyListBinaryFormat_v1_0
++                     options:0
++                       error:nil];
++}
++
++NSDictionary *LC32DecodePersistentRef(NSData *refData) {
++    if(!refData || refData.length == 0) return nil;
++    id parsed = [NSPropertyListSerialization
++        propertyListWithData:refData
++                     options:NSPropertyListImmutable
++                      format:NULL
++                       error:NULL];
++    return [parsed isKindOfClass:[NSDictionary class]]
++        ? (NSDictionary *)parsed : nil;
++}
++
++id LC32FormatKeychainResult(NSDictionary *item, NSDictionary *query) {
++    if(!item || !query) return nil;
++    BOOL returnData = [query[(__bridge NSString *)kSecReturnData] boolValue];
++    BOOL returnAttributes =
++        [query[(__bridge NSString *)kSecReturnAttributes] boolValue];
++    BOOL returnRef = [query[(__bridge NSString *)kSecReturnRef] boolValue];
++    BOOL returnPersistentRef =
++        [query[(__bridge NSString *)kSecReturnPersistentRef] boolValue];
++
++    if(returnData && !returnAttributes && !returnRef && !returnPersistentRef) {
++        id data = item[(__bridge NSString *)kSecValueData];
++        if([data isKindOfClass:[NSData class]]) {
++            return [[data copy] autorelease];
++        }
++        return [NSData data];
++    }
++    if(returnPersistentRef && !returnAttributes && !returnData && !returnRef) {
++        return LC32MakePersistentRef(item);
++    }
++    if(returnAttributes || returnRef || returnPersistentRef) {
++        NSMutableDictionary *out =
++            [NSMutableDictionary dictionaryWithDictionary:item];
++        if(!returnData) {
++            [out removeObjectForKey:(__bridge NSString *)kSecValueData];
++        }
++        return [[out copy] autorelease];
++    }
++    return nil;
++}
++
++std::mutex &LC32KeychainMutex() {
++    static std::mutex sMutex;
++    return sMutex;
++}
++
++NSMutableDictionary *LC32LoadRootLocked(NSString *filePath) {
++    static NSMutableDictionary *sStoresByPath = nil;
++    if(!sStoresByPath) {
++        sStoresByPath = [[NSMutableDictionary alloc] init];
++    }
++    NSMutableDictionary *root = sStoresByPath[filePath];
++    if(root) return root;
++
++    NSData *data = [NSData dataWithContentsOfFile:filePath];
++    if(data.length > 0) {
++        id parsed = [NSPropertyListSerialization
++            propertyListWithData:data
++                         options:NSPropertyListMutableContainersAndLeaves
++                          format:NULL
++                           error:NULL];
++        if([parsed isKindOfClass:[NSMutableDictionary class]] &&
++           [parsed[@"scopes"] isKindOfClass:[NSMutableDictionary class]]) {
++            root = parsed;
++        }
++    }
++    if(!root) {
++        root = [NSMutableDictionary dictionaryWithObjectsAndKeys:
++            @1, @"version",
++            [NSMutableDictionary dictionary], @"scopes",
++            nil];
++    }
++    sStoresByPath[filePath] = root;
++    return root;
++}
++
++NSMutableArray *LC32ScopeItemsLocked(NSString *filePath, NSString *scope) {
++    NSMutableDictionary *root = LC32LoadRootLocked(filePath);
++    NSMutableDictionary *scopes = root[@"scopes"];
++    NSMutableArray *items = scopes[scope];
++    if(![items isKindOfClass:[NSMutableArray class]]) {
++        items = [NSMutableArray array];
++        scopes[scope] = items;
++    }
++    return items;
++}
++
++BOOL LC32PersistRootLocked(NSString *filePath) {
++    if(!filePath || filePath.length == 0) return NO;
++    NSString *dir = filePath.stringByDeletingLastPathComponent;
++    NSFileManager *fm = [NSFileManager defaultManager];
++    [fm createDirectoryAtPath:dir
++        withIntermediateDirectories:YES
++                         attributes:nil
++                              error:nil];
++    NSMutableDictionary *root = LC32LoadRootLocked(filePath);
++    NSError *error = nil;
++    NSData *data = [NSPropertyListSerialization
++        dataWithPropertyList:root
++                      format:NSPropertyListBinaryFormat_v1_0
++                     options:0
++                       error:&error];
++    if(!data || error) return NO;
++    return [data writeToFile:filePath options:NSDataWritingAtomic error:nil];
++}
++
++NSDictionary *LC32EffectiveQueryCriteria(NSDictionary *query) {
++    id persistentRef = query[(__bridge NSString *)kSecValuePersistentRef];
++    if([persistentRef isKindOfClass:[NSData class]]) {
++        NSDictionary *decoded = LC32DecodePersistentRef((NSData *)persistentRef);
++        if(decoded) {
++            NSMutableDictionary *merged =
++                [NSMutableDictionary dictionaryWithDictionary:
++                    LC32BuildMatchCriteria(query)];
++            [merged addEntriesFromDictionary:decoded];
++            return merged;
++        }
++    }
++    return LC32BuildMatchCriteria(query);
++}
++
++OSStatus LocalItemAdd(CFDictionaryRef attributesRef, CFTypeRef *result) {
++    if(!attributesRef) return errSecParam;
++    NSDictionary *attributes = (__bridge NSDictionary *)attributesRef;
++    NSMutableDictionary *item = LC32SanitizeItemDictionary(attributes);
++    if(!item[(__bridge NSString *)kSecClass]) {
++        return errSecParam;
++    }
++
++    NSString *filePath = LC32KeychainFilePath();
++    NSString *scope = LC32KeychainAppScope();
++    if(!filePath) return errSecIO;
++
++    std::lock_guard<std::mutex> lock(LC32KeychainMutex());
++    NSMutableArray *items = LC32ScopeItemsLocked(filePath, scope);
++    for(id existing in items) {
++        if([existing isKindOfClass:[NSDictionary class]] &&
++           LC32ItemsHaveSamePrimaryKey((NSDictionary *)existing, item)) {
++            return errSecDuplicateItem;
++        }
++    }
++
++    NSDate *now = [NSDate date];
++    if(!item[(__bridge NSString *)kSecAttrCreationDate]) {
++        item[(__bridge NSString *)kSecAttrCreationDate] = now;
++    }
++    if(!item[(__bridge NSString *)kSecAttrModificationDate]) {
++        item[(__bridge NSString *)kSecAttrModificationDate] = now;
++    }
++    [items addObject:item];
++    if(!LC32PersistRootLocked(filePath)) {
++        [items removeLastObject];
++        return errSecIO;
++    }
++
++    if(result) {
++        id formatted = LC32FormatKeychainResult(item, attributes);
++        *result = LC32RetainCFObject(formatted);
++    }
++    return errSecSuccess;
++}
++
++OSStatus LocalItemCopyMatching(CFDictionaryRef queryRef, CFTypeRef *result) {
++    if(!queryRef) return errSecParam;
++    NSDictionary *query = (__bridge NSDictionary *)queryRef;
++    NSDictionary *criteria = LC32EffectiveQueryCriteria(query);
++    if(!criteria[(__bridge NSString *)kSecClass]) {
++        return errSecParam;
++    }
++
++    NSString *filePath = LC32KeychainFilePath();
++    NSString *scope = LC32KeychainAppScope();
++    if(!filePath) return errSecItemNotFound;
++
++    BOOL matchAll = [query[(__bridge NSString *)kSecMatchLimit]
++        isEqual:(__bridge id)kSecMatchLimitAll];
++
++    std::lock_guard<std::mutex> lock(LC32KeychainMutex());
++    NSMutableArray *items = LC32ScopeItemsLocked(filePath, scope);
++    NSMutableArray *matches = [NSMutableArray array];
++    for(id candidate in items) {
++        if([candidate isKindOfClass:[NSDictionary class]] &&
++           LC32ItemMatchesCriteria((NSDictionary *)candidate, criteria)) {
++            [matches addObject:candidate];
++            if(!matchAll) break;
++        }
++    }
++    if(matches.count == 0) {
++        return errSecItemNotFound;
++    }
++
++    if(result) {
++        if(matchAll) {
++            NSMutableArray *formattedItems = [NSMutableArray array];
++            for(NSDictionary *match in matches) {
++                id formatted = LC32FormatKeychainResult(match, query);
++                if(formatted) [formattedItems addObject:formatted];
++            }
++            *result = formattedItems.count > 0
++                ? LC32RetainCFObject([[formattedItems copy] autorelease])
++                : nullptr;
++        } else {
++            id formatted = LC32FormatKeychainResult(matches[0], query);
++            *result = LC32RetainCFObject(formatted);
++        }
++    }
++    return errSecSuccess;
++}
++
++OSStatus LocalItemUpdate(CFDictionaryRef queryRef,
++                         CFDictionaryRef attributesRef) {
++    if(!queryRef || !attributesRef) return errSecParam;
++    NSDictionary *query = (__bridge NSDictionary *)queryRef;
++    NSDictionary *criteria = LC32EffectiveQueryCriteria(query);
++    if(!criteria[(__bridge NSString *)kSecClass]) {
++        return errSecParam;
++    }
++    NSMutableDictionary *updates =
++        LC32SanitizeItemDictionary((__bridge NSDictionary *)attributesRef);
++
++    NSString *filePath = LC32KeychainFilePath();
++    NSString *scope = LC32KeychainAppScope();
++    if(!filePath) return errSecItemNotFound;
++
++    std::lock_guard<std::mutex> lock(LC32KeychainMutex());
++    NSMutableArray *items = LC32ScopeItemsLocked(filePath, scope);
++    BOOL updatedAny = NO;
++    NSDate *now = [NSDate date];
++    for(NSUInteger i = 0; i < items.count; ++i) {
++        id candidate = items[i];
++        if(![candidate isKindOfClass:[NSDictionary class]]) continue;
++        if(!LC32ItemMatchesCriteria((NSDictionary *)candidate, criteria)) {
++            continue;
++        }
++        NSMutableDictionary *replacement =
++            [NSMutableDictionary dictionaryWithDictionary:
++                (NSDictionary *)candidate];
++        [replacement addEntriesFromDictionary:updates];
++        replacement[(__bridge NSString *)kSecAttrModificationDate] = now;
++        items[i] = replacement;
++        updatedAny = YES;
++    }
++    if(!updatedAny) return errSecItemNotFound;
++    if(!LC32PersistRootLocked(filePath)) return errSecIO;
++    return errSecSuccess;
++}
++
++OSStatus LocalItemDelete(CFDictionaryRef queryRef) {
++    if(!queryRef) return errSecParam;
++    NSDictionary *query = (__bridge NSDictionary *)queryRef;
++    NSDictionary *criteria = LC32EffectiveQueryCriteria(query);
++    if(!criteria[(__bridge NSString *)kSecClass]) {
++        return errSecParam;
++    }
++
++    NSString *filePath = LC32KeychainFilePath();
++    NSString *scope = LC32KeychainAppScope();
++    if(!filePath) return errSecItemNotFound;
++
++    std::lock_guard<std::mutex> lock(LC32KeychainMutex());
++    NSMutableArray *items = LC32ScopeItemsLocked(filePath, scope);
++    NSMutableIndexSet *toRemove = [NSMutableIndexSet indexSet];
++    for(NSUInteger i = 0; i < items.count; ++i) {
++        id candidate = items[i];
++        if([candidate isKindOfClass:[NSDictionary class]] &&
++           LC32ItemMatchesCriteria((NSDictionary *)candidate, criteria)) {
++            [toRemove addIndex:i];
++        }
++    }
++    if(toRemove.count == 0) return errSecItemNotFound;
++    [items removeObjectsAtIndexes:toRemove];
++    if(!LC32PersistRootLocked(filePath)) return errSecIO;
++    return errSecSuccess;
++}
++
+ OSStatus CallItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
++    if(!LC32UseHostKeychain()) return LocalItemAdd(attributes, result);
+     SecurityHostCallQuiescence quiescence;
+     return SecItemAdd(attributes, result);
+ }
+ 
+ OSStatus CallItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
++    if(!LC32UseHostKeychain()) return LocalItemCopyMatching(query, result);
+     SecurityHostCallQuiescence quiescence;
+     return SecItemCopyMatching(query, result);
+ }
+ 
+ OSStatus CallItemDelete(CFDictionaryRef query) {
++    if(!LC32UseHostKeychain()) return LocalItemDelete(query);
+     SecurityHostCallQuiescence quiescence;
+     return SecItemDelete(query);
+ }
+ 
+ OSStatus CallItemUpdate(CFDictionaryRef query,
+                         CFDictionaryRef attributes) {
++    if(!LC32UseHostKeychain()) return LocalItemUpdate(query, attributes);
+     SecurityHostCallQuiescence quiescence;
+     return SecItemUpdate(query, attributes);
+ }
+diff --git a/HostFrameworks/UIKit/GuestSelectorHooks.mm b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+index e228f53..cbd1b18 100644
+--- a/HostFrameworks/UIKit/GuestSelectorHooks.mm
++++ b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+@@ -2,6 +2,7 @@
+ #import "../LC32/bridge.h"
+ #import "../LC32/host_selector_hooks.h"
+ #import "LegacyNibLoading.h"
++#include <cstdlib>
+ 
+ @interface NSBundle (LC32GuestNibLoading)
+ - (NSArray *)lc32_guestLoadNibNamed:(NSString *)name owner:(id)owner
+@@ -72,20 +73,69 @@
+ 
+ #if LC32_UIKIT_COMPATIBILITY
+ #import "LC32LegacyRotation.h"
++#endif
++
++static NSInteger LC32DisplayLinkFPSCap(void) {
++    const char *env = getenv("LC32_LIMIT_FPS");
++    if(env && env[0] != '\0') {
++        char *end = nullptr;
++        long parsed = strtol(env, &end, 10);
++        if(end != env && parsed >= 0 && parsed <= 120) {
++            return static_cast<NSInteger>(parsed);
++        }
++    }
++    return 60;
++}
++
++static NSInteger LC32ClampDisplayLinkFPS(NSInteger desiredFPS) {
++    NSInteger cap = LC32DisplayLinkFPSCap();
++    if(cap == 0) return 0; // Explicitly opted out of clamping.
++    NSInteger base = desiredFPS > 0 ? desiredFPS : 60;
++    return base > cap ? cap : base;
++}
+ 
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ @implementation CADisplayLink (LC32GuestInitialPresentation)
+ + (void)load {
+     LC32RegisterHostSelectorHook(object_getClass(self), @selector(displayLinkWithTarget:selector:),
+         {@selector(lc32_guestDisplayLinkWithTarget:selector:), nullptr});
++    LC32RegisterHostSelectorHook(self, @selector(setFrameInterval:),
++        {@selector(lc32_guestSetFrameInterval:), nullptr});
+ }
+ + (CADisplayLink *)lc32_guestDisplayLinkWithTarget:(id)target selector:(SEL)action {
++#if LC32_UIKIT_COMPATIBILITY
+     target = LC32LegacyStartupDisplayLinkTarget(target, &action);
++#endif
+     SEL original = @selector(displayLinkWithTarget:selector:);
+     using Factory = CADisplayLink *(*)(id, SEL, id, SEL);
+-    return ((Factory)LC32NativeHostMethod(self, original))(self, original, target, action);
++    CADisplayLink *link = ((Factory)LC32NativeHostMethod(self, original))(
++        self, original, target, action);
++    if(link) {
++        NSInteger fps = LC32ClampDisplayLinkFPS(60);
++        if(fps > 0) {
++            link.preferredFramesPerSecond = fps;
++        }
++    }
++    return link;
++}
++- (void)lc32_guestSetFrameInterval:(NSInteger)frameInterval {
++    NSInteger cap = LC32DisplayLinkFPSCap();
++    if(cap == 0) {
++        const SEL original = @selector(setFrameInterval:);
++        using Setter = void (*)(id, SEL, NSInteger);
++        ((Setter)LC32NativeHostMethod(self, original))(self, original, frameInterval);
++        return;
++    }
++    NSInteger safeInterval = frameInterval > 1 ? frameInterval : 1;
++    NSInteger desired = 60 / safeInterval;
++    if(desired < 1) desired = 1;
++    self.preferredFramesPerSecond = LC32ClampDisplayLinkFPS(desired);
+ }
+ @end
++#pragma clang diagnostic pop
+ 
++#if LC32_UIKIT_COMPATIBILITY
+ @interface LC32GuestViewMutationHooks : NSObject
+ @end
+ @implementation LC32GuestViewMutationHooks
+diff --git a/HostFrameworks/UIKit/LegacyMoviePlayer.mm b/HostFrameworks/UIKit/LegacyMoviePlayer.mm
+index 3b66839..756dd69 100644
+--- a/HostFrameworks/UIKit/LegacyMoviePlayer.mm
++++ b/HostFrameworks/UIKit/LegacyMoviePlayer.mm
+@@ -1,8 +1,10 @@
+ #import <CoreMedia/CMTime.h>
++#import <CoreMedia/CMTimeRange.h>
+ #import <UIKit/UIKit.h>
+ #import <objc/message.h>
+ #import <objc/runtime.h>
+ #include <dlfcn.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -12,6 +14,9 @@
+ namespace {
+ 
+ const void *kSessionKey = &kSessionKey;
++const void *kPreparedKey = &kPreparedKey;
++const void *kPresentedMoviePlayerKey = &kPresentedMoviePlayerKey;
++const void *kFallbackVolumeKey = &kFallbackVolumeKey;
+ 
+ NSString *const kAVItemDidPlayToEndNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
+ NSString *const kAVItemFailedToPlayToEndNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
+@@ -23,8 +28,14 @@ NSString *const kMPPlaybackDidFinishReasonKey = @"MPMoviePlayerPlaybackDidFinish
+ 
+ using VoidMethodIMP = void (*)(id, SEL);
+ using DoubleMethodIMP = double (*)(id, SEL);
++using SetDoubleMethodIMP = void (*)(id, SEL, double);
++using FloatMethodIMP = float (*)(id, SEL);
++using SetFloatMethodIMP = void (*)(id, SEL, float);
++using BoolMethodIMP = BOOL (*)(id, SEL);
+ using IntegerMethodIMP = NSInteger (*)(id, SEL);
+ using UIntegerMethodIMP = NSUInteger (*)(id, SEL);
++using ObjectMethodIMP = id (*)(id, SEL);
++using SetObjectMethodIMP = void (*)(id, SEL, id);
+ using CMTimeMethodIMP = CMTime (*)(id, SEL);
+ using SeekToTimeIMP = void (*)(id, SEL, CMTime);
+ using FactoryWithObjectIMP = id (*)(id, SEL, id);
+@@ -34,8 +45,19 @@ VoidMethodIMP sOrigPause = nullptr;
+ VoidMethodIMP sOrigStop = nullptr;
+ VoidMethodIMP sOrigPrepareToPlay = nullptr;
+ DoubleMethodIMP sOrigCurrentPlaybackTime = nullptr;
++SetDoubleMethodIMP sOrigSetCurrentPlaybackTime = nullptr;
++DoubleMethodIMP sOrigDuration = nullptr;
++DoubleMethodIMP sOrigPlayableDuration = nullptr;
++BoolMethodIMP sOrigIsPreparedToPlay = nullptr;
+ IntegerMethodIMP sOrigPlaybackState = nullptr;
+ UIntegerMethodIMP sOrigLoadState = nullptr;
++SetObjectMethodIMP sOrigPresentMoviePlayerVC = nullptr;
++VoidMethodIMP sOrigDismissMoviePlayerVC = nullptr;
++ObjectMethodIMP sOrigMediaQueryItems = nullptr;
++ObjectMethodIMP sOrigMediaQueryCollections = nullptr;
++ObjectMethodIMP sOrigIPodMusicPlayer = nullptr;
++FloatMethodIMP sOrigMusicPlayerVolume = nullptr;
++SetFloatMethodIMP sOrigSetMusicPlayerVolume = nullptr;
+ 
+ BOOL LC32LegacyAVPlayerOverlayEnabled(void) {
+     const char *disable = getenv("LC32_DISABLE_AVPLAYER_OVERLAY");
+@@ -110,6 +132,57 @@ IMP LC32ReplaceNullaryMethod(Class cls, const char *selectorName,
+     return original;
+ }
+ 
++IMP LC32ReplaceUnaryMethod(Class cls, const char *selectorName,
++                           const char *expectedReturnType,
++                           const char *expectedArgType,
++                           IMP replacement) {
++    if (!cls || !selectorName || !expectedReturnType || !expectedArgType || !replacement) {
++        return nullptr;
++    }
++    SEL selector = sel_registerName(selectorName);
++    Method method = class_getInstanceMethod(cls, selector);
++    if (!method || method_getNumberOfArguments(method) != 3) return nullptr;
++    char returnType[16] = {};
++    char argType[16] = {};
++    method_getReturnType(method, returnType, sizeof(returnType));
++    method_getArgumentType(method, 2, argType, sizeof(argType));
++    if (strcmp(returnType, expectedReturnType) != 0 ||
++        strcmp(argType, expectedArgType) != 0) {
++        return nullptr;
++    }
++    IMP original = method_getImplementation(method);
++    class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
++    return original;
++}
++
++IMP LC32AddOrReplaceMethod(Class cls, const char *selectorName,
++                           const char *typeEncoding,
++                           IMP replacement) {
++    if (!cls || !selectorName || !typeEncoding || !replacement) return nullptr;
++    SEL selector = sel_registerName(selectorName);
++    Method method = class_getInstanceMethod(cls, selector);
++    IMP original = method ? method_getImplementation(method) : nullptr;
++    class_replaceMethod(cls, selector, replacement,
++        method ? method_getTypeEncoding(method) : typeEncoding);
++    return original;
++}
++
++BOOL LC32HasMediaLibraryAuthorization(void) {
++    id description = [NSBundle.mainBundle
++        objectForInfoDictionaryKey:@"NSAppleMusicUsageDescription"];
++    if (![description isKindOfClass:NSString.class] ||
++        [(NSString *)description length] == 0) {
++        return NO;
++    }
++    Class mediaLibraryClass = NSClassFromString(@"MPMediaLibrary");
++    SEL authSel = @selector(authorizationStatus);
++    if (!mediaLibraryClass || ![mediaLibraryClass respondsToSelector:authSel]) {
++        return NO;
++    }
++    NSInteger status = ((IntegerMethodIMP)objc_msgSend)(mediaLibraryClass, authSel);
++    return status == 3; // MPMediaLibraryAuthorizationStatusAuthorized
++}
++
+ } // namespace
+ 
+ @interface LC32MovieOverlayWindow : UIWindow
+@@ -525,6 +598,8 @@ void LC32MoviePlayerPlay(id self, SEL _cmd) {
+         [previousSession finishWithReason:2 postNotification:NO];
+     }
+ 
++    objc_setAssociatedObject(self, kPreparedKey, @YES,
++        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     [newSession startWithItemClass:itemClass playerClass:playerClass playerVCClass:playerVCClass];
+ }
+ 
+@@ -546,7 +621,17 @@ void LC32MoviePlayerStop(id self, SEL _cmd) {
+ }
+ 
+ void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
++    objc_setAssociatedObject(self, kPreparedKey, @YES,
++        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     if (sOrigPrepareToPlay) sOrigPrepareToPlay(self, _cmd);
++    __weak id weakSelf = self;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        id strongSelf = weakSelf;
++        if (!strongSelf) return;
++        [NSNotificationCenter.defaultCenter
++            postNotificationName:kMPLoadStateDidChangeNotification
++                          object:strongSelf];
++    });
+ }
+ 
+ NSTimeInterval LC32MoviePlayerCurrentPlaybackTime(id self, SEL _cmd) {
+@@ -562,6 +647,75 @@ NSTimeInterval LC32MoviePlayerCurrentPlaybackTime(id self, SEL _cmd) {
+     return sOrigCurrentPlaybackTime ? sOrigCurrentPlaybackTime(self, _cmd) : 0.0;
+ }
+ 
++void LC32MoviePlayerSetCurrentPlaybackTime(id self, SEL _cmd, NSTimeInterval playbackTime) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        id player = session.player;
++        SEL seekSel = @selector(seekToTime:);
++        if (player && [player respondsToSelector:seekSel]) {
++            NSTimeInterval clamped = (isfinite(playbackTime) && playbackTime > 0.0)
++                ? playbackTime : 0.0;
++            ((SeekToTimeIMP)objc_msgSend)(
++                player, seekSel, CMTimeMakeWithSeconds(clamped, 600));
++        }
++        return;
++    }
++    if (sOrigSetCurrentPlaybackTime) sOrigSetCurrentPlaybackTime(self, _cmd, playbackTime);
++}
++
++NSTimeInterval LC32MoviePlayerDuration(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        id playerItem = session.playerItem;
++        SEL durationSel = @selector(duration);
++        if (playerItem && [playerItem respondsToSelector:durationSel]) {
++            CMTime duration = ((CMTimeMethodIMP)objc_msgSend)(playerItem, durationSel);
++            if (CMTIME_IS_NUMERIC(duration)) {
++                double seconds = CMTimeGetSeconds(duration);
++                return (isfinite(seconds) && seconds > 0.0) ? seconds : 0.0;
++            }
++        }
++        return 0.0;
++    }
++    return sOrigDuration ? sOrigDuration(self, _cmd) : 0.0;
++}
++
++NSTimeInterval LC32MoviePlayerPlayableDuration(id self, SEL _cmd) {
++    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
++    if (session) {
++        id playerItem = session.playerItem;
++        if (playerItem) {
++            @try {
++                id ranges = [playerItem valueForKey:@"loadedTimeRanges"];
++                if ([ranges isKindOfClass:NSArray.class] && [(NSArray *)ranges count] > 0) {
++                    NSValue *first = [(NSArray *)ranges firstObject];
++                    if ([first isKindOfClass:NSValue.class]) {
++                        CMTimeRange range = kCMTimeRangeInvalid;
++                        [first getValue:&range];
++                        if (CMTIMERANGE_IS_VALID(range) &&
++                            CMTIME_IS_NUMERIC(range.start) &&
++                            CMTIME_IS_NUMERIC(range.duration)) {
++                            CMTime end = CMTimeAdd(range.start, range.duration);
++                            double seconds = CMTimeGetSeconds(end);
++                            if (isfinite(seconds) && seconds >= 0.0) return seconds;
++                        }
++                    }
++                }
++            } @catch (NSException *) {
++            }
++        }
++        return LC32MoviePlayerDuration(self, @selector(duration));
++    }
++    return sOrigPlayableDuration ? sOrigPlayableDuration(self, _cmd) : 0.0;
++}
++
++BOOL LC32MoviePlayerIsPreparedToPlay(id self, SEL _cmd) {
++    if (LC32ActiveSession(self)) return YES;
++    NSNumber *prepared = objc_getAssociatedObject(self, kPreparedKey);
++    if (prepared.boolValue) return YES;
++    return sOrigIsPreparedToPlay ? sOrigIsPreparedToPlay(self, _cmd) : NO;
++}
++
+ NSInteger LC32MoviePlayerPlaybackState(id self, SEL _cmd) {
+     LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
+     if (session) {
+@@ -571,13 +725,99 @@ NSInteger LC32MoviePlayerPlaybackState(id self, SEL _cmd) {
+ }
+ 
+ NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
+-    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
+-    if (session) {
++    if (LC32ActiveSession(self)) {
++        return 3; // MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK
++    }
++    NSNumber *prepared = objc_getAssociatedObject(self, kPreparedKey);
++    if (prepared.boolValue) {
+         return 3; // MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK
+     }
+     return sOrigLoadState ? sOrigLoadState(self, _cmd) : 0;
+ }
+ 
++void LC32PresentMoviePlayerViewControllerAnimated(id self, SEL _cmd, id moviePlayerVC) {
++    id moviePlayer = nil;
++    if (moviePlayerVC) {
++        @try {
++            moviePlayer = [moviePlayerVC valueForKey:@"moviePlayer"];
++        } @catch (NSException *) {
++            moviePlayer = nil;
++        }
++    }
++    NSURL *contentURL = nil;
++    if (moviePlayer) {
++        @try {
++            id value = [moviePlayer valueForKey:@"contentURL"];
++            if ([value isKindOfClass:NSURL.class]) contentURL = (NSURL *)value;
++        } @catch (NSException *) {
++            contentURL = nil;
++        }
++    }
++    if (moviePlayer && contentURL) {
++        objc_setAssociatedObject(self, kPresentedMoviePlayerKey, moviePlayer,
++            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        SEL playSel = @selector(play);
++        if ([moviePlayer respondsToSelector:playSel]) {
++            ((VoidMethodIMP)objc_msgSend)(moviePlayer, playSel);
++        }
++        return;
++    }
++    if (sOrigPresentMoviePlayerVC) {
++        sOrigPresentMoviePlayerVC(self, _cmd, moviePlayerVC);
++    }
++}
++
++void LC32DismissMoviePlayerViewControllerAnimated(id self, SEL _cmd) {
++    id moviePlayer = objc_getAssociatedObject(self, kPresentedMoviePlayerKey);
++    if (moviePlayer) {
++        objc_setAssociatedObject(self, kPresentedMoviePlayerKey, nil,
++            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        SEL stopSel = @selector(stop);
++        if ([moviePlayer respondsToSelector:stopSel]) {
++            ((VoidMethodIMP)objc_msgSend)(moviePlayer, stopSel);
++        }
++        return;
++    }
++    if (sOrigDismissMoviePlayerVC) {
++        sOrigDismissMoviePlayerVC(self, _cmd);
++    }
++}
++
++id LC32MediaQueryItems(id self, SEL _cmd) {
++    if (!LC32HasMediaLibraryAuthorization()) return @[];
++    return sOrigMediaQueryItems ? sOrigMediaQueryItems(self, _cmd) : @[];
++}
++
++id LC32MediaQueryCollections(id self, SEL _cmd) {
++    if (!LC32HasMediaLibraryAuthorization()) return @[];
++    return sOrigMediaQueryCollections ? sOrigMediaQueryCollections(self, _cmd) : @[];
++}
++
++id LC32MusicPlayerIPodMusicPlayer(id self, SEL _cmd) {
++    if (!LC32HasMediaLibraryAuthorization()) return nil;
++    return sOrigIPodMusicPlayer ? sOrigIPodMusicPlayer(self, _cmd) : nil;
++}
++
++float LC32MusicPlayerVolume(id self, SEL _cmd) {
++    if (!LC32HasMediaLibraryAuthorization()) {
++        NSNumber *stored = objc_getAssociatedObject(self, kFallbackVolumeKey);
++        return stored ? stored.floatValue : 1.0f;
++    }
++    return sOrigMusicPlayerVolume ? sOrigMusicPlayerVolume(self, _cmd) : 1.0f;
++}
++
++void LC32MusicPlayerSetVolume(id self, SEL _cmd, float volume) {
++    if (!LC32HasMediaLibraryAuthorization()) {
++        float clamped = isfinite(volume) ? volume : 0.0f;
++        if (clamped < 0.0f) clamped = 0.0f;
++        if (clamped > 1.0f) clamped = 1.0f;
++        objc_setAssociatedObject(self, kFallbackVolumeKey, @(clamped),
++            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        return;
++    }
++    if (sOrigSetMusicPlayerVolume) sOrigSetMusicPlayerVolume(self, _cmd, volume);
++}
++
+ } // namespace
+ 
+ @interface LC32LegacyMoviePlayerHooks : NSObject
+@@ -588,6 +828,31 @@ NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
+ + (void)load {
+     static dispatch_once_t onceToken;
+     dispatch_once(&onceToken, ^{
++        dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", RTLD_LAZY);
++
++        Class mediaQueryClass = NSClassFromString(@"MPMediaQuery");
++        if (mediaQueryClass) {
++            sOrigMediaQueryItems = (ObjectMethodIMP)LC32ReplaceNullaryMethod(
++                mediaQueryClass, "items", @encode(id), (IMP)LC32MediaQueryItems);
++            sOrigMediaQueryCollections = (ObjectMethodIMP)LC32ReplaceNullaryMethod(
++                mediaQueryClass, "collections", @encode(id), (IMP)LC32MediaQueryCollections);
++        }
++
++        Class musicPlayerClass = NSClassFromString(@"MPMusicPlayerController");
++        if (musicPlayerClass) {
++            Class musicPlayerMeta = object_getClass(musicPlayerClass);
++            if (musicPlayerMeta) {
++                sOrigIPodMusicPlayer = (ObjectMethodIMP)LC32ReplaceNullaryMethod(
++                    musicPlayerMeta, "iPodMusicPlayer", @encode(id),
++                    (IMP)LC32MusicPlayerIPodMusicPlayer);
++            }
++            sOrigMusicPlayerVolume = (FloatMethodIMP)LC32ReplaceNullaryMethod(
++                musicPlayerClass, "volume", @encode(float), (IMP)LC32MusicPlayerVolume);
++            sOrigSetMusicPlayerVolume = (SetFloatMethodIMP)LC32ReplaceUnaryMethod(
++                musicPlayerClass, "setVolume:", @encode(void), @encode(float),
++                (IMP)LC32MusicPlayerSetVolume);
++        }
++
+         if (!LC32LegacyAVPlayerOverlayEnabled()) return;
+         Class mpClass = NSClassFromString(@"MPMoviePlayerController");
+         if (!mpClass) return;
+@@ -602,12 +867,30 @@ NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
+         sOrigCurrentPlaybackTime = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
+             mpClass, "currentPlaybackTime", @encode(double),
+             (IMP)LC32MoviePlayerCurrentPlaybackTime);
++        sOrigSetCurrentPlaybackTime = (SetDoubleMethodIMP)LC32ReplaceUnaryMethod(
++            mpClass, "setCurrentPlaybackTime:", @encode(void), @encode(double),
++            (IMP)LC32MoviePlayerSetCurrentPlaybackTime);
++        sOrigDuration = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "duration", @encode(double), (IMP)LC32MoviePlayerDuration);
++        sOrigPlayableDuration = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "playableDuration", @encode(double),
++            (IMP)LC32MoviePlayerPlayableDuration);
++        sOrigIsPreparedToPlay = (BoolMethodIMP)LC32ReplaceNullaryMethod(
++            mpClass, "isPreparedToPlay", @encode(BOOL),
++            (IMP)LC32MoviePlayerIsPreparedToPlay);
+         sOrigPlaybackState = (IntegerMethodIMP)LC32ReplaceNullaryMethod(
+             mpClass, "playbackState", @encode(NSInteger),
+             (IMP)LC32MoviePlayerPlaybackState);
+         sOrigLoadState = (UIntegerMethodIMP)LC32ReplaceNullaryMethod(
+             mpClass, "loadState", @encode(NSUInteger),
+             (IMP)LC32MoviePlayerLoadState);
++
++        sOrigPresentMoviePlayerVC = (SetObjectMethodIMP)LC32AddOrReplaceMethod(
++            UIViewController.class, "presentMoviePlayerViewControllerAnimated:",
++            "v@:@", (IMP)LC32PresentMoviePlayerViewControllerAnimated);
++        sOrigDismissMoviePlayerVC = (VoidMethodIMP)LC32AddOrReplaceMethod(
++            UIViewController.class, "dismissMoviePlayerViewControllerAnimated",
++            "v@:", (IMP)LC32DismissMoviePlayerViewControllerAnimated);
+     });
+ }
+ 

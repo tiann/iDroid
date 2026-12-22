@@ -1,0 +1,2694 @@
+From 02116816c2e88e0f4d72eb4ee546de41eaceb310 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:49:58 -0700
+Subject: [PATCH 38/40] LC32: scale host_statistics 16K->4K, add MIG
+ vm/notify/stats64/cpu handlers, POSIX semaphores, fs/attrlist syscalls,
+ proc_info & NEON
+
+---
+ HostFrameworks/LC32/darwin_file_syscalls.cpp |  135 +-
+ HostFrameworks/LC32/darwin_file_syscalls.h   |   11 +
+ HostFrameworks/LC32/dynarmic_callbacks.cpp   |  438 ++++-
+ HostFrameworks/LC32/dynarmic_syscalls.cpp    | 1731 ++++++++++++++++--
+ HostFrameworks/LC32/dynarmic_syscalls.h      |   22 +
+ 5 files changed, 2176 insertions(+), 161 deletions(-)
+
+diff --git a/HostFrameworks/LC32/darwin_file_syscalls.cpp b/HostFrameworks/LC32/darwin_file_syscalls.cpp
+index 0e59949..a190fec 100644
+--- a/HostFrameworks/LC32/darwin_file_syscalls.cpp
++++ b/HostFrameworks/LC32/darwin_file_syscalls.cpp
+@@ -5,8 +5,13 @@
+ #include <limits.h>
+ #include <poll.h>
+ #include <stddef.h>
++#include <stdio.h>
+ #include <sys/uio.h>
+ 
++#ifndef RENAME_SWAP
++#define RENAME_SWAP 0x00000002
++#endif
++
+ namespace {
+ 
+ constexpr size_t LC32MaximumStagedIOBytes = 64 * 1024 * 1024;
+@@ -926,9 +931,8 @@ void ClearGuestAioOperations() {
+     guestAioOperations.clear();
+ }
+ 
+-namespace {
+-
+-int ResolveGuestDirFdPath(int dirfd, u32 guest_path, char host_path[PATH_MAX]) {
++int LC32ResolveGuestDirFdPath(int dirfd, u32 guest_path,
++                              char host_path[PATH_MAX]) {
+     char copied_path[PATH_MAX];
+     const int copy_error = LC32CopyGuestCString(guest_path, copied_path);
+     if (copy_error != 0) {
+@@ -973,12 +977,10 @@ int ResolveGuestDirFdPath(int dirfd, u32 guest_path, char host_path[PATH_MAX]) {
+     return 0;
+ }
+ 
+-} // namespace
+-
+ int guest_openat(int syscall_number, int dirfd, u32 guest_path,
+                  int oflag, int mode) {
+     char host_path[PATH_MAX];
+-    const int path_error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    const int path_error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+     if (path_error != 0) {
+         return return_with_carry_direct(path_error, true);
+     }
+@@ -994,9 +996,9 @@ int guest_openat(int syscall_number, int dirfd, u32 guest_path,
+ int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to) {
+     char host_from[PATH_MAX];
+     char host_to[PATH_MAX];
+-    int error = ResolveGuestDirFdPath(fromfd, guest_from, host_from);
++    int error = LC32ResolveGuestDirFdPath(fromfd, guest_from, host_from);
+     if (error == 0) {
+-        error = ResolveGuestDirFdPath(tofd, guest_to, host_to);
++        error = LC32ResolveGuestDirFdPath(tofd, guest_to, host_to);
+     }
+     if (error != 0) {
+         return return_with_carry_direct(error, true);
+@@ -1006,7 +1008,7 @@ int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to) {
+ 
+ int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag) {
+     char host_path[PATH_MAX];
+-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+     if (error != 0) {
+         return return_with_carry_direct(error, true);
+     }
+@@ -1014,9 +1016,30 @@ int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag) {
+         SYS_faccessat, AT_FDCWD, host_path, mode, flag, 0, 0, 0);
+ }
+ 
++int guest_fchmodat(int dirfd, u32 guest_path, mode_t mode, int flag) {
++    char host_path[PATH_MAX];
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    if (error != 0) {
++        return return_with_carry_direct(error, true);
++    }
++    const int result = ::fchmodat(AT_FDCWD, host_path, mode, flag);
++    return return_with_carry(result, result != 0);
++}
++
++int guest_fchownat(int dirfd, u32 guest_path, uid_t owner, gid_t group,
++                   int flag) {
++    char host_path[PATH_MAX];
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    if (error != 0) {
++        return return_with_carry_direct(error, true);
++    }
++    const int result = ::fchownat(AT_FDCWD, host_path, owner, group, flag);
++    return return_with_carry(result, result != 0);
++}
++
+ int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag) {
+     char host_path[PATH_MAX];
+-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+     if (error != 0) {
+         return return_with_carry_direct(error, true);
+     }
+@@ -1033,9 +1056,23 @@ int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag) {
+     return return_with_carry(result, result != 0);
+ }
+ 
++int guest_linkat(int fromfd, u32 guest_from, int tofd, u32 guest_to, int flag) {
++    char host_from[PATH_MAX];
++    char host_to[PATH_MAX];
++    int error = LC32ResolveGuestDirFdPath(fromfd, guest_from, host_from);
++    if (error == 0) {
++        error = LC32ResolveGuestDirFdPath(tofd, guest_to, host_to);
++    }
++    if (error != 0) {
++        return return_with_carry_direct(error, true);
++    }
++    const int result = ::linkat(AT_FDCWD, host_from, AT_FDCWD, host_to, flag);
++    return return_with_carry(result, result != 0);
++}
++
+ int guest_unlinkat(int dirfd, u32 guest_path, int flag) {
+     char host_path[PATH_MAX];
+-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+     if (error != 0) {
+         return return_with_carry_direct(error, true);
+     }
+@@ -1043,11 +1080,85 @@ int guest_unlinkat(int dirfd, u32 guest_path, int flag) {
+         SYS_unlinkat, AT_FDCWD, host_path, flag, 0, 0, 0, 0);
+ }
+ 
++ssize_t guest_readlinkat(int dirfd, u32 guest_path, u32 guest_buffer,
++                         size_t buffer_size) {
++    char host_path[PATH_MAX];
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    if (error != 0) {
++        return return_with_carry_direct(error, true);
++    }
++
++    std::array<char, PATH_MAX + 1> hostTarget = {};
++    const ssize_t hostResult = ::readlinkat(
++        AT_FDCWD, host_path, hostTarget.data(), PATH_MAX);
++    if (hostResult < 0) {
++        return return_with_carry_direct(errno != 0 ? errno : EIO, true);
++    }
++    if (hostResult > PATH_MAX) {
++        return return_with_carry_direct(EIO, true);
++    }
++    hostTarget[static_cast<size_t>(hostResult)] = '\0';
++
++    std::array<char, PATH_MAX> guestTarget = {};
++    const char *visibleTarget = hostTarget.data();
++    if (hostTarget[0] == '/') {
++        errno = 0;
++        if (!sharedHandle.fs->pathHostToGuest(
++                hostTarget.data(), guestTarget.data())) {
++            return return_with_carry_direct(
++                errno != 0 ? errno : EINVAL, true);
++        }
++        visibleTarget = guestTarget.data();
++    }
++
++    const size_t copyLength = std::min(buffer_size, strlen(visibleTarget));
++    if (copyLength != 0 && !write_guest_memory_with_permissions(
++            guest_buffer, visibleTarget, copyLength, PROT_WRITE)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    return return_with_carry_direct(static_cast<int>(copyLength), false);
++}
++
++int guest_symlinkat(u32 guest_target, int dirfd, u32 guest_link_path) {
++    char target[PATH_MAX];
++    const int target_error = LC32CopyGuestCString(guest_target, target);
++    if (target_error != 0) {
++        return return_with_carry_direct(target_error, true);
++    }
++    if (target[0] == '\0') {
++        return return_with_carry_direct(ENOENT, true);
++    }
++    char host_link_path[PATH_MAX];
++    const int link_error = LC32ResolveGuestDirFdPath(
++        dirfd, guest_link_path, host_link_path);
++    if (link_error != 0) {
++        return return_with_carry_direct(link_error, true);
++    }
++    const int result = ::symlinkat(target, AT_FDCWD, host_link_path);
++    return return_with_carry(result, result != 0);
++}
++
+ int guest_mkdirat(int dirfd, u32 guest_path, mode_t mode) {
+     char host_path[PATH_MAX];
+-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+     if (error != 0) {
+         return return_with_carry_direct(error, true);
+     }
+     return syscallRetCarry(SYS_mkdir, host_path, mode, 0, 0, 0, 0, 0);
+ }
++
++int guest_exchangedata(u32 guest_path1, u32 guest_path2,
++                       unsigned int options) {
++    (void)options;
++    char host_path1[PATH_MAX];
++    char host_path2[PATH_MAX];
++    int error = LC32GuestPathToHost(guest_path1, host_path1);
++    if (error == 0) {
++        error = LC32GuestPathToHost(guest_path2, host_path2);
++    }
++    if (error != 0) {
++        return return_with_carry_direct(error, true);
++    }
++    const int result = ::renamex_np(host_path1, host_path2, RENAME_SWAP);
++    return return_with_carry(result, result != 0);
++}
+diff --git a/HostFrameworks/LC32/darwin_file_syscalls.h b/HostFrameworks/LC32/darwin_file_syscalls.h
+index e4f2016..f008ad7 100644
+--- a/HostFrameworks/LC32/darwin_file_syscalls.h
++++ b/HostFrameworks/LC32/darwin_file_syscalls.h
+@@ -9,6 +9,8 @@
+ 
+ int LC32CopyGuestCString(u32 guest_string, char output[PATH_MAX]);
+ int LC32GuestPathToHost(u32 guest_path, char output[PATH_MAX]);
++int LC32ResolveGuestDirFdPath(int dirfd, u32 guest_path,
++                              char host_path[PATH_MAX]);
+ 
+ int guest_link(u32 guest_source, u32 guest_destination);
+ int guest_chflags(u32 guest_path, u32 flags);
+@@ -57,6 +59,15 @@ int guest_openat(int syscall_number, int dirfd, u32 guest_path,
+                  int oflag, int mode);
+ int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to);
+ int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag);
++int guest_fchmodat(int dirfd, u32 guest_path, mode_t mode, int flag);
++int guest_fchownat(int dirfd, u32 guest_path, uid_t owner, gid_t group,
++                   int flag);
+ int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag);
++int guest_linkat(int fromfd, u32 guest_from, int tofd, u32 guest_to, int flag);
+ int guest_unlinkat(int dirfd, u32 guest_path, int flag);
++ssize_t guest_readlinkat(int dirfd, u32 guest_path, u32 guest_buffer,
++                         size_t buffer_size);
++int guest_symlinkat(u32 guest_target, int dirfd, u32 guest_link_path);
+ int guest_mkdirat(int dirfd, u32 guest_path, mode_t mode);
++int guest_exchangedata(u32 guest_path1, u32 guest_path2,
++                       unsigned int options);
+diff --git a/HostFrameworks/LC32/dynarmic_callbacks.cpp b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+index 5c5d311..5820ad0 100644
+--- a/HostFrameworks/LC32/dynarmic_callbacks.cpp
++++ b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+@@ -28,9 +28,63 @@
+ #ifndef SYS_getdirentries
+ #define SYS_getdirentries 196
+ #endif
++#ifndef SYS_mincore
++#define SYS_mincore 78
++#endif
++#ifndef SYS_setitimer
++#define SYS_setitimer 83
++#endif
++#ifndef SYS_getitimer
++#define SYS_getitimer 86
++#endif
++#ifndef SYS_kdebug_trace64
++#define SYS_kdebug_trace64 178
++#endif
++#ifndef SYS_kdebug_trace
++#define SYS_kdebug_trace 180
++#endif
++#ifndef SYS_mlock
++#define SYS_mlock 203
++#endif
++#ifndef SYS_munlock
++#define SYS_munlock 204
++#endif
+ #ifndef SYS_open_dprotected_np
+ #define SYS_open_dprotected_np 216
+ #endif
++#ifndef SYS_setattrlist
++#define SYS_setattrlist 221
++#endif
++#ifndef SYS_exchangedata
++#define SYS_exchangedata 223
++#endif
++#ifndef SYS_fgetattrlist
++#define SYS_fgetattrlist 228
++#endif
++#ifndef SYS_fsetattrlist
++#define SYS_fsetattrlist 229
++#endif
++#ifndef SYS_sem_open
++#define SYS_sem_open 268
++#endif
++#ifndef SYS_sem_close
++#define SYS_sem_close 269
++#endif
++#ifndef SYS_sem_unlink
++#define SYS_sem_unlink 270
++#endif
++#ifndef SYS_sem_wait
++#define SYS_sem_wait 271
++#endif
++#ifndef SYS_sem_trywait
++#define SYS_sem_trywait 272
++#endif
++#ifndef SYS_sem_post
++#define SYS_sem_post 273
++#endif
++#ifndef SYS_sem_wait_nocancel
++#define SYS_sem_wait_nocancel 420
++#endif
+ #ifndef SYS_fsgetpath
+ #define SYS_fsgetpath 427
+ #endif
+@@ -40,6 +94,9 @@
+ #ifndef SYS_guarded_open_np
+ #define SYS_guarded_open_np 442
+ #endif
++#ifndef SYS_guarded_kqueue_np
++#define SYS_guarded_kqueue_np 443
++#endif
+ #ifndef SYS_openat
+ #define SYS_openat 463
+ #endif
+@@ -52,12 +109,30 @@
+ #ifndef SYS_faccessat
+ #define SYS_faccessat 466
+ #endif
++#ifndef SYS_fchmodat
++#define SYS_fchmodat 467
++#endif
++#ifndef SYS_fchownat
++#define SYS_fchownat 468
++#endif
++#ifndef SYS_fstatat
++#define SYS_fstatat 469
++#endif
+ #ifndef SYS_fstatat64
+ #define SYS_fstatat64 470
+ #endif
++#ifndef SYS_linkat
++#define SYS_linkat 471
++#endif
+ #ifndef SYS_unlinkat
+ #define SYS_unlinkat 472
+ #endif
++#ifndef SYS_readlinkat
++#define SYS_readlinkat 473
++#endif
++#ifndef SYS_symlinkat
++#define SYS_symlinkat 474
++#endif
+ #ifndef SYS_mkdirat
+ #define SYS_mkdirat 475
+ #endif
+@@ -593,14 +668,22 @@ public:
+         }
+ 
+         enum NeonEmulGroup : uint32_t {
+-            kNeonVqdmlal = 1u << 0,
+-            kNeonVqdmlsl = 1u << 1,
+-            kNeonVqdmull = 1u << 2,
+-            kNeonVaddhn  = 1u << 3,
+-            kNeonVraddhn = 1u << 4,
+-            kNeonVsubhn  = 1u << 5,
+-            kNeonVrsubhn = 1u << 6,
+-            kNeonVqrshl  = 1u << 7,
++            kNeonVqdmlal  = 1u << 0,
++            kNeonVqdmlsl  = 1u << 1,
++            kNeonVqdmull  = 1u << 2,
++            kNeonVaddhn   = 1u << 3,
++            kNeonVraddhn  = 1u << 4,
++            kNeonVsubhn   = 1u << 5,
++            kNeonVrsubhn  = 1u << 6,
++            kNeonVqrshl   = 1u << 7,
++            kNeonVshrn    = 1u << 8,
++            kNeonVrshrn   = 1u << 9,
++            kNeonVqshrn   = 1u << 10,
++            kNeonVqshrun  = 1u << 11,
++            kNeonVqrshrn  = 1u << 12,
++            kNeonVqrshrun = 1u << 13,
++            kNeonVqdmulh  = 1u << 14,
++            kNeonVqrdmulh = 1u << 15,
+         };
+         auto logOnce = [&](uint32_t bit, const char *name) {
+             static std::atomic<uint32_t> loggedMask{0};
+@@ -949,6 +1032,242 @@ public:
+             return true;
+         }
+ 
++        // Group 4: Narrowing shifts (VSHRN, VRSHRN, VQSHRN, VQSHRUN, VQRSHRN, VQRSHRUN)
++        // ARMv7-A/R: 1111 001 U 1 D imm6 Vd | {1000,1001} 0 R M 1 Vm (imm6 >= 8)
++        const u32 nshKey = insn & 0xFE800FD0u;
++        if (nshKey == 0xF2800810u || nshKey == 0xF2800850u ||
++            nshKey == 0xF2800910u || nshKey == 0xF2800950u) {
++            const u32 imm6 = (insn >> 16) & 0x3Fu;
++            const u32 m = (M << 4) | Vm;
++            if ((imm6 >> 3) == 0 || (m & 1u) != 0) {
++                return false;
++            }
++            const bool uBit = ((insn >> 24) & 1u) != 0;
++            const bool isSat = (nshKey & 0x00000100u) != 0;
++            const bool isRound = (nshKey & 0x00000040u) != 0;
++            const bool isUn = !isSat && uBit;
++            u32 outBits = 0;
++            u32 shift = 0;
++            if ((imm6 & 0x20u) != 0) {
++                outBits = 32u;
++                shift = 64u - imm6;
++            } else if ((imm6 & 0x10u) != 0) {
++                outBits = 16u;
++                shift = 32u - imm6;
++            } else {
++                outBits = 8u;
++                shift = 16u - imm6;
++            }
++            const u32 inBits = outBits * 2u;
++            const u32 lanes = 64u / outBits;
++            const u64 inMask = (inBits == 64u)
++                ? ~u64{0}
++                : ((u64{1} << inBits) - 1u);
++            const u64 outMask = (u64{1} << outBits) - 1u;
++            const __int128 sMax =
++                static_cast<__int128>((u64{1} << (outBits - 1u)) - 1u);
++            const __int128 sMin = -sMax - 1;
++            const unsigned __int128 uMax =
++                static_cast<unsigned __int128>(outMask);
++            const unsigned __int128 roundConst =
++                isRound ? (static_cast<unsigned __int128>(1) << (shift - 1u))
++                        : 0u;
++
++            const u64 vmPair[2] = { readD(m), readD(m + 1u) };
++            u64 outVal = 0;
++            bool qc = false;
++
++            auto arithRightShift128 = [](__int128 v, u32 sh) -> __int128 {
++                if (v >= 0) {
++                    return static_cast<__int128>(
++                        static_cast<unsigned __int128>(v) >> sh);
++                }
++                const unsigned __int128 mag =
++                    static_cast<unsigned __int128>(-v);
++                const unsigned __int128 add =
++                    (static_cast<unsigned __int128>(1) << sh) - 1u;
++                return -static_cast<__int128>((mag + add) >> sh);
++            };
++
++            for (u32 i = 0; i < lanes; ++i) {
++                const u32 half = (i * inBits) / 64u;
++                const u32 bitOff = (i * inBits) % 64u;
++                const u64 rawIn = (vmPair[half] >> bitOff) & inMask;
++                u64 outLane = 0;
++                if (!isSat && !isUn) {
++                    const unsigned __int128 tmp =
++                        static_cast<unsigned __int128>(rawIn) + roundConst;
++                    outLane = static_cast<u64>(tmp >> shift) & outMask;
++                } else if (isSat && uBit) {
++                    const unsigned __int128 tmp =
++                        static_cast<unsigned __int128>(rawIn) + roundConst;
++                    unsigned __int128 shifted = tmp >> shift;
++                    if (shifted > uMax) {
++                        qc = true;
++                        shifted = uMax;
++                    }
++                    outLane = static_cast<u64>(shifted) & outMask;
++                } else {
++                    int64_t sIn = 0;
++                    if (inBits == 16u) sIn = static_cast<int16_t>(rawIn);
++                    else if (inBits == 32u) sIn = static_cast<int32_t>(rawIn);
++                    else sIn = static_cast<int64_t>(rawIn);
++                    const __int128 biased =
++                        static_cast<__int128>(sIn) +
++                        static_cast<__int128>(roundConst);
++                    __int128 shifted = arithRightShift128(biased, shift);
++                    if (isUn) {
++                        if (shifted < 0) {
++                            qc = true;
++                            shifted = 0;
++                        } else if (shifted > static_cast<__int128>(uMax)) {
++                            qc = true;
++                            shifted = static_cast<__int128>(uMax);
++                        }
++                    } else {
++                        if (shifted > sMax) {
++                            qc = true;
++                            shifted = sMax;
++                        } else if (shifted < sMin) {
++                            qc = true;
++                            shifted = sMin;
++                        }
++                    }
++                    outLane = static_cast<u64>(shifted) & outMask;
++                }
++                outVal |= outLane << (i * outBits);
++            }
++
++            writeD(d, outVal);
++            setQCIfNeeded(qc);
++            if (!isSat && !isUn) {
++                logOnce(isRound ? kNeonVrshrn : kNeonVshrn,
++                        isRound ? "VRSHRN" : "VSHRN");
++            } else if (isUn) {
++                logOnce(isRound ? kNeonVqrshrun : kNeonVqshrun,
++                        isRound ? "VQRSHRUN" : "VQSHRUN");
++            } else {
++                logOnce(isRound ? kNeonVqrshrn : kNeonVqshrn,
++                        isRound ? "VQRSHRN" : "VQSHRN");
++            }
++            cpu->Regs()[Reg::PC] = pc + 4u;
++            return true;
++        }
++
++        // Group 5: VQDMULH, VQRDMULH (3-reg same length & by-scalar)
++        // 3-reg:  1111 001 U 0 D size Vn | Vd 1011 N Q M 0 Vm
++        // Scalar: 1111 001 Q 1 D size Vn | Vd 110 R N 1 M 0 Vm
++        const bool isQdmulh3Reg = (insn & 0xFE800F10u) == 0xF2000B00u;
++        const bool isQdmulhScalar = (insn & 0xFE800E50u) == 0xF2800C40u;
++        if (isQdmulh3Reg || isQdmulhScalar) {
++            if (size != 1u && size != 2u) {
++                return false;
++            }
++            const bool isQ = isQdmulhScalar
++                ? (((insn >> 24) & 1u) != 0)
++                : (Q != 0);
++            const bool isRound = isQdmulhScalar
++                ? (((insn >> 8) & 1u) != 0)
++                : (((insn >> 24) & 1u) != 0);
++            u32 m = 0;
++            u32 scalarIndex = 0;
++            if (isQdmulhScalar) {
++                if (isQ && ((d & 1u) != 0 || (n & 1u) != 0)) {
++                    return false;
++                }
++                if (size == 1u) {
++                    m = Vm & 0x7u;
++                    scalarIndex = (M << 1) | ((Vm >> 3) & 1u);
++                } else {
++                    m = Vm;
++                    scalarIndex = M;
++                }
++            } else {
++                m = (M << 4) | Vm;
++                if (isQ && ((d & 1u) != 0 || (n & 1u) != 0 || (m & 1u) != 0)) {
++                    return false;
++                }
++            }
++
++            const u32 regCount = isQ ? 2u : 1u;
++            const u64 vnRegs[2] = { readD(n), isQ ? readD(n + 1u) : 0 };
++            const u64 vmRegs[2] = {
++                readD(m),
++                (!isQdmulhScalar && isQ) ? readD(m + 1u) : 0
++            };
++            u64 outRegs[2] = { 0, 0 };
++            bool qc = false;
++
++            for (u32 r = 0; r < regCount; ++r) {
++                if (size == 1u) {
++                    for (u32 i = 0; i < 4u; ++i) {
++                        const int16_t a = static_cast<int16_t>(
++                            (vnRegs[r] >> (i * 16u)) & 0xFFFFu);
++                        const u64 bSrc = isQdmulhScalar ? vmRegs[0] : vmRegs[r];
++                        const u32 bIdx = isQdmulhScalar ? scalarIndex : i;
++                        const int16_t b = static_cast<int16_t>(
++                            (bSrc >> (bIdx * 16u)) & 0xFFFFu);
++                        int64_t val =
++                            static_cast<int64_t>(2) *
++                            static_cast<int64_t>(a) *
++                            static_cast<int64_t>(b);
++                        if (isRound) {
++                            val += (1LL << 15);
++                        }
++                        int64_t hi = (val >= 0)
++                            ? (val >> 16)
++                            : -((-val + ((1LL << 16) - 1)) >> 16);
++                        if (hi > INT16_MAX) {
++                            qc = true;
++                            hi = INT16_MAX;
++                        } else if (hi < INT16_MIN) {
++                            qc = true;
++                            hi = INT16_MIN;
++                        }
++                        outRegs[r] |=
++                            static_cast<u64>(static_cast<uint16_t>(
++                                static_cast<int16_t>(hi))) << (i * 16u);
++                    }
++                } else {
++                    for (u32 i = 0; i < 2u; ++i) {
++                        const int32_t a = static_cast<int32_t>(
++                            (vnRegs[r] >> (i * 32u)) & 0xFFFFFFFFu);
++                        const u64 bSrc = isQdmulhScalar ? vmRegs[0] : vmRegs[r];
++                        const u32 bIdx = isQdmulhScalar ? scalarIndex : i;
++                        const int32_t b = static_cast<int32_t>(
++                            (bSrc >> (bIdx * 32u)) & 0xFFFFFFFFu);
++                        __int128 val =
++                            static_cast<__int128>(2) *
++                            static_cast<__int128>(a) *
++                            static_cast<__int128>(b);
++                        if (isRound) {
++                            val += (static_cast<__int128>(1) << 31);
++                        }
++                        __int128 hi = (val >= 0)
++                            ? (val >> 32)
++                            : -((-val + ((static_cast<__int128>(1) << 32) - 1)) >> 32);
++                        const int32_t sat = signedSat32(
++                            hi > INT32_MAX ? static_cast<int64_t>(INT32_MAX) + 1
++                                           : (hi < INT32_MIN
++                                                  ? static_cast<int64_t>(INT32_MIN) - 1
++                                                  : static_cast<int64_t>(hi)),
++                            qc);
++                        outRegs[r] |=
++                            static_cast<u64>(static_cast<u32>(sat)) << (i * 32u);
++                    }
++                }
++            }
++
++            for (u32 r = 0; r < regCount; ++r) {
++                writeD(d + r, outRegs[r]);
++            }
++            setQCIfNeeded(qc);
++            logOnce(isRound ? kNeonVqrdmulh : kNeonVqdmulh,
++                    isRound ? "VQRDMULH" : "VQDMULH");
++            cpu->Regs()[Reg::PC] = pc + 4u;
++            return true;
++        }
++
+         return false;
+     }
+ 
+@@ -1979,6 +2298,10 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                 cpu->Regs()[0] = guest_guarded_close_np(
+                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
+                 break;
++            case SYS_guarded_kqueue_np: // 443
++                cpu->Regs()[0] = guest_guarded_kqueue_np(
++                    cpu->Regs()[0], cpu->Regs()[1]);
++                break;
+             case SYS_openat: // 463
+             case SYS_openat_nocancel: // 464
+                 cpu->Regs()[0] = guest_openat(
+@@ -2000,16 +2323,50 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                     static_cast<int>(cpu->Regs()[2]),
+                     static_cast<int>(cpu->Regs()[3]));
+                 break;
++            case SYS_fchmodat: // 467
++                cpu->Regs()[0] = guest_fchmodat(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    static_cast<mode_t>(cpu->Regs()[2]),
++                    static_cast<int>(cpu->Regs()[3]));
++                break;
++            case SYS_fchownat: // 468
++                cpu->Regs()[0] = guest_fchownat(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    static_cast<uid_t>(cpu->Regs()[2]),
++                    static_cast<gid_t>(cpu->Regs()[3]),
++                    static_cast<int>(cpu->Regs()[4]));
++                break;
++            case SYS_fstatat: // 469
++                cpu->Regs()[0] = guest_fstatat(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    cpu->Regs()[2], static_cast<int>(cpu->Regs()[3]));
++                break;
+             case SYS_fstatat64: // 470
+                 cpu->Regs()[0] = guest_fstatat64(
+                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                     cpu->Regs()[2], static_cast<int>(cpu->Regs()[3]));
+                 break;
++            case SYS_linkat: // 471
++                cpu->Regs()[0] = guest_linkat(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    static_cast<int>(cpu->Regs()[2]), cpu->Regs()[3],
++                    static_cast<int>(cpu->Regs()[4]));
++                break;
+             case SYS_unlinkat: // 472
+                 cpu->Regs()[0] = guest_unlinkat(
+                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                     static_cast<int>(cpu->Regs()[2]));
+                 break;
++            case SYS_readlinkat: // 473
++                cpu->Regs()[0] = static_cast<u32>(guest_readlinkat(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    cpu->Regs()[2], cpu->Regs()[3]));
++                break;
++            case SYS_symlinkat: // 474
++                cpu->Regs()[0] = guest_symlinkat(
++                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
++                    cpu->Regs()[2]);
++                break;
+             case SYS_mkdirat: // 475
+                 cpu->Regs()[0] = guest_mkdirat(
+                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+@@ -2395,6 +2752,71 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+             case SYS_getattrlist:
+                 cpu->Regs()[0] = guest_getattrlist(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
+                 break;
++            case SYS_fgetattrlist: // 228
++                cpu->Regs()[0] = guest_fgetattrlist(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
++                break;
++            case SYS_setattrlist: // 221
++                cpu->Regs()[0] = guest_setattrlist(
++                    cpu->Regs()[0], cpu->Regs()[1],
++                    cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
++                break;
++            case SYS_fsetattrlist: // 229
++                cpu->Regs()[0] = guest_fsetattrlist(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
++                    cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
++                break;
++            case SYS_exchangedata: // 223
++                cpu->Regs()[0] = guest_exchangedata(
++                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
++                break;
++            case SYS_sem_open: // 268
++                cpu->Regs()[0] = guest_sem_open(
++                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
++                    static_cast<int>(cpu->Regs()[2]), cpu->Regs()[3]);
++                break;
++            case SYS_sem_close: // 269
++                cpu->Regs()[0] = guest_sem_close(cpu->Regs()[0]);
++                break;
++            case SYS_sem_unlink: // 270
++                cpu->Regs()[0] = guest_sem_unlink(cpu->Regs()[0]);
++                break;
++            case SYS_sem_wait: // 271
++                cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], false);
++                break;
++            case SYS_sem_wait_nocancel: // 420
++                cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], true);
++                break;
++            case SYS_sem_trywait: // 272
++                cpu->Regs()[0] = guest_sem_trywait(cpu->Regs()[0]);
++                break;
++            case SYS_sem_post: // 273
++                cpu->Regs()[0] = guest_sem_post(cpu->Regs()[0]);
++                break;
++            case SYS_mlock: // 203
++                cpu->Regs()[0] = guest_mlock(cpu->Regs()[0], cpu->Regs()[1]);
++                break;
++            case SYS_munlock: // 204
++                cpu->Regs()[0] = guest_munlock(cpu->Regs()[0], cpu->Regs()[1]);
++                break;
++            case SYS_mincore: // 78
++                cpu->Regs()[0] = guest_mincore(
++                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
++                break;
++            case SYS_setitimer: // 83
++                cpu->Regs()[0] = guest_setitimer(
++                    static_cast<int>(cpu->Regs()[0]),
++                    cpu->Regs()[1], cpu->Regs()[2]);
++                break;
++            case SYS_getitimer: // 86
++                cpu->Regs()[0] = guest_getitimer(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
++                break;
++            case SYS_kdebug_trace64: // 178
++            case SYS_kdebug_trace: // 180
++                cpu->Regs()[0] = return_with_carry_direct(0, false);
++                break;
+             case SYS_shm_open:
+                 cpu->Regs()[0] = guest_shm_open(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
+                 break;
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.cpp b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+index 3988174..c44cc98 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.cpp
++++ b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+@@ -4,13 +4,34 @@
+ #include "darwin_file_syscalls.h"
+ #include "guest_mach_messages.h"
+ 
++#include <mach/mach_host.h>
++#include <mach/processor_info.h>
++#include <mach/vm_purgable.h>
++#include <mach/vm_statistics.h>
+ #include <poll.h>
+ #include <net/if.h>
+ #include <netinet/in.h>
+ #include <sys/resource.h>
+ #include <sys/sockio.h>
++#include <sys/time.h>
+ #include <termios.h>
+ 
++#ifndef PROC_PIDPATHINFO
++#define PROC_PIDPATHINFO 11
++#endif
++#ifndef PSEMNAMLEN
++#define PSEMNAMLEN 31
++#endif
++#ifndef SEM_VALUE_MAX
++#define SEM_VALUE_MAX 32767
++#endif
++#ifndef MINCORE_INCORE
++#define MINCORE_INCORE 0x1
++#endif
++#ifndef LC32_IOS_VERSION
++#define LC32_IOS_VERSION "10.3.3"
++#endif
++
+ #ifndef NET_RT_IFLIST
+ #define NET_RT_IFLIST 3
+ #endif
+@@ -339,7 +360,11 @@ static bool HandleGuestSysctlByName(
+         return true;
+     }
+     if (strcmp(name, "hw.activecpu") == 0 ||
+-            strcmp(name, "hw.ncpu") == 0) {
++            strcmp(name, "hw.ncpu") == 0 ||
++            strcmp(name, "hw.physicalcpu") == 0 ||
++            strcmp(name, "hw.physicalcpu_max") == 0 ||
++            strcmp(name, "hw.logicalcpu") == 0 ||
++            strcmp(name, "hw.logicalcpu_max") == 0) {
+         const int32_t value = 2;
+         *outResult = WriteGuestSysctlValue(
+             &value, sizeof(value), guest_oldp, guest_oldlenp);
+@@ -440,6 +465,20 @@ static bool HandleGuestSysctlByName(
+             value, sizeof(value), guest_oldp, guest_oldlenp);
+         return true;
+     }
++    if (strcmp(name, "kern.osproductversion") == 0) {
++        const char value[] = LC32_IOS_VERSION;
++        *outResult = WriteGuestSysctlValue(
++            value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
++    if (strcmp(name, "kern.version") == 0) {
++        const char value[] =
++            "Darwin Kernel Version 16.7.0: Mon Jun 19 20:09:20 PDT 2017; "
++            "root:xnu-3789.70.16~4/RELEASE_ARM_S5L8960X";
++        *outResult = WriteGuestSysctlValue(
++            value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -704,12 +743,15 @@ size_t CountCommonTimespecs(uint32_t commonattr) {
+ 
+ } // namespace
+ 
+-int guest_getattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf,
+-                      size_t attrBufSize, unsigned long options) {
++static int GuestGetattrlistImpl(bool byFd, u32 guest_path, int fd,
++                                u32 guest_attrList, u32 guest_attrBuf,
++                                size_t attrBufSize, unsigned long options) {
+     char host_path[PATH_MAX];
+-    const int path_error = LC32GuestPathToHost(guest_path, host_path);
+-    if (path_error != 0) {
+-        return return_with_carry_direct(path_error, true);
++    if (!byFd) {
++        const int path_error = LC32GuestPathToHost(guest_path, host_path);
++        if (path_error != 0) {
++            return return_with_carry_direct(path_error, true);
++        }
+     }
+     if (guest_attrList == 0 || (attrBufSize != 0 && guest_attrBuf == 0)) {
+         return return_with_carry_direct(EFAULT, true);
+@@ -735,9 +777,13 @@ int guest_getattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf,
+         return return_with_carry_direct(ENOMEM, true);
+     }
+ 
+-    const int result = syscallRetCarry(
+-        SYS_getattrlist, host_path, &host_attrList,
+-        host_attrBuf.data(), hostAllocSize, options, 0, 0);
++    const int result = byFd
++        ? syscallRetCarry(
++            SYS_fgetattrlist, fd, &host_attrList,
++            host_attrBuf.data(), hostAllocSize, options, 0, 0)
++        : syscallRetCarry(
++            SYS_getattrlist, host_path, &host_attrList,
++            host_attrBuf.data(), hostAllocSize, options, 0, 0);
+     if (threadHandle.cpsr->hasCarry() || result != 0) {
+         return result;
+     }
+@@ -863,6 +909,123 @@ int guest_getattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf,
+     return result;
+ }
+ 
++static int GuestSetattrlistImpl(bool byFd, u32 guest_path, int fd,
++                                u32 guest_attrList, u32 guest_attrBuf,
++                                size_t attrBufSize, unsigned long options) {
++    char host_path[PATH_MAX];
++    if (!byFd) {
++        const int path_error = LC32GuestPathToHost(guest_path, host_path);
++        if (path_error != 0) {
++            return return_with_carry_direct(path_error, true);
++        }
++    }
++    if (guest_attrList == 0 || (attrBufSize != 0 && guest_attrBuf == 0)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    struct attrlist host_attrList = {};
++    if (!read_guest_memory_with_permissions(
++            guest_attrList, &host_attrList, sizeof(host_attrList), PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    if (attrBufSize > LC32MaximumSysctlStagingBytes) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++
++    std::vector<char> guestBuf;
++    try {
++        guestBuf.assign(std::max<size_t>(attrBufSize, 1), 0);
++    } catch (const std::bad_alloc &) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    if (attrBufSize != 0 && !read_guest_memory_with_permissions(
++            guest_attrBuf, guestBuf.data(), attrBufSize, PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++
++    const size_t tsCount = CountCommonTimespecs(host_attrList.commonattr);
++    const size_t extraBytes =
++        tsCount * (sizeof(struct timespec) - sizeof(timespec_32));
++    if (extraBytes == 0) {
++        return byFd
++            ? syscallRetCarry(
++                SYS_fsetattrlist, fd, &host_attrList,
++                guestBuf.data(), attrBufSize, options, 0, 0)
++            : syscallRetCarry(
++                SYS_setattrlist, host_path, &host_attrList,
++                guestBuf.data(), attrBufSize, options, 0, 0);
++    }
++
++    std::vector<char> hostBuf;
++    try {
++        hostBuf.reserve(attrBufSize + extraBytes);
++    } catch (const std::bad_alloc &) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    size_t guestCursor = 0;
++    for (const AttrCmnFieldInfo &field : kAttrCmnFields) {
++        if ((host_attrList.commonattr & field.bit) == 0) {
++            continue;
++        }
++        const size_t guestSize =
++            field.isTimespec ? sizeof(timespec_32) : field.hostSize;
++        if (guestCursor + guestSize > attrBufSize) {
++            break;
++        }
++        if (field.isTimespec) {
++            timespec_32 ts32 = {};
++            memcpy(&ts32, guestBuf.data() + guestCursor, sizeof(ts32));
++            struct timespec ts = {
++                static_cast<time_t>(ts32.tv_sec),
++                static_cast<long>(ts32.tv_nsec),
++            };
++            const char *bytes = reinterpret_cast<const char *>(&ts);
++            hostBuf.insert(hostBuf.end(), bytes, bytes + sizeof(ts));
++        } else {
++            hostBuf.insert(hostBuf.end(),
++                           guestBuf.data() + guestCursor,
++                           guestBuf.data() + guestCursor + guestSize);
++        }
++        guestCursor += guestSize;
++    }
++    if (guestCursor < attrBufSize) {
++        hostBuf.insert(hostBuf.end(),
++                       guestBuf.data() + guestCursor,
++                       guestBuf.data() + attrBufSize);
++    }
++
++    return byFd
++        ? syscallRetCarry(
++            SYS_fsetattrlist, fd, &host_attrList,
++            hostBuf.data(), hostBuf.size(), options, 0, 0)
++        : syscallRetCarry(
++            SYS_setattrlist, host_path, &host_attrList,
++            hostBuf.data(), hostBuf.size(), options, 0, 0);
++}
++
++int guest_getattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf,
++                      size_t attrBufSize, unsigned long options) {
++    return GuestGetattrlistImpl(false, guest_path, -1, guest_attrList,
++                                guest_attrBuf, attrBufSize, options);
++}
++
++int guest_fgetattrlist(int fd, u32 guest_attrList, u32 guest_attrBuf,
++                       size_t attrBufSize, unsigned long options) {
++    return GuestGetattrlistImpl(true, 0, fd, guest_attrList,
++                                guest_attrBuf, attrBufSize, options);
++}
++
++int guest_setattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf,
++                      size_t attrBufSize, unsigned long options) {
++    return GuestSetattrlistImpl(false, guest_path, -1, guest_attrList,
++                                guest_attrBuf, attrBufSize, options);
++}
++
++int guest_fsetattrlist(int fd, u32 guest_attrList, u32 guest_attrBuf,
++                       size_t attrBufSize, unsigned long options) {
++    return GuestSetattrlistImpl(true, 0, fd, guest_attrList,
++                                guest_attrBuf, attrBufSize, options);
++}
++
+ int guest_shm_open(u32 guest_name, int oflag, int mode) {
+     char host_name[PATH_MAX];
+     const int copy_error = LC32CopyGuestCString(
+@@ -874,6 +1037,363 @@ int guest_shm_open(u32 guest_name, int oflag, int mode) {
+     return syscallRetCarry(SYS_shm_open, host_name, oflag, mode);
+ }
+ 
++namespace {
++
++struct GuestNamedSemaphore {
++    std::string name;
++    std::mutex mutex;
++    std::condition_variable cv;
++    unsigned int value = 0;
++    size_t openCount = 0;
++    bool unlinked = false;
++};
++
++struct GuestPosixSemTable {
++    std::mutex mutex;
++    u32 nextHandle = 0x7F5E0001u;
++    std::unordered_map<std::string, std::shared_ptr<GuestNamedSemaphore>> byName;
++    std::unordered_map<u32, std::shared_ptr<GuestNamedSemaphore>> byHandle;
++};
++
++GuestPosixSemTable &GetGuestPosixSemTable() {
++    static GuestPosixSemTable table;
++    return table;
++}
++
++struct GuestNotifyStateTable {
++    std::mutex mutex;
++    int nextToken = 1;
++    std::unordered_map<int, uint64_t> states;
++};
++
++GuestNotifyStateTable &GetGuestNotifyStateTable() {
++    static GuestNotifyStateTable table;
++    return table;
++}
++
++struct __attribute__((packed, aligned(4))) MachMsgOolDescriptor32 {
++    u32 address;
++    u32 size;
++    uint8_t deallocate;
++    uint8_t copy;
++    uint8_t pad1;
++    uint8_t type;
++};
++static_assert(sizeof(MachMsgOolDescriptor32) == 12,
++    "unexpected ARM32 mach_msg_ool_descriptor_t layout");
++
++} // namespace
++
++int guest_sem_open(u32 guest_name, int oflag, int mode, unsigned int value) {
++    (void)mode;
++    char nameBuf[PATH_MAX];
++    const int copyError = LC32CopyGuestCString(guest_name, nameBuf);
++    if (copyError != 0) {
++        return return_with_carry_direct(copyError, true);
++    }
++    const size_t nameLen = strlen(nameBuf);
++    if (nameLen == 0) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (nameLen >= PSEMNAMLEN) {
++        return return_with_carry_direct(ENAMETOOLONG, true);
++    }
++
++    auto &table = GetGuestPosixSemTable();
++    std::lock_guard<std::mutex> lock(table.mutex);
++    const std::string key(nameBuf, nameLen);
++    auto it = table.byName.find(key);
++    std::shared_ptr<GuestNamedSemaphore> sem;
++
++    if (it != table.byName.end()) {
++        if ((oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
++            return return_with_carry_direct(EEXIST, true);
++        }
++        sem = it->second;
++    } else {
++        if ((oflag & O_CREAT) == 0) {
++            return return_with_carry_direct(ENOENT, true);
++        }
++        if (value > static_cast<unsigned int>(SEM_VALUE_MAX)) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        sem = std::make_shared<GuestNamedSemaphore>();
++        sem->name = key;
++        sem->value = value;
++        table.byName.emplace(key, sem);
++    }
++
++    u32 handle = table.nextHandle++;
++    if (handle == 0 || handle == UINT32_MAX) {
++        table.nextHandle = 0x7F5E0002u;
++        handle = 0x7F5E0001u;
++    }
++    while (table.byHandle.find(handle) != table.byHandle.end()) {
++        handle = table.nextHandle++;
++        if (handle == 0 || handle == UINT32_MAX) {
++            table.nextHandle = 0x7F5E0002u;
++            handle = 0x7F5E0001u;
++        }
++    }
++    ++sem->openCount;
++    table.byHandle.emplace(handle, std::move(sem));
++    return return_with_carry_direct(static_cast<int>(handle), false);
++}
++
++int guest_sem_close(u32 guest_sem) {
++    auto &table = GetGuestPosixSemTable();
++    std::lock_guard<std::mutex> lock(table.mutex);
++    auto it = table.byHandle.find(guest_sem);
++    if (it == table.byHandle.end()) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    std::shared_ptr<GuestNamedSemaphore> sem = std::move(it->second);
++    table.byHandle.erase(it);
++    if (sem && sem->openCount > 0) {
++        --sem->openCount;
++    }
++    return return_with_carry_direct(0, false);
++}
++
++int guest_sem_unlink(u32 guest_name) {
++    char nameBuf[PATH_MAX];
++    const int copyError = LC32CopyGuestCString(guest_name, nameBuf);
++    if (copyError != 0) {
++        return return_with_carry_direct(copyError, true);
++    }
++    const size_t nameLen = strlen(nameBuf);
++    if (nameLen == 0) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (nameLen >= PSEMNAMLEN) {
++        return return_with_carry_direct(ENAMETOOLONG, true);
++    }
++
++    auto &table = GetGuestPosixSemTable();
++    std::lock_guard<std::mutex> lock(table.mutex);
++    auto it = table.byName.find(std::string(nameBuf, nameLen));
++    if (it == table.byName.end()) {
++        return return_with_carry_direct(ENOENT, true);
++    }
++    it->second->unlinked = true;
++    table.byName.erase(it);
++    return return_with_carry_direct(0, false);
++}
++
++int guest_sem_wait(u32 guest_sem, bool nocancel) {
++    (void)nocancel;
++    std::shared_ptr<GuestNamedSemaphore> sem;
++    {
++        auto &table = GetGuestPosixSemTable();
++        std::lock_guard<std::mutex> lock(table.mutex);
++        auto it = table.byHandle.find(guest_sem);
++        if (it == table.byHandle.end()) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        sem = it->second;
++    }
++
++    {
++        std::unique_lock<std::mutex> lock(sem->mutex);
++        if (sem->value > 0) {
++            --sem->value;
++            return return_with_carry_direct(0, false);
++        }
++    }
++
++    if (GuestThreadYieldBeforeBlocking()) {
++        return return_with_carry_direct(EINTR, true);
++    }
++
++    const bool quiesced = Dynarmic_guest_host_call_quiescence_begin();
++    int waitErr = 0;
++    {
++        std::unique_lock<std::mutex> lock(sem->mutex);
++        while (sem->value == 0) {
++            if (guestProcessExitRequested.load(std::memory_order_acquire)) {
++                waitErr = EINTR;
++                break;
++            }
++            sem->cv.wait_for(lock, std::chrono::milliseconds(20));
++        }
++        if (waitErr == 0) {
++            --sem->value;
++        }
++    }
++    if (quiesced) {
++        Dynarmic_guest_host_call_quiescence_end();
++    }
++    if (waitErr != 0) {
++        return return_with_carry_direct(waitErr, true);
++    }
++    return return_with_carry_direct(0, false);
++}
++
++int guest_sem_trywait(u32 guest_sem) {
++    std::shared_ptr<GuestNamedSemaphore> sem;
++    {
++        auto &table = GetGuestPosixSemTable();
++        std::lock_guard<std::mutex> lock(table.mutex);
++        auto it = table.byHandle.find(guest_sem);
++        if (it == table.byHandle.end()) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        sem = it->second;
++    }
++    std::lock_guard<std::mutex> lock(sem->mutex);
++    if (sem->value == 0) {
++        return return_with_carry_direct(EAGAIN, true);
++    }
++    --sem->value;
++    return return_with_carry_direct(0, false);
++}
++
++int guest_sem_post(u32 guest_sem) {
++    std::shared_ptr<GuestNamedSemaphore> sem;
++    {
++        auto &table = GetGuestPosixSemTable();
++        std::lock_guard<std::mutex> lock(table.mutex);
++        auto it = table.byHandle.find(guest_sem);
++        if (it == table.byHandle.end()) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        sem = it->second;
++    }
++    {
++        std::lock_guard<std::mutex> lock(sem->mutex);
++        if (sem->value >= static_cast<unsigned int>(SEM_VALUE_MAX)) {
++            return return_with_carry_direct(EOVERFLOW, true);
++        }
++        ++sem->value;
++    }
++    sem->cv.notify_one();
++    return return_with_carry_direct(0, false);
++}
++
++int guest_mlock(u32 guest_addr, size_t len) {
++    if (!GuestAddressRangeIsValid32(guest_addr, len)) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    return return_with_carry_direct(0, false);
++}
++
++int guest_munlock(u32 guest_addr, size_t len) {
++    if (!GuestAddressRangeIsValid32(guest_addr, len)) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    return return_with_carry_direct(0, false);
++}
++
++int guest_mincore(u32 guest_addr, size_t len, u32 guest_vec) {
++    if (len == 0) {
++        return return_with_carry_direct(0, false);
++    }
++    if (!GuestAddressRangeIsValid32(guest_addr, len)) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    if (guest_vec == 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    const u64 startPage = static_cast<u64>(guest_addr) & ~u64(DYN_PAGE_MASK);
++    const u64 endAddr = static_cast<u64>(guest_addr) + static_cast<u64>(len);
++    const u64 endPage = (endAddr + DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
++    const size_t pageCount = static_cast<size_t>((endPage - startPage) / DYN_PAGE_SIZE);
++    std::vector<uint8_t> vec(pageCount, 0);
++    {
++        std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
++        khash_t(memory) *memory = sharedHandle.memory;
++        if (memory != nullptr) {
++            for (size_t i = 0; i < pageCount; ++i) {
++                const u64 page = startPage + static_cast<u64>(i) * DYN_PAGE_SIZE;
++                if (kh_get(memory, memory, page) != kh_end(memory)) {
++                    vec[i] = MINCORE_INCORE;
++                }
++            }
++        }
++    }
++    if (!write_guest_memory_with_permissions(
++            guest_vec, vec.data(), vec.size(), PROT_WRITE)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    return return_with_carry_direct(0, false);
++}
++
++namespace {
++struct __attribute__((packed, aligned(4))) Itimerval32 {
++    timeval_32 it_interval;
++    timeval_32 it_value;
++};
++static_assert(sizeof(Itimerval32) == 16,
++    "unexpected ARM32 struct itimerval layout");
++} // namespace
++
++int guest_setitimer(int which, u32 guest_value, u32 guest_ovalue) {
++    if (guest_value == 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    Itimerval32 value32 = {};
++    if (!read_guest_memory_with_permissions(
++            guest_value, &value32, sizeof(value32), PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    struct itimerval hostValue = {};
++    hostValue.it_interval.tv_sec = value32.it_interval.tv_sec;
++    hostValue.it_interval.tv_usec = value32.it_interval.tv_usec;
++    hostValue.it_value.tv_sec = value32.it_value.tv_sec;
++    hostValue.it_value.tv_usec = value32.it_value.tv_usec;
++    struct itimerval hostOld = {};
++    const int result = ::setitimer(
++        which, &hostValue, guest_ovalue != 0 ? &hostOld : nullptr);
++    if (result == 0 && guest_ovalue != 0) {
++        Itimerval32 old32 = {
++            {static_cast<int32_t>(hostOld.it_interval.tv_sec),
++             static_cast<int32_t>(hostOld.it_interval.tv_usec)},
++            {static_cast<int32_t>(hostOld.it_value.tv_sec),
++             static_cast<int32_t>(hostOld.it_value.tv_usec)},
++        };
++        if (!write_guest_memory_with_permissions(
++                guest_ovalue, &old32, sizeof(old32), PROT_WRITE)) {
++            return return_with_carry_direct(EFAULT, true);
++        }
++    }
++    return return_with_carry(result, result != 0);
++}
++
++int guest_getitimer(int which, u32 guest_value) {
++    if (guest_value == 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    struct itimerval hostValue = {};
++    const int result = ::getitimer(which, &hostValue);
++    if (result == 0) {
++        Itimerval32 value32 = {
++            {static_cast<int32_t>(hostValue.it_interval.tv_sec),
++             static_cast<int32_t>(hostValue.it_interval.tv_usec)},
++            {static_cast<int32_t>(hostValue.it_value.tv_sec),
++             static_cast<int32_t>(hostValue.it_value.tv_usec)},
++        };
++        if (!write_guest_memory_with_permissions(
++                guest_value, &value32, sizeof(value32), PROT_WRITE)) {
++            return return_with_carry_direct(EFAULT, true);
++        }
++    }
++    return return_with_carry(result, result != 0);
++}
++
++int guest_guarded_kqueue_np(u32 guest_guard, u32 guardflags) {
++    (void)guardflags;
++    if (guest_guard == 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    uint64_t guardValue = 0;
++    if (!read_guest_memory_with_permissions(
++            guest_guard, &guardValue, sizeof(guardValue), PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    const int fd = ::kqueue();
++    return return_with_carry(fd, fd < 0);
++}
++
+ int     guest_pthread_getugid_np(u32 uid, u32 gid) {
+     uid_t host_uid, host_gid;
+     int result = pthread_getugid_np(&host_uid, &host_gid);
+@@ -1458,26 +1978,133 @@ guest_mach_msg_trap(u32 guest_msg,
+             host_header->msgh_size = replySize;
+             break;
+         }
+-        case 205: {
+-            /*
+-             * iOS 10 calls this host_get_io_master; the current SDK renamed
+-             * the same MIG slot and returned right to host_get_io_main.
+-             */
+-            MACH_MSG_UNION(host_get_io_main, Mess);
+-            host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+-            host_header->msgh_size = sizeof(Mess->Out);
+-            if(host_get_io_main != nullptr) {
+-                result = host_get_io_main(
+-                    Mess->In.Head.msgh_request_port,
+-                    &Mess->Out.io_main.name);
+-            } else if(host_get_io_master != nullptr) {
+-                result = host_get_io_master(
+-                    Mess->In.Head.msgh_request_port,
+-                    &Mess->Out.io_main.name);
+-            } else {
+-                result = KERN_NOT_SUPPORTED;
+-            }
+-            Mess->Out.io_main.type = MACH_MSG_PORT_DESCRIPTOR;
++        case 204: { // host_processor_info
++            struct __attribute__((packed, aligned(4)))
++                    HostProcessorInfoRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                processor_flavor_t flavor;
++            };
++            struct __attribute__((packed, aligned(4)))
++                    HostProcessorInfoReply32 {
++                mach_msg_header_t Head;
++                mach_msg_body_t msgh_body;
++                MachMsgOolDescriptor32 out_processor_info;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                natural_t out_processor_count;
++                mach_msg_type_number_t out_processor_infoCnt;
++            };
++            static_assert(sizeof(HostProcessorInfoRequest32) == 36,
++                "unexpected ARM32 host_processor_info request layout");
++            static_assert(sizeof(HostProcessorInfoReply32) == 60,
++                "unexpected ARM32 host_processor_info reply layout");
++
++            const auto writeError = [&](kern_return_t errorCode) {
++                if (rcv_size < sizeof(mig_reply_error_t)) {
++                    host_header->msgh_size = sizeof(mig_reply_error_t);
++                    result = MACH_RCV_TOO_LARGE;
++                    return;
++                }
++                auto *error = reinterpret_cast<mig_reply_error_t *>(host_header);
++                host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++                host_header->msgh_size = sizeof(*error);
++                error->NDR = NDR_record;
++                error->RetCode = errorCode;
++            };
++
++            if (send_size != sizeof(HostProcessorInfoRequest32) ||
++                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
++                writeError(MIG_BAD_ARGUMENTS);
++                break;
++            }
++            const auto req = *reinterpret_cast<
++                const HostProcessorInfoRequest32 *>(host_header);
++            if (req.flavor != PROCESSOR_CPU_LOAD_INFO) {
++                writeError(KERN_INVALID_ARGUMENT);
++                break;
++            }
++            if (rcv_size < sizeof(HostProcessorInfoReply32)) {
++                host_header->msgh_size = sizeof(HostProcessorInfoReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++
++            constexpr natural_t kSpoofCpuCount = 2;
++            constexpr mach_msg_type_number_t kInfoWords =
++                kSpoofCpuCount * CPU_STATE_MAX;
++            std::array<uint32_t, kInfoWords> cpuTicks = {};
++            natural_t hostCpuCount = 0;
++            processor_info_array_t hostInfo = nullptr;
++            mach_msg_type_number_t hostInfoCnt = 0;
++            if (host_processor_info(
++                    req.Head.msgh_request_port, PROCESSOR_CPU_LOAD_INFO,
++                    &hostCpuCount, &hostInfo, &hostInfoCnt) == KERN_SUCCESS &&
++                    hostInfo != nullptr) {
++                const mach_msg_type_number_t copyWords =
++                    std::min(hostInfoCnt, kInfoWords);
++                for (mach_msg_type_number_t i = 0; i < copyWords; ++i) {
++                    cpuTicks[i] = static_cast<uint32_t>(hostInfo[i]);
++                }
++                (void)vm_deallocate(
++                    mach_task_self(),
++                    reinterpret_cast<vm_address_t>(hostInfo),
++                    static_cast<vm_size_t>(hostInfoCnt) * sizeof(integer_t));
++            }
++
++            const u32 guestPage = Dynarmic_mmap(
++                0, DYN_PAGE_SIZE, PROT_READ | PROT_WRITE,
++                MAP_PRIVATE | MAP_ANON, -1, 0);
++            if (guestPage == UINT32_MAX) {
++                writeError(KERN_RESOURCE_SHORTAGE);
++                break;
++            }
++            if (Dynarmic_mem_1write(
++                    guestPage, sizeof(cpuTicks),
++                    reinterpret_cast<const char *>(cpuTicks.data())) != 0) {
++                (void)Dynarmic_munmap(guestPage, DYN_PAGE_SIZE);
++                writeError(KERN_FAILURE);
++                break;
++            }
++
++            auto *reply = reinterpret_cast<HostProcessorInfoReply32 *>(
++                host_header);
++            host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->msgh_body.msgh_descriptor_count = 1;
++            reply->out_processor_info.address = guestPage;
++            reply->out_processor_info.size =
++                static_cast<u32>(sizeof(cpuTicks));
++            reply->out_processor_info.deallocate = 0;
++            reply->out_processor_info.copy = MACH_MSG_VIRTUAL_COPY;
++            reply->out_processor_info.pad1 = 0;
++            reply->out_processor_info.type = MACH_MSG_OOL_DESCRIPTOR;
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->out_processor_count = kSpoofCpuCount;
++            reply->out_processor_infoCnt = kInfoWords;
++            break;
++        }
++        case 205: {
++            /*
++             * iOS 10 calls this host_get_io_master; the current SDK renamed
++             * the same MIG slot and returned right to host_get_io_main.
++             */
++            MACH_MSG_UNION(host_get_io_main, Mess);
++            host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(Mess->Out);
++            if(host_get_io_main != nullptr) {
++                result = host_get_io_main(
++                    Mess->In.Head.msgh_request_port,
++                    &Mess->Out.io_main.name);
++            } else if(host_get_io_master != nullptr) {
++                result = host_get_io_master(
++                    Mess->In.Head.msgh_request_port,
++                    &Mess->Out.io_main.name);
++            } else {
++                result = KERN_NOT_SUPPORTED;
++            }
++            Mess->Out.io_main.type = MACH_MSG_PORT_DESCRIPTOR;
+             Mess->Out.io_main.disposition = MACH_MSG_TYPE_MOVE_SEND;
+             Mess->Out.msgh_body.msgh_descriptor_count = 1;
+             break;
+@@ -1564,6 +2191,38 @@ guest_mach_msg_trap(u32 guest_msg,
+                 break;
+             }
+ 
++            if (request.flavor == HOST_VM_INFO && count > 0) {
++                vm_statistics_data_t vmStat = {};
++                const size_t copyBytes = std::min<size_t>(
++                    static_cast<size_t>(count) * sizeof(integer_t),
++                    sizeof(vmStat));
++                memcpy(&vmStat, statistics.data(), copyBytes);
++                const uint64_t hostPageSize = vm_page_size;
++                const auto scaleCount32 = [hostPageSize](natural_t &field) {
++                    const uint64_t scaled =
++                        (static_cast<uint64_t>(field) * hostPageSize) /
++                        DYN_PAGE_SIZE;
++                    field = static_cast<natural_t>(
++                        std::min<uint64_t>(scaled, UINT32_MAX));
++                };
++                scaleCount32(vmStat.free_count);
++                scaleCount32(vmStat.active_count);
++                scaleCount32(vmStat.inactive_count);
++                scaleCount32(vmStat.wire_count);
++                scaleCount32(vmStat.zero_fill_count);
++                scaleCount32(vmStat.reactivations);
++                scaleCount32(vmStat.pageins);
++                scaleCount32(vmStat.pageouts);
++                scaleCount32(vmStat.faults);
++                scaleCount32(vmStat.cow_faults);
++                scaleCount32(vmStat.lookups);
++                scaleCount32(vmStat.hits);
++                scaleCount32(vmStat.purgeable_count);
++                scaleCount32(vmStat.purges);
++                scaleCount32(vmStat.speculative_count);
++                memcpy(statistics.data(), &vmStat, copyBytes);
++            }
++
+             const mach_msg_size_t replySize =
+                 offsetof(HostStatisticsReply32, host_info_out) +
+                 sizeof(statistics[0]) * count;
+@@ -1585,6 +2244,165 @@ guest_mach_msg_trap(u32 guest_msg,
+             host_header->msgh_size = replySize;
+             break;
+         }
++        case 219: { // host_statistics64
++            struct __attribute__((packed, aligned(4)))
++                    HostStatistics64Request32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                host_flavor_t flavor;
++                mach_msg_type_number_t host_info64_outCnt;
++            };
++            struct __attribute__((packed, aligned(4)))
++                    VmStatistics64Wire32 {
++                natural_t free_count;
++                natural_t active_count;
++                natural_t inactive_count;
++                natural_t wire_count;
++                uint64_t zero_fill_count;
++                uint64_t reactivations;
++                uint64_t pageins;
++                uint64_t pageouts;
++                uint64_t faults;
++                uint64_t cow_faults;
++                uint64_t lookups;
++                uint64_t hits;
++                uint64_t purges;
++                natural_t purgeable_count;
++                natural_t speculative_count;
++                uint64_t decompressions;
++                uint64_t compressions;
++                uint64_t swapins;
++                uint64_t swapouts;
++                natural_t compressor_page_count;
++                natural_t throttled_count;
++                natural_t external_page_count;
++                natural_t internal_page_count;
++                uint64_t total_uncompressed_pages_in_compressor;
++            };
++            struct __attribute__((packed, aligned(4)))
++                    HostStatistics64Reply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                mach_msg_type_number_t host_info64_outCnt;
++                integer_t host_info64_out[68];
++            };
++            static_assert(sizeof(HostStatistics64Request32) == 40,
++                "unexpected ARM32 host_statistics64 request layout");
++            static_assert(sizeof(VmStatistics64Wire32) == 152,
++                "unexpected ARM32 vm_statistics64 layout");
++            static_assert(offsetof(HostStatistics64Reply32, host_info64_out) == 40,
++                "unexpected ARM32 host_statistics64 reply payload offset");
++
++            const auto writeError = [&](kern_return_t errorCode) {
++                if (rcv_size < sizeof(mig_reply_error_t)) {
++                    host_header->msgh_size = sizeof(mig_reply_error_t);
++                    result = MACH_RCV_TOO_LARGE;
++                    return;
++                }
++                auto *error = reinterpret_cast<mig_reply_error_t *>(
++                    host_header);
++                host_header->msgh_size = sizeof(*error);
++                error->NDR = NDR_record;
++                error->RetCode = errorCode;
++            };
++
++            if (send_size != sizeof(HostStatistics64Request32)) {
++                writeError(MIG_BAD_ARGUMENTS);
++                break;
++            }
++            const auto request = *reinterpret_cast<
++                const HostStatistics64Request32 *>(host_header);
++            constexpr mach_msg_type_number_t MaxHostStatistics64Count = 68;
++            if (request.host_info64_outCnt > MaxHostStatistics64Count) {
++                writeError(MIG_ARRAY_TOO_LARGE);
++                break;
++            }
++
++            alignas(8) std::array<integer_t, MaxHostStatistics64Count> stats = {};
++            mach_msg_type_number_t count = request.host_info64_outCnt;
++            const kern_return_t kr = host_statistics64(
++                request.Head.msgh_request_port, request.flavor,
++                reinterpret_cast<host_info64_t>(stats.data()), &count);
++            if (kr != KERN_SUCCESS) {
++                writeError(kr);
++                break;
++            }
++            if (count > MaxHostStatistics64Count ||
++                    count > request.host_info64_outCnt) {
++                writeError(MIG_ARRAY_TOO_LARGE);
++                break;
++            }
++
++            if (request.flavor == HOST_VM_INFO64 && count > 0) {
++                VmStatistics64Wire32 wire = {};
++                const size_t copyBytes = std::min<size_t>(
++                    static_cast<size_t>(count) * sizeof(integer_t),
++                    sizeof(wire));
++                memcpy(&wire, stats.data(), copyBytes);
++                const uint64_t hostPageSize = vm_page_size;
++                const auto scale32 = [hostPageSize](natural_t &field) {
++                    const uint64_t scaled =
++                        (static_cast<uint64_t>(field) * hostPageSize) /
++                        DYN_PAGE_SIZE;
++                    field = static_cast<natural_t>(
++                        std::min<uint64_t>(scaled, UINT32_MAX));
++                };
++                const auto scale64 = [hostPageSize](uint64_t &field) {
++                    const unsigned __int128 scaled =
++                        (static_cast<unsigned __int128>(field) * hostPageSize) /
++                        DYN_PAGE_SIZE;
++                    field = scaled > UINT64_MAX
++                        ? UINT64_MAX
++                        : static_cast<uint64_t>(scaled);
++                };
++                scale32(wire.free_count);
++                scale32(wire.active_count);
++                scale32(wire.inactive_count);
++                scale32(wire.wire_count);
++                scale64(wire.zero_fill_count);
++                scale64(wire.reactivations);
++                scale64(wire.pageins);
++                scale64(wire.pageouts);
++                scale64(wire.faults);
++                scale64(wire.cow_faults);
++                scale64(wire.lookups);
++                scale64(wire.hits);
++                scale64(wire.purges);
++                scale32(wire.purgeable_count);
++                scale32(wire.speculative_count);
++                scale64(wire.decompressions);
++                scale64(wire.compressions);
++                scale64(wire.swapins);
++                scale64(wire.swapouts);
++                scale32(wire.compressor_page_count);
++                scale32(wire.throttled_count);
++                scale32(wire.external_page_count);
++                scale32(wire.internal_page_count);
++                scale64(wire.total_uncompressed_pages_in_compressor);
++                memcpy(stats.data(), &wire, copyBytes);
++            }
++
++            const mach_msg_size_t replySize =
++                offsetof(HostStatistics64Reply32, host_info64_out) +
++                sizeof(stats[0]) * count;
++            if (rcv_size < replySize) {
++                host_header->msgh_size = replySize;
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<HostStatistics64Reply32 *>(
++                host_header);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->host_info64_outCnt = count;
++            if (count != 0) {
++                memcpy(reply->host_info64_out, stats.data(),
++                    sizeof(stats[0]) * count);
++            }
++            host_header->msgh_size = replySize;
++            break;
++        }
+         case 217: {
+             MACH_MSG_UNION(host_request_notification, Mess);
+             host_header->msgh_size = sizeof(Mess->Out);
+@@ -1643,111 +2461,464 @@ guest_mach_msg_trap(u32 guest_msg,
+                 result = MACH_RCV_TOO_LARGE;
+                 break;
+             }
+-
+-            auto *reply = reinterpret_cast<ClockGetTimeReply32 *>(
++
++            auto *reply = reinterpret_cast<ClockGetTimeReply32 *>(
++                host_header);
++            mach_timespec_t currentTime = {};
++            const kern_return_t kr = clock_get_time(
++                host_header->msgh_request_port, &currentTime);
++            reply->NDR = NDR_record;
++            reply->RetCode = kr;
++            if (kr == KERN_SUCCESS) {
++                reply->cur_time = currentTime;
++                host_header->msgh_size = sizeof(*reply);
++            } else {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++            }
++            break;
++        }
++        case DYLD_PROCESS_INFO_NOTIFY_LOAD_ID: {
++            const dyld_process_info_notify_header *Mess = (dyld_process_info_notify_header *)host_header;
++            const dyld_process_info_image_entry* entries = (dyld_process_info_image_entry*)((uintptr_t)Mess + Mess->imagesOffset);
++            uintptr_t stringPool = (uintptr_t)Mess + Mess->stringsOffset;
++            std::lock_guard<std::mutex> mappingLock(
++                guestMappingMutex);
++            for(unsigned i=0; i < Mess->imageCount; ++i) {
++                u32 imageAddress = entries[i].loadAddress;
++                char *imagePath = (char *)(stringPool + entries[i].pathStringOffset);
++                // Find __TEXT size
++                struct segment_command *seg = (struct segment_command *)((uintptr_t)get_memory(imageAddress) + sizeof(struct mach_header));
++                while(seg->cmd != LC_SEGMENT || strcmp(seg->segname, SEG_TEXT) != 0){
++                    seg = (struct segment_command *)((uintptr_t)seg + seg->cmdsize);
++                }
++                char hostImagePath[PATH_MAX];
++                const bool debuggerPathResolved =
++                    ResolveDebuggerImagePath(imagePath, hostImagePath);
++                const char *mappingName =
++                    debuggerPathResolved ? hostImagePath : imagePath;
++
++                int mappingIndex = FindGuestMapping(imageAddress);
++                if (mappingIndex >= 0) {
++                    // Preserve a known-good standalone path when dyld repeats
++                    // the executable or dyld with only a guest-path fallback.
++                    if (guestMappings[mappingIndex].debuggerPathResolved ||
++                        !debuggerPathResolved) {
++                        continue;
++                    }
++                    free(const_cast<char *>(guestMappings[mappingIndex].name));
++                } else {
++                    if (guestMappingLen >= 1000) {
++                        fprintf(stderr,
++                                "LC32: too many mapped images for debugger\n");
++                        break;
++                    }
++                    mappingIndex = guestMappingLen++;
++                }
++
++                guestMappings[mappingIndex].name = strdup(mappingName);
++                guestMappings[mappingIndex].debuggerPathResolved =
++                    debuggerPathResolved;
++                guestMappings[mappingIndex].start = imageAddress;
++                guestMappings[mappingIndex].end =
++                    imageAddress + seg->vmsize;
++                guestMappings[mappingIndex].hostAddr =
++                    (uintptr_t)get_memory(imageAddress);
++                // Even when ROOT_PATH only contains a dyld shared cache, LLDB
++                // can resolve this original guest path through its matching
++                // DeviceSupport Symbols tree.
++                ++guestMappingGeneration;
++                LC32_DEBUG_PRINTF("LC32: added image %s (0x%08x-0x%08x)\n",
++                       guestMappings[mappingIndex].name,
++                       guestMappings[mappingIndex].start,
++                       guestMappings[mappingIndex].end);
++            }
++            __attribute__((fallthrough));
++        }
++        case DYLD_PROCESS_INFO_NOTIFY_UNLOAD_ID: {
++            if (host_header->msgh_id == DYLD_PROCESS_INFO_NOTIFY_UNLOAD_ID) {
++                const dyld_process_info_notify_header *Mess =
++                    (dyld_process_info_notify_header *)host_header;
++                const dyld_process_info_image_entry *entries =
++                    (dyld_process_info_image_entry *)((uintptr_t)Mess +
++                                                      Mess->imagesOffset);
++                for (unsigned i = 0; i < Mess->imageCount; ++i) {
++                    RemoveGuestMapping((u32)entries[i].loadAddress);
++                }
++            }
++            __attribute__((fallthrough));
++        }
++        case DYLD_PROCESS_INFO_NOTIFY_MAIN_ID: {
++            host_header->msgh_bits        = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND);
++            host_header->msgh_id          = 0;
++            host_header->msgh_local_port  = MACH_PORT_NULL;
++            host_header->msgh_reserved    = 0;
++            host_header->msgh_size        = sizeof(*host_header);
++            break;
++        }
++        case 3201: {
++            MACH_MSG_UNION(mach_port_type, Mess);
++            Mess->Out.NDR = NDR_record;
++            Mess->Out.RetCode = mach_port_type(
++                Mess->In.Head.msgh_request_port,
++                Mess->In.name,
++                &Mess->Out.ptype);
++            host_header->msgh_size =
++                Mess->Out.RetCode == KERN_SUCCESS
++                    ? sizeof(Mess->Out)
++                    : sizeof(mig_reply_error_t);
++            break;
++        }
++        case 3209: { // mach_port_request_notification
++            struct __attribute__((packed, aligned(4)))
++                    MachPortRequestNotificationReply32 {
++                mach_msg_header_t Head;
++                mach_msg_body_t msgh_body;
++                mach_msg_port_descriptor_t previous;
++            };
++            static_assert(sizeof(MachPortRequestNotificationReply32) == 40,
++                "unexpected mach_port_request_notification reply layout");
++            if (rcv_size < sizeof(MachPortRequestNotificationReply32)) {
++                host_header->msgh_size =
++                    sizeof(MachPortRequestNotificationReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<
++                MachPortRequestNotificationReply32 *>(host_header);
++            host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->msgh_body.msgh_descriptor_count = 1;
++            reply->previous = {};
++            reply->previous.name = MACH_PORT_NULL;
++            reply->previous.disposition = MACH_MSG_TYPE_MOVE_SEND_ONCE;
++            reply->previous.type = MACH_MSG_PORT_DESCRIPTOR;
++            break;
++        }
++        case 3211: { // mach_port_insert_right
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            break;
++        }
++        case 3801: { // vm_allocate
++            struct __attribute__((packed, aligned(4))) VmAllocateRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                u32 address;
++                u32 size;
++                int flags;
++            };
++            struct __attribute__((packed, aligned(4))) VmAllocateReply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                u32 address;
++            };
++            static_assert(sizeof(VmAllocateRequest32) == 44,
++                "unexpected ARM32 vm_allocate request layout");
++            static_assert(sizeof(VmAllocateReply32) == 40,
++                "unexpected ARM32 vm_allocate reply layout");
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            if (send_size != sizeof(VmAllocateRequest32) ||
++                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
++                auto *error = reinterpret_cast<mig_reply_error_t *>(host_header);
++                host_header->msgh_size = sizeof(*error);
++                error->NDR = NDR_record;
++                error->RetCode = MIG_BAD_ARGUMENTS;
++                break;
++            }
++            if (rcv_size < sizeof(VmAllocateReply32)) {
++                host_header->msgh_size = sizeof(VmAllocateReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            const auto req = *reinterpret_cast<const VmAllocateRequest32 *>(
++                host_header);
++            auto *reply = reinterpret_cast<VmAllocateReply32 *>(host_header);
++            reply->NDR = NDR_record;
++            if (req.Head.msgh_request_port != mach_task_self()) {
++                reply->RetCode = KERN_INVALID_ARGUMENT;
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                break;
++            }
++            if (req.size == 0) {
++                reply->RetCode = KERN_SUCCESS;
++                reply->address = req.address & ~static_cast<u32>(DYN_PAGE_MASK);
++                host_header->msgh_size = sizeof(*reply);
++                break;
++            }
++            const bool anywhere = (req.flags & VM_FLAGS_ANYWHERE) != 0;
++            const u64 alignedSize = ALIGN_DYN_SIZE(static_cast<u64>(req.size));
++            const u32 reqAddr = anywhere
++                ? 0u
++                : (req.address & ~static_cast<u32>(DYN_PAGE_MASK));
++            const int mmapFlags = MAP_PRIVATE | MAP_ANON |
++                (anywhere ? 0 : MAP_FIXED);
++            const u32 mapped = Dynarmic_mmap(
++                reqAddr, alignedSize, PROT_READ | PROT_WRITE, mmapFlags, -1, 0);
++            if (mapped == UINT32_MAX) {
++                reply->RetCode = anywhere
++                    ? KERN_NO_SPACE
++                    : KERN_INVALID_ADDRESS;
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++            } else {
++                reply->RetCode = KERN_SUCCESS;
++                reply->address = mapped;
++                host_header->msgh_size = sizeof(*reply);
++            }
++            break;
++        }
++        case 3802: { // vm_deallocate
++            struct __attribute__((packed, aligned(4))) VmDeallocateRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                u32 address;
++                u32 size;
++            };
++            static_assert(sizeof(VmDeallocateRequest32) == 40,
++                "unexpected ARM32 vm_deallocate request layout");
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            if (send_size != sizeof(VmDeallocateRequest32) ||
++                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
++                reply->RetCode = MIG_BAD_ARGUMENTS;
++                break;
++            }
++            const auto req = *reinterpret_cast<const VmDeallocateRequest32 *>(
++                host_header);
++            if (req.Head.msgh_request_port != mach_task_self()) {
++                reply->RetCode = KERN_INVALID_ARGUMENT;
++            } else if (req.size == 0) {
++                reply->RetCode = KERN_SUCCESS;
++            } else if (!GuestAddressRangeIsValid32(req.address, req.size)) {
++                reply->RetCode = KERN_INVALID_ADDRESS;
++            } else {
++                const u64 start = req.address & ~u64(DYN_PAGE_MASK);
++                const u64 end = (static_cast<u64>(req.address) + req.size +
++                    DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
++                reply->RetCode = Dynarmic_munmap(start, end - start) == 0
++                    ? KERN_SUCCESS
++                    : KERN_INVALID_ADDRESS;
++            }
++            break;
++        }
++        case 3803: { // vm_protect
++            struct __attribute__((packed, aligned(4))) VmProtectRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                u32 address;
++                u32 size;
++                boolean_t set_maximum;
++                vm_prot_t new_protection;
++            };
++            static_assert(sizeof(VmProtectRequest32) == 48,
++                "unexpected ARM32 vm_protect request layout");
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            if (send_size != sizeof(VmProtectRequest32) ||
++                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
++                reply->RetCode = MIG_BAD_ARGUMENTS;
++                break;
++            }
++            const auto req = *reinterpret_cast<const VmProtectRequest32 *>(
++                host_header);
++            reply->RetCode = guest__kernelrpc_mach_vm_protect_trap(
++                req.Head.msgh_request_port, req.address, req.size,
++                req.set_maximum, req.new_protection);
++            break;
++        }
++        case 3804: // vm_inherit
++        case 3812: // vm_msync
++        case 3817: { // vm_behavior_set
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            break;
++        }
++        case 3806: { // vm_read
++            struct __attribute__((packed, aligned(4))) VmReadRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                u32 address;
++                u32 size;
++            };
++            struct __attribute__((packed, aligned(4))) VmReadReply32 {
++                mach_msg_header_t Head;
++                mach_msg_body_t msgh_body;
++                MachMsgOolDescriptor32 data;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                mach_msg_type_number_t dataCnt;
++            };
++            static_assert(sizeof(VmReadRequest32) == 40,
++                "unexpected ARM32 vm_read request layout");
++            static_assert(sizeof(VmReadReply32) == 56,
++                "unexpected ARM32 vm_read reply layout");
++            const auto writeErr = [&](kern_return_t kr) {
++                if (rcv_size < sizeof(mig_reply_error_t)) {
++                    host_header->msgh_size = sizeof(mig_reply_error_t);
++                    result = MACH_RCV_TOO_LARGE;
++                    return;
++                }
++                auto *error = reinterpret_cast<mig_reply_error_t *>(host_header);
++                host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++                host_header->msgh_size = sizeof(*error);
++                error->NDR = NDR_record;
++                error->RetCode = kr;
++            };
++            if (send_size != sizeof(VmReadRequest32) ||
++                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
++                writeErr(MIG_BAD_ARGUMENTS);
++                break;
++            }
++            if (rcv_size < sizeof(VmReadReply32)) {
++                host_header->msgh_size = sizeof(VmReadReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            const auto req = *reinterpret_cast<const VmReadRequest32 *>(
++                host_header);
++            if (req.Head.msgh_request_port != mach_task_self()) {
++                writeErr(KERN_INVALID_ARGUMENT);
++                break;
++            }
++            u32 copyAddr = 0;
++            if (req.size != 0) {
++                if (!GuestAddressRangeIsValid32(req.address, req.size)) {
++                    writeErr(KERN_INVALID_ADDRESS);
++                    break;
++                }
++                const u64 alignedSize = ALIGN_DYN_SIZE(static_cast<u64>(req.size));
++                copyAddr = Dynarmic_mmap(
++                    0, alignedSize, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANON, -1, 0);
++                if (copyAddr == UINT32_MAX) {
++                    writeErr(KERN_RESOURCE_SHORTAGE);
++                    break;
++                }
++                const kern_return_t copyKr = CopyGuestVmMemory(
++                    req.address, copyAddr, req.size);
++                if (copyKr != KERN_SUCCESS) {
++                    (void)Dynarmic_munmap(copyAddr, alignedSize);
++                    writeErr(copyKr);
++                    break;
++                }
++            }
++            auto *reply = reinterpret_cast<VmReadReply32 *>(host_header);
++            host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->msgh_body.msgh_descriptor_count = 1;
++            reply->data.address = copyAddr;
++            reply->data.size = req.size;
++            reply->data.deallocate = 0;
++            reply->data.copy = MACH_MSG_VIRTUAL_COPY;
++            reply->data.pad1 = 0;
++            reply->data.type = MACH_MSG_OOL_DESCRIPTOR;
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->dataCnt = req.size;
++            break;
++        }
++        case 3807: { // vm_write
++            struct __attribute__((packed, aligned(4))) VmWriteRequest32 {
++                mach_msg_header_t Head;
++                mach_msg_body_t msgh_body;
++                MachMsgOolDescriptor32 data;
++                NDR_record_t NDR;
++                u32 address;
++                mach_msg_type_number_t dataCnt;
++            };
++            static_assert(sizeof(VmWriteRequest32) == 56,
++                "unexpected ARM32 vm_write request layout");
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            if (send_size != sizeof(VmWriteRequest32) ||
++                    (request_bits & MACH_MSGH_BITS_COMPLEX) == 0) {
++                reply->RetCode = MIG_BAD_ARGUMENTS;
++                break;
++            }
++            const auto req = *reinterpret_cast<const VmWriteRequest32 *>(
+                 host_header);
+-            mach_timespec_t currentTime = {};
+-            const kern_return_t kr = clock_get_time(
+-                host_header->msgh_request_port, &currentTime);
+-            reply->NDR = NDR_record;
+-            reply->RetCode = kr;
+-            if (kr == KERN_SUCCESS) {
+-                reply->cur_time = currentTime;
+-                host_header->msgh_size = sizeof(*reply);
++            if (req.Head.msgh_request_port != mach_task_self() ||
++                    req.msgh_body.msgh_descriptor_count != 1 ||
++                    req.data.type != MACH_MSG_OOL_DESCRIPTOR) {
++                reply->RetCode = KERN_INVALID_ARGUMENT;
+             } else {
+-                host_header->msgh_size = sizeof(mig_reply_error_t);
++                const u32 copyLen = std::min(req.data.size, req.dataCnt);
++                reply->RetCode = CopyGuestVmMemory(
++                    req.data.address, req.address, copyLen);
+             }
+             break;
+         }
+-        case DYLD_PROCESS_INFO_NOTIFY_LOAD_ID: {
+-            const dyld_process_info_notify_header *Mess = (dyld_process_info_notify_header *)host_header;
+-            const dyld_process_info_image_entry* entries = (dyld_process_info_image_entry*)((uintptr_t)Mess + Mess->imagesOffset);
+-            uintptr_t stringPool = (uintptr_t)Mess + Mess->stringsOffset;
+-            std::lock_guard<std::mutex> mappingLock(
+-                guestMappingMutex);
+-            for(unsigned i=0; i < Mess->imageCount; ++i) {
+-                u32 imageAddress = entries[i].loadAddress;
+-                char *imagePath = (char *)(stringPool + entries[i].pathStringOffset);
+-                // Find __TEXT size
+-                struct segment_command *seg = (struct segment_command *)((uintptr_t)get_memory(imageAddress) + sizeof(struct mach_header));
+-                while(seg->cmd != LC_SEGMENT || strcmp(seg->segname, SEG_TEXT) != 0){
+-                    seg = (struct segment_command *)((uintptr_t)seg + seg->cmdsize);
+-                }
+-                char hostImagePath[PATH_MAX];
+-                const bool debuggerPathResolved =
+-                    ResolveDebuggerImagePath(imagePath, hostImagePath);
+-                const char *mappingName =
+-                    debuggerPathResolved ? hostImagePath : imagePath;
+-
+-                int mappingIndex = FindGuestMapping(imageAddress);
+-                if (mappingIndex >= 0) {
+-                    // Preserve a known-good standalone path when dyld repeats
+-                    // the executable or dyld with only a guest-path fallback.
+-                    if (guestMappings[mappingIndex].debuggerPathResolved ||
+-                        !debuggerPathResolved) {
+-                        continue;
+-                    }
+-                    free(const_cast<char *>(guestMappings[mappingIndex].name));
+-                } else {
+-                    if (guestMappingLen >= 1000) {
+-                        fprintf(stderr,
+-                                "LC32: too many mapped images for debugger\n");
+-                        break;
+-                    }
+-                    mappingIndex = guestMappingLen++;
+-                }
+-
+-                guestMappings[mappingIndex].name = strdup(mappingName);
+-                guestMappings[mappingIndex].debuggerPathResolved =
+-                    debuggerPathResolved;
+-                guestMappings[mappingIndex].start = imageAddress;
+-                guestMappings[mappingIndex].end =
+-                    imageAddress + seg->vmsize;
+-                guestMappings[mappingIndex].hostAddr =
+-                    (uintptr_t)get_memory(imageAddress);
+-                // Even when ROOT_PATH only contains a dyld shared cache, LLDB
+-                // can resolve this original guest path through its matching
+-                // DeviceSupport Symbols tree.
+-                ++guestMappingGeneration;
+-                LC32_DEBUG_PRINTF("LC32: added image %s (0x%08x-0x%08x)\n",
+-                       guestMappings[mappingIndex].name,
+-                       guestMappings[mappingIndex].start,
+-                       guestMappings[mappingIndex].end);
+-            }
+-            __attribute__((fallthrough));
+-        }
+-        case DYLD_PROCESS_INFO_NOTIFY_UNLOAD_ID: {
+-            if (host_header->msgh_id == DYLD_PROCESS_INFO_NOTIFY_UNLOAD_ID) {
+-                const dyld_process_info_notify_header *Mess =
+-                    (dyld_process_info_notify_header *)host_header;
+-                const dyld_process_info_image_entry *entries =
+-                    (dyld_process_info_image_entry *)((uintptr_t)Mess +
+-                                                      Mess->imagesOffset);
+-                for (unsigned i = 0; i < Mess->imageCount; ++i) {
+-                    RemoveGuestMapping((u32)entries[i].loadAddress);
+-                }
++        case 3824: { // vm_purgable_control
++            struct __attribute__((packed, aligned(4)))
++                    VmPurgableControlRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                u32 address;
++                vm_purgable_t control;
++                int state;
++            };
++            struct __attribute__((packed, aligned(4)))
++                    VmPurgableControlReply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                int state;
++            };
++            static_assert(sizeof(VmPurgableControlRequest32) == 44,
++                "unexpected ARM32 vm_purgable_control request layout");
++            static_assert(sizeof(VmPurgableControlReply32) == 40,
++                "unexpected ARM32 vm_purgable_control reply layout");
++            if (rcv_size < sizeof(VmPurgableControlReply32)) {
++                host_header->msgh_size = sizeof(VmPurgableControlReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
+             }
+-            __attribute__((fallthrough));
+-        }
+-        case DYLD_PROCESS_INFO_NOTIFY_MAIN_ID: {
+-            host_header->msgh_bits        = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND);
+-            host_header->msgh_id          = 0;
+-            host_header->msgh_local_port  = MACH_PORT_NULL;
+-            host_header->msgh_reserved    = 0;
+-            host_header->msgh_size        = sizeof(*host_header);
+-            break;
+-        }
+-        case 3201: {
+-            MACH_MSG_UNION(mach_port_type, Mess);
+-            Mess->Out.NDR = NDR_record;
+-            Mess->Out.RetCode = mach_port_type(
+-                Mess->In.Head.msgh_request_port,
+-                Mess->In.name,
+-                &Mess->Out.ptype);
+-            host_header->msgh_size =
+-                Mess->Out.RetCode == KERN_SUCCESS
+-                    ? sizeof(Mess->Out)
+-                    : sizeof(mig_reply_error_t);
++            auto *reply = reinterpret_cast<VmPurgableControlReply32 *>(
++                host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->state = VM_PURGABLE_NONVOLATILE;
+             break;
+         }
+         case 3808: { // vm_copy
+@@ -2221,6 +3392,12 @@ guest_mach_msg_trap(u32 guest_msg,
+                     break;
+                 }
+ 
++                const uint64_t memLimit = LC32ConfiguredMemoryLimitBytes();
++                basicInfo.virtual_size = static_cast<uint32_t>(
++                    std::min<uint64_t>(basicInfo.virtual_size, memLimit));
++                basicInfo.resident_size = static_cast<uint32_t>(
++                    std::min<uint64_t>(basicInfo.resident_size, memLimit));
++
+                 auto *reply = reinterpret_cast<TaskInfoReply32 *>(host_header);
+                 reply->NDR = NDR_record;
+                 reply->RetCode = KERN_SUCCESS;
+@@ -2229,6 +3406,47 @@ guest_mach_msg_trap(u32 guest_msg,
+                 host_header->msgh_size = sizeof(*reply);
+                 break;
+             }
++            if (request->flavor == TASK_THREAD_TIMES_INFO &&
++                    request->task_info_outCnt >= TASK_THREAD_TIMES_INFO_COUNT) {
++                static_assert(sizeof(task_thread_times_info_data_t) == 16,
++                    "unexpected TASK_THREAD_TIMES_INFO layout");
++                static_assert(TASK_THREAD_TIMES_INFO_COUNT == 4,
++                    "unexpected TASK_THREAD_TIMES_INFO_COUNT");
++                constexpr mach_msg_size_t replySize =
++                    sizeof(TaskInfoReplyHeader32) +
++                    TASK_THREAD_TIMES_INFO_COUNT * sizeof(integer_t);
++                if (rcv_size < replySize) {
++                    host_header->msgh_size = replySize;
++                    result = MACH_RCV_TOO_LARGE;
++                    break;
++                }
++                struct rusage usage = {};
++                if (::getrusage(RUSAGE_SELF, &usage) != 0) {
++                    auto *error = reinterpret_cast<mig_reply_error_t *>(
++                        host_header);
++                    host_header->msgh_size = sizeof(*error);
++                    error->NDR = NDR_record;
++                    error->RetCode = KERN_FAILURE;
++                    break;
++                }
++                task_thread_times_info_data_t times = {};
++                times.user_time.seconds =
++                    static_cast<integer_t>(usage.ru_utime.tv_sec);
++                times.user_time.microseconds =
++                    static_cast<integer_t>(usage.ru_utime.tv_usec);
++                times.system_time.seconds =
++                    static_cast<integer_t>(usage.ru_stime.tv_sec);
++                times.system_time.microseconds =
++                    static_cast<integer_t>(usage.ru_stime.tv_usec);
++                auto *reply = reinterpret_cast<TaskInfoReplyHeader32 *>(
++                    host_header);
++                reply->NDR = NDR_record;
++                reply->RetCode = KERN_SUCCESS;
++                reply->task_info_outCnt = TASK_THREAD_TIMES_INFO_COUNT;
++                memcpy(reply + 1, &times, sizeof(times));
++                host_header->msgh_size = replySize;
++                break;
++            }
+             if (request->flavor == MACH_TASK_BASIC_INFO &&
+                     request->task_info_outCnt >= MACH_TASK_BASIC_INFO_COUNT) {
+                 static_assert(sizeof(mach_task_basic_info_data_t) == 48,
+@@ -2347,6 +3565,21 @@ guest_mach_msg_trap(u32 guest_msg,
+             }
+             break;
+         }
++        case 3600: // thread_terminate
++        case 3607: // thread_abort
++        case 3608: { // thread_abort_safely
++            if (rcv_size < sizeof(mig_reply_error_t)) {
++                host_header->msgh_size = sizeof(mig_reply_error_t);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            break;
++        }
+         case 3605: // thread_suspend
+         case 3606: { // thread_resume
+             /* Both ARM32 requests contain only the Mach header. These are
+@@ -3224,8 +4457,135 @@ guest_mach_msg_trap(u32 guest_msg,
+             Mess->Out.RetCode = 0;
+             break;
+         }
++        case 78945671: // _notify_server_register_plain
++        case 78945674: { // _notify_server_register_mach_port
++            struct __attribute__((packed, aligned(4)))
++                    NotifyRegisterReply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                int token;
++                int status;
++            };
++            static_assert(sizeof(NotifyRegisterReply32) == 44,
++                "unexpected _notify_server_register_* reply layout");
++            if (rcv_size < sizeof(NotifyRegisterReply32)) {
++                host_header->msgh_size = sizeof(NotifyRegisterReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            int token = 0;
++            {
++                auto &notifyState = GetGuestNotifyStateTable();
++                std::lock_guard<std::mutex> lock(notifyState.mutex);
++                token = notifyState.nextToken++;
++                if (token <= 0) {
++                    notifyState.nextToken = 2;
++                    token = 1;
++                }
++                notifyState.states[token] = 0;
++            }
++            auto *reply = reinterpret_cast<NotifyRegisterReply32 *>(
++                host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->token = token;
++            reply->status = 0;
++            break;
++        }
++        case 78945677: { // _notify_server_get_state
++            struct __attribute__((packed, aligned(4)))
++                    NotifyGetStateRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                int token;
++            };
++            struct __attribute__((packed, aligned(4)))
++                    NotifyGetStateReply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                uint64_t state;
++                int status;
++            };
++            static_assert(sizeof(NotifyGetStateRequest32) == 36,
++                "unexpected _notify_server_get_state request layout");
++            static_assert(sizeof(NotifyGetStateReply32) == 48,
++                "unexpected _notify_server_get_state reply layout");
++            if (rcv_size < sizeof(NotifyGetStateReply32)) {
++                host_header->msgh_size = sizeof(NotifyGetStateReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            uint64_t value = 0;
++            if (send_size >= sizeof(NotifyGetStateRequest32)) {
++                const auto req = *reinterpret_cast<
++                    const NotifyGetStateRequest32 *>(host_header);
++                auto &notifyState = GetGuestNotifyStateTable();
++                std::lock_guard<std::mutex> lock(notifyState.mutex);
++                auto it = notifyState.states.find(req.token);
++                if (it != notifyState.states.end()) {
++                    value = it->second;
++                }
++            }
++            auto *reply = reinterpret_cast<NotifyGetStateReply32 *>(
++                host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->state = value;
++            reply->status = 0;
++            break;
++        }
++        case 78945678: { // _notify_server_set_state
++            struct __attribute__((packed, aligned(4)))
++                    NotifySetStateRequest32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                int token;
++                uint64_t state;
++            };
++            struct __attribute__((packed, aligned(4)))
++                    NotifyStatusReply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                int status;
++            };
++            static_assert(sizeof(NotifySetStateRequest32) == 44,
++                "unexpected _notify_server_set_state request layout");
++            static_assert(sizeof(NotifyStatusReply32) == 40,
++                "unexpected _notify_server_set_state reply layout");
++            if (rcv_size < sizeof(NotifyStatusReply32)) {
++                host_header->msgh_size = sizeof(NotifyStatusReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            if (send_size >= sizeof(NotifySetStateRequest32)) {
++                const auto req = *reinterpret_cast<
++                    const NotifySetStateRequest32 *>(host_header);
++                auto &notifyState = GetGuestNotifyStateTable();
++                std::lock_guard<std::mutex> lock(notifyState.mutex);
++                notifyState.states[req.token] = req.state;
++            }
++            auto *reply = reinterpret_cast<NotifyStatusReply32 *>(host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->status = 0;
++            break;
++        }
+         case 78945679: {
+             MACH_MSG_UNION(_notify_server_cancel, Mess);
++            if (send_size >= sizeof(Mess->In)) {
++                auto &notifyState = GetGuestNotifyStateTable();
++                std::lock_guard<std::mutex> lock(notifyState.mutex);
++                notifyState.states.erase(Mess->In.token);
++            }
+             /*
+              * Guest libnotify removes its client-side registration before
+              * sending this request. register_check is synthesized above, so
+@@ -3238,6 +4598,29 @@ guest_mach_msg_trap(u32 guest_msg,
+             Mess->Out.status = 0;
+             break;
+         }
++        case 78945681: { // _notify_server_post
++            struct __attribute__((packed, aligned(4)))
++                    NotifyPostReply32 {
++                mach_msg_header_t Head;
++                NDR_record_t NDR;
++                kern_return_t RetCode;
++                int status;
++            };
++            static_assert(sizeof(NotifyPostReply32) == 40,
++                "unexpected _notify_server_post reply layout");
++            if (rcv_size < sizeof(NotifyPostReply32)) {
++                host_header->msgh_size = sizeof(NotifyPostReply32);
++                result = MACH_RCV_TOO_LARGE;
++                break;
++            }
++            auto *reply = reinterpret_cast<NotifyPostReply32 *>(host_header);
++            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
++            host_header->msgh_size = sizeof(*reply);
++            reply->NDR = NDR_record;
++            reply->RetCode = KERN_SUCCESS;
++            reply->status = 0;
++            break;
++        }
+         case 78945680: {
+             MACH_MSG_UNION(_notify_server_check, Mess);
+             host_header->msgh_size = sizeof(Mess->Out);
+@@ -3620,6 +5003,26 @@ int guest_lstat_legacy(u32 guest_path, u32 guest_buf) {
+     return return_with_carry(result, result != 0);
+ }
+ 
++int guest_fstatat(int dirfd, u32 guest_path, u32 guest_buf, int flag) {
++    char host_path[PATH_MAX];
++    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
++    if (error != 0) {
++        return return_with_carry_direct(error, true);
++    }
++    struct stat host_buf = {};
++    const int result = ::fstatat(AT_FDCWD, host_path, &host_buf, flag);
++    if (result == 0) {
++        User32Stat guest_stat_buf = {};
++        CopyHostStatToLegacy32(host_buf, guest_stat_buf);
++        if (!write_guest_memory_with_permissions(
++                guest_buf, &guest_stat_buf, sizeof(guest_stat_buf),
++                PROT_WRITE)) {
++            return return_with_carry_direct(EFAULT, true);
++        }
++    }
++    return return_with_carry(result, result != 0);
++}
++
+ struct Statfs32 {
+     int16_t f_otype;
+     int16_t f_oflags;
+@@ -6917,15 +8320,25 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
+             return result;
+         }
+         case F_PREALLOCATE: {
+-            fstore_t host_r2;
+-            Dynarmic_mem_1read(guest_r2, sizeof(fstore_t), (char *)&host_r2);
+-            return debugger_aware_host_wait(
++            fstore_t host_r2 = {};
++            if (!read_guest_memory_with_permissions(
++                    guest_r2, &host_r2, sizeof(host_r2), PROT_READ)) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            const int result = debugger_aware_host_wait(
+                 [&] {
+                     return syscallRetCarry(
+                         SYS_fcntl, fildes, cmd,
+                         &host_r2, 0, 0, 0, 0);
+                 },
+                 return_with_carry_direct(EINTR, true));
++            if (!threadHandle.cpsr->hasCarry() && result == 0) {
++                if (!write_guest_memory_with_permissions(
++                        guest_r2, &host_r2, sizeof(host_r2), PROT_WRITE)) {
++                    return return_with_carry_direct(EFAULT, true);
++                }
++            }
++            return result;
+         }
+         case F_SETSIZE: {
+             off_t host_r2 =
+@@ -6975,16 +8388,52 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
+ }
+ 
+ int guest_proc_info(int callnum, int pid, int flavor, uint64_t arg, u32 guest_buffer, int buffersize) {
+-    // FIXME: check buffer size
+-    char *host_buffer = (char *)malloc(buffersize);
+-    int result = syscallRetCarry(SYS_proc_info, callnum, pid, flavor, arg, host_buffer, buffersize, 0);
+-    if(callnum == 2 && flavor == PROC_PIDT_SHORTBSDINFO) {
+-        proc_bsdshortinfo *info = (proc_bsdshortinfo *)host_buffer;
+-        info->pbsi_flags |= 2; // set PROC_FLAG_TRACED. FIXME: without this, it will crash
+-        info->pbsi_flags &= ~0x10; // unset PROC_FLAG_LP64
+-    }
+-    Dynarmic_mem_1write(guest_buffer, buffersize, host_buffer);
+-    free(host_buffer);
++    if (buffersize < 0) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (buffersize == 0) {
++        return syscallRetCarry(SYS_proc_info, callnum, pid, flavor, arg, nullptr, 0, 0);
++    }
++    if (guest_buffer == 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    if (static_cast<size_t>(buffersize) > LC32MaximumSysctlStagingBytes) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++    std::vector<char> host_buffer(static_cast<size_t>(buffersize), 0);
++    int result = syscallRetCarry(
++        SYS_proc_info, callnum, pid, flavor, arg,
++        host_buffer.data(), buffersize, 0);
++    if (!threadHandle.cpsr->hasCarry() && result > 0) {
++        if (callnum == 2 && flavor == PROC_PIDT_SHORTBSDINFO &&
++                buffersize >= static_cast<int>(sizeof(proc_bsdshortinfo))) {
++            auto *info = reinterpret_cast<proc_bsdshortinfo *>(
++                host_buffer.data());
++            info->pbsi_flags &= ~0x10u; // unset PROC_FLAG_LP64
++        } else if (callnum == 2 && flavor == PROC_PIDPATHINFO) {
++            host_buffer[static_cast<size_t>(buffersize - 1)] = '\0';
++            char guest_path[PATH_MAX] = {};
++            if (sharedHandle.fs != nullptr &&
++                    sharedHandle.fs->pathHostToGuest(
++                        host_buffer.data(), guest_path)) {
++                const size_t guestLen = strnlen(guest_path, sizeof(guest_path) - 1);
++                const size_t copyLen = std::min<size_t>(
++                    guestLen + 1, static_cast<size_t>(buffersize));
++                std::fill(host_buffer.begin(), host_buffer.end(), 0);
++                memcpy(host_buffer.data(), guest_path, copyLen);
++                host_buffer[static_cast<size_t>(buffersize - 1)] = '\0';
++                result = return_with_carry_direct(
++                    static_cast<int>(std::min<size_t>(
++                        guestLen, static_cast<size_t>(buffersize - 1))),
++                    false);
++            }
++        }
++        const size_t writeLen = static_cast<size_t>(buffersize);
++        if (!write_guest_memory_with_permissions(
++                guest_buffer, host_buffer.data(), writeLen, PROT_WRITE)) {
++            return return_with_carry_direct(EFAULT, true);
++        }
++    }
+     return result;
+ }
+ 
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.h b/HostFrameworks/LC32/dynarmic_syscalls.h
+index 32a175c..50662ed 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.h
++++ b/HostFrameworks/LC32/dynarmic_syscalls.h
+@@ -21,7 +21,29 @@ int guest___sysctlbyname(u32 guest_name, u_int namelen, u32 guest_oldp,
+ int guest_getattrlist(u32 guest_path, u32 guest_attr_list,
+                       u32 guest_attr_buffer, size_t attr_buffer_size,
+                       unsigned long options);
++int guest_fgetattrlist(int fd, u32 guest_attr_list,
++                       u32 guest_attr_buffer, size_t attr_buffer_size,
++                       unsigned long options);
++int guest_setattrlist(u32 guest_path, u32 guest_attr_list,
++                      u32 guest_attr_buffer, size_t attr_buffer_size,
++                      unsigned long options);
++int guest_fsetattrlist(int fd, u32 guest_attr_list,
++                       u32 guest_attr_buffer, size_t attr_buffer_size,
++                       unsigned long options);
++int guest_fstatat(int dirfd, u32 guest_path, u32 guest_buffer, int flag);
+ int guest_shm_open(u32 guest_name, int oflag, int mode);
++int guest_sem_open(u32 guest_name, int oflag, int mode, unsigned int value);
++int guest_sem_close(u32 guest_sem);
++int guest_sem_unlink(u32 guest_name);
++int guest_sem_wait(u32 guest_sem, bool nocancel);
++int guest_sem_trywait(u32 guest_sem);
++int guest_sem_post(u32 guest_sem);
++int guest_mlock(u32 guest_addr, size_t len);
++int guest_munlock(u32 guest_addr, size_t len);
++int guest_mincore(u32 guest_addr, size_t len, u32 guest_vec);
++int guest_setitimer(int which, u32 guest_value, u32 guest_ovalue);
++int guest_getitimer(int which, u32 guest_value);
++int guest_guarded_kqueue_np(u32 guest_guard, u32 guardflags);
+ int guest_pthread_getugid_np(u32 uid, u32 gid);
+ 
+ mach_msg_return_t guest_mach_msg_trap(

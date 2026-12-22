@@ -1,0 +1,3029 @@
+From 8ba7e02c9bbf2cb157887f72c4849b3de7a8299a Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:49:58 -0700
+Subject: [PATCH 39/40] Media/GFX: fix GLES sRGB/float/mapBuffer/SRGBA8,
+ bidirectional CG bitmap sync + PDF/paths, AUGraph/AudioConverter/Mixer &
+ CoreMedia audio
+
+---
+ GuestFrameworks/AudioToolbox/AUGraph.m        | 114 +++-
+ GuestFrameworks/AudioToolbox/AudioToolbox.m   | 584 +++++++++++++++++-
+ .../AudioToolbox/LC32AudioToolboxBridge.h     |  13 +
+ GuestFrameworks/CoreGraphics/CoreGraphics.m   | 298 +++++++++
+ .../CoreGraphics/LC32CoreGraphicsBridge.h     |  32 +
+ .../CoreMedia/CoreMediaSampleBuffer.m         | 190 ++++++
+ .../CoreMedia/LC32CoreMediaBridge.h           |  16 +
+ HostFrameworks/AudioToolbox/AudioToolbox.mm   | 406 ++++++++++++
+ HostFrameworks/CoreGraphics/CoreGraphics.mm   | 441 ++++++++++++-
+ HostFrameworks/CoreMedia/CoreMedia.mm         | 141 +++++
+ HostFrameworks/OpenGLES/OpenGLES.mm           | 175 +++++-
+ 11 files changed, 2357 insertions(+), 53 deletions(-)
+
+diff --git a/GuestFrameworks/AudioToolbox/AUGraph.m b/GuestFrameworks/AudioToolbox/AUGraph.m
+index 22237ca..43cbaf5 100644
+--- a/GuestFrameworks/AudioToolbox/AUGraph.m
++++ b/GuestFrameworks/AudioToolbox/AUGraph.m
+@@ -23,7 +23,7 @@ struct OpaqueAUGraph {
+     LC32GraphNode *nodes;
+     LC32GraphInput *inputs;
+     AUNode nextID;
+-    Boolean open, initialized, running;
++    Boolean open, initialized, running, dirty;
+ };
+ 
+ static LC32GraphNode *FindNode(AUGraph graph, AUNode id) {
+@@ -48,6 +48,24 @@ static OSStatus ApplyInput(AUGraph graph, LC32GraphInput *input) {
+         scope, input->input, &input->callback, sizeof(input->callback));
+ }
+ 
++static void ClearInputOnUnit(AUGraph graph, const LC32GraphInput *input) {
++    LC32GraphNode *destination = FindNode(graph, input->destination);
++    if(!destination || !destination->unit) return;
++    if(input->source) {
++        AudioUnitConnection connection = {NULL, 0, input->input};
++        (void)AudioUnitSetProperty(destination->unit,
++            kAudioUnitProperty_MakeConnection, kAudioUnitScope_Input,
++            input->input, &connection, sizeof(connection));
++    } else {
++        AudioUnitScope scope = destination->description.componentType == kAudioUnitType_Output
++            ? kAudioUnitScope_Global : kAudioUnitScope_Input;
++        AURenderCallbackStruct empty = {NULL, NULL};
++        (void)AudioUnitSetProperty(destination->unit,
++            kAudioUnitProperty_SetRenderCallback, scope, input->input,
++            &empty, sizeof(empty));
++    }
++}
++
+ OSStatus NewAUGraph(AUGraph *outGraph) {
+     if(!outGraph) return kAudio_ParamError;
+     *outGraph = calloc(1, sizeof(**outGraph));
+@@ -58,7 +76,6 @@ OSStatus NewAUGraph(AUGraph *outGraph) {
+ 
+ OSStatus AUGraphAddNode(AUGraph graph, const AudioComponentDescription *description, AUNode *outNode) {
+     if(!graph || !description || !outNode) return kAudio_ParamError;
+-    if(graph->initialized) return kAUGraphErr_CannotDoInCurrentContext;
+     AudioComponent component = AudioComponentFindNext(NULL, description);
+     if(!component) return kAUGraphErr_InvalidAudioUnit;
+     if(graph->nextID == INT32_MAX) return kAudio_MemFullError;
+@@ -73,10 +90,41 @@ OSStatus AUGraphAddNode(AUGraph graph, const AudioComponentDescription *descript
+     LC32GraphNode **tail = &graph->nodes;
+     while(*tail) tail = &(*tail)->next;
+     *tail = node;
++    graph->dirty = true;
+     *outNode = node->id;
+     return noErr;
+ }
+ 
++OSStatus AUGraphRemoveNode(AUGraph graph, AUNode inNode) {
++    if(!graph) return kAudio_ParamError;
++    LC32GraphNode **link = &graph->nodes;
++    while(*link && (*link)->id != inNode) link = &(*link)->next;
++    if(!*link) return kAUGraphErr_NodeNotFound;
++
++    LC32GraphInput **inputLink = &graph->inputs;
++    while(*inputLink) {
++        LC32GraphInput *input = *inputLink;
++        if(input->source == inNode || input->destination == inNode) {
++            if(graph->open && input->destination != inNode)
++                ClearInputOnUnit(graph, input);
++            *inputLink = input->next;
++            free(input);
++        } else {
++            inputLink = &input->next;
++        }
++    }
++
++    LC32GraphNode *node = *link;
++    *link = node->next;
++    if(node->unit) {
++        if(graph->initialized) (void)AudioUnitUninitialize(node->unit);
++        (void)AudioComponentInstanceDispose(node->unit);
++    }
++    free(node);
++    graph->dirty = true;
++    return noErr;
++}
++
+ OSStatus AUGraphNodeInfo(AUGraph graph, AUNode id,
+         AudioComponentDescription *description, AudioUnit *unit) {
+     if(!graph) return kAudio_ParamError;
+@@ -105,7 +153,6 @@ OSStatus AUGraphGetIndNode(AUGraph graph, UInt32 index, AUNode *id) {
+ 
+ static OSStatus SetInput(AUGraph graph, const LC32GraphInput *value) {
+     if(!graph) return kAudio_ParamError;
+-    if(graph->initialized) return kAUGraphErr_CannotDoInCurrentContext;
+     if(!FindNode(graph, value->destination) ||
+        (value->source && !FindNode(graph, value->source))) return kAUGraphErr_NodeNotFound;
+     if(value->source == value->destination) return kAUGraphErr_InvalidConnection;
+@@ -122,6 +169,7 @@ static OSStatus SetInput(AUGraph graph, const LC32GraphInput *value) {
+     LC32GraphInput *next = input->next;
+     *input = *value;
+     input->next = next;
++    graph->dirty = true;
+     return noErr;
+ }
+ 
+@@ -133,6 +181,38 @@ OSStatus AUGraphConnectNodeInput(AUGraph graph, AUNode source, UInt32 output,
+     return SetInput(graph, &connection);
+ }
+ 
++OSStatus AUGraphDisconnectNodeInput(AUGraph graph, AUNode inDestNode,
++        UInt32 inDestInputNumber) {
++    if(!graph) return kAudio_ParamError;
++    if(!FindNode(graph, inDestNode)) return kAUGraphErr_NodeNotFound;
++    LC32GraphInput **link = &graph->inputs;
++    while(*link) {
++        LC32GraphInput *input = *link;
++        if(input->destination == inDestNode &&
++           input->input == inDestInputNumber) {
++            if(graph->open) ClearInputOnUnit(graph, input);
++            *link = input->next;
++            free(input);
++            graph->dirty = true;
++            return noErr;
++        }
++        link = &input->next;
++    }
++    return noErr;
++}
++
++OSStatus AUGraphClearConnections(AUGraph graph) {
++    if(!graph) return kAudio_ParamError;
++    while(graph->inputs) {
++        LC32GraphInput *input = graph->inputs;
++        if(graph->open) ClearInputOnUnit(graph, input);
++        graph->inputs = input->next;
++        free(input);
++    }
++    graph->dirty = true;
++    return noErr;
++}
++
+ OSStatus AUGraphSetNodeInputCallback(AUGraph graph, AUNode destination, UInt32 input,
+         const AURenderCallbackStruct *callback) {
+     if(!callback) return kAudio_ParamError;
+@@ -140,6 +220,34 @@ OSStatus AUGraphSetNodeInputCallback(AUGraph graph, AUNode destination, UInt32 i
+     return SetInput(graph, &connection);
+ }
+ 
++OSStatus AUGraphUpdate(AUGraph graph, Boolean *outIsUpdated) {
++    if(!graph) return kAudio_ParamError;
++    OSStatus result = noErr;
++    if(graph->open) {
++        for(LC32GraphInput *input = graph->inputs; input; input = input->next) {
++            result = ApplyInput(graph, input);
++            if(result) break;
++        }
++        if(!result && graph->initialized) {
++            for(LC32GraphNode *node = graph->nodes; node; node = node->next) {
++                if(node->unit) {
++                    result = AudioUnitInitialize(node->unit);
++                    if(result) break;
++                }
++            }
++        }
++    }
++    if(outIsUpdated) *outIsUpdated = result == noErr;
++    if(result == noErr) graph->dirty = false;
++    return result;
++}
++
++OSStatus AUGraphGetCPULoad(AUGraph graph, Float32 *outAverageCPULoad) {
++    if(!graph || !outAverageCPULoad) return kAudio_ParamError;
++    *outAverageCPULoad = 0.0f;
++    return noErr;
++}
++
+ OSStatus AUGraphOpen(AUGraph graph) {
+     if(!graph) return kAudio_ParamError;
+     if(graph->open) return noErr;
+diff --git a/GuestFrameworks/AudioToolbox/AudioToolbox.m b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+index 31caa75..b85277e 100644
+--- a/GuestFrameworks/AudioToolbox/AudioToolbox.m
++++ b/GuestFrameworks/AudioToolbox/AudioToolbox.m
+@@ -324,9 +324,18 @@ typedef struct LC32SilentAudioUnit {
+         [LC32SilentAudioMixerParameterCount];
+     AudioUnitParameterValue mixerLinearGains[
+         LC32SilentAudioMaximumMixerBuses];
++    AudioUnitParameterValue mixerPan[
++        LC32SilentAudioMaximumMixerBuses];
++    AudioUnitParameterValue mixerEnable[
++        LC32SilentAudioMaximumMixerBuses];
++    struct LC32SilentAudioUnit *mixerConnectedSources[
++        LC32SilentAudioMaximumMixerBuses];
++    UInt32 mixerConnectedSourceOutputs[
++        LC32SilentAudioMaximumMixerBuses];
+     UInt32 mixerInputBusCount;
+     struct LC32SilentAudioUnit *connectedMixer;
+     AudioUnitParameterValue outputVolume;
++    AudioUnitParameterValue outputEnable;
+     AURenderCallbackStruct renderCallback;
+     LC32SilentAudioRenderNotify *renderNotifies;
+     size_t renderNotifyCount;
+@@ -381,8 +390,16 @@ enum {
+ 
+ static uint8_t LC32SilentRemoteIOComponent;
+ static uint8_t LC32SilentVoiceProcessingIOComponent;
++static uint8_t LC32SilentGenericOutputComponent;
+ static uint8_t LC32SilentSpatialMixerComponent;
+ static uint8_t LC32SilentAUConverterComponent;
++static uint8_t LC32SilentVarispeedComponent;
++static uint8_t LC32SilentNewTimePitchComponent;
++static uint8_t LC32SilentReverb2Component;
++static uint8_t LC32SilentAUiPodEQComponent;
++static uint8_t LC32SilentDynamicsProcessorComponent;
++static uint8_t LC32SilentLowPassFilterComponent;
++static uint8_t LC32SilentHighPassFilterComponent;
+ static uint8_t LC32SilentMultiChannelMixerComponent;
+ static uint32_t LC32PreferredIOBufferDurationBits;
+ 
+@@ -418,10 +435,19 @@ static void LC32SilentAudioRelease(LC32SilentAudioUnit *unit) {
+         return;
+     }
+     unit->magic = 0;
++    LC32SilentAudioUnit *connected = unit->connectedMixer;
++    unit->connectedMixer = NULL;
++    LC32SilentAudioUnit *sources[LC32SilentAudioMaximumMixerBuses];
++    memcpy(sources, unit->mixerConnectedSources, sizeof(sources));
++    memset(unit->mixerConnectedSources, 0, sizeof(unit->mixerConnectedSources));
+     free(unit->renderNotifies);
+     free(unit->propertyListeners);
+     pthread_mutex_destroy(&unit->mutex);
+     free(unit);
++    if(connected) LC32SilentAudioRelease(connected);
++    for(UInt32 bus = 0; bus < LC32SilentAudioMaximumMixerBuses; ++bus) {
++        if(sources[bus]) LC32SilentAudioRelease(sources[bus]);
++    }
+ }
+ 
+ /* The output unit owns its graph source until it is disconnected or disposed.
+@@ -574,6 +600,49 @@ static void LC32SilentAudioInvokeRenderNotifies(
+  * buffers at its output. This is deliberately a basic gain-only mix; the
+  * important compatibility behavior is that every guest render callback is
+  * driven with the native bus number and buffer layout. */
++static OSStatus LC32SilentAudioPullFromUnit(
++        LC32SilentAudioUnit *source,
++        AudioUnitRenderActionFlags *actionFlags,
++        const AudioTimeStamp *timeStamp,
++        UInt32 outputBus,
++        UInt32 numberFrames,
++        AudioBufferList *bufferList,
++        UInt32 depth) {
++    if(!source || !actionFlags || !timeStamp || !bufferList || depth > 8) {
++        if(actionFlags) *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
++        return noErr;
++    }
++    pthread_mutex_lock(&source->mutex);
++    if(source->magic != LC32SilentAudioUnitMagic || source->disposed) {
++        pthread_mutex_unlock(&source->mutex);
++        *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
++        return noErr;
++    }
++    const LC32SilentAudioUnitKind kind = source->kind;
++    const AURenderCallbackStruct callback = source->renderCallback;
++    LC32SilentAudioUnit *upstream = source->connectedMixer;
++    if(upstream) LC32SilentAudioRetain(upstream);
++    pthread_mutex_unlock(&source->mutex);
++
++    if(kind == LC32SilentAudioUnitKindAUConverter) {
++        OSStatus status = noErr;
++        if(callback.inputProc) {
++            status = callback.inputProc(callback.inputProcRefCon, actionFlags,
++                timeStamp, outputBus, numberFrames, bufferList);
++        } else if(upstream) {
++            status = LC32SilentAudioPullFromUnit(upstream, actionFlags,
++                timeStamp, 0, numberFrames, bufferList, depth + 1);
++        } else {
++            *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
++        }
++        if(upstream) LC32SilentAudioRelease(upstream);
++        return status;
++    }
++    if(upstream) LC32SilentAudioRelease(upstream);
++    *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
++    return noErr;
++}
++
+ static OSStatus LC32SilentAudioRenderMixer(
+         LC32SilentAudioPump *pump,
+         AudioUnitRenderActionFlags *actionFlags,
+@@ -582,6 +651,10 @@ static OSStatus LC32SilentAudioRenderMixer(
+     if(!mixer || !actionFlags || !timeStamp)
+         return kAudio_ParamError;
+ 
++    LC32SilentAudioUnit *sourceSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
++    UInt32 sourceOutputSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
++    AudioUnitParameterValue panSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
++
+     pthread_mutex_lock(&mixer->mutex);
+     if(mixer->magic != LC32SilentAudioUnitMagic ||
+        (mixer->kind != LC32SilentAudioUnitKindSpatialMixer &&
+@@ -591,14 +664,24 @@ static OSStatus LC32SilentAudioRenderMixer(
+         pthread_mutex_unlock(&mixer->mutex);
+         return kAudioUnitErr_Uninitialized;
+     }
++    const BOOL isMultiChannel =
++        mixer->kind == LC32SilentAudioUnitKindMultiChannelMixer;
++    const Float32 masterGain = isMultiChannel
++        ? (mixer->outputEnable != 0.0f ? mixer->outputVolume : 0.0f)
++        : 1.0f;
+     pump->mixerInputBusCount = mixer->mixerInputBusCount;
+     for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
+         pump->mixerCallbackSnapshot[bus] =
+             mixer->mixerRenderCallbacks[bus];
+         pump->mixerLinearGainSnapshot[bus] =
+             mixer->mixerLinearGains[bus];
+-        pump->mixerEnableSnapshot[bus] =
+-            mixer->mixerParameters[bus][k3DMixerParam_Enable];
++        pump->mixerEnableSnapshot[bus] = isMultiChannel
++            ? mixer->mixerEnable[bus]
++            : mixer->mixerParameters[bus][k3DMixerParam_Enable];
++        panSnapshot[bus] = isMultiChannel ? mixer->mixerPan[bus] : 0.0f;
++        sourceSnapshot[bus] = mixer->mixerConnectedSources[bus];
++        sourceOutputSnapshot[bus] = mixer->mixerConnectedSourceOutputs[bus];
++        if(sourceSnapshot[bus]) LC32SilentAudioRetain(sourceSnapshot[bus]);
+     }
+     pthread_mutex_unlock(&mixer->mutex);
+ 
+@@ -607,20 +690,30 @@ static OSStatus LC32SilentAudioRenderMixer(
+        !(pump->format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ||
+        pump->format.mBytesPerFrame != sizeof(Float32) ||
+        pump->format.mChannelsPerFrame != 2) {
++        for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus)
++            if(sourceSnapshot[bus]) LC32SilentAudioRelease(sourceSnapshot[bus]);
+         return kAudioUnitErr_FormatNotSupported;
+     }
+ 
+     Float32 *left = pump->bufferList->mBuffers[0].mData;
+     Float32 *right = pump->bufferList->mBuffers[1].mData;
+-    if(!left || !right) return kAudio_ParamError;
++    if(!left || !right) {
++        for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus)
++            if(sourceSnapshot[bus]) LC32SilentAudioRelease(sourceSnapshot[bus]);
++        return kAudio_ParamError;
++    }
+ 
+     BOOL producedAudio = NO;
+     OSStatus result = noErr;
+     for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
+         const AURenderCallbackStruct callback =
+             pump->mixerCallbackSnapshot[bus];
+-        if(!callback.inputProc || pump->mixerEnableSnapshot[bus] == 0.0f)
++        LC32SilentAudioUnit *sourceUnit = sourceSnapshot[bus];
++        if((!callback.inputProc && !sourceUnit) ||
++           pump->mixerEnableSnapshot[bus] == 0.0f ||
++           masterGain == 0.0f) {
+             continue;
++        }
+ 
+         memset(pump->mixerInputData, 0, pump->mixerInputDataBytes);
+         pump->mixerInputBufferList.mNumberBuffers = 1;
+@@ -630,9 +723,13 @@ static OSStatus LC32SilentAudioRenderMixer(
+             .mData = pump->mixerInputData,
+         };
+         AudioUnitRenderActionFlags busFlags = 0;
+-        const OSStatus status = callback.inputProc(
+-            callback.inputProcRefCon, &busFlags, timeStamp, bus,
+-            pump->numberFrames, &pump->mixerInputBufferList);
++        const OSStatus status = sourceUnit
++            ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
++                sourceOutputSnapshot[bus], pump->numberFrames,
++                &pump->mixerInputBufferList, 1)
++            : callback.inputProc(callback.inputProcRefCon, &busFlags,
++                timeStamp, bus, pump->numberFrames,
++                &pump->mixerInputBufferList);
+         if(status != noErr) {
+             if(result == noErr) result = status;
+             continue;
+@@ -653,15 +750,22 @@ static OSStatus LC32SilentAudioRenderMixer(
+             ? availableFrames : pump->numberFrames;
+         const Float32 *input =
+             pump->mixerInputBufferList.mBuffers[0].mData;
+-        const Float32 gain = pump->mixerLinearGainSnapshot[bus];
++        const Float32 gain = pump->mixerLinearGainSnapshot[bus] * masterGain;
++        const Float32 pan = panSnapshot[bus];
++        const Float32 leftGain = gain * (pan <= 0.0f ? 1.0f : (1.0f - pan));
++        const Float32 rightGain = gain * (pan >= 0.0f ? 1.0f : (1.0f + pan));
+         for(UInt32 frame = 0; frame < frames; ++frame) {
+-            const Float32 sample = input[frame] * gain;
+-            left[frame] += sample;
+-            right[frame] += sample;
++            const Float32 sample = input[frame];
++            left[frame] += sample * leftGain;
++            right[frame] += sample * rightGain;
+         }
+         producedAudio = producedAudio || frames != 0;
+     }
+ 
++    for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
++        if(sourceSnapshot[bus]) LC32SilentAudioRelease(sourceSnapshot[bus]);
++    }
++
+     if(!producedAudio) {
+         *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+     } else {
+@@ -692,12 +796,22 @@ static OSStatus LC32SilentAudioRenderConverter(
+         return kAudioUnitErr_Uninitialized;
+     }
+     const AURenderCallbackStruct callback = converter->renderCallback;
++    LC32SilentAudioUnit *upstream = converter->connectedMixer;
++    if(upstream) LC32SilentAudioRetain(upstream);
+     pthread_mutex_unlock(&converter->mutex);
+ 
+     if(!callback.inputProc) {
++        if(upstream) {
++            const OSStatus status = LC32SilentAudioPullFromUnit(upstream,
++                actionFlags, timeStamp, 0, pump->numberFrames,
++                pump->bufferList, 1);
++            LC32SilentAudioRelease(upstream);
++            return status;
++        }
+         *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+         return noErr;
+     }
++    if(upstream) LC32SilentAudioRelease(upstream);
+     return callback.inputProc(
+         callback.inputProcRefCon, actionFlags, timeStamp, 0,
+         pump->numberFrames, pump->bufferList);
+@@ -995,10 +1109,26 @@ AudioComponent AudioComponentFindNext(
+             kAudioUnitType_Output, kAudioUnitSubType_RemoteIO},
+         {(AudioComponent)&LC32SilentVoiceProcessingIOComponent,
+             kAudioUnitType_Output, kAudioUnitSubType_VoiceProcessingIO},
++        {(AudioComponent)&LC32SilentGenericOutputComponent,
++            kAudioUnitType_Output, kAudioUnitSubType_GenericOutput},
+         {(AudioComponent)&LC32SilentSpatialMixerComponent,
+             kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer},
+         {(AudioComponent)&LC32SilentAUConverterComponent,
+             kAudioUnitType_FormatConverter, kAudioUnitSubType_AUConverter},
++        {(AudioComponent)&LC32SilentVarispeedComponent,
++            kAudioUnitType_FormatConverter, kAudioUnitSubType_Varispeed},
++        {(AudioComponent)&LC32SilentNewTimePitchComponent,
++            kAudioUnitType_FormatConverter, kAudioUnitSubType_NewTimePitch},
++        {(AudioComponent)&LC32SilentReverb2Component,
++            kAudioUnitType_Effect, kAudioUnitSubType_Reverb2},
++        {(AudioComponent)&LC32SilentAUiPodEQComponent,
++            kAudioUnitType_Effect, kAudioUnitSubType_AUiPodEQ},
++        {(AudioComponent)&LC32SilentDynamicsProcessorComponent,
++            kAudioUnitType_Effect, kAudioUnitSubType_DynamicsProcessor},
++        {(AudioComponent)&LC32SilentLowPassFilterComponent,
++            kAudioUnitType_Effect, kAudioUnitSubType_LowPassFilter},
++        {(AudioComponent)&LC32SilentHighPassFilterComponent,
++            kAudioUnitType_Effect, kAudioUnitSubType_HighPassFilter},
+         {(AudioComponent)&LC32SilentMultiChannelMixerComponent,
+             kAudioUnitType_Mixer, kAudioUnitSubType_MultiChannelMixer},
+     };
+@@ -1043,11 +1173,19 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
+ 
+     LC32SilentAudioUnitKind kind;
+     if(inComponent == (AudioComponent)&LC32SilentRemoteIOComponent ||
+-       inComponent == (AudioComponent)&LC32SilentVoiceProcessingIOComponent) {
++       inComponent == (AudioComponent)&LC32SilentVoiceProcessingIOComponent ||
++       inComponent == (AudioComponent)&LC32SilentGenericOutputComponent) {
+         kind = LC32SilentAudioUnitKindRemoteIO;
+     } else if(inComponent == (AudioComponent)&LC32SilentSpatialMixerComponent) {
+         kind = LC32SilentAudioUnitKindSpatialMixer;
+-    } else if(inComponent == (AudioComponent)&LC32SilentAUConverterComponent) {
++    } else if(inComponent == (AudioComponent)&LC32SilentAUConverterComponent ||
++              inComponent == (AudioComponent)&LC32SilentVarispeedComponent ||
++              inComponent == (AudioComponent)&LC32SilentNewTimePitchComponent ||
++              inComponent == (AudioComponent)&LC32SilentReverb2Component ||
++              inComponent == (AudioComponent)&LC32SilentAUiPodEQComponent ||
++              inComponent == (AudioComponent)&LC32SilentDynamicsProcessorComponent ||
++              inComponent == (AudioComponent)&LC32SilentLowPassFilterComponent ||
++              inComponent == (AudioComponent)&LC32SilentHighPassFilterComponent) {
+         kind = LC32SilentAudioUnitKindAUConverter;
+     } else if(inComponent == (AudioComponent)&LC32SilentMultiChannelMixerComponent) {
+         kind = LC32SilentAudioUnitKindMultiChannelMixer;
+@@ -1065,6 +1203,7 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
+     silent->referenceCount = 1;
+     silent->kind = kind;
+     silent->outputVolume = 1.0f;
++    silent->outputEnable = 1.0f;
+     silent->maxFramesPerSlice = LC32SilentAudioMaximumFrames;
+     if(silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
+        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) {
+@@ -1076,9 +1215,19 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
+             silent->mixerInputFormats[bus] =
+                 LC32SilentAudioCanonicalFormat(1);
+             silent->mixerLinearGains[bus] = 1.0f;
++            silent->mixerEnable[bus] = 1.0f;
++            silent->mixerPan[bus] = 0.0f;
+             silent->mixerParameters[bus][k3DMixerParam_PlaybackRate] =
+                 1.0f;
+             silent->mixerParameters[bus][k3DMixerParam_Enable] = 1.0f;
++            if(silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) {
++                silent->mixerParameters[bus][kMultiChannelMixerParam_Volume] =
++                    1.0f;
++                silent->mixerParameters[bus][kMultiChannelMixerParam_Enable] =
++                    1.0f;
++                silent->mixerParameters[bus][kMultiChannelMixerParam_Pan] =
++                    0.0f;
++            }
+         }
+     } else if(silent->kind == LC32SilentAudioUnitKindAUConverter) {
+         silent->format = LC32SilentAudioCanonicalFormat(2);
+@@ -1253,7 +1402,52 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
+            inDataSize == sizeof(AURenderCallbackStruct)) {
+             memcpy(&silent->mixerRenderCallbacks[inElement], inData,
+                 sizeof(AURenderCallbackStruct));
++            LC32SilentAudioUnit *oldSource =
++                silent->mixerConnectedSources[inElement];
++            silent->mixerConnectedSources[inElement] = NULL;
++            silent->mixerConnectedSourceOutputs[inElement] = 0;
+             pthread_mutex_unlock(&silent->mutex);
++            LC32SilentAudioRelease(oldSource);
++            return noErr;
++        }
++        if(inID == kAudioUnitProperty_MakeConnection &&
++           inScope == kAudioUnitScope_Input &&
++           inElement < silent->mixerInputBusCount &&
++           inDataSize == sizeof(AudioUnitConnection)) {
++            const AudioUnitConnection *connection = inData;
++            if(!connection->sourceAudioUnit) {
++                LC32SilentAudioUnit *oldSource =
++                    silent->mixerConnectedSources[inElement];
++                silent->mixerConnectedSources[inElement] = NULL;
++                silent->mixerConnectedSourceOutputs[inElement] = 0;
++                pthread_mutex_unlock(&silent->mutex);
++                LC32SilentAudioRelease(oldSource);
++                return noErr;
++            }
++            LC32SilentAudioUnit *source = LC32SilentAudioUnitForHandle(
++                connection->sourceAudioUnit);
++            if(!source || source == silent) {
++                pthread_mutex_unlock(&silent->mutex);
++                return kAudioUnitErr_InvalidPropertyValue;
++            }
++            LC32SilentAudioRetain(source);
++            pthread_mutex_lock(&source->mutex);
++            const BOOL disposed = source->disposed;
++            pthread_mutex_unlock(&source->mutex);
++            if(disposed) {
++                pthread_mutex_unlock(&silent->mutex);
++                LC32SilentAudioRelease(source);
++                return kAudioUnitErr_InvalidPropertyValue;
++            }
++            LC32SilentAudioUnit *oldSource =
++                silent->mixerConnectedSources[inElement];
++            silent->mixerConnectedSources[inElement] = source;
++            silent->mixerConnectedSourceOutputs[inElement] =
++                connection->sourceOutputNumber;
++            memset(&silent->mixerRenderCallbacks[inElement], 0,
++                sizeof(AURenderCallbackStruct));
++            pthread_mutex_unlock(&silent->mutex);
++            LC32SilentAudioRelease(oldSource);
+             return noErr;
+         }
+         if(inID == kAudioUnitProperty_StreamFormat &&
+@@ -1301,7 +1495,44 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
+            inDataSize == sizeof(AURenderCallbackStruct)) {
+             memcpy(&silent->renderCallback, inData,
+                 sizeof(silent->renderCallback));
++            LC32SilentAudioUnit *oldSource =
++                LC32SilentAudioDisconnectMixerLocked(silent);
++            pthread_mutex_unlock(&silent->mutex);
++            LC32SilentAudioRelease(oldSource);
++            return noErr;
++        }
++        if(inID == kAudioUnitProperty_MakeConnection &&
++           inScope == kAudioUnitScope_Input && inElement == 0 &&
++           inDataSize == sizeof(AudioUnitConnection)) {
++            const AudioUnitConnection *connection = inData;
++            if(!connection->sourceAudioUnit) {
++                LC32SilentAudioUnit *oldSource =
++                    LC32SilentAudioDisconnectMixerLocked(silent);
++                pthread_mutex_unlock(&silent->mutex);
++                LC32SilentAudioRelease(oldSource);
++                return noErr;
++            }
++            LC32SilentAudioUnit *source = LC32SilentAudioUnitForHandle(
++                connection->sourceAudioUnit);
++            if(!source || source == silent) {
++                pthread_mutex_unlock(&silent->mutex);
++                return kAudioUnitErr_InvalidPropertyValue;
++            }
++            LC32SilentAudioRetain(source);
++            pthread_mutex_lock(&source->mutex);
++            const BOOL disposed = source->disposed;
++            pthread_mutex_unlock(&source->mutex);
++            if(disposed) {
++                pthread_mutex_unlock(&silent->mutex);
++                LC32SilentAudioRelease(source);
++                return kAudioUnitErr_InvalidPropertyValue;
++            }
++            LC32SilentAudioUnit *oldSource =
++                LC32SilentAudioDisconnectMixerLocked(silent);
++            silent->connectedMixer = source;
++            memset(&silent->renderCallback, 0, sizeof(silent->renderCallback));
+             pthread_mutex_unlock(&silent->mutex);
++            LC32SilentAudioRelease(oldSource);
+             return noErr;
+         }
+     }
+@@ -1546,8 +1777,52 @@ OSStatus AudioUnitSetParameter(AudioUnit inUnit,
+         pthread_mutex_unlock(&silent->mutex);
+         return noErr;
+     }
+-    if((silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
+-        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
++    if(silent->kind == LC32SilentAudioUnitKindMultiChannelMixer &&
++       isfinite(inValue)) {
++        if(inID == kMultiChannelMixerParam_Volume &&
++           inValue >= 0.0f && inValue <= 10.0f) {
++            if(inScope == kAudioUnitScope_Input &&
++               inElement < silent->mixerInputBusCount) {
++                silent->mixerParameters[inElement]
++                    [kMultiChannelMixerParam_Volume] = inValue;
++                silent->mixerLinearGains[inElement] = inValue;
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++            if(inScope == kAudioUnitScope_Output && inElement == 0) {
++                silent->outputVolume = inValue;
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++        } else if(inID == kMultiChannelMixerParam_Enable &&
++                  inValue >= 0.0f && inValue <= 1.0f) {
++            if(inScope == kAudioUnitScope_Input &&
++               inElement < silent->mixerInputBusCount) {
++                silent->mixerEnable[inElement] = inValue;
++                silent->mixerParameters[inElement]
++                    [kMultiChannelMixerParam_Enable] = inValue;
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++            if(inScope == kAudioUnitScope_Output && inElement == 0) {
++                silent->outputEnable = inValue;
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++        } else if(inID == kMultiChannelMixerParam_Pan &&
++                  inValue >= -1.0f && inValue <= 1.0f &&
++                  inScope == kAudioUnitScope_Input &&
++                  inElement < silent->mixerInputBusCount) {
++            silent->mixerPan[inElement] = inValue;
++            silent->mixerParameters[inElement]
++                [kMultiChannelMixerParam_Pan] = inValue;
++            pthread_mutex_unlock(&silent->mutex);
++            return noErr;
++        }
++        pthread_mutex_unlock(&silent->mutex);
++        return kAudioUnitErr_InvalidParameter;
++    }
++    if(silent->kind == LC32SilentAudioUnitKindSpatialMixer &&
+        inScope == kAudioUnitScope_Input &&
+        inElement < silent->mixerInputBusCount &&
+        inID < LC32SilentAudioMixerParameterCount &&
+@@ -1580,8 +1855,42 @@ OSStatus AudioUnitGetParameter(AudioUnit inUnit,
+         pthread_mutex_unlock(&silent->mutex);
+         return noErr;
+     }
+-    if((silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
+-        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
++    if(silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) {
++        if(inID == kMultiChannelMixerParam_Volume) {
++            if(inScope == kAudioUnitScope_Input &&
++               inElement < silent->mixerInputBusCount) {
++                *outValue = silent->mixerLinearGains[inElement];
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++            if(inScope == kAudioUnitScope_Output && inElement == 0) {
++                *outValue = silent->outputVolume;
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++        } else if(inID == kMultiChannelMixerParam_Enable) {
++            if(inScope == kAudioUnitScope_Input &&
++               inElement < silent->mixerInputBusCount) {
++                *outValue = silent->mixerEnable[inElement];
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++            if(inScope == kAudioUnitScope_Output && inElement == 0) {
++                *outValue = silent->outputEnable;
++                pthread_mutex_unlock(&silent->mutex);
++                return noErr;
++            }
++        } else if(inID == kMultiChannelMixerParam_Pan &&
++                  inScope == kAudioUnitScope_Input &&
++                  inElement < silent->mixerInputBusCount) {
++            *outValue = silent->mixerPan[inElement];
++            pthread_mutex_unlock(&silent->mutex);
++            return noErr;
++        }
++        pthread_mutex_unlock(&silent->mutex);
++        return kAudioUnitErr_InvalidParameter;
++    }
++    if(silent->kind == LC32SilentAudioUnitKindSpatialMixer &&
+        inScope == kAudioUnitScope_Input &&
+        inElement < silent->mixerInputBusCount &&
+        inID < LC32SilentAudioMixerParameterCount) {
+@@ -2874,3 +3183,244 @@ OSStatus ExtAudioFileSeek(ExtAudioFileRef file, SInt64 frameOffset) {
+         LC32_AUDIO_U32((uintptr_t)file),
+         (uint64_t)frameOffset);
+ }
++
++#pragma mark Wave 6 AudioToolbox additions
++
++OSStatus AudioConverterNewSpecific(
++        const AudioStreamBasicDescription *inSourceFormat,
++        const AudioStreamBasicDescription *inDestinationFormat,
++        UInt32 inNumberClassDescriptions,
++        const AudioClassDescription *inClassDescriptions,
++        AudioConverterRef *outAudioConverter) {
++    if(!outAudioConverter) return kAudio_ParamError;
++    *outAudioConverter = NULL;
++    if(!inSourceFormat || !inDestinationFormat ||
++       (inNumberClassDescriptions && !inClassDescriptions))
++        return kAudio_ParamError;
++    uint32_t token = 0;
++    const OSStatus status = (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterNewSpecific,
++        LC32_AUDIO_U32((uintptr_t)inSourceFormat),
++        LC32_AUDIO_U32((uintptr_t)inDestinationFormat),
++        LC32_AUDIO_U32(inNumberClassDescriptions),
++        LC32_AUDIO_U32((uintptr_t)inClassDescriptions),
++        LC32_AUDIO_U32((uintptr_t)&token));
++    if(status == noErr && token)
++        *outAudioConverter = (AudioConverterRef)(uintptr_t)token;
++    return status;
++}
++
++OSStatus AudioConverterGetPropertyInfo(AudioConverterRef inAudioConverter,
++                                       AudioConverterPropertyID inPropertyID,
++                                       UInt32 *outSize,
++                                       Boolean *outWritable) {
++    if(!inAudioConverter) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterGetPropertyInfo,
++        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32((uintptr_t)outSize),
++        LC32_AUDIO_U32((uintptr_t)outWritable));
++}
++
++OSStatus AudioConverterGetProperty(AudioConverterRef inAudioConverter,
++                                   AudioConverterPropertyID inPropertyID,
++                                   UInt32 *ioPropertyDataSize,
++                                   void *outPropertyData) {
++    if(!inAudioConverter || !ioPropertyDataSize) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterGetProperty,
++        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
++        LC32_AUDIO_U32((uintptr_t)outPropertyData));
++}
++
++OSStatus AudioConverterSetProperty(AudioConverterRef inAudioConverter,
++                                   AudioConverterPropertyID inPropertyID,
++                                   UInt32 inPropertyDataSize,
++                                   const void *inPropertyData) {
++    if(!inAudioConverter || (inPropertyDataSize && !inPropertyData))
++        return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterSetProperty,
++        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inPropertyDataSize),
++        LC32_AUDIO_U32((uintptr_t)inPropertyData));
++}
++
++OSStatus AudioConverterConvertBuffer(AudioConverterRef inAudioConverter,
++                                     UInt32 inInputDataSize,
++                                     const void *inInputData,
++                                     UInt32 *ioOutputDataSize,
++                                     void *outOutputData) {
++    if(!inAudioConverter || !ioOutputDataSize ||
++       (inInputDataSize && !inInputData) ||
++       (*ioOutputDataSize && !outOutputData))
++        return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterConvertBuffer,
++        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
++        LC32_AUDIO_U32(inInputDataSize),
++        LC32_AUDIO_U32((uintptr_t)inInputData),
++        LC32_AUDIO_U32((uintptr_t)ioOutputDataSize),
++        LC32_AUDIO_U32((uintptr_t)outOutputData));
++}
++
++OSStatus AudioConverterConvertComplexBuffer(AudioConverterRef inAudioConverter,
++                                            UInt32 inNumberPCMFrames,
++                                            const AudioBufferList *inInputData,
++                                            AudioBufferList *outOutputData) {
++    if(!inAudioConverter || !inInputData || !outOutputData)
++        return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioConverterConvertComplexBuffer,
++        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
++        LC32_AUDIO_U32(inNumberPCMFrames),
++        LC32_AUDIO_U32((uintptr_t)inInputData),
++        LC32_AUDIO_U32((uintptr_t)outOutputData));
++}
++
++OSStatus AudioFormatGetPropertyInfo(AudioFormatPropertyID inPropertyID,
++                                    UInt32 inSpecifierSize,
++                                    const void *inSpecifier,
++                                    UInt32 *outPropertyDataSize) {
++    if((inSpecifierSize && !inSpecifier) || !outPropertyDataSize)
++        return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioFormatGetPropertyInfo,
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inSpecifierSize),
++        LC32_AUDIO_U32((uintptr_t)inSpecifier),
++        LC32_AUDIO_U32((uintptr_t)outPropertyDataSize));
++}
++
++OSStatus AudioFormatGetProperty(AudioFormatPropertyID inPropertyID,
++                                UInt32 inSpecifierSize,
++                                const void *inSpecifier,
++                                UInt32 *ioPropertyDataSize,
++                                void *outPropertyData) {
++    if((inSpecifierSize && !inSpecifier) || !ioPropertyDataSize)
++        return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioFormatGetProperty,
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inSpecifierSize),
++        LC32_AUDIO_U32((uintptr_t)inSpecifier),
++        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
++        LC32_AUDIO_U32((uintptr_t)outPropertyData));
++}
++
++OSStatus AudioUnitGetPropertyInfo(AudioUnit inUnit,
++                                  AudioUnitPropertyID inID,
++                                  AudioUnitScope inScope,
++                                  AudioUnitElement inElement,
++                                  UInt32 *outDataSize,
++                                  Boolean *outWritable) {
++    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(inUnit);
++    if(silent) {
++        UInt32 size = 0;
++        Boolean writable = false;
++        OSStatus status = kAudioUnitErr_InvalidProperty;
++        if(inID == kAudioUnitProperty_MaximumFramesPerSlice &&
++           inScope == kAudioUnitScope_Global && inElement == 0) {
++            size = sizeof(UInt32);
++            writable = true;
++            status = noErr;
++        } else if(inID == kAudioUnitProperty_StreamFormat) {
++            size = sizeof(AudioStreamBasicDescription);
++            writable = true;
++            status = noErr;
++        } else if(inID == kAudioOutputUnitProperty_IsRunning &&
++                  silent->kind == LC32SilentAudioUnitKindRemoteIO &&
++                  inScope == kAudioUnitScope_Global && inElement == 0) {
++            size = sizeof(UInt32);
++            writable = false;
++            status = noErr;
++        } else if(inID == kAudioOutputUnitProperty_EnableIO &&
++                  silent->kind == LC32SilentAudioUnitKindRemoteIO &&
++                  inElement <= 1) {
++            size = sizeof(UInt32);
++            writable = true;
++            status = noErr;
++        } else if(inID == kAudioUnitProperty_ElementCount &&
++                  (silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
++                   silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
++                  inScope == kAudioUnitScope_Input && inElement == 0) {
++            size = sizeof(UInt32);
++            writable = true;
++            status = noErr;
++        } else if(inID == kAudioUnitProperty_SetRenderCallback) {
++            size = sizeof(AURenderCallbackStruct);
++            writable = true;
++            status = noErr;
++        } else if(inID == kAudioUnitProperty_MakeConnection) {
++            size = sizeof(AudioUnitConnection);
++            writable = true;
++            status = noErr;
++        }
++        if(status == noErr) {
++            if(outDataSize) *outDataSize = size;
++            if(outWritable) *outWritable = writable;
++        }
++        return status;
++    }
++    if(!inUnit) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioUnitGetPropertyInfo,
++        LC32_AUDIO_U32((uintptr_t)inUnit),
++        LC32_AUDIO_U32(inID),
++        LC32_AUDIO_U32(inScope),
++        LC32_AUDIO_U32(inElement),
++        LC32_AUDIO_U32((uintptr_t)outDataSize),
++        LC32_AUDIO_U32((uintptr_t)outWritable));
++}
++
++OSStatus AudioUnitReset(AudioUnit inUnit, AudioUnitScope inScope,
++                        AudioUnitElement inElement) {
++    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(inUnit);
++    if(silent) return noErr;
++    if(!inUnit) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioUnitReset,
++        LC32_AUDIO_U32((uintptr_t)inUnit),
++        LC32_AUDIO_U32(inScope),
++        LC32_AUDIO_U32(inElement));
++}
++
++OSStatus ExtAudioFileGetPropertyInfo(ExtAudioFileRef inExtAudioFile,
++                                     ExtAudioFilePropertyID inPropertyID,
++                                     UInt32 *outSize,
++                                     Boolean *outWritable) {
++    if(!inExtAudioFile) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpExtAudioFileGetPropertyInfo,
++        LC32_AUDIO_U32((uintptr_t)inExtAudioFile),
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32((uintptr_t)outSize),
++        LC32_AUDIO_U32((uintptr_t)outWritable));
++}
++
++OSStatus ExtAudioFileTell(ExtAudioFileRef inExtAudioFile,
++                          SInt64 *outFrameOffset) {
++    if(!inExtAudioFile || !outFrameOffset) return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpExtAudioFileTell,
++        LC32_AUDIO_U32((uintptr_t)inExtAudioFile),
++        LC32_AUDIO_U32((uintptr_t)outFrameOffset));
++}
++
++OSStatus AudioFileSetProperty(AudioFileID inAudioFile,
++                              AudioFilePropertyID inPropertyID,
++                              UInt32 inDataSize,
++                              const void *inPropertyData) {
++    if(!inAudioFile || (inDataSize && !inPropertyData))
++        return kAudio_ParamError;
++    return (OSStatus)LC32_AUDIO_CALL(
++        LC32AudioToolboxOpAudioFileSetProperty,
++        LC32_AUDIO_U32((uintptr_t)inAudioFile),
++        LC32_AUDIO_U32(inPropertyID),
++        LC32_AUDIO_U32(inDataSize),
++        LC32_AUDIO_U32((uintptr_t)inPropertyData));
++}
+diff --git a/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h b/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
+index ece953d..760b79a 100644
+--- a/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
++++ b/GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h
+@@ -115,6 +115,19 @@ typedef enum : uint32_t {
+     LC32AudioToolboxOpAudioServicesGetProperty = 74,
+     LC32AudioToolboxOpAudioServicesSetProperty = 75,
+     LC32AudioToolboxOpAudioSessionGetPropertySize = 76,
++    LC32AudioToolboxOpAudioConverterGetPropertyInfo = 77,
++    LC32AudioToolboxOpAudioConverterGetProperty = 78,
++    LC32AudioToolboxOpAudioConverterSetProperty = 79,
++    LC32AudioToolboxOpAudioConverterConvertBuffer = 80,
++    LC32AudioToolboxOpAudioConverterConvertComplexBuffer = 81,
++    LC32AudioToolboxOpAudioConverterNewSpecific = 82,
++    LC32AudioToolboxOpAudioFormatGetPropertyInfo = 83,
++    LC32AudioToolboxOpAudioFormatGetProperty = 84,
++    LC32AudioToolboxOpAudioUnitGetPropertyInfo = 85,
++    LC32AudioToolboxOpAudioUnitReset = 86,
++    LC32AudioToolboxOpExtAudioFileGetPropertyInfo = 87,
++    LC32AudioToolboxOpExtAudioFileTell = 88,
++    LC32AudioToolboxOpAudioFileSetProperty = 89,
+ } LC32AudioToolboxOpcode;
+ 
+ #endif
+diff --git a/GuestFrameworks/CoreGraphics/CoreGraphics.m b/GuestFrameworks/CoreGraphics/CoreGraphics.m
+index 7fc3cbb..6d12afc 100644
+--- a/GuestFrameworks/CoreGraphics/CoreGraphics.m
++++ b/GuestFrameworks/CoreGraphics/CoreGraphics.m
+@@ -1961,3 +1961,301 @@ bool CGRectContainsRect(CGRect a, CGRect b) {
+         CGRectGetMinY(b) >= CGRectGetMinY(a) &&
+         CGRectGetMaxY(b) <= CGRectGetMaxY(a);
+ }
++
++#pragma mark Wave 6 CoreGraphics additions
++
++void CGPathAddArc(CGMutablePathRef path, const CGAffineTransform *m,
++                  CGFloat x, CGFloat y, CGFloat radius,
++                  CGFloat startAngle, CGFloat endAngle, bool clockwise) {
++    if(!path) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathAddArc,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
++        LC32_CG_F32(x), LC32_CG_F32(y), LC32_CG_F32(radius),
++        LC32_CG_F32(startAngle), LC32_CG_F32(endAngle),
++        LC32_CG_U32(clockwise != false));
++}
++
++void CGPathAddRelativeArc(CGMutablePathRef path, const CGAffineTransform *m,
++                          CGFloat x, CGFloat y, CGFloat radius,
++                          CGFloat startAngle, CGFloat delta) {
++    if(!path) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathAddRelativeArc,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
++        LC32_CG_F32(x), LC32_CG_F32(y), LC32_CG_F32(radius),
++        LC32_CG_F32(startAngle), LC32_CG_F32(delta));
++}
++
++void CGPathAddLines(CGMutablePathRef path, const CGAffineTransform *m,
++                    const CGPoint *points, size_t count) {
++    if(!path || !points || !count) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathAddLines,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
++        LC32_CG_U32((uintptr_t)points), LC32_CG_U32(count));
++}
++
++void CGPathAddRects(CGMutablePathRef path, const CGAffineTransform *m,
++                    const CGRect *rects, size_t count) {
++    if(!path || !rects || !count) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathAddRects,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
++        LC32_CG_U32((uintptr_t)rects), LC32_CG_U32(count));
++}
++
++void CGPathAddPath(CGMutablePathRef path1, const CGAffineTransform *m,
++                   CGPathRef path2) {
++    if(!path1 || !path2) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathAddPath,
++        LC32_CG_HOST(path1), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
++        LC32_CG_HOST(path2));
++}
++
++void CGPathAddRoundedRect(CGMutablePathRef path, const CGAffineTransform *m,
++                          CGRect rect, CGFloat cornerWidth,
++                          CGFloat cornerHeight) {
++    if(!path) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathAddRoundedRect,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_F32(cornerWidth), LC32_CG_F32(cornerHeight));
++}
++
++CGPathRef CGPathCreateWithRect(CGRect rect, const CGAffineTransform *m) {
++    return (CGPathRef)LC32_CG_CALL(LC32CoreGraphicsOpPathCreateWithRect,
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
++}
++
++CGPathRef CGPathCreateWithEllipseInRect(CGRect rect,
++                                        const CGAffineTransform *m) {
++    return (CGPathRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPathCreateWithEllipseInRect,
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
++}
++
++CGPathRef CGPathCreateWithRoundedRect(CGRect rect, CGFloat cornerWidth,
++                                      CGFloat cornerHeight,
++                                      const CGAffineTransform *m) {
++    return (CGPathRef)LC32_CG_CALL(LC32CoreGraphicsOpPathCreateWithRoundedRect,
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_F32(cornerWidth), LC32_CG_F32(cornerHeight),
++        LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
++}
++
++CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef path,
++                                             const CGAffineTransform *m) {
++    if(!path) return NULL;
++    return (CGPathRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPathCreateCopyByTransformingPath,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
++}
++
++CGMutablePathRef CGPathCreateMutableCopyByTransformingPath(
++        CGPathRef path, const CGAffineTransform *m) {
++    if(!path) return NULL;
++    return (CGMutablePathRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPathCreateMutableCopyByTransformingPath,
++        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
++        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
++        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
++        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
++}
++
++void CGContextSetLineDash(CGContextRef context, CGFloat phase,
++                          const CGFloat *lengths, size_t count) {
++    if(!context) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextSetLineDash,
++        LC32_CG_HOST(context), LC32_CG_F32(phase),
++        LC32_CG_U32((uintptr_t)lengths), LC32_CG_U32(count));
++}
++
++void CGContextFillRects(CGContextRef context, const CGRect *rects,
++                        size_t count) {
++    if(!context || !rects || !count) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextFillRects,
++        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)rects),
++        LC32_CG_U32(count));
++}
++
++void CGContextStrokeRectWithWidth(CGContextRef context, CGRect rect,
++                                  CGFloat width) {
++    if(!context) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextStrokeRectWithWidth,
++        LC32_CG_HOST(context),
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_F32(width));
++}
++
++void CGContextClipToRects(CGContextRef context, const CGRect *rects,
++                          size_t count) {
++    if(!context || !rects || !count) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextClipToRects,
++        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)rects),
++        LC32_CG_U32(count));
++}
++
++void CGContextAddRects(CGContextRef context, const CGRect *rects,
++                       size_t count) {
++    if(!context || !rects || !count) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextAddRects,
++        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)rects),
++        LC32_CG_U32(count));
++}
++
++void CGContextBeginTransparencyLayerWithRect(CGContextRef context, CGRect rect,
++                                             CFDictionaryRef auxInfo) {
++    if(!context) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextBeginTransparencyLayerWithRect,
++        LC32_CG_HOST(context),
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_HOST(auxInfo));
++}
++
++CGContextRef CGBitmapContextCreateWithData(
++        void *data, size_t width, size_t height, size_t bitsPerComponent,
++        size_t bytesPerRow, CGColorSpaceRef space, CGBitmapInfo bitmapInfo,
++        CGBitmapContextReleaseDataCallback releaseCallback, void *releaseInfo) {
++    return (CGContextRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpBitmapContextCreateWithData,
++        LC32_CG_U32((uintptr_t)data), LC32_CG_U32(width),
++        LC32_CG_U32(height), LC32_CG_U32(bitsPerComponent),
++        LC32_CG_U32(bytesPerRow), LC32_CG_HOST(space),
++        LC32_CG_U32(bitmapInfo), LC32_CG_U32((uintptr_t)releaseCallback),
++        LC32_CG_U32((uintptr_t)releaseInfo));
++}
++
++CGColorSpaceRef CGColorSpaceCreateIndexed(CGColorSpaceRef baseSpace,
++                                          size_t lastIndex,
++                                          const unsigned char *colorTable) {
++    if(!baseSpace || !colorTable) return NULL;
++    return (CGColorSpaceRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpColorSpaceCreateIndexed,
++        LC32_CG_HOST(baseSpace), LC32_CG_U32(lastIndex),
++        LC32_CG_U32((uintptr_t)colorTable));
++}
++
++CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef data) {
++    return data ? (CGDataConsumerRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpDataConsumerCreateWithCFData,
++        LC32_CG_HOST(data)) : NULL;
++}
++
++CGDataConsumerRef CGDataConsumerCreateWithURL(CFURLRef url) {
++    return url ? (CGDataConsumerRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpDataConsumerCreateWithURL,
++        LC32_CG_HOST(url)) : NULL;
++}
++
++CGDataConsumerRef CGDataConsumerRetain(CGDataConsumerRef consumer) {
++    return consumer ? (CGDataConsumerRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpDataConsumerRetain,
++        LC32_CG_HOST(consumer)) : NULL;
++}
++
++void CGDataConsumerRelease(CGDataConsumerRef consumer) {
++    if(!consumer) return;
++    const uint64_t hostConsumer = LC32_CG_HOST(consumer);
++    [(id)consumer LC32_releaseGuestOwnershipOnly];
++    LC32_CG_CALL(LC32CoreGraphicsOpDataConsumerRelease, hostConsumer);
++}
++
++CGPDFDocumentRef CGPDFDocumentCreateWithURL(CFURLRef url) {
++    return url ? (CGPDFDocumentRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPDFDocumentCreateWithURL,
++        LC32_CG_HOST(url)) : NULL;
++}
++
++CGPDFDocumentRef CGPDFDocumentCreateWithProvider(CGDataProviderRef provider) {
++    return provider ? (CGPDFDocumentRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPDFDocumentCreateWithProvider,
++        LC32_CG_HOST(provider)) : NULL;
++}
++
++size_t CGPDFDocumentGetNumberOfPages(CGPDFDocumentRef document) {
++    return document ? (size_t)LC32_CG_CALL(
++        LC32CoreGraphicsOpPDFDocumentGetNumberOfPages,
++        LC32_CG_HOST(document)) : 0;
++}
++
++CGPDFPageRef CGPDFDocumentGetPage(CGPDFDocumentRef document,
++                                  size_t pageNumber) {
++    return document ? (CGPDFPageRef)(uintptr_t)LC32_CG_CALL(
++        LC32CoreGraphicsOpPDFDocumentGetPage,
++        LC32_CG_HOST(document), LC32_CG_U32(pageNumber)) : NULL;
++}
++
++CGPDFDocumentRef CGPDFDocumentRetain(CGPDFDocumentRef document) {
++    return document ? (CGPDFDocumentRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPDFDocumentRetain,
++        LC32_CG_HOST(document)) : NULL;
++}
++
++void CGPDFDocumentRelease(CGPDFDocumentRef document) {
++    if(!document) return;
++    const uint64_t hostDocument = LC32_CG_HOST(document);
++    [(id)document LC32_releaseGuestOwnershipOnly];
++    LC32_CG_CALL(LC32CoreGraphicsOpPDFDocumentRelease, hostDocument);
++}
++
++CGRect CGPDFPageGetBoxRect(CGPDFPageRef page, CGPDFBox box) {
++    CGRect rect = CGRectZero;
++    if(page) LC32_CG_CALL(LC32CoreGraphicsOpPDFPageGetBoxRect,
++        LC32_CG_HOST(page), LC32_CG_U32(box),
++        LC32_CG_U32((uintptr_t)&rect));
++    return rect;
++}
++
++CGAffineTransform CGPDFPageGetDrawingTransform(CGPDFPageRef page, CGPDFBox box,
++                                               CGRect rect, int rotate,
++                                               bool preserveAspectRatio) {
++    CGAffineTransform result = CGAffineTransformIdentity;
++    if(page) LC32_CG_CALL(LC32CoreGraphicsOpPDFPageGetDrawingTransform,
++        LC32_CG_HOST(page), LC32_CG_U32(box),
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_U32(rotate), LC32_CG_U32(preserveAspectRatio != false),
++        LC32_CG_U32((uintptr_t)&result));
++    return result;
++}
++
++void CGContextDrawPDFPage(CGContextRef context, CGPDFPageRef page) {
++    if(!context || !page) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextDrawPDFPage,
++        LC32_CG_HOST(context), LC32_CG_HOST(page));
++}
+diff --git a/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h b/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h
+index 73ea0f4..a46e07f 100644
+--- a/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h
++++ b/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h
+@@ -231,6 +231,38 @@ typedef enum : uint32_t {
+     LC32CoreGraphicsOpContextConvertRectToDeviceSpace = 213,
+     LC32CoreGraphicsOpImageMaskCreate = 214,
+     LC32CoreGraphicsOpDataProviderCreateSequential = 215,
++    LC32CoreGraphicsOpPathAddArc = 216,
++    LC32CoreGraphicsOpPathAddRelativeArc = 217,
++    LC32CoreGraphicsOpPathAddLines = 218,
++    LC32CoreGraphicsOpPathAddRects = 219,
++    LC32CoreGraphicsOpPathAddPath = 220,
++    LC32CoreGraphicsOpPathAddRoundedRect = 221,
++    LC32CoreGraphicsOpPathCreateWithRect = 222,
++    LC32CoreGraphicsOpPathCreateWithEllipseInRect = 223,
++    LC32CoreGraphicsOpPathCreateWithRoundedRect = 224,
++    LC32CoreGraphicsOpPathCreateCopyByTransformingPath = 225,
++    LC32CoreGraphicsOpPathCreateMutableCopyByTransformingPath = 226,
++    LC32CoreGraphicsOpContextSetLineDash = 227,
++    LC32CoreGraphicsOpContextFillRects = 228,
++    LC32CoreGraphicsOpContextStrokeRectWithWidth = 229,
++    LC32CoreGraphicsOpContextClipToRects = 230,
++    LC32CoreGraphicsOpContextAddRects = 231,
++    LC32CoreGraphicsOpContextBeginTransparencyLayerWithRect = 232,
++    LC32CoreGraphicsOpBitmapContextCreateWithData = 233,
++    LC32CoreGraphicsOpColorSpaceCreateIndexed = 234,
++    LC32CoreGraphicsOpDataConsumerCreateWithCFData = 235,
++    LC32CoreGraphicsOpDataConsumerCreateWithURL = 236,
++    LC32CoreGraphicsOpDataConsumerRetain = 237,
++    LC32CoreGraphicsOpDataConsumerRelease = 238,
++    LC32CoreGraphicsOpPDFDocumentCreateWithURL = 239,
++    LC32CoreGraphicsOpPDFDocumentCreateWithProvider = 240,
++    LC32CoreGraphicsOpPDFDocumentGetNumberOfPages = 241,
++    LC32CoreGraphicsOpPDFDocumentGetPage = 242,
++    LC32CoreGraphicsOpPDFDocumentRetain = 243,
++    LC32CoreGraphicsOpPDFDocumentRelease = 244,
++    LC32CoreGraphicsOpPDFPageGetBoxRect = 245,
++    LC32CoreGraphicsOpPDFPageGetDrawingTransform = 246,
++    LC32CoreGraphicsOpContextDrawPDFPage = 247,
+ } LC32CoreGraphicsOpcode;
+ 
+ #endif
+diff --git a/GuestFrameworks/CoreMedia/CoreMediaSampleBuffer.m b/GuestFrameworks/CoreMedia/CoreMediaSampleBuffer.m
+index 9c8e93c..357e016 100644
+--- a/GuestFrameworks/CoreMedia/CoreMediaSampleBuffer.m
++++ b/GuestFrameworks/CoreMedia/CoreMediaSampleBuffer.m
+@@ -1,5 +1,7 @@
+ #import <CoreMedia/CoreMedia.h>
++#import <Foundation/Foundation.h>
+ #import <LC32/LC32.h>
++#import <objc/runtime.h>
+ #import "LC32CoreMediaBridge.h"
+ 
+ #include <pthread.h>
+@@ -99,3 +101,191 @@ CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sampleBuffer) {
+         return kCMTimeInvalid;
+     return (CMTime){time.value, time.timescale, time.flags, time.epoch};
+ }
++
++static char LC32BlockBufferDataKey;
++static char LC32AudioFormatASBDKey;
++
++CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef sbuf) {
++    if(!sbuf) return NULL;
++    const uint64_t slots[] = {Host(sbuf)};
++    // Borrowed reference: do not retain or apply Create/Copy ownership.
++    return (CMBlockBufferRef)(uintptr_t)Dispatch(
++        LC32CMSampleBufferGetDataBuffer, slots, 1);
++}
++
++size_t CMBlockBufferGetDataLength(CMBlockBufferRef theBuffer) {
++    if(!theBuffer) return 0;
++    const uint64_t slots[] = {Host(theBuffer)};
++    return (size_t)Dispatch(LC32CMBlockBufferGetDataLength, slots, 1);
++}
++
++OSStatus CMBlockBufferCopyDataBytes(CMBlockBufferRef theSourceBuffer,
++                                    size_t offsetToData,
++                                    size_t dataLength,
++                                    void *destination) {
++    if(!theSourceBuffer) return kCMBlockBufferStructureAllocationFailedErr;
++    const uint64_t slots[] = {
++        Host(theSourceBuffer),
++        (uint64_t)offsetToData,
++        (uint64_t)dataLength,
++        (uint32_t)(uintptr_t)destination,
++    };
++    return (OSStatus)Dispatch(LC32CMBlockBufferCopyDataBytes, slots, 4);
++}
++
++OSStatus CMBlockBufferGetDataPointer(CMBlockBufferRef theBuffer,
++                                     size_t offset,
++                                     size_t *lengthAtOffsetOut,
++                                     size_t *totalLengthOut,
++                                     char **dataPointerOut) {
++    if(lengthAtOffsetOut) *lengthAtOffsetOut = 0;
++    if(totalLengthOut) *totalLengthOut = 0;
++    if(dataPointerOut) *dataPointerOut = NULL;
++    if(!theBuffer) return kCMBlockBufferStructureAllocationFailedErr;
++
++    const size_t totalLength = CMBlockBufferGetDataLength(theBuffer);
++    if(offset > totalLength) return kCMBlockBufferBadOffsetParameterErr;
++    if(totalLengthOut) *totalLengthOut = totalLength;
++    if(lengthAtOffsetOut) *lengthAtOffsetOut = totalLength - offset;
++    if(!totalLength) return kCMBlockBufferNoErr;
++
++    NSData *cached = nil;
++    @synchronized((id)theBuffer) {
++        cached = objc_getAssociatedObject((id)theBuffer,
++            &LC32BlockBufferDataKey);
++        if(!cached || cached.length != totalLength) {
++            NSMutableData *copy = [NSMutableData dataWithLength:totalLength];
++            if(!copy) return kCMBlockBufferStructureAllocationFailedErr;
++            const OSStatus status = CMBlockBufferCopyDataBytes(
++                theBuffer, 0, totalLength, copy.mutableBytes);
++            if(status != kCMBlockBufferNoErr) return status;
++            objc_setAssociatedObject((id)theBuffer, &LC32BlockBufferDataKey,
++                copy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            cached = copy;
++        }
++    }
++    if(dataPointerOut) *dataPointerOut = (char *)cached.bytes + offset;
++    return kCMBlockBufferNoErr;
++}
++
++Boolean CMBlockBufferIsRangeContiguous(CMBlockBufferRef theBuffer,
++                                       size_t offset,
++                                       size_t length) {
++    if(!theBuffer) return false;
++    const uint64_t slots[] = {
++        Host(theBuffer),
++        (uint64_t)offset,
++        (uint64_t)length,
++    };
++    return Dispatch(LC32CMBlockBufferIsRangeContiguous, slots, 3) != 0;
++}
++
++CMItemCount CMSampleBufferGetNumSamples(CMSampleBufferRef sbuf) {
++    if(!sbuf) return 0;
++    const uint64_t slots[] = {Host(sbuf)};
++    return (CMItemCount)(int32_t)Dispatch(
++        LC32CMSampleBufferGetNumSamples, slots, 1);
++}
++
++size_t CMSampleBufferGetTotalSampleSize(CMSampleBufferRef sbuf) {
++    if(!sbuf) return 0;
++    const uint64_t slots[] = {Host(sbuf)};
++    return (size_t)Dispatch(LC32CMSampleBufferGetTotalSampleSize, slots, 1);
++}
++
++size_t CMSampleBufferGetSampleSize(CMSampleBufferRef sbuf,
++                                   CMItemIndex sampleIndex) {
++    if(!sbuf) return 0;
++    const uint64_t slots[] = {Host(sbuf), (uint64_t)(int64_t)sampleIndex};
++    return (size_t)Dispatch(LC32CMSampleBufferGetSampleSize, slots, 2);
++}
++
++CMTime CMSampleBufferGetDuration(CMSampleBufferRef sbuf) {
++    LC32CoreMediaTime time = {0};
++    const uint64_t slots[] = {
++        Host(sbuf), (uint32_t)(uintptr_t)&time,
++    };
++    if(!Dispatch(LC32CMSampleBufferGetDuration, slots, 2))
++        return kCMTimeInvalid;
++    return (CMTime){time.value, time.timescale, time.flags, time.epoch};
++}
++
++CMTime CMSampleBufferGetDecodeTimeStamp(CMSampleBufferRef sbuf) {
++    LC32CoreMediaTime time = {0};
++    const uint64_t slots[] = {
++        Host(sbuf), (uint32_t)(uintptr_t)&time,
++    };
++    if(!Dispatch(LC32CMSampleBufferGetDecodeTimeStamp, slots, 2))
++        return kCMTimeInvalid;
++    return (CMTime){time.value, time.timescale, time.flags, time.epoch};
++}
++
++CMFormatDescriptionRef CMSampleBufferGetFormatDescription(
++        CMSampleBufferRef sbuf) {
++    if(!sbuf) return NULL;
++    const uint64_t slots[] = {Host(sbuf)};
++    // Borrowed reference: do not retain or apply Create/Copy ownership.
++    return (CMFormatDescriptionRef)(uintptr_t)Dispatch(
++        LC32CMSampleBufferGetFormatDescription, slots, 1);
++}
++
++Boolean CMSampleBufferDataIsReady(CMSampleBufferRef sbuf) {
++    if(!sbuf) return false;
++    const uint64_t slots[] = {Host(sbuf)};
++    return Dispatch(LC32CMSampleBufferDataIsReady, slots, 1) != 0;
++}
++
++OSStatus CMSampleBufferInvalidate(CMSampleBufferRef sbuf) {
++    if(!sbuf) return kCMSampleBufferError_RequiredParameterMissing;
++    const uint64_t slots[] = {Host(sbuf)};
++    return (OSStatus)Dispatch(LC32CMSampleBufferInvalidate, slots, 1);
++}
++
++const AudioStreamBasicDescription *
++CMAudioFormatDescriptionGetStreamBasicDescription(
++        CMAudioFormatDescriptionRef desc) {
++    if(!desc) return NULL;
++    NSData *cached = nil;
++    @synchronized((id)desc) {
++        cached = objc_getAssociatedObject((id)desc, &LC32AudioFormatASBDKey);
++        if(!cached) {
++            AudioStreamBasicDescription asbd = {0};
++            const uint64_t slots[] = {
++                Host(desc), (uint32_t)(uintptr_t)&asbd,
++            };
++            if(!Dispatch(LC32CMAudioFormatDescriptionGetStreamBasicDescription,
++                    slots, 2)) {
++                return NULL;
++            }
++            cached = [NSData dataWithBytes:&asbd length:sizeof(asbd)];
++            if(!cached) return NULL;
++            objc_setAssociatedObject((id)desc, &LC32AudioFormatASBDKey,
++                cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        }
++    }
++    return (const AudioStreamBasicDescription *)cached.bytes;
++}
++
++CMVideoDimensions CMVideoFormatDescriptionGetDimensions(
++        CMVideoFormatDescriptionRef videoDesc) {
++    CMVideoDimensions dims = {0, 0};
++    if(!videoDesc) return dims;
++    const uint64_t slots[] = {
++        Host(videoDesc), (uint32_t)(uintptr_t)&dims,
++    };
++    (void)Dispatch(LC32CMVideoFormatDescriptionGetDimensions, slots, 2);
++    return dims;
++}
++
++CMMediaType CMFormatDescriptionGetMediaType(CMFormatDescriptionRef desc) {
++    if(!desc) return 0;
++    const uint64_t slots[] = {Host(desc)};
++    return (CMMediaType)Dispatch(LC32CMFormatDescriptionGetMediaType, slots, 1);
++}
++
++FourCharCode CMFormatDescriptionGetMediaSubType(CMFormatDescriptionRef desc) {
++    if(!desc) return 0;
++    const uint64_t slots[] = {Host(desc)};
++    return (FourCharCode)Dispatch(
++        LC32CMFormatDescriptionGetMediaSubType, slots, 1);
++}
+diff --git a/GuestFrameworks/CoreMedia/LC32CoreMediaBridge.h b/GuestFrameworks/CoreMedia/LC32CoreMediaBridge.h
+index 1714331..99e3b54 100644
+--- a/GuestFrameworks/CoreMedia/LC32CoreMediaBridge.h
++++ b/GuestFrameworks/CoreMedia/LC32CoreMediaBridge.h
+@@ -48,6 +48,22 @@ typedef enum : uint32_t {
+     LC32CMSampleBufferCreate,
+     LC32CMSampleBufferSetDataBufferFromAudioBufferList,
+     LC32CMSampleBufferSetDataReady,
++    LC32CMSampleBufferGetDataBuffer,
++    LC32CMBlockBufferGetDataLength,
++    LC32CMBlockBufferCopyDataBytes,
++    LC32CMBlockBufferIsRangeContiguous,
++    LC32CMSampleBufferGetNumSamples,
++    LC32CMSampleBufferGetTotalSampleSize,
++    LC32CMSampleBufferGetSampleSize,
++    LC32CMSampleBufferGetDuration,
++    LC32CMSampleBufferGetDecodeTimeStamp,
++    LC32CMSampleBufferGetFormatDescription,
++    LC32CMSampleBufferDataIsReady,
++    LC32CMSampleBufferInvalidate,
++    LC32CMAudioFormatDescriptionGetStreamBasicDescription,
++    LC32CMVideoFormatDescriptionGetDimensions,
++    LC32CMFormatDescriptionGetMediaType,
++    LC32CMFormatDescriptionGetMediaSubType,
+ } LC32CoreMediaOpcode;
+ 
+ #endif
+diff --git a/HostFrameworks/AudioToolbox/AudioToolbox.mm b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+index f13512f..5a5de68 100644
+--- a/HostFrameworks/AudioToolbox/AudioToolbox.mm
++++ b/HostFrameworks/AudioToolbox/AudioToolbox.mm
+@@ -2453,6 +2453,369 @@ OSStatus DispatchAudioConverterReset(
+     return AudioConverterReset(entry->converter);
+ }
+ 
++OSStatus DispatchAudioConverterNewSpecific(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 5) || !SlotU32(call, 0) ||
++       !SlotU32(call, 1) || !SlotU32(call, 4) ||
++       !WriteGuestU32(SlotU32(call, 4), 0)) {
++        return kAudio_ParamError;
++    }
++    AudioStreamBasicDescription sourceFormat = {};
++    AudioStreamBasicDescription destinationFormat = {};
++    if(!ReadGuestBytes(SlotU32(call, 0), sizeof(sourceFormat), &sourceFormat) ||
++       !ReadGuestBytes(SlotU32(call, 1), sizeof(destinationFormat),
++            &destinationFormat)) {
++        return kAudio_ParamError;
++    }
++    sourceFormat.mReserved = 0;
++    destinationFormat.mReserved = 0;
++    const u32 count = SlotU32(call, 2);
++    if(count > 256 || (count && !SlotU32(call, 3)))
++        return kAudio_ParamError;
++    std::vector<AudioClassDescription> classDescriptions(count);
++    static_assert(sizeof(AudioClassDescription) == 12);
++    if(count && !ReadGuestBytes(SlotU32(call, 3),
++            count * sizeof(AudioClassDescription), classDescriptions.data())) {
++        return kAudio_ParamError;
++    }
++    AudioConverterRef converter = nullptr;
++    OSStatus status;
++    {
++        AudioToolboxGuestHostCallQuiescence quiescence;
++        status = AudioConverterNewSpecific(&sourceFormat, &destinationFormat,
++            count, count ? classDescriptions.data() : nullptr, &converter);
++    }
++    if(status != noErr) return status;
++    if(!converter) return kAudio_ParamError;
++    u32 token = 0;
++    try {
++        token = InsertAudioConverter(converter);
++    } catch(const std::bad_alloc &) {
++        token = 0;
++    }
++    if(token && WriteGuestU32(SlotU32(call, 4), token)) return noErr;
++    auto entry = token ? TakeAudioConverter(token) : nullptr;
++    {
++        AudioToolboxGuestHostCallQuiescence quiescence;
++        (void)AudioConverterDispose(converter);
++    }
++    if(entry) entry->converter = nullptr;
++    return token ? kAudio_ParamError : kAudio_MemFullError;
++}
++
++OSStatus DispatchAudioConverterGetPropertyInfo(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4)) return kAudio_ParamError;
++    auto entry = FindAudioConverter(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    UInt32 dataSize = 0;
++    Boolean isWritable = false;
++    OSStatus status;
++    {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if(!entry->converter) return kAudio_ParamError;
++        status = AudioConverterGetPropertyInfo(entry->converter,
++            SlotU32(call, 1), &dataSize, &isWritable);
++    }
++    if(status != noErr) return status;
++    if((SlotU32(call, 2) && !WriteGuestU32(SlotU32(call, 2), dataSize)) ||
++       (SlotU32(call, 3) &&
++            !WriteGuestBytes(SlotU32(call, 3), 1, &isWritable))) {
++        return kAudio_ParamError;
++    }
++    return noErr;
++}
++
++OSStatus DispatchAudioConverterGetProperty(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4)) return kAudio_ParamError;
++    auto entry = FindAudioConverter(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    u32 requestedSize = 0;
++    if(!ReadGuestU32(SlotU32(call, 2), requestedSize) ||
++       requestedSize > kMaximumPropertyBytes ||
++       (requestedSize && !SlotU32(call, 3))) {
++        return kAudio_ParamError;
++    }
++    std::vector<uint8_t> bytes(requestedSize ? requestedSize : 1);
++    UInt32 returnedSize = requestedSize;
++    OSStatus status;
++    {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if(!entry->converter) return kAudio_ParamError;
++        status = AudioConverterGetProperty(entry->converter,
++            SlotU32(call, 1), &returnedSize,
++            requestedSize ? bytes.data() : nullptr);
++    }
++    if(!WriteGuestU32(SlotU32(call, 2), returnedSize))
++        return kAudio_ParamError;
++    if(status == noErr && returnedSize) {
++        if(returnedSize > requestedSize ||
++           !WriteGuestBytes(SlotU32(call, 3), returnedSize, bytes.data())) {
++            return kAudio_ParamError;
++        }
++    }
++    return status;
++}
++
++OSStatus DispatchAudioConverterSetProperty(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4)) return kAudio_ParamError;
++    auto entry = FindAudioConverter(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    const AudioConverterPropertyID property = SlotU32(call, 1);
++    const u32 byteCount = SlotU32(call, 2);
++    if(byteCount > kMaximumPropertyBytes || (byteCount && !SlotU32(call, 3)))
++        return kAudio_ParamError;
++    std::vector<uint8_t> bytes(byteCount);
++    if(byteCount && !ReadGuestBytes(SlotU32(call, 3), byteCount, bytes.data()))
++        return kAudio_ParamError;
++    std::lock_guard<std::mutex> lock(entry->mutex);
++    if(!entry->converter) return kAudio_ParamError;
++    // Supports kAudioConverterDecompressionMagicCookie and raw properties.
++    return AudioConverterSetProperty(entry->converter, property,
++        byteCount, byteCount ? bytes.data() : nullptr);
++}
++
++OSStatus DispatchAudioConverterConvertBuffer(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 5) || !SlotU32(call, 3)) return kAudio_ParamError;
++    auto entry = FindAudioConverter(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    const u32 inputSize = SlotU32(call, 1);
++    u32 outputSize = 0;
++    if(!ReadGuestU32(SlotU32(call, 3), outputSize) ||
++       inputSize > kMaximumAudioBytes || outputSize > kMaximumAudioBytes ||
++       (inputSize && !SlotU32(call, 2)) ||
++       (outputSize && !SlotU32(call, 4))) {
++        return kAudio_ParamError;
++    }
++    std::vector<uint8_t> input(inputSize);
++    std::vector<uint8_t> output(outputSize);
++    if(inputSize && !ReadGuestBytes(SlotU32(call, 2), inputSize, input.data()))
++        return kAudio_ParamError;
++    UInt32 ioOutputSize = outputSize;
++    OSStatus status;
++    {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if(!entry->converter) return kAudio_ParamError;
++        status = AudioConverterConvertBuffer(entry->converter, inputSize,
++            inputSize ? input.data() : nullptr, &ioOutputSize,
++            outputSize ? output.data() : nullptr);
++    }
++    if(!WriteGuestU32(SlotU32(call, 3), ioOutputSize))
++        return kAudio_ParamError;
++    if(ioOutputSize > outputSize) return kAudio_ParamError;
++    if(status == noErr && ioOutputSize &&
++       !WriteGuestBytes(SlotU32(call, 4), ioOutputSize, output.data())) {
++        return kAudio_ParamError;
++    }
++    return status;
++}
++
++OSStatus DispatchAudioConverterConvertComplexBuffer(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4) || !SlotU32(call, 2) || !SlotU32(call, 3))
++        return kAudio_ParamError;
++    auto entry = FindAudioConverter(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    const UInt32 frames = SlotU32(call, 1);
++
++    auto readGuestList = [&](u32 listAddr,
++                             std::vector<GuestAudioBuffer> &guestBuffers,
++                             std::vector<std::vector<uint8_t>> &storage,
++                             std::unique_ptr<uint8_t[]> &hostListStorage,
++                             bool copyInput) -> AudioBufferList * {
++        u32 count = 0;
++        if(!ReadGuestU32(listAddr, count) || !count ||
++           count > kMaximumAudioBuffers) {
++            return nullptr;
++        }
++        const uint64_t buffersAddr =
++            static_cast<uint64_t>(listAddr) + sizeof(u32);
++        const size_t buffersBytes =
++            static_cast<size_t>(count) * sizeof(GuestAudioBuffer);
++        if(buffersAddr > UINT32_MAX ||
++           buffersAddr + buffersBytes > static_cast<uint64_t>(UINT32_MAX) + 1)
++            return nullptr;
++        guestBuffers.resize(count);
++        if(!ReadGuestBytes(static_cast<u32>(buffersAddr), buffersBytes,
++                guestBuffers.data())) {
++            return nullptr;
++        }
++        const size_t hostSize = offsetof(AudioBufferList, mBuffers) +
++            static_cast<size_t>(count) * sizeof(AudioBuffer);
++        hostListStorage = std::make_unique<uint8_t[]>(hostSize);
++        memset(hostListStorage.get(), 0, hostSize);
++        auto *list = reinterpret_cast<AudioBufferList *>(hostListStorage.get());
++        list->mNumberBuffers = count;
++        storage.resize(count);
++        size_t total = 0;
++        for(u32 i = 0; i < count; ++i) {
++            const GuestAudioBuffer &g = guestBuffers[i];
++            if(g.byteSize > kMaximumAudioBytes - total ||
++               (g.byteSize && !g.data)) {
++                return nullptr;
++            }
++            total += g.byteSize;
++            storage[i].resize(g.byteSize);
++            if(copyInput && g.byteSize &&
++               !ReadGuestBytes(g.data, g.byteSize, storage[i].data())) {
++                return nullptr;
++            }
++            list->mBuffers[i] = {
++                .mNumberChannels = g.channels,
++                .mDataByteSize = g.byteSize,
++                .mData = g.byteSize ? storage[i].data() : nullptr,
++            };
++        }
++        return list;
++    };
++
++    std::vector<GuestAudioBuffer> inGuest, outGuest;
++    std::vector<std::vector<uint8_t>> inStorage, outStorage;
++    std::unique_ptr<uint8_t[]> inListStorage, outListStorage;
++    AudioBufferList *inList = readGuestList(SlotU32(call, 2), inGuest,
++        inStorage, inListStorage, true);
++    AudioBufferList *outList = readGuestList(SlotU32(call, 3), outGuest,
++        outStorage, outListStorage, false);
++    if(!inList || !outList) return kAudio_ParamError;
++
++    OSStatus status;
++    {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if(!entry->converter) return kAudio_ParamError;
++        status = AudioConverterConvertComplexBuffer(entry->converter,
++            frames, inList, outList);
++    }
++    if(outList->mNumberBuffers > outGuest.size()) return kAudio_ParamError;
++    if(!WriteGuestU32(SlotU32(call, 3), outList->mNumberBuffers))
++        return kAudio_ParamError;
++    for(u32 i = 0; i < outList->mNumberBuffers; ++i) {
++        const AudioBuffer &host = outList->mBuffers[i];
++        GuestAudioBuffer updated = outGuest[i];
++        if(host.mDataByteSize > outGuest[i].byteSize) return kAudio_ParamError;
++        if(status == noErr && host.mDataByteSize &&
++           !WriteGuestBytes(outGuest[i].data, host.mDataByteSize, host.mData)) {
++            return kAudio_ParamError;
++        }
++        updated.channels = host.mNumberChannels;
++        updated.byteSize = host.mDataByteSize;
++        const u32 entryAddr = SlotU32(call, 3) +
++            static_cast<u32>(sizeof(u32) + i * sizeof(GuestAudioBuffer));
++        if(!WriteGuestBytes(entryAddr, sizeof(updated), &updated))
++            return kAudio_ParamError;
++    }
++    return status;
++}
++
++OSStatus DispatchAudioFormatGetPropertyInfo(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4) || !SlotU32(call, 3)) return kAudio_ParamError;
++    const u32 specSize = SlotU32(call, 1);
++    if(specSize > kMaximumPropertyBytes || (specSize && !SlotU32(call, 2)))
++        return kAudio_ParamError;
++    std::vector<uint8_t> spec(specSize);
++    if(specSize && !ReadGuestBytes(SlotU32(call, 2), specSize, spec.data()))
++        return kAudio_ParamError;
++    UInt32 outSize = 0;
++    const OSStatus status = AudioFormatGetPropertyInfo(SlotU32(call, 0),
++        specSize, specSize ? spec.data() : nullptr, &outSize);
++    if(status == noErr && !WriteGuestU32(SlotU32(call, 3), outSize))
++        return kAudio_ParamError;
++    return status;
++}
++
++OSStatus DispatchAudioFormatGetProperty(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 5) || !SlotU32(call, 3)) return kAudio_ParamError;
++    const u32 specSize = SlotU32(call, 1);
++    u32 requestedSize = 0;
++    if(!ReadGuestU32(SlotU32(call, 3), requestedSize) ||
++       specSize > kMaximumPropertyBytes ||
++       requestedSize > kMaximumPropertyBytes ||
++       (specSize && !SlotU32(call, 2)) ||
++       (requestedSize && !SlotU32(call, 4))) {
++        return kAudio_ParamError;
++    }
++    std::vector<uint8_t> spec(specSize);
++    if(specSize && !ReadGuestBytes(SlotU32(call, 2), specSize, spec.data()))
++        return kAudio_ParamError;
++    std::vector<uint8_t> out(requestedSize ? requestedSize : 1);
++    UInt32 returnedSize = requestedSize;
++    const OSStatus status = AudioFormatGetProperty(SlotU32(call, 0),
++        specSize, specSize ? spec.data() : nullptr, &returnedSize,
++        requestedSize ? out.data() : nullptr);
++    if(!WriteGuestU32(SlotU32(call, 3), returnedSize))
++        return kAudio_ParamError;
++    if(status == noErr && returnedSize) {
++        if(returnedSize > requestedSize ||
++           !WriteGuestBytes(SlotU32(call, 4), returnedSize, out.data())) {
++            return kAudio_ParamError;
++        }
++    }
++    return status;
++}
++
++OSStatus DispatchExtAudioFileGetPropertyInfo(
++        const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4)) return kAudio_ParamError;
++    if(!IsRawExtAudioFileProperty(SlotU32(call, 1)))
++        return kExtAudioFileError_InvalidProperty;
++    auto entry = FindExtAudioFile(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    UInt32 dataSize = 0;
++    Boolean isWritable = false;
++    OSStatus status;
++    {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if(!entry->file) return kAudio_ParamError;
++        status = ExtAudioFileGetPropertyInfo(entry->file, SlotU32(call, 1),
++            &dataSize, &isWritable);
++    }
++    if(status != noErr) return status;
++    if((SlotU32(call, 2) && !WriteGuestU32(SlotU32(call, 2), dataSize)) ||
++       (SlotU32(call, 3) &&
++            !WriteGuestBytes(SlotU32(call, 3), 1, &isWritable))) {
++        return kAudio_ParamError;
++    }
++    return noErr;
++}
++
++OSStatus DispatchExtAudioFileTell(const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 2) || !SlotU32(call, 1)) return kAudio_ParamError;
++    auto entry = FindExtAudioFile(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    SInt64 frameOffset = 0;
++    OSStatus status;
++    {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if(!entry->file) return kAudio_ParamError;
++        status = ExtAudioFileTell(entry->file, &frameOffset);
++    }
++    if(status == noErr &&
++       !WriteGuestBytes(SlotU32(call, 1), sizeof(frameOffset), &frameOffset)) {
++        return kAudio_ParamError;
++    }
++    return status;
++}
++
++OSStatus DispatchAudioFileSetProperty(const LC32AudioToolboxCall &call) {
++    if(!RequireSlots(call, 4)) return kAudio_ParamError;
++    auto entry = FindAudioFile(SlotU32(call, 0));
++    if(!entry) return kAudio_ParamError;
++    const u32 byteCount = SlotU32(call, 2);
++    if(byteCount > kMaximumPropertyBytes || (byteCount && !SlotU32(call, 3)))
++        return kAudio_ParamError;
++    std::vector<uint8_t> bytes(byteCount);
++    if(byteCount && !ReadGuestBytes(SlotU32(call, 3), byteCount, bytes.data()))
++        return kAudio_ParamError;
++    std::lock_guard<std::mutex> lock(entry->mutex);
++    if(!entry->file) return kAudio_ParamError;
++    return AudioFileSetProperty(entry->file, SlotU32(call, 1), byteCount,
++        byteCount ? bytes.data() : nullptr);
++}
++
+ OSStatus DispatchAudioConverterFillComplexBuffer(
+         const LC32AudioToolboxCall &call) {
+     if(!RequireSlots(call, 6) || !SlotU32(call, 1) ||
+@@ -3227,6 +3590,12 @@ bool IsRawAudioQueueProperty(AudioQueuePropertyID property) {
+         case kAudioQueueProperty_EnableLevelMetering:
+         case kAudioQueueProperty_CurrentLevelMeter:
+         case kAudioQueueProperty_CurrentLevelMeterDB:
++        case kAudioQueueProperty_EnableTimePitch:
++        case kAudioQueueProperty_TimePitchAlgorithm:
++        case kAudioQueueProperty_TimePitchBypass:
++        case kAudioQueueProperty_HardwareCodecPolicy:
++        case kAudioQueueProperty_DecodeBufferSizeFrames:
++        case kAudioQueueProperty_ConverterError:
+             return true;
+         default:
+             return false;
+@@ -4783,6 +5152,43 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
+         case LC32AudioToolboxOpAudioSessionGetPropertySize:
+             return static_cast<u32>(
+                 DispatchAudioSessionGetPropertySize(call));
++        case LC32AudioToolboxOpAudioConverterGetPropertyInfo:
++            return static_cast<u32>(
++                DispatchAudioConverterGetPropertyInfo(call));
++        case LC32AudioToolboxOpAudioConverterGetProperty:
++            return static_cast<u32>(
++                DispatchAudioConverterGetProperty(call));
++        case LC32AudioToolboxOpAudioConverterSetProperty:
++            return static_cast<u32>(
++                DispatchAudioConverterSetProperty(call));
++        case LC32AudioToolboxOpAudioConverterConvertBuffer:
++            return static_cast<u32>(
++                DispatchAudioConverterConvertBuffer(call));
++        case LC32AudioToolboxOpAudioConverterConvertComplexBuffer:
++            return static_cast<u32>(
++                DispatchAudioConverterConvertComplexBuffer(call));
++        case LC32AudioToolboxOpAudioConverterNewSpecific:
++            return static_cast<u32>(
++                DispatchAudioConverterNewSpecific(call));
++        case LC32AudioToolboxOpAudioFormatGetPropertyInfo:
++            return static_cast<u32>(
++                DispatchAudioFormatGetPropertyInfo(call));
++        case LC32AudioToolboxOpAudioFormatGetProperty:
++            return static_cast<u32>(
++                DispatchAudioFormatGetProperty(call));
++        case LC32AudioToolboxOpAudioUnitGetPropertyInfo:
++        case LC32AudioToolboxOpAudioUnitReset:
++            /* All guest AudioUnits are emulated inside guest AudioToolbox.m. */
++            return static_cast<u32>(kAudio_ParamError);
++        case LC32AudioToolboxOpExtAudioFileGetPropertyInfo:
++            return static_cast<u32>(
++                DispatchExtAudioFileGetPropertyInfo(call));
++        case LC32AudioToolboxOpExtAudioFileTell:
++            return static_cast<u32>(
++                DispatchExtAudioFileTell(call));
++        case LC32AudioToolboxOpAudioFileSetProperty:
++            return static_cast<u32>(
++                DispatchAudioFileSetProperty(call));
+     }
+     return static_cast<u32>(kAudio_ParamError);
+ }
+diff --git a/HostFrameworks/CoreGraphics/CoreGraphics.mm b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+index 053557d..1b71895 100644
+--- a/HostFrameworks/CoreGraphics/CoreGraphics.mm
++++ b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+@@ -33,6 +33,8 @@ struct BitmapBacking {
+     size_t guestByteCount = 0;
+     size_t mappedGuestByteCount = 0;
+     bool ownsGuestData = false;
++    u32 guestReleaseCallback = 0;
++    u32 guestReleaseInfo = 0;
+     std::unique_ptr<uint8_t[]> bytes;
+ };
+ 
+@@ -359,6 +361,38 @@ bool ReadGuestPoints(u32 guestAddress, size_t count,
+     return true;
+ }
+ 
++bool ReadGuestRects(u32 guestAddress, size_t count,
++                    std::vector<CGRect> &hostRects) {
++    hostRects.clear();
++    if(!guestAddress || !count || count > kMaximumPathPoints / 2) {
++        return false;
++    }
++
++    const size_t componentCount = count * 4;
++    const size_t byteCount = componentCount * sizeof(float);
++    if(static_cast<uint64_t>(guestAddress) + byteCount >
++            static_cast<uint64_t>(UINT32_MAX) + 1) {
++        return false;
++    }
++
++    std::vector<float> guestValues(componentCount);
++    if(Dynarmic_mem_1read(guestAddress, byteCount,
++            reinterpret_cast<char *>(guestValues.data())) != 0) {
++        return false;
++    }
++
++    hostRects.resize(count);
++    for(size_t index = 0; index < count; ++index) {
++        const size_t base = index * 4;
++        hostRects[index] = CGRectMake(
++            static_cast<CGFloat>(guestValues[base]),
++            static_cast<CGFloat>(guestValues[base + 1]),
++            static_cast<CGFloat>(guestValues[base + 2]),
++            static_cast<CGFloat>(guestValues[base + 3]));
++    }
++    return true;
++}
++
+ // Geometry is CGFloat/double on the host and tightly packed float on ARM32.
+ bool WriteGuestGeometry(u32 address, const CGFloat *values, size_t count) {
+     if(!address || count > 6 || static_cast<uint64_t>(address) +
+@@ -434,6 +468,44 @@ void SyncBitmapBacking(CGContextRef context,
+     }
+ }
+ 
++void SyncGuestToHostBitmapBacking(CGContextRef context,
++                                  BitmapBacking *backing) {
++    if(!backing || !backing->guestData || !backing->guestByteCount ||
++       !backing->bytes) return;
++    if(context) CGContextFlush(context);
++    auto *data = backing->bytes.get();
++    if(backing->guestBytesPerRow == backing->hostBytesPerRow) {
++        (void)Dynarmic_mem_1read(backing->guestData,
++            backing->guestByteCount, reinterpret_cast<char *>(data));
++        return;
++    }
++    for(size_t row = 0; row < backing->height; ++row) {
++        const u32 guestRow = backing->guestData +
++            static_cast<u32>(row * backing->guestBytesPerRow);
++        (void)Dynarmic_mem_1read(guestRow, backing->guestBytesPerRow,
++            reinterpret_cast<char *>(data + row * backing->hostBytesPerRow));
++    }
++}
++
++void InvokeBitmapReleaseCallback(u32 callback, u32 releaseInfo, u32 guestData) {
++    if(!callback) return;
++    u32 args[] = {releaseInfo, guestData};
++    if(Dynarmic_guest_thread_is_registered()) {
++        (void)LC32InvokeGuestC(callback, false, 2, args);
++        return;
++    }
++    LC32GuestBlockCallbackDescriptor descriptor = {};
++    descriptor.kind = LC32GuestBlockCallbackKindFunction;
++    descriptor.guestInvoke = callback;
++    descriptor.argumentCount = 2;
++    descriptor.resultKind = LC32GuestBlockValueVoid;
++    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[0].value = releaseInfo;
++    descriptor.arguments[1].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[1].value = guestData;
++    (void)Dynarmic_submit_guest_function_callback(&descriptor);
++}
++
+ void ReleaseBitmapBacking(void *releaseInfo, void *) {
+     auto *backing = static_cast<BitmapBacking *>(releaseInfo);
+     if(!backing) return;
+@@ -461,6 +533,10 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
+         if(iterator != bitmapBackings.end() && iterator->second == backing)
+             bitmapBackings.erase(iterator);
+     }
++    if(backing->guestReleaseCallback && !backing->ownsGuestData) {
++        InvokeBitmapReleaseCallback(backing->guestReleaseCallback,
++            backing->guestReleaseInfo, backing->guestData);
++    }
+     if(backing->ownsGuestData && backing->guestData != 0 &&
+             backing->mappedGuestByteCount > 0) {
+         (void)Dynarmic_munmap(backing->guestData,
+@@ -482,8 +558,11 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+     if(!ReadCoreGraphicsCall(guestCall, call)) return 0;
+ 
+     switch(static_cast<LC32CoreGraphicsOpcode>(opcode)) {
+-        case LC32CoreGraphicsOpBitmapContextCreate: {
+-            if(!RequireCoreGraphicsSlots(call, 7)) return 0;
++        case LC32CoreGraphicsOpBitmapContextCreate:
++        case LC32CoreGraphicsOpBitmapContextCreateWithData: {
++            const bool hasRelease =
++                opcode == LC32CoreGraphicsOpBitmapContextCreateWithData;
++            if(!RequireCoreGraphicsSlots(call, hasRelease ? 9 : 7)) return 0;
+             const size_t width = SlotU32(call, 1);
+             const size_t height = SlotU32(call, 2);
+             const size_t bytesPerRow = SlotU32(call, 4);
+@@ -594,6 +673,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+                 return 0;
+             }
+             if(backing) {
++                if(hasRelease) {
++                    backing->guestReleaseCallback = SlotU32(call, 7);
++                    backing->guestReleaseInfo = SlotU32(call, 8);
++                }
+                 backing->context = context;
+                 std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+                 bitmapBackings.emplace(context, backing);
+@@ -620,8 +703,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 5)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             if(!context) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             CGContextClearRect(context, SlotRect(call, 1));
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 0;
+         }
+         case LC32CoreGraphicsOpContextDrawImage:
+@@ -630,11 +715,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             CGImageRef image = SlotHostObject<CGImageRef>(call, 5);
+             if(!context || !image) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             if(opcode == LC32CoreGraphicsOpContextDrawTiledImage)
+                 CGContextDrawTiledImage(context, SlotRect(call, 1), image);
+             else
+                 CGContextDrawImage(context, SlotRect(call, 1), image);
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 0;
+         }
+         case LC32CoreGraphicsOpContextRelease: {
+@@ -1310,6 +1397,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             if(!context) return 0;
++            SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+             CGImageRef image = CGBitmapContextCreateImage(context);
+             return image ? LC32GuestObjectForOwnedHostObject(image) : 0;
+         }
+@@ -1492,14 +1580,17 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+                     CGContextClip(context);
+                     break;
+                 case LC32CoreGraphicsOpContextFlush:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextFlush(context);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+                 case LC32CoreGraphicsOpContextFillPath:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextFillPath(context);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+                 case LC32CoreGraphicsOpContextStrokePath:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextStrokePath(context);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+@@ -1512,9 +1603,11 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             if(!context) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             CGContextDrawPath(context,
+                 static_cast<CGPathDrawingMode>(SlotU32(call, 1)));
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 1;
+         }
+         case LC32CoreGraphicsOpContextMoveToPoint:
+@@ -1624,10 +1717,12 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+                     CGContextAddRect(context, rect);
+                     break;
+                 case LC32CoreGraphicsOpContextFillRect:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextFillRect(context, rect);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+                 case LC32CoreGraphicsOpContextStrokeRect:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextStrokeRect(context, rect);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+@@ -1671,11 +1766,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             const u32 validOptions = kCGGradientDrawsBeforeStartLocation |
+                 kCGGradientDrawsAfterEndLocation;
+             if(!context || !gradient || (options & ~validOptions)) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             CGContextDrawLinearGradient(context, gradient,
+                 CGPointMake(SlotCGFloat(call, 2), SlotCGFloat(call, 3)),
+                 CGPointMake(SlotCGFloat(call, 4), SlotCGFloat(call, 5)),
+                 static_cast<CGGradientDrawingOptions>(options));
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 1;
+         }
+         case LC32CoreGraphicsOpContextDrawRadialGradient: {
+@@ -1688,13 +1785,15 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             const u32 validOptions = kCGGradientDrawsBeforeStartLocation |
+                 kCGGradientDrawsAfterEndLocation;
+             if(options & ~validOptions) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             CGContextDrawRadialGradient(context, gradient,
+                 CGPointMake(SlotCGFloat(call, 2), SlotCGFloat(call, 3)),
+                 SlotCGFloat(call, 4),
+                 CGPointMake(SlotCGFloat(call, 5), SlotCGFloat(call, 6)),
+                 SlotCGFloat(call, 7),
+                 static_cast<CGGradientDrawingOptions>(options));
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 1;
+         }
+         case LC32CoreGraphicsOpContextAddEllipseInRect:
+@@ -1713,10 +1812,12 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+                     CGContextClipToRect(context, rect);
+                     break;
+                 case LC32CoreGraphicsOpContextFillEllipseInRect:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextFillEllipseInRect(context, rect);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+                 case LC32CoreGraphicsOpContextStrokeEllipseInRect:
++                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+                     CGContextStrokeEllipseInRect(context, rect);
+                     SyncBitmapBacking(context, FindBitmapBacking(context));
+                     break;
+@@ -2324,8 +2425,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             if(!context) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             CGContextEOFillPath(context);
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 1;
+         }
+         case LC32CoreGraphicsOpContextReplacePathWithStrokedPath: {
+@@ -2339,8 +2442,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             if(!context) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
+             CGContextSynchronize(context);
+-            SyncBitmapBacking(context, FindBitmapBacking(context));
++            SyncBitmapBacking(context, backing);
+             return 1;
+         }
+         case LC32CoreGraphicsOpContextSetFlatness: {
+@@ -2550,6 +2655,324 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             return path && WriteGuestRect(
+                 SlotU32(call, 1), CGPathGetBoundingBox(path));
+         }
++        case LC32CoreGraphicsOpPathAddArc: {
++            if(!RequireCoreGraphicsSlots(call, 14)) return 0;
++            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
++                return 0;
++            CGPathAddArc(path, transform,
++                SlotCGFloat(call, 8), SlotCGFloat(call, 9),
++                SlotCGFloat(call, 10), SlotCGFloat(call, 11),
++                SlotCGFloat(call, 12), SlotU32(call, 13) != 0);
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathAddRelativeArc: {
++            if(!RequireCoreGraphicsSlots(call, 13)) return 0;
++            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
++                return 0;
++            CGPathAddRelativeArc(path, transform,
++                SlotCGFloat(call, 8), SlotCGFloat(call, 9),
++                SlotCGFloat(call, 10), SlotCGFloat(call, 11),
++                SlotCGFloat(call, 12));
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathAddLines: {
++            if(!RequireCoreGraphicsSlots(call, 10)) return 0;
++            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            std::vector<CGPoint> points;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform) ||
++               !ReadGuestPoints(SlotU32(call, 8), SlotU32(call, 9), points))
++                return 0;
++            CGPathAddLines(path, transform, points.data(), points.size());
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathAddRects: {
++            if(!RequireCoreGraphicsSlots(call, 10)) return 0;
++            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            std::vector<CGRect> rects;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform) ||
++               !ReadGuestRects(SlotU32(call, 8), SlotU32(call, 9), rects))
++                return 0;
++            CGPathAddRects(path, transform, rects.data(), rects.size());
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathAddPath: {
++            if(!RequireCoreGraphicsSlots(call, 9)) return 0;
++            CGMutablePathRef path1 = SlotHostObject<CGMutablePathRef>(call, 0);
++            CGPathRef path2 = SlotHostObject<CGPathRef>(call, 8);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!path1 || !path2 ||
++               !SlotOptionalTransform(call, 1, 2, storage, transform))
++                return 0;
++            CGPathAddPath(path1, transform, path2);
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathAddRoundedRect: {
++            if(!RequireCoreGraphicsSlots(call, 14)) return 0;
++            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
++                return 0;
++            CGPathAddRoundedRect(path, transform, SlotRect(call, 8),
++                SlotCGFloat(call, 12), SlotCGFloat(call, 13));
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathCreateWithRect: {
++            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!SlotOptionalTransform(call, 4, 5, storage, transform)) return 0;
++            CGPathRef path = CGPathCreateWithRect(SlotRect(call, 0), transform);
++            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
++        }
++        case LC32CoreGraphicsOpPathCreateWithEllipseInRect: {
++            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!SlotOptionalTransform(call, 4, 5, storage, transform)) return 0;
++            CGPathRef path = CGPathCreateWithEllipseInRect(
++                SlotRect(call, 0), transform);
++            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
++        }
++        case LC32CoreGraphicsOpPathCreateWithRoundedRect: {
++            if(!RequireCoreGraphicsSlots(call, 13)) return 0;
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!SlotOptionalTransform(call, 6, 7, storage, transform)) return 0;
++            CGPathRef path = CGPathCreateWithRoundedRect(SlotRect(call, 0),
++                SlotCGFloat(call, 4), SlotCGFloat(call, 5), transform);
++            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
++        }
++        case LC32CoreGraphicsOpPathCreateCopyByTransformingPath:
++        case LC32CoreGraphicsOpPathCreateMutableCopyByTransformingPath: {
++            if(!RequireCoreGraphicsSlots(call, 8)) return 0;
++            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
++                return 0;
++            CGPathRef copy =
++                (opcode == LC32CoreGraphicsOpPathCreateCopyByTransformingPath)
++                ? CGPathCreateCopyByTransformingPath(path, transform)
++                : CGPathCreateMutableCopyByTransformingPath(path, transform);
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++        case LC32CoreGraphicsOpContextSetLineDash: {
++            if(!RequireCoreGraphicsSlots(call, 4)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            if(!context) return 0;
++            const CGFloat phase = SlotCGFloat(call, 1);
++            const u32 guestLengths = SlotU32(call, 2);
++            const size_t count = SlotU32(call, 3);
++            if(!count || !guestLengths) {
++                CGContextSetLineDash(context, phase, nullptr, 0);
++                return 1;
++            }
++            if(count > 65536) return 0;
++            const size_t byteCount = count * sizeof(float);
++            if(static_cast<uint64_t>(guestLengths) + byteCount >
++               static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
++            std::vector<float> guestValues(count);
++            if(Dynarmic_mem_1read(guestLengths, byteCount,
++                    reinterpret_cast<char *>(guestValues.data())) != 0)
++                return 0;
++            std::vector<CGFloat> hostLengths(count);
++            for(size_t i = 0; i < count; ++i)
++                hostLengths[i] = static_cast<CGFloat>(guestValues[i]);
++            CGContextSetLineDash(context, phase, hostLengths.data(), count);
++            return 1;
++        }
++        case LC32CoreGraphicsOpContextFillRects: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            std::vector<CGRect> rects;
++            if(!context || !ReadGuestRects(SlotU32(call, 1),
++                    SlotU32(call, 2), rects)) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
++            CGContextFillRects(context, rects.data(), rects.size());
++            SyncBitmapBacking(context, backing);
++            return 1;
++        }
++        case LC32CoreGraphicsOpContextStrokeRectWithWidth: {
++            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            if(!context) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
++            CGContextStrokeRectWithWidth(context, SlotRect(call, 1),
++                SlotCGFloat(call, 5));
++            SyncBitmapBacking(context, backing);
++            return 1;
++        }
++        case LC32CoreGraphicsOpContextClipToRects: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            std::vector<CGRect> rects;
++            if(!context || !ReadGuestRects(SlotU32(call, 1),
++                    SlotU32(call, 2), rects)) return 0;
++            CGContextClipToRects(context, rects.data(), rects.size());
++            return 1;
++        }
++        case LC32CoreGraphicsOpContextAddRects: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            std::vector<CGRect> rects;
++            if(!context || !ReadGuestRects(SlotU32(call, 1),
++                    SlotU32(call, 2), rects)) return 0;
++            CGContextAddRects(context, rects.data(), rects.size());
++            return 1;
++        }
++        case LC32CoreGraphicsOpContextBeginTransparencyLayerWithRect: {
++            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            CFDictionaryRef auxInfo = SlotHostObject<CFDictionaryRef>(call, 5);
++            if(!context || (auxInfo &&
++                CFGetTypeID(auxInfo) != CFDictionaryGetTypeID()))
++                return 0;
++            CGContextBeginTransparencyLayerWithRect(context,
++                SlotRect(call, 1), auxInfo);
++            return 1;
++        }
++        case LC32CoreGraphicsOpColorSpaceCreateIndexed: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            CGColorSpaceRef baseSpace = SlotHostObject<CGColorSpaceRef>(call, 0);
++            const size_t lastIndex = SlotU32(call, 1);
++            const u32 guestTable = SlotU32(call, 2);
++            if(!baseSpace || lastIndex > 255 || !guestTable) return 0;
++            const size_t components = CGColorSpaceGetNumberOfComponents(baseSpace);
++            if(!components || components > 16) return 0;
++            const size_t byteCount = (lastIndex + 1) * components;
++            if(static_cast<uint64_t>(guestTable) + byteCount >
++               static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
++            std::vector<unsigned char> table(byteCount);
++            if(Dynarmic_mem_1read(guestTable, byteCount,
++                    reinterpret_cast<char *>(table.data())) != 0)
++                return 0;
++            CGColorSpaceRef space = CGColorSpaceCreateIndexed(
++                baseSpace, lastIndex, table.data());
++            return space ? LC32GuestObjectForOwnedHostObject(space) : 0;
++        }
++        case LC32CoreGraphicsOpDataConsumerCreateWithCFData: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CFMutableDataRef data = SlotHostObject<CFMutableDataRef>(call, 0);
++            if(!data || CFGetTypeID(data) != CFDataGetTypeID()) return 0;
++            CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData(data);
++            return consumer ? LC32GuestObjectForOwnedHostObject(consumer) : 0;
++        }
++        case LC32CoreGraphicsOpDataConsumerCreateWithURL: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
++            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
++            CGDataConsumerRef consumer = CGDataConsumerCreateWithURL(url);
++            return consumer ? LC32GuestObjectForOwnedHostObject(consumer) : 0;
++        }
++        case LC32CoreGraphicsOpDataConsumerRetain:
++        case LC32CoreGraphicsOpDataConsumerRelease: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CGDataConsumerRef consumer =
++                SlotHostObject<CGDataConsumerRef>(call, 0);
++            if(!consumer ||
++               CFGetTypeID(consumer) != CGDataConsumerGetTypeID()) return 0;
++            if(opcode == LC32CoreGraphicsOpDataConsumerRetain)
++                return LC32GuestObjectForOwnedHostObject(
++                    CGDataConsumerRetain(consumer));
++            CGDataConsumerRelease(consumer);
++            return 0;
++        }
++        case LC32CoreGraphicsOpPDFDocumentCreateWithURL: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
++            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
++            CGPDFDocumentRef document = CGPDFDocumentCreateWithURL(url);
++            return document ? LC32GuestObjectForOwnedHostObject(document) : 0;
++        }
++        case LC32CoreGraphicsOpPDFDocumentCreateWithProvider: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CGDataProviderRef provider =
++                SlotHostObject<CGDataProviderRef>(call, 0);
++            if(!provider ||
++               CFGetTypeID(provider) != CGDataProviderGetTypeID()) return 0;
++            CGPDFDocumentRef document =
++                CGPDFDocumentCreateWithProvider(provider);
++            return document ? LC32GuestObjectForOwnedHostObject(document) : 0;
++        }
++        case LC32CoreGraphicsOpPDFDocumentGetNumberOfPages: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CGPDFDocumentRef document =
++                SlotHostObject<CGPDFDocumentRef>(call, 0);
++            if(!document ||
++               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
++            return static_cast<u32>(CGPDFDocumentGetNumberOfPages(document));
++        }
++        case LC32CoreGraphicsOpPDFDocumentGetPage: {
++            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
++            CGPDFDocumentRef document =
++                SlotHostObject<CGPDFDocumentRef>(call, 0);
++            if(!document ||
++               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
++            CGPDFPageRef page = CGPDFDocumentGetPage(
++                document, static_cast<size_t>(SlotU32(call, 1)));
++            return page ? [(id)page guest_self] : 0;
++        }
++        case LC32CoreGraphicsOpPDFDocumentRetain:
++        case LC32CoreGraphicsOpPDFDocumentRelease: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CGPDFDocumentRef document =
++                SlotHostObject<CGPDFDocumentRef>(call, 0);
++            if(!document ||
++               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
++            if(opcode == LC32CoreGraphicsOpPDFDocumentRetain)
++                return LC32GuestObjectForOwnedHostObject(
++                    CGPDFDocumentRetain(document));
++            CGPDFDocumentRelease(document);
++            return 0;
++        }
++        case LC32CoreGraphicsOpPDFPageGetBoxRect: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
++            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
++            const CGRect rect = CGPDFPageGetBoxRect(
++                page, static_cast<CGPDFBox>(SlotU32(call, 1)));
++            return WriteGuestRect(SlotU32(call, 2), rect);
++        }
++        case LC32CoreGraphicsOpPDFPageGetDrawingTransform: {
++            if(!RequireCoreGraphicsSlots(call, 9)) return 0;
++            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
++            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
++            const CGAffineTransform transform = CGPDFPageGetDrawingTransform(
++                page, static_cast<CGPDFBox>(SlotU32(call, 1)),
++                SlotRect(call, 2), static_cast<int>(SlotU32(call, 6)),
++                SlotU32(call, 7) != 0);
++            const CGFloat values[] = {
++                transform.a, transform.b, transform.c,
++                transform.d, transform.tx, transform.ty,
++            };
++            return WriteGuestGeometry(SlotU32(call, 8), values, 6);
++        }
++        case LC32CoreGraphicsOpContextDrawPDFPage: {
++            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 1);
++            if(!context || !page ||
++               CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
++            CGContextDrawPDFPage(context, page);
++            SyncBitmapBacking(context, backing);
++            return 1;
++        }
+     }
+     return 0;
+ }
+diff --git a/HostFrameworks/CoreMedia/CoreMedia.mm b/HostFrameworks/CoreMedia/CoreMedia.mm
+index 2e2dd65..d70dc10 100644
+--- a/HostFrameworks/CoreMedia/CoreMedia.mm
++++ b/HostFrameworks/CoreMedia/CoreMedia.mm
+@@ -182,6 +182,147 @@ extern "C" u32 LC32_CoreMedia_Dispatch(u32 operation, u32 guestCall) {
+             };
+             return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
+         }
++        case LC32CMSampleBufferGetDataBuffer: {
++            if(call.slotCount != 1) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            CMBlockBufferRef blockBuffer = sampleBuffer
++                ? CMSampleBufferGetDataBuffer(sampleBuffer) : nullptr;
++            return blockBuffer ? [(id)blockBuffer guest_self] : 0;
++        }
++        case LC32CMBlockBufferGetDataLength: {
++            if(call.slotCount != 1) return 0;
++            auto blockBuffer = Object<CMBlockBufferRef>(call.slots[0]);
++            if(!blockBuffer) return 0;
++            const size_t length = CMBlockBufferGetDataLength(blockBuffer);
++            return length > UINT32_MAX ? 0 : u32(length);
++        }
++        case LC32CMBlockBufferCopyDataBytes: {
++            if(call.slotCount != 4)
++                return u32(kCMBlockBufferBadLengthParameterErr);
++            auto blockBuffer = Object<CMBlockBufferRef>(call.slots[0]);
++            const size_t offset = size_t(call.slots[1]);
++            const size_t length = size_t(call.slots[2]);
++            const u32 destination = u32(call.slots[3]);
++            if(!blockBuffer)
++                return u32(kCMBlockBufferStructureAllocationFailedErr);
++            if(length > MaxBytes || (length && !Range(destination, length)))
++                return u32(kCMBlockBufferBadLengthParameterErr);
++            if(!length)
++                return u32(CMBlockBufferCopyDataBytes(blockBuffer, offset, 0,
++                    nullptr));
++            std::vector<uint8_t> bytes(length);
++            const OSStatus status = CMBlockBufferCopyDataBytes(blockBuffer,
++                offset, length, bytes.data());
++            if(status != kCMBlockBufferNoErr) return u32(status);
++            if(Dynarmic_mem_1write(destination, length, (char *)bytes.data()))
++                return u32(kCMBlockBufferBadPointerParameterErr);
++            return u32(kCMBlockBufferNoErr);
++        }
++        case LC32CMBlockBufferIsRangeContiguous: {
++            if(call.slotCount != 3) return 0;
++            auto blockBuffer = Object<CMBlockBufferRef>(call.slots[0]);
++            if(!blockBuffer) return 0;
++            return CMBlockBufferIsRangeContiguous(blockBuffer,
++                size_t(call.slots[1]), size_t(call.slots[2])) ? 1 : 0;
++        }
++        case LC32CMSampleBufferGetNumSamples: {
++            if(call.slotCount != 1) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            if(!sampleBuffer) return 0;
++            return u32(int32_t(CMSampleBufferGetNumSamples(sampleBuffer)));
++        }
++        case LC32CMSampleBufferGetTotalSampleSize: {
++            if(call.slotCount != 1) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            if(!sampleBuffer) return 0;
++            const size_t total = CMSampleBufferGetTotalSampleSize(sampleBuffer);
++            return total > UINT32_MAX ? 0 : u32(total);
++        }
++        case LC32CMSampleBufferGetSampleSize: {
++            if(call.slotCount != 2) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            if(!sampleBuffer) return 0;
++            const size_t size = CMSampleBufferGetSampleSize(sampleBuffer,
++                static_cast<CMItemIndex>(int64_t(call.slots[1])));
++            return size > UINT32_MAX ? 0 : u32(size);
++        }
++        case LC32CMSampleBufferGetDuration: {
++            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
++            const u32 output = u32(call.slots[1]);
++            if(!Range(output, sizeof(LC32CoreMediaTime))) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            const CMTime time = sampleBuffer
++                ? CMSampleBufferGetDuration(sampleBuffer) : kCMTimeInvalid;
++            LC32CoreMediaTime wire = {
++                time.value, time.timescale, time.flags, time.epoch,
++            };
++            return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
++        }
++        case LC32CMSampleBufferGetDecodeTimeStamp: {
++            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
++            const u32 output = u32(call.slots[1]);
++            if(!Range(output, sizeof(LC32CoreMediaTime))) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            const CMTime time = sampleBuffer
++                ? CMSampleBufferGetDecodeTimeStamp(sampleBuffer)
++                : kCMTimeInvalid;
++            LC32CoreMediaTime wire = {
++                time.value, time.timescale, time.flags, time.epoch,
++            };
++            return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
++        }
++        case LC32CMSampleBufferGetFormatDescription: {
++            if(call.slotCount != 1) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            CMFormatDescriptionRef format = sampleBuffer
++                ? CMSampleBufferGetFormatDescription(sampleBuffer) : nullptr;
++            return format ? [(id)format guest_self] : 0;
++        }
++        case LC32CMSampleBufferDataIsReady: {
++            if(call.slotCount != 1) return 0;
++            auto sampleBuffer = SampleBuffer(call);
++            return sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer) ? 1 : 0;
++        }
++        case LC32CMSampleBufferInvalidate: {
++            if(call.slotCount != 1 || !call.slots[0])
++                return u32(kCMSampleBufferError_RequiredParameterMissing);
++            return u32(CMSampleBufferInvalidate(SampleBuffer(call)));
++        }
++        case LC32CMAudioFormatDescriptionGetStreamBasicDescription: {
++            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
++            const u32 output = u32(call.slots[1]);
++            if(!Range(output, sizeof(AudioStreamBasicDescription))) return 0;
++            auto desc = Object<CMAudioFormatDescriptionRef>(call.slots[0]);
++            const AudioStreamBasicDescription *asbd = desc
++                ? CMAudioFormatDescriptionGetStreamBasicDescription(desc)
++                : nullptr;
++            if(!asbd) return 0;
++            static_assert(sizeof(AudioStreamBasicDescription) == 40);
++            return Dynarmic_mem_1write(output, sizeof(*asbd),
++                (char *)const_cast<AudioStreamBasicDescription *>(asbd)) == 0;
++        }
++        case LC32CMVideoFormatDescriptionGetDimensions: {
++            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
++            const u32 output = u32(call.slots[1]);
++            if(!Range(output, sizeof(CMVideoDimensions))) return 0;
++            auto desc = Object<CMVideoFormatDescriptionRef>(call.slots[0]);
++            const CMVideoDimensions dims = desc
++                ? CMVideoFormatDescriptionGetDimensions(desc)
++                : CMVideoDimensions{0, 0};
++            static_assert(sizeof(CMVideoDimensions) == 8);
++            return Dynarmic_mem_1write(output, sizeof(dims),
++                (char *)const_cast<CMVideoDimensions *>(&dims)) == 0;
++        }
++        case LC32CMFormatDescriptionGetMediaType: {
++            if(call.slotCount != 1) return 0;
++            auto desc = Object<CMFormatDescriptionRef>(call.slots[0]);
++            return desc ? u32(CMFormatDescriptionGetMediaType(desc)) : 0;
++        }
++        case LC32CMFormatDescriptionGetMediaSubType: {
++            if(call.slotCount != 1) return 0;
++            auto desc = Object<CMFormatDescriptionRef>(call.slots[0]);
++            return desc ? u32(CMFormatDescriptionGetMediaSubType(desc)) : 0;
++        }
+         default:
+             return 0;
+     }
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index a5bea6a..767aac1 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -69,6 +69,15 @@ constexpr GLenum kGlRgba16F = 0x881Au;
+ constexpr GLenum kGlRgb16F = 0x881Bu;
+ constexpr GLenum kGlR16F = 0x822Du;
+ constexpr GLenum kGlRg16F = 0x822Fu;
++constexpr GLenum kGlRgba32F = 0x8814u;
++constexpr GLenum kGlRgb32F = 0x8815u;
++constexpr GLenum kGlR32F = 0x822Eu;
++constexpr GLenum kGlRg32F = 0x8230u;
++constexpr GLenum kGlBgraExt = 0x80E1u;
++constexpr GLenum kGlSrgbExt = 0x8C40u;
++constexpr GLenum kGlSrgb8 = 0x8C41u;
++constexpr GLenum kGlSrgbAlphaExt = 0x8C42u;
++constexpr GLenum kGlSrgb8Alpha8 = 0x8C43u;
+ constexpr GLenum kGlRed = 0x1903u;
+ constexpr GLenum kGlRg = 0x8227u;
+ constexpr GLenum kGlTextureCompareModeExt = 0x884Cu;
+@@ -805,6 +814,7 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
+ #ifdef GL_RGB_INTEGER
+         case GL_RGB_INTEGER:
+ #endif
++        case kGlSrgbExt:
+             components = 3;
+             break;
+         case GL_RGBA:
+@@ -816,6 +826,7 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
+ #else
+         case 0x80E1:
+ #endif
++        case kGlSrgbAlphaExt:
+             components = 4;
+             break;
+ #ifdef GL_DEPTH_STENCIL
+@@ -1556,7 +1567,8 @@ BOOL ReconcileDrawableStorage(EAGLContext *context, NSUInteger target,
+         NSString *format = layer.drawableProperties[kEAGLDrawablePropertyColorFormat];
+         if(!result && layer && (!format ||
+                 [format isEqual:kEAGLColorFormatRGBA8] ||
+-                [format isEqual:kEAGLColorFormatRGB565])) {
++                [format isEqual:kEAGLColorFormatRGB565] ||
++                [format isEqual:kEAGLColorFormatSRGBA8])) {
+             if(previous && (CurrentContextIsES1()
+                     ? glIsRenderbufferOES(previous) : glIsRenderbuffer(previous))) {
+                 // Old engines can allocate a fresh buffer on every layout,
+@@ -1693,6 +1705,7 @@ struct MappedBufferEntry {
+     size_t length = 0;
+     bool writable = false;
+     bool flushExplicit = false;
++    bool uploadWithSubDataOnUnmap = false;
+ };
+ 
+ std::mutex mappedBufferMutex;
+@@ -1870,7 +1883,9 @@ GLenum TranslateHalfFloatTypeForCurrentContext(GLenum type) {
+ }
+ 
+ GLenum PromoteRenderbufferInternalFormat(GLenum internalformat) {
+-    if(internalformat == GL_RGBA) return kGlRgba8Oes;
++    if(internalformat == GL_RGBA || internalformat == kGlBgraExt) {
++        return kGlRgba8Oes;
++    }
+     if(internalformat == GL_RGB) return kGlRgb8Oes;
+     return internalformat;
+ }
+@@ -1905,6 +1920,45 @@ void NormalizeTexImageInternalFormatForES3(GLint &internalformat,
+         }
+         return;
+     }
++    if(ifmt == kGlSrgbExt) {
++        internalformat = static_cast<GLint>(kGlSrgb8);
++        return;
++    }
++    if(ifmt == kGlSrgbAlphaExt) {
++        internalformat = static_cast<GLint>(kGlSrgb8Alpha8);
++        return;
++    }
++    if(type == GL_FLOAT) {
++        switch(ifmt) {
++            case GL_RGBA:
++                internalformat = static_cast<GLint>(kGlRgba32F);
++                break;
++            case GL_RGB:
++                internalformat = static_cast<GLint>(kGlRgb32F);
++                break;
++            case GL_LUMINANCE_ALPHA:
++                internalformat = static_cast<GLint>(kGlRg32F);
++                if(format == GL_LUMINANCE_ALPHA) format = kGlRg;
++                break;
++            case GL_LUMINANCE:
++                internalformat = static_cast<GLint>(kGlR32F);
++                if(format == GL_LUMINANCE) format = kGlRed;
++                break;
++            case GL_ALPHA:
++                internalformat = static_cast<GLint>(kGlR32F);
++                if(format == GL_ALPHA) format = kGlRed;
++                break;
++            case kGlRed:
++                internalformat = static_cast<GLint>(kGlR32F);
++                break;
++            case kGlRg:
++                internalformat = static_cast<GLint>(kGlRg32F);
++                break;
++            default:
++                break;
++        }
++        return;
++    }
+     if(type == kGlHalfFloat || type == kGlHalfFloatOes) {
+         switch(ifmt) {
+             case GL_RGBA:
+@@ -3127,22 +3181,65 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
+             return 0;
+         }
+         const GLenum access = SlotU32(call, 1);
++        bool uploadWithSubDataOnUnmap = false;
+         if(guestPointer && signedLength > 0 &&
+            access == GL_WRITE_ONLY_OES) {
+-            GLvoid *snapshot = glMapBufferRangeEXT(target, 0,
+-                signedLength, GL_MAP_READ_BIT_EXT);
+-            if(!snapshot) return 0;
+-            const bool copied = WriteGuestBytes(guestPointer, snapshot,
+-                static_cast<size_t>(signedLength));
+-            const GLboolean unmapped = glUnmapBufferOES(target);
+-            if(!copied) return 0;
+-            if(unmapped == GL_FALSE) {
+-                SetBridgeError(GL_INVALID_OPERATION);
+-                return 0;
++            bool snapshotted = false;
++            if(!CurrentContextIsES1()) {
++                PreservePendingGLErrors();
++                GLvoid *snapshot = glMapBufferRangeEXT(target, 0,
++                    signedLength, GL_MAP_READ_BIT_EXT);
++                if(snapshot) {
++                    const bool copied = WriteGuestBytes(guestPointer, snapshot,
++                        static_cast<size_t>(signedLength));
++                    const GLboolean unmapped = glUnmapBufferOES(target);
++                    if(!copied) return 0;
++                    if(unmapped == GL_FALSE) {
++                        SetBridgeError(GL_INVALID_OPERATION);
++                        return 0;
++                    }
++                    snapshotted = true;
++                } else {
++                    (void)glGetError();
++                }
++            }
++            if(!snapshotted) {
++                std::vector<uint8_t> zeros(static_cast<size_t>(signedLength), 0);
++                if(!WriteGuestBytes(guestPointer, zeros.data(), zeros.size())) {
++                    return 0;
++                }
++            }
++        }
++        if(CurrentContextIsES1() && access == GL_WRITE_ONLY_OES) {
++            uploadWithSubDataOnUnmap = true;
++            writable = true;
++        } else {
++            nativePointer = glMapBufferOES(target, access);
++            writable = access == GL_WRITE_ONLY_OES;
++            if(!nativePointer && access == GL_WRITE_ONLY_OES) {
++                (void)glGetError();
++                uploadWithSubDataOnUnmap = true;
+             }
+         }
+-        nativePointer = glMapBufferOES(target, access);
+-        writable = access == GL_WRITE_ONLY_OES;
++        if(!nativePointer && !uploadWithSubDataOnUnmap) return 0;
++
++        if(!guestPointer) {
++            if(nativePointer) glUnmapBufferOES(target);
++            SetBridgeError(signedLength > 0 ? GL_OUT_OF_MEMORY
++                                            : GL_INVALID_OPERATION);
++            return 0;
++        }
++
++        try {
++            mappedBuffers.push_back({sharegroupKey, target, buffer, nativePointer,
++                guestPointer, static_cast<size_t>(signedLength), writable,
++                flushExplicit, uploadWithSubDataOnUnmap});
++        } catch(const std::bad_alloc &) {
++            if(nativePointer) glUnmapBufferOES(target);
++            SetBridgeError(GL_OUT_OF_MEMORY);
++            return 0;
++        }
++        return 1;
+     }
+     if(!nativePointer) return 0;
+ 
+@@ -6574,6 +6671,9 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
+                 if([value isEqual:@"EAGLColorFormat8888"] ||
+                         [value isEqual:@"EAGLColorFormatRGBA8"]) {
+                     normalizedValue = kEAGLColorFormatRGBA8;
++                } else if([value isEqual:kEAGLColorFormatSRGBA8] ||
++                        [value isEqual:@"EAGLColorFormatSRGBA8"]) {
++                    normalizedValue = kEAGLColorFormatSRGBA8;
+                 } else if([value isEqual:kEAGLColorFormatRGB565] ||
+                         [value isEqual:@"EAGLColorFormat565"] ||
+                         [value isEqual:@"EAGLColorFormatRGB565"]) {
+@@ -7194,6 +7294,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                             width, height);
+                     }
+                     MarkBoundRenderbufferSingleSampleMsaa(target);
++                    RecordBoundRenderbufferStorageFormat(target, internalformat,
++                        width, height);
+                 } else if(msaaError != GL_NO_ERROR) {
+                     SetBridgeError(msaaError);
+                 } else {
+@@ -8858,18 +8960,39 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                     buffer);
+                 if(mapped != mappedBuffers.end()) {
+                     guestPointer = mapped->guestPointer;
+-                    if(mapped->writable && !mapped->flushExplicit &&
+-                       mapped->length) {
+-                        std::vector<uint8_t> bytes;
+-                        copySucceeded = ReadGuestBytes(mapped->guestPointer,
+-                            mapped->length, bytes);
+-                        if(copySucceeded)
+-                            memcpy(mapped->nativePointer, bytes.data(),
+-                                mapped->length);
+-                    }
++                    const bool uploadWithSubData = mapped->uploadWithSubDataOnUnmap;
++                    const bool writable = mapped->writable;
++                    const bool flushExplicit = mapped->flushExplicit;
++                    const size_t length = mapped->length;
++                    GLvoid *nativePointer = mapped->nativePointer;
+                     mappedBuffers.erase(mapped);
++                    if(uploadWithSubData) {
++                        if(writable && length) {
++                            std::vector<uint8_t> bytes;
++                            copySucceeded = ReadGuestBytes(guestPointer,
++                                length, bytes);
++                            if(copySucceeded) {
++                                glBufferSubData(U(0), 0,
++                                    static_cast<GLsizeiptr>(length),
++                                    bytes.data());
++                                result = GL_TRUE;
++                            }
++                        } else {
++                            result = GL_TRUE;
++                        }
++                    } else {
++                        if(writable && !flushExplicit && length) {
++                            std::vector<uint8_t> bytes;
++                            copySucceeded = ReadGuestBytes(guestPointer,
++                                length, bytes);
++                            if(copySucceeded && nativePointer)
++                                memcpy(nativePointer, bytes.data(), length);
++                        }
++                        result = glUnmapBufferOES(U(0));
++                    }
++                } else {
++                    result = glUnmapBufferOES(U(0));
+                 }
+-                result = glUnmapBufferOES(U(0));
+             }
+             WriteGuestArray(U(1), &guestPointer, 1);
+             return copySucceeded ? result : GL_FALSE;
+@@ -8940,6 +9063,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                 GLenum format = U(7);
+                 const GLenum type =
+                     TranslateHalfFloatTypeForCurrentContext(U(8));
++                if(static_cast<GLenum>(internalformat) == kGlBgraExt &&
++                   format == kGlBgraExt) {
++                    internalformat = GL_RGBA;
++                }
+                 NormalizeTexImageInternalFormatForES3(
+                     internalformat, format, type);
+                 glTexImage3D(U(0), I(1), internalformat, I(3), I(4), I(5), I(6),

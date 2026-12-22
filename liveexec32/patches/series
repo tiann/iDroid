@@ -36,3 +36,7 @@ uikit-avplayer-overlay-v2-controls-passthrough-repeat-state.patch
 0034-LC32-harden-CP15-coprocessors-guard-JIT-Run-Step-ali.patch
 0035-LC32-add-CPU-hints-sysctl-fs-ABI-fixes-Mach-MIG-hand.patch
 0036-Frameworks-bridge-AudioServices-add-OpenAL-exts-UIKi.patch
+0037-Generator-Bridge-auto-load-bridged-host-frameworks-a.patch
+0038-LC32-scale-host_statistics-16K-4K-add-MIG-vm-notify-.patch
+0039-Media-GFX-fix-GLES-sRGB-float-mapBuffer-SRGBA8-bidir.patch
+0040-Security-TCC-add-per-app-persistent-Keychain-MediaPl.patch
