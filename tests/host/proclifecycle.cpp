@@ -227,17 +227,40 @@ void refs(int32_t expected) {
   check(ipc::g->ports[retained_port].srights == expected, "another task's send rights preserved");
 }
 
+void reused_pid_slot() {
+  shm::Hold h(p::g->lock);
+  auto& slot = p::g->procs[p::kMaxProcs - 1];
+  check(!slot.used, "last process slot free before the first fork");
+  const int32_t saved = slot.pid;
+  slot.used = true;
+  slot.pid = p::g->next_pid;
+  const auto pid = slot.pid;
+  check(p::by_pid(pid) == &slot, "lookup finds a distant slot");
+  slot.used = false;
+  check(!p::by_pid(pid), "unused slot with its old pid is ignored");
+  slot.used = true;
+  slot.pid = pid + 1;
+  check(!p::by_pid(pid) && p::by_pid(pid + 1) == &slot, "reused slot names only the new pid");
+  slot.used = false;
+  slot.pid = saved;
+}
+
 void idle_children() {
   Child a = child(false, false), b = child(false, false);
+  check(p::host_pid_of(p::self_pid()) == getpid(), "own process lookup");
   all_probes = pid_probes = 0;
   check(p::poll_children() && all_probes == 1 && pid_probes == 0, "single idle group probe");
   for (const Child& c : {a, b}) {
+    check(p::host_pid_of(c.pid) == c.host && p::host_pid_of(c.pid) == c.host,
+          "repeated lookup finds the live child");
     byte(c.go, true); close(c.go);
     host_ended(c);
     p::poll_children();
+    check(p::host_pid_of(c.pid) == -1, "exited child has no live host pid");
     check(ipc::pid_of_task(c.task) == -1, "observer collected task");
     int status;
     check(!wait_guest(c.pid, 0, &status).err && status == (17 << 8), "probe preserved guest status");
+    check(p::host_pid_of(c.pid) == -1, "reaped child stays absent");
   }
   refs(baseline_refs);
   puts("ok idle group probe and guest-owned status");
@@ -1418,6 +1441,7 @@ int main(int argc, char** argv) {
   baseline_refs = ipc::g->ports[retained_port].srights;
   const char* group = argc > 1 ? argv[1] : "all";
   if (!strcmp(group, "all") || !strcmp(group, "pending")) {
+    reused_pid_slot();
     idle_children();
     pending_waits();
     pending_autoreap();

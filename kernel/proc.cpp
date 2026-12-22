@@ -485,8 +485,20 @@ void set_comm(Proc& p, const char* full_path) {
 }
 
 Proc* by_pid(int32_t pid) {
-  for (auto& p : g->procs)
-    if (p.used && p.pid == pid) return &p;
+  // VM reads can name the same task thousands of times during launch.
+  // Keep only a slot hint, never a Proc pointer or the host pid. Recheck
+  // both fields under the caller's lock after fork, reaping or slot reuse.
+  if (self().used && self().pid == pid) return &self();
+  static thread_local int last = 0;
+  Proc& recent = g->procs[last];
+  if (recent.used && recent.pid == pid) return &recent;
+  for (int i = 0; i < kMaxProcs; ++i) {
+    Proc& p = g->procs[i];
+    if (p.used && p.pid == pid) {
+      last = i;
+      return &p;
+    }
+  }
   return nullptr;
 }
 
