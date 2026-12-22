@@ -541,8 +541,9 @@ int guest_env(const char* gpath, const char** out) {
   }
   // Only SpringBoard draws the shared status bar. Keep the stock selection
   // for islands and 3x screens, and respect explicit developer overrides.
-  if (identity::phone() && identity::display_scale() == 2 && !iokit::g_dynamic_island &&
-      !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
+  if (identity::phone() && identity::display_scale() == 2 &&
+      !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") &&
+      !iokit::has_dynamic_island()) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];

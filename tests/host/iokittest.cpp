@@ -1891,6 +1891,7 @@ int main() {
     pid_t child = fork();
     if (child == 0) {
       iokit::g_dynamic_island = true;
+      expect("requested island", iokit::has_dynamic_island(), 1);
       iokit::g_panel_width = 786;
       iokit::g_panel_height = 1704;
       std::string match;
@@ -1915,6 +1916,27 @@ int main() {
     }
     int status = 0;
     expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+
+  // SpringBoard can query the firmware shape before any IOKit request.
+  {
+    snprintf(file, sizeof file, "%s/registry.bin", dir);
+    auto write_registry = [&](const std::string& bytes) {
+      FILE* f = fopen(file, "wb");
+      if (!f) return false;
+      bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+      return fclose(f) == 0 && ok;
+    };
+    for (auto& [key, value] : product.dict)
+      if (key == "props") value.dict.emplace_back("island-notch-location", Val::data(std::string("\1\0\0\0", 4)));
+    std::string native("\xd3\x00\x00\x00", 4);
+    encode(product, true, native);
+    if (!write_registry(native)) return 2;
+    pid_t child = fork();
+    if (child == 0) _exit(iokit::has_dynamic_island() ? 0 : 1);
+    int status = 0;
+    expect("native island without override", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    if (!write_registry(registry)) return 2;
   }
 
   // Run before the parent's first IOKit call so these threads race on load().
@@ -1993,6 +2015,7 @@ int main() {
     put32(island, 16);
     expect("no island without --dynamic-island",
            ask(2812, static_cast<uint32_t>(node), island), kIOReturnNoResources);
+    expect("notched firmware without override", iokit::has_dynamic_island(), 0);
   }
   std::string text;
   putCStr(text, "Text");
