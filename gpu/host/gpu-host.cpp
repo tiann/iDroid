@@ -1677,7 +1677,7 @@ class Host {
     uint64_t seqno, offset, bytes;
   };
 
-  static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
+  static constexpr uint64_t kReturnBytes = 32 * 1024 * 1024;
   static constexpr size_t kReturnSlots = 8;
 
   // Under blocks_lock_. Keep the synchronous Free guarantee under pressure:
@@ -1685,11 +1685,16 @@ class Host {
   // than the budget for waiting on unrelated releases. Use the last free span
   // as a cheap sufficient test, leaving room for a full batch and alignment.
   // The offset's low bit is at least as large as the original alignment.
-  bool room_to_defer(uint64_t offset) const {
-    if (free_.empty() || !offset) return false;
+  bool room_to_defer(uint64_t offset, uint64_t bytes) const {
+    if (free_.empty() || !offset || returns_count_ == returns_.size()) return false;
     const uint64_t align = offset & -offset;
     const uint64_t spare = free_.rbegin()->second;
-    return spare >= align - 1 && spare - (align - 1) >= returns_.size() * kDeferredBlock;
+    if (spare < align - 1 || spare - (align - 1) < kReturnBytes) return false;
+    // A single texture can exceed an equal share of the budget. Count
+    // bytes across all contexts, including replies still being cleared.
+    uint64_t available = kReturnBytes;
+    for (size_t i = 0; i < returns_count_; ++i) available -= returns_[i].bytes;
+    return bytes <= available;
   }
 
   void finish_return(const BlockReturn& block) {
@@ -1715,11 +1720,11 @@ class Host {
       block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
     }
     // Never hold the producer lock while taking the allocator lock or waiting.
-    if (surfaces_in_place_ && !had_queue && block.bytes <= kDeferredBlock) {
+    if (surfaces_in_place_ && !had_queue && block.bytes <= kReturnBytes) {
       std::lock_guard<std::mutex> blocks(blocks_lock_);
-      if (room_to_defer(block.offset)) {
+      if (room_to_defer(block.offset, block.bytes)) {
         std::lock_guard<std::mutex> hold(lock_);
-        if (!c.closed && returns_count_ < returns_.size()) {
+        if (!c.closed) {
           ++c.calls;  // Pin this context through the reply, including across detach().
           returns_[returns_count_] = block;
           ++returns_count_;

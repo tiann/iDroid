@@ -101,7 +101,11 @@ static void exercise(unsigned worker) {
     for (unsigned run = 0; run < 6; ++run) {
       std::vector<Block> blocks;
       for (unsigned i = 0; i < 13; ++i) {
-        size_t size = i < 10 ? page * (i + 1) : (i < 12 ? 4 << 20 : (4 << 20) + page);
+        // Exercise mixed returns just above 4 MiB, as well as a block
+        // larger than the entire deferred byte budget on the last round.
+        size_t size = i < 10 ? page * (i + 1) : 4 << 20;
+        if (i == 11) size = 285 * page;
+        if (i == 12) size = run == 5 ? (32 << 20) + page : 310 * page;
         rq.selector = allocate;
         rq.scalars_in = 2;
         rq.scalars_out = 1;
@@ -124,7 +128,7 @@ static void exercise(unsigned worker) {
         mapped += size;
       }
       // Leave some live blocks to close_context in the last round. Also close with
-      // small asynchronous releases freshly submitted, after the large synchronous one.
+      // small asynchronous releases freshly submitted, after the oversized one.
       for (size_t i = blocks.size(); i-- > 0;) {
         Block& b = blocks[i];
         for (size_t j = 0; j < b.bytes; j += page) {

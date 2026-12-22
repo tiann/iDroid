@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-SOURCE = (Path(__file__).resolve().parents[2] / 'gpu/host/gpu-host.cpp').read_text()
+SOURCE = (Path(__file__).resolve().parents[2] / 'gpu/host/gpu-host.cpp').read_text(encoding='utf-8')
 
 
 def methods(first, after):
@@ -156,7 +156,52 @@ void closing_client() {
   }
 }
 
+void mixed_sizes() {
+  Host h;
+  Client c, other;
+  constexpr uint64_t frame = 4560 * 1024;
+  constexpr uint64_t budget = 32 << 20;
+  constexpr uint64_t page = 16384;
+  h.free_[64 * block] = 32 * block;
+  for (unsigned i = 0; i < 3; ++i) h.return_block(c, {page + i * frame, frame}, false);
+  assert(c.calls == 3 && !h.answered && h.returns_count_ == 3);
+  // Another context can consume exactly the remaining budget, no more.
+  h.return_block(other, {page + 3 * frame, budget - 3 * frame}, false);
+  assert(other.calls == 1 && h.returns_count_ == 4 && !h.answered);
+  h.return_block(c, {page + budget, page}, false);
+  assert(h.answered == 5 && h.cleared == page + budget && h.returns_count_ == 4);
+  // The second release finishes first. Only its bytes become available.
+  h.waiters_.at(2).done = true;
+  const size_t ready = h.ready_return();
+  assert(ready == 1);
+  h.pop_return(ready);
+  h.return_block(other, {page + budget + block, frame}, false);
+  assert(other.calls == 2 && c.calls == 2 && h.returns_count_ == 4 && h.answered == 5);
+}
+
+void return_limits() {
+  Host h;
+  Client c;
+  constexpr uint64_t page = 16384;
+  // Even a small release requires the full reserve after alignment.
+  h.free_[64 * block] = 8 * block + page - 2;
+  assert(!h.room_to_defer(page, page));
+  ++h.free_[64 * block];
+  assert(h.room_to_defer(page, 8 * block));
+  h.free_[64 * block] = 32 * block;
+  // A single oversized block stays synchronous even with room in the queue.
+  h.return_block(c, {block, 8 * block + page}, false);
+  assert(!c.calls && h.answered == 1 && h.cleared == block);
+  for (unsigned i = 1; i <= 8; ++i) h.return_block(c, {i * page, page}, false);
+  assert(c.calls == 8 && h.returns_count_ == 8 && h.answered == 1);
+  // A byte budget cannot replace the limit on outstanding control replies.
+  h.return_block(c, {9 * page, page}, false);
+  assert(h.returns_count_ == 8 && h.answered == 10 && h.cleared == 9 * page);
+}
+
 int main() {
+  mixed_sizes();
+  return_limits();
   delayed_coalescing();
   first_fit_order();
   closing_client();
