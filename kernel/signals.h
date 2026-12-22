@@ -230,6 +230,8 @@ extern "C" void idroid_enter_guest_state(const uint64_t* state) __attribute__((n
 extern "C" void idroid_fast_svc_entry();
 // Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_store32(void* addr, uint32_t value);
+// Compare an aligned guest word, returning 1 for equal, 0 for changed or -1 on fault.
+extern "C" int idroid_guest_equal32(const void* addr, uint32_t expected);
 // Fault-contained copy into guest memory: returns 0, or -1 when a store faults.
 extern "C" int idroid_guest_write(void* dst, const void* src, size_t n);
 // Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).

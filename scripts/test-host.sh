@@ -44,6 +44,7 @@ PREBUILT_TESTS="
 HOST_TESTS="
   machotest
   loaderheadertest
+  ulocktest
   pathtest
   credtest
   proccredtest
@@ -239,6 +240,7 @@ if [ -x "$CXX" ]; then
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test machotest      tests/host/machotest.cpp
   link_test loaderheadertest tests/host/loaderheadertest.cpp
+  link_test ulocktest       tests/host/ulocktest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -463,6 +465,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/frametracetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/frametracetest.cpp -o build/host/frametracetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/ulocktest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/ulocktest.cpp -o build/host/ulocktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/framepacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

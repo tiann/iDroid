@@ -1813,7 +1813,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     errno = saved_errno;
     if (handled) return;
   }
-  // A fault accessing a guest word in store32 or cas32 returns -1.
+  // Fault-contained guest memory helpers return -1 on an inaccessible address.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
       pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {

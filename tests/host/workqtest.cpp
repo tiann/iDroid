@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -669,6 +670,60 @@ bool run_in_fork(bool (*fn)()) {
 }
 
 // ---- Constrained active-concurrency cap, BlockingGuard admission, and error cleanup ----
+// This runs in its own child, so the hooks below cannot affect the worker tests.
+bool test_ulock_admission() {
+  using namespace idroid;
+  static uint64_t addr = 0x170000000ull;
+  if (vm::map_anon(&addr, vm::kPage, 0, 1 /* ANYWHERE */, PROT_READ | PROT_WRITE)) return false;
+  auto* word = reinterpret_cast<uint32_t*>(addr);
+  *word = 1;
+  install_signal_handlers();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
+  static unsigned entered, left;
+  static uint64_t remaining;
+  threads::t_constrained_worker = true;
+  threads::g_blocking_enter = [](bool* active) {
+    ++entered;
+    *active = true;
+    if (entered != 1) return;
+    // The outer waiter has registered. Simulate a release between its
+    // probe and the atomic futex wait, then a second stale waiter.
+    *reinterpret_cast<uint32_t*>(addr) = 2;
+    ucontext_t nested{};
+    trap::Ctx other{&nested, current_thread()};
+    const uint64_t args[] = {2, addr, 1, 1000};
+    auto result = trap::bsd(other, gen::B_ulock_wait, args);
+    remaining = result.err ? UINT64_MAX : result.v0;
+  };
+  threads::g_blocking_leave = [](bool active) {
+    if (active) ++left;
+  };
+  auto wait = [&](unsigned op, uint64_t at, uint64_t expected) {
+    const uint64_t args[] = {op, at, expected, 1000000};
+    return trap::bsd(ctx, gen::B_ulock_wait2, args);
+  };
+  // A stale comparison only reads the lock and must not require write access.
+  if (mprotect(word, vm::kPage, PROT_READ)) return false;
+  for (unsigned op : {1u, 2u, 0x01000002u}) {
+    auto stale = wait(op, addr, 0);
+    if (stale.err || stale.v0 || entered) return false;
+  }
+  if (mprotect(word, vm::kPage, PROT_READ | PROT_WRITE)) return false;
+  auto raced = wait(2, addr, 0x100000001ull);  // only the low word is compared
+  if (raced.err || raced.v0 || remaining != 1 || entered != 1 || left != 1) return false;
+  if (wait(2, addr, 2).err != darwin::ETIMEDOUT_ || entered != 2 || left != 2) return false;
+  auto drained = wait(2, addr, 1);
+  if (drained.err || drained.v0 || entered != 2) return false;
+  auto shared = wait(3, addr, 1);
+  if (shared.err || shared.v0 || entered != 3 || left != 3) return false;
+  if (wait(1, addr + 1, 0).err != darwin::EINVAL_) return false;
+  if (mprotect(word, vm::kPage, PROT_NONE)) return false;
+  if (wait(2, addr, 1).err != darwin::EFAULT_) return false;
+  auto fault = wait(0x01000001u, addr, 1);
+  return !fault.err && fault.v0 == -uint64_t(darwin::EFAULT_) && entered == left;
+}
+
 std::atomic<int> g_cap_in_flight{0};
 std::atomic<int> g_cap_peak{0};
 std::atomic<int> g_cap_done{0};
@@ -1504,6 +1559,7 @@ int main() {
   proc::init_first(1);
   vm::reserve_all();
   commpage::install();
+  if (!run_in_fork(test_ulock_admission)) return 1;
   if (!run_in_fork(test_worker_reminted_port)) return 1;
   if (!run_in_fork(test_workloop_servicer_rebind)) return 1;
   if (!run_in_fork(test_repeated_drop_bounded_ports)) return 1;

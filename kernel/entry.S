@@ -326,6 +326,18 @@ idroid_guest_store32:
     ret
     .size idroid_guest_store32, .-idroid_guest_store32
 
+// int idroid_guest_equal32(const void* addr, uint32_t expected)
+// An aligned ulock probe must not write to the guest or fault the host.
+// Return 1 for equal, 0 for changed, or -1 through guest_word_recover.
+    .globl idroid_guest_equal32
+    .type idroid_guest_equal32, %function
+idroid_guest_equal32:
+    ldar w2, [x0]
+    cmp w2, w1
+    cset w0, eq
+    ret
+    .size idroid_guest_equal32, .-idroid_guest_equal32
+
 // int idroid_guest_write(void* dst, const void* src, size_t n)
 // Copies n bytes into guest memory. A store that cannot be made (unmapped or
 // write-protected guest page; CoW writes are retried by the signal handler) faults
