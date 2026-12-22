@@ -585,7 +585,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /**
      * Excludes 200 dp (Android's per-edge cap) along the left edge — and along the right edge
-     * unless the user enabled right-edge-to-Home — from Android system Back gestures while iOS is
+     * where the user turned right-edge-to-Home off — from Android system Back gestures while iOS is
      * showing, and clears exclusions while iOS is unavailable so Android Back still exits the task
      * during boot, sleep, or disconnect. Width scales up to Android's active system-gesture inset
      * so high Back-sensitivity settings stay covered, and the strip sits in the lower-middle thumb

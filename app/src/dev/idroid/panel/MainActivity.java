@@ -572,10 +572,10 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Android's back gesture from the left edge — and from the right edge unless right-edge-to-Home
-     * is enabled — is forwarded directly to iOS as an edge swipe as it happens (PanelView.backStart),
+     * Android's back gesture from the left edge — and from the right edge where right-edge-to-Home
+     * is turned off — is forwarded directly to iOS as an edge swipe as it happens (PanelView.backStart),
      * so pages and horizontal gestures follow the finger without Android kicking iOS to Home.
-     * Right-edge swipes when right-edge-to-Home is enabled, or a hardware/3-button back with no
+     * Right-edge swipes with right-edge-to-Home on (the default), or a hardware/3-button back with no
      * edge, go through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
      */
     @android.annotation.TargetApi(34)
@@ -776,13 +776,15 @@ public final class MainActivity extends Activity {
     private boolean pinAttemptedThisResume;
 
     /**
-     * Single shared policy for right-edge gesture handling and exclusion: only iPhone guests
-     * forward right-edge swipes to iOS (unless the user opted into RIGHT_EDGE_HOME). iPad, Watch,
-     * and Mac guests preserve their existing right-edge Back behavior.
+     * Single shared policy for right-edge gesture handling and exclusion: a right-edge swipe is
+     * Home unless the user turned RIGHT_EDGE_HOME off, and then only iPhone guests get it as
+     * iOS's own. Home is the default because Android can take the swipe up from the bottom, and
+     * with gesture navigation there is no back button: this may be the only way Home left.
+     * iPad, Watch, and Mac guests preserve their existing right-edge Back behavior.
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
         return Device.current(c) == Device.PHONE
-                && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, false);
+                && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
     }
 
     private boolean wantsScreenPin() {

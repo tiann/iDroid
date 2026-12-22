@@ -43,7 +43,7 @@ Chosen in the setup guide or added later in Settings → Device. They are instal
 - Boots to the Home Screen in under a minute after the first boot; built-in apps such as Settings, Safari, Camera, Maps and Files open.
 - Internet access through the phone's network connection.
 - Touch, edge gestures (Home, Control Center), volume keys, sound and haptics.
-- Going back and Home: a swipe in from the left edge is iOS's back; a swipe up from the bottom edge, or Android's Back button, goes to the Home Screen. A swipe in from the right edge reaches iOS, unless Settings → Navigation and input → Right-edge back gesture goes Home is on.
+- Going back and Home: a swipe in from the left edge is iOS's back; one from the right edge (Android's Back gesture), or the Back button, goes to the Home Screen. On the iPhone, turning off Settings → Navigation and input → Right-edge back gesture goes Home gives right-edge swipes to iOS.
 - The phone's cameras, location, motion sensors and flashlight; the battery level shows in iOS's status bar.
 - Keyboards, mice and game controllers connected to Android; Bluetooth headsets paired from iOS (Android 17 or later).
 - Files both ways between Android and iOS, and copying text between them.
