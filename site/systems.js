@@ -63,7 +63,8 @@
     what.textContent = card.querySelector(".tag").textContent + " · " + card.querySelector(".state").textContent;
     picked.hash = card.id;
     stage.dataset.sys = card.id;
-    notes.forEach(function (n) { n.hidden = n.classList.contains("drawn") === (card.id === "ios"); });
+    notes.forEach(function (n) { n.hidden = (n.dataset.for || "ios") !== card.id; });
+    stage.dispatchEvent(new CustomEvent("system", { detail: card.id }));
   }
 
   name.addEventListener("click", function () { choose(at + 1); });
