@@ -53,9 +53,52 @@ static void verify(const Image& before, const Image& after, uint64_t bytes) {
 
 static bool run(Index& index, const ThreadReadKey& key, const Image& before, bool stable = true) {
   Image after = before;
-  bool hit = index.rewrite(key, after.data(), [&] { return stable; });
+  bool read = false;
+  bool hit = index.rewrite(key, after.data(), [&] { return stable; }, [&](ThreadReadSites& sites) {
+    read = true;
+    std::array<uint32_t, 17> buf;  // SIMD and scalar tails in the same block.
+    auto block = [&](uint32_t* dst, size_t size, uint64_t offset) {
+      assert(offset + size <= key.length && size <= sizeof(buf));
+      std::memcpy(dst, before.data() + offset / 4, size);
+      return true;
+    };
+    return collect_thread_reads(buf, key.length, block, sites);
+  });
+  assert(!hit || !read);
   verify(before, after, key.length);
   return hit;
+}
+
+static void test_buffered_scan() {
+  const Image src = image();
+  constexpr ThreadReadKey key{1, 2, sizeof(Image), 0, sizeof(Image), 3, 4, 5, 6};
+  enum Scenario { ShortRead, Mismatch, Changed, Stable };
+  for (auto mode : {ShortRead, Mismatch, Changed, Stable}) {
+    Index index;
+    Image mapped = src;
+    unsigned reads = 0;
+    bool reused = index.rewrite(key, mapped.data(), [&] {
+      if (mode != ShortRead) assert(mapped == src);
+      return mode != Changed;
+    }, [&](ThreadReadSites& sites) {
+      std::array<uint32_t, 32> buf;
+      auto block = [&](uint32_t* dst, size_t size, uint64_t off) {
+        assert(mapped == src && off == reads * sizeof(buf) && off + size <= key.length);
+        ++reads;
+        std::memcpy(dst, src.data() + off / 4, size);
+        if (mode == ShortRead && reads == 2) return false;
+        if (mode == Mismatch && off + size == key.length) dst[size / 4 - 1] = 0xd53bd040u;
+        return true;
+      };
+      return collect_thread_reads(buf, key.length, block, sites);
+    });
+    assert(!reused && reads == (mode == ShortRead ? 2u : 9u));
+    verify(src, mapped, sizeof(src));
+    // A failed read can still publish a stable in-place scan. Neither a
+    // mismatched last word nor a failed version check may publish anything.
+    assert(run(index, key, src) == (mode == ShortRead || mode == Stable));
+    assert(run(index, key, src));
+  }
 }
 
 #if defined(__linux__) && defined(__aarch64__)
@@ -68,7 +111,9 @@ static void test_shared_index() {
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "threadreadtest", 1));
   assert(fd >= 0);
   const Image src = image();
-  assert(write(fd, src.data(), sizeof(src)) == sizeof(src));
+  const off_t base = sysconf(_SC_PAGESIZE);
+  assert(base > 0 && pwrite(fd, src.data(), sizeof(src), base) == sizeof(src));
+  assert(lseek(fd, 73, SEEK_SET) == 73);
   for (int attempt = 0; attempt < 2; ++attempt) {
     pid_t pid = fork();
     assert(pid >= 0);
@@ -76,11 +121,18 @@ static void test_shared_index() {
       idroid::shm::reset_after_fork();
       struct stat st;
       assert(!fstat(fd, &st));
-      auto key = thread_read_key(st, 0, sizeof(src));
-      void* mapping = mmap(nullptr, sizeof(src), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+      auto key = thread_read_key(st, base, sizeof(src));
+      void* mapping = mmap(nullptr, sizeof(src), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, base);
       assert(mapping != MAP_FAILED && !std::memcmp(mapping, src.data(), sizeof(src)));
       bool hit = index->rewrite(key, static_cast<uint32_t*>(mapping), [&] {
-        return !fstat(fd, &st) && key == thread_read_key(st, 0, sizeof(src));
+        return !fstat(fd, &st) && key == thread_read_key(st, base, sizeof(src));
+      }, [&](ThreadReadSites& sites) {
+        assert(!attempt);
+        std::array<uint32_t, 64> buf;
+        auto block = [&](uint32_t* dst, size_t size, uint64_t offset) {
+          return pread(fd, dst, size, key.offset + offset) == static_cast<ssize_t>(size);
+        };
+        return collect_thread_reads(buf, key.length, block, sites);
       });
       assert(hit == (attempt == 1));
       Image after;
@@ -93,12 +145,14 @@ static void test_shared_index() {
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   }
   Image disk;
-  assert(pread(fd, disk.data(), sizeof(disk), 0) == sizeof(disk) && disk == src);
+  assert(lseek(fd, 0, SEEK_CUR) == 73);
+  assert(pread(fd, disk.data(), sizeof(disk), base) == sizeof(disk) && disk == src);
   close(fd);
 }
 #endif
 
 int main() {
+  test_buffered_scan();
 #if defined(__linux__) && defined(__aarch64__)
   test_shared_index();
 #endif

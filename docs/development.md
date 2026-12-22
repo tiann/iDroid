@@ -155,9 +155,12 @@ The bundle read index assumes installed executable files are stable while mapped
 The index uses file metadata to detect updates. Only single-link
 regular files opened read-only under an installed `.app` are eligible. Images writable
 by mobile, mappings smaller than 32 MiB and files changed in the current second
-use the normal scan. The first scan records at most 128 positions per image in
-16 shared slots. Reuse checks device, inode, size, mtime, ctime, file range and
-every recorded instruction before writing to the private mapping. Replacement
+use the normal scan. On a miss, the kernel reads the file range in 256 KiB
+blocks and checks the recorded instructions against the private mapping before
+writing. A short read, allocation failure or more than 128 sites falls back to
+the in-place scan. The index holds 16 images per boot. Reuse checks device,
+inode, size, mtime, ctime, file range and every recorded instruction before
+writing to the private mapping. Replacement
 and version changes cause a miss. Avoid the experiment if a host tool can
 modify an installed image in place without updating those timestamps, for
 example through an existing writable mapping. Restart without the option to

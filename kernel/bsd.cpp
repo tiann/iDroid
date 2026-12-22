@@ -1178,6 +1178,30 @@ static std::optional<loader::ThreadReadKey> bundle_read_key(int fd, const struct
   return loader::thread_read_key(st, offset, bytes);
 }
 
+// Use the already-open descriptor. Even closing a private dup can release
+// the app's POSIX locks. Pin its slot for one bounded read at a time and
+// recheck the host inode in case another thread replaced the descriptor.
+static bool read_bundle_sites(int fd, const loader::ThreadReadKey& key, loader::ThreadReadSites& sites) {
+  constexpr size_t chunk = 256 * 1024;
+  const int saved_errno = errno;
+  void* buf = mmap(nullptr, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  bool ok = false;
+  if (buf != MAP_FAILED) {
+    auto read_block = [&](uint32_t* dst, size_t size, uint64_t offset) {
+      Hold slot(fd_slot(fd));
+      struct stat st;
+      if (fstat(fd, &st) || !S_ISREG(st.st_mode) || loader::thread_read_key(st, key.offset, key.length) != key)
+        return false;
+      return pread(fd, dst, size, key.offset + offset) == static_cast<ssize_t>(size);
+    };
+    ok = loader::collect_thread_reads({static_cast<uint32_t*>(buf), chunk / sizeof(uint32_t)},
+                                      key.length, read_block, sites);
+    munmap(buf, chunk);
+  }
+  errno = saved_errno;
+  return ok;
+}
+
 struct MapFileMeta {
   bool is_reg = false;
   int64_t size = 0;
@@ -1294,7 +1318,7 @@ Sys do_mmap(const uint64_t* a) {
           Hold slot(fd_slot(fd));
           struct stat st;
           return fstat(fd, &st) == 0 && bundle_read_key(fd, st, off, len) == meta.key;
-        });
+        }, [&](loader::ThreadReadSites& sites) { return read_bundle_sites(fd, *meta.key, sites); });
         ILOG(kLoad, "thread read index: %s %llu bytes", reused ? "reused" : "scanned", (unsigned long long)bytes);
       } else {
         loader::rewrite_tpidrro(addr, bytes);

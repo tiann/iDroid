@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <string_view>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -58,18 +60,13 @@ struct ThreadReadSites {
   }
 };
 
-inline uint64_t scan_thread_reads(uint64_t addr, uint64_t len, ThreadReadSites* sites = nullptr) {
-  // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
-  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+template <class Found>
+inline void find_thread_reads(const uint32_t* w, uint64_t n, Found found) {
   // Both opcodes share the top 26 bits: (w & 0xFFFFFFC0) == 0xD53BD040.
-  auto* w = reinterpret_cast<uint32_t*>(addr);
-  uint64_t n = len / 4, hits = 0, i = 0;
+  uint64_t i = 0;
   auto visit = [&](uint64_t j) {
-    const uint32_t original = w[j];
-    if (rewrite_thread_read(w[j])) {
-      if (sites && hits < ThreadReadSites::kMax) sites->items[hits] = {static_cast<uint32_t>(j), original};
-      ++hits;
-    }
+    const uint32_t word = w[j];
+    if ((word & 0xFFFFFFC0u) == kMrsTpidrEl0) found(j, word);
   };
 #if defined(__aarch64__)
   const uint32x4_t mask = vdupq_n_u32(0xFFFFFFC0u);
@@ -86,12 +83,47 @@ inline uint64_t scan_thread_reads(uint64_t addr, uint64_t len, ThreadReadSites* 
   }
 #endif
   for (; i < n; ++i) visit(i);
+}
+
+inline uint64_t scan_thread_reads(uint64_t addr, uint64_t len, ThreadReadSites* sites = nullptr) {
+  // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
+  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+  auto* w = reinterpret_cast<uint32_t*>(addr);
+  const uint64_t n = len / 4;
+  uint64_t hits = 0;
+  find_thread_reads(w, n, [&](uint64_t j, uint32_t original) {
+    if (sites && hits < ThreadReadSites::kMax) sites->items[hits] = {static_cast<uint32_t>(j), original};
+    rewrite_thread_read(original);
+    w[j] = original;
+    ++hits;
+  });
   if (hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   }
   if (sites)
     sites->count = hits <= ThreadReadSites::kMax && n <= UINT32_MAX ? static_cast<uint32_t>(hits) : 0;
   return hits;
+}
+
+// A sequential read avoids faulting every page of a large image into the
+// executable mapping. Leave it untouched until the entire list is validated.
+template <class Read>
+bool collect_thread_reads(std::span<uint32_t> buffer, uint64_t length, Read read, ThreadReadSites& sites) {
+  const uint64_t n = length / sizeof(uint32_t);
+  if (buffer.empty() || n > UINT32_MAX) return false;
+  uint32_t count = 0;
+  for (uint64_t i = 0; i < n;) {
+    const auto words = std::min<uint64_t>(buffer.size(), n - i);
+    if (!read(buffer.data(), words * sizeof(uint32_t), i * sizeof(uint32_t))) return false;
+    find_thread_reads(buffer.data(), words, [&](uint64_t j, uint32_t original) {
+      if (count < ThreadReadSites::kMax) sites.items[count] = {static_cast<uint32_t>(i + j), original};
+      ++count;
+    });
+    if (count > ThreadReadSites::kMax) return false;
+    i += words;
+  }
+  sites.count = count;
+  return true;
 }
 
 // The only candidates are large read-only code mappings from installed apps.
@@ -132,13 +164,16 @@ class ThreadReadIndex {
 
   // Returns true only on reuse. Check every site before writing any of them
   // so a mismatching last word leaves the full scanner its original input.
-  template <class Confirm>
-  bool rewrite(const ThreadReadKey& key, uint32_t* words, Confirm confirm) {
+  template <class Confirm, class Collect>
+  bool rewrite(const ThreadReadKey& key, uint32_t* words, Confirm confirm, Collect collect) {
     ThreadReadSites sites{};
-    if (lookup(key, sites)) {
-      if (sites.matches(words, key.length) && confirm()) {
+    const bool reused = lookup(key, sites);
+    if (reused || collect(sites)) {
+      // An empty scan needs no writes and is never cached.
+      if (((!reused && !sites.count) || sites.matches(words, key.length)) && confirm()) {
         sites.apply(words);
-        return true;
+        if (!reused && sites.count) publish(key, sites);
+        return reused;
       }
       // An unexpected mismatch invalidates this version even if fstat was
       // unchanged. Never publish a rescan of this potentially unstable map.
@@ -146,6 +181,8 @@ class ThreadReadIndex {
       scan_thread_reads(reinterpret_cast<uint64_t>(words), key.length);
       return false;
     }
+    // Short reads, unavailable scratch space and dense images take the
+    // original in-place path, which has no limit on the number of writes.
     scan_thread_reads(reinterpret_cast<uint64_t>(words), key.length, &sites);
     if (sites.count && confirm()) publish(key, sites);
     return false;
