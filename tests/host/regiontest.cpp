@@ -7,9 +7,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
@@ -18,6 +22,7 @@
 #include <vector>
 
 #include "../../kernel/entry_maps.h"
+#include "../../kernel/entry_sweep.h"
 #include "../../kernel/maps_reader.h"
 #include "../../kernel/region_notes.h"
 #include "../../kernel/vm.h"
@@ -121,6 +126,60 @@ void test_reader() {
     }
   }
   check(same, "the reader and full-snapshot binary search match sscanf");
+}
+
+void test_entry_sweep() {
+  EntrySweep sweep;
+  std::atomic<int> wakes{0};
+  auto wake = [&](auto*) { ++wakes; };
+  auto no_wait = [](auto*) { std::abort(); };
+  check(!sweep.request(11, 10, wake) && wakes == 0, "no worker keeps synchronous collection");
+  sweep.start();
+  check(sweep.request(11, 10, wake) && sweep.request(22, 11, wake) &&
+            wakes == 1 && sweep.take(no_wait) == 11,
+        "a burst before sleep preserves the first creator and wake");
+  check(sweep.request(33, 10 + EntrySweep::kTimeoutNs - 1, wake) &&
+            !sweep.request(33, 10 + EntrySweep::kTimeoutNs, wake) && wakes == 1,
+        "a stalled scan falls back to synchronous collection on expiry");
+  sweep.finish();
+
+  std::vector<std::thread> posters;
+  std::atomic<int> deferred{0};
+  for (int i = 1; i <= 8; ++i)
+    posters.emplace_back([&, i] {
+      if (sweep.request(i, 1000000000, wake)) ++deferred;
+    });
+  for (auto& t : posters) t.join();
+  const auto creator = sweep.take(no_wait);
+  check(creator >= 1 && creator <= 8 && deferred == 8 && wakes == 2,
+        "concurrent requests enqueue one scan after recovery");
+  sweep.finish();
+
+  // Model FUTEX_WAIT's compare-and-sleep even if the wake races the wait.
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool waiting = false;
+  uint32_t observed = 0;
+  std::thread worker([&] {
+    observed = sweep.take([&](auto* word) {
+      std::unique_lock lock(mutex);
+      waiting = true;
+      cv.notify_one();
+      if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return word->load() != 0; }))
+        std::abort();
+    });
+    sweep.finish();
+  });
+  {
+    std::unique_lock lock(mutex);
+    if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return waiting; })) std::abort();
+  }
+  check(sweep.request(44, 2000000000, [&](auto*) {
+          std::lock_guard lock(mutex);
+          cv.notify_one();
+        }), "a sleeping collector can be rearmed");
+  worker.join();
+  check(observed == 44, "collector receives the new creator after waking");
 }
 
 void test_entry_maps() {
@@ -484,6 +543,7 @@ int main() {
   test_reader();
   test_parse_and_procmap_query();
   test_entry_maps();
+  test_entry_sweep();
   test_notes();
   test_threads();
   test_mprotect_range();

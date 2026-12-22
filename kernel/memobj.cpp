@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "entry_maps.h"
+#include "entry_sweep.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "lock.h"
@@ -97,6 +98,8 @@ struct Table {
   std::atomic<int64_t> dead_bytes_collect_at;  // collect when `dead_bytes` reaches this
   int64_t collect_started_ns;
   uint64_t collect_token;
+  EntrySweep sweep;
+  bool defer_count_scan;  // Protected by lock. Only after a complete pass with many survivors.
   uint64_t remote_cursor;
   int32_t remote_hint;
   Entry entries[kEntries];
@@ -505,6 +508,7 @@ void finish_collect_locked(uint64_t claim_token, bool complete, const bool* exam
                                 ? std::min(baseline_dead, kEntries / 8)
                                 : kDeadCollectStep;
   g->dead_collect_at.store(baseline_dead + dead_step, std::memory_order_relaxed);
+  g->defer_count_scan = dead_step > kDeadCollectStep;
   g->dead_bytes_collect_at.store(baseline_dead_bytes + kDeadBytesCollectStep,
                                  std::memory_order_relaxed);
   if (claim_token != 0 && g->collect_token == claim_token) g->collect_owner_pid = 0;
@@ -533,13 +537,13 @@ bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, int32_t self,
 
 // Frees the entries that no port names and no process maps, scanning /proc/<pid>/maps outside
 // the global cross-process g->lock.
-void collect_unlocked(uint64_t claim_token = 0) {
+void collect_unlocked(uint64_t claim_token = 0, int32_t creator = 0) {
   bool cand[kEntries] = {};
   bool examined[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
   int freed = 0;
   int used = 0;
-  const int32_t self = getpid();
+  const int32_t self = creator ? creator : getpid();
   size_t local = 0;
   size_t remaining = 0;
   {
@@ -587,19 +591,31 @@ void collect_unlocked(uint64_t claim_token = 0) {
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
 }
 
-uint64_t claim_threshold_collect() {
+int64_t collect_now_ns() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  const int64_t now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+uint64_t claim_threshold_collect(bool from_worker = false) {
+  const int64_t now_ns = collect_now_ns();
   const int32_t self = static_cast<int32_t>(getpid());
   shm::Hold h(g->lock);
   if (!threshold_reached_locked()) return 0;
   const int32_t owner = g->collect_owner_pid;
   if (owner != 0 &&
       (kill(owner, 0) == 0 || errno == EPERM) &&
-      now_ns - g->collect_started_ns < 500000000LL) {
+      now_ns - g->collect_started_ns < EntrySweep::kTimeoutNs) {
     return 0;
   }
+  // Only defer a routine count trigger. Recheck under the same lock as
+  // the thresholds, including on wake. Full-table and storage retries
+  // bypass this function entirely.
+  if (!from_worker && g->defer_count_scan &&
+      g->used.load(std::memory_order_relaxed) < g->collect_at.load(std::memory_order_relaxed) &&
+      g->dead_bytes.load(std::memory_order_relaxed) < g->dead_bytes_collect_at.load(std::memory_order_relaxed) &&
+      g->sweep.request(self, now_ns, shm::futex_wake_one))
+    return 0;
   g->collect_owner_pid = self;
   g->collect_started_ns = now_ns;
   if (++g->collect_token == 0) ++g->collect_token;
@@ -1438,6 +1454,15 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
 }  // namespace
 
 void init() { ensure_table(); }
+
+void* sweep_main(void*) {
+  g->sweep.start();
+  for (;;) {
+    const uint32_t creator = g->sweep.take([](auto* word) { shm::wait_raw(word, 0, -1); });
+    if (uint64_t token = claim_threshold_collect(/*from_worker=*/true)) collect_unlocked(token, creator);
+    g->sweep.finish();
+  }
+}
 
 namespace {
 

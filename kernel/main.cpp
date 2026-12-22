@@ -5,6 +5,7 @@
 //   ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
 #include <cstdint>
 #include <dirent.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -117,6 +118,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
+  bool background_sweep = false;
   bool sileo_enabled = false;
   bool home_placement = false;
   const char* envs[64];
@@ -239,6 +241,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
+    else if (!strcmp(argv[i], "--background-entry-sweep")) background_sweep = true;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
@@ -393,6 +396,10 @@ int main(int argc, char** argv) {
   fileport::init();
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
+  if (first_pid == 1 && background_sweep) {
+    pthread_t sweep;
+    if (!create_host_thread(&sweep, nullptr, memobj::sweep_main, nullptr)) pthread_detach(sweep);
+  }
   iosurface::init();
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.

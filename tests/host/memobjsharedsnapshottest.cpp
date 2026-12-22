@@ -212,6 +212,68 @@ static void test_short_code_write() {
   memobj::collect_unlocked();
 }
 
+// Keep simulated survivors isolated from the real file-backed handoff tests.
+static void test_sweep_claims() {
+  using namespace idroid::memobj;
+  static Table table{};
+  Table* original = g;
+  g = &table;
+  bool examined[kEntries]{};
+  uint32_t generations[kEntries]{};
+  constexpr int survivors = 3 * kDeadCollectStep;
+  for (int i = 1; i <= survivors; ++i) {
+    table.entries[i].used = true;
+    examined[i] = true;
+  }
+  auto finish = [&](uint64_t token, bool complete) {
+    table.used = survivors;
+    table.dead_entries = survivors;
+    table.dead_bytes = 0;
+    int used = 0;
+    shm::Hold hold(table.lock);
+    finish_collect_locked(token, complete, examined, generations, &used);
+  };
+  auto trigger = [&] {
+    table.dead_entries = table.dead_collect_at.load();
+    table.used = table.dead_entries.load();
+    return claim_threshold_collect();
+  };
+  auto take = [&] { return table.sweep.take([](auto*) { abort(); }); };
+  finish(0, true);
+  uint64_t token = trigger();
+  check_shared(token != 0, "without the worker count collection stays synchronous");
+  finish(token, false);
+  table.sweep.start();
+  token = trigger();
+  check_shared(token != 0, "an incomplete scan cannot enable deferral");
+  finish(token, true);
+  check_shared(trigger() == 0 && take() == static_cast<uint32_t>(getpid()),
+               "a routine pass queues the creator after a complete scan");
+  table.dead_entries = survivors;
+  check_shared(claim_threshold_collect(true) == 0, "worker skips a stale request");
+  table.sweep.finish();
+
+  for (bool bytes : {false, true}) {
+    check_shared(trigger() == 0, "routine request remains pending");
+    if (bytes) table.dead_bytes = table.dead_bytes_collect_at.load();
+    else table.used = table.collect_at.load();
+    token = claim_threshold_collect();
+    check_shared(token != 0, bytes ? "byte pressure overrides a pending request"
+                                   : "table pressure overrides a pending request");
+    take();
+    check_shared(claim_threshold_collect(true) == 0, "worker cannot duplicate an active scan");
+    finish(token, true);
+    table.sweep.finish();
+  }
+  check_shared(trigger() == 0, "worker can be requested again after pressure");
+  take();
+  token = claim_threshold_collect(true);
+  check_shared(token != 0, "worker obtains a regular collection token without requeueing");
+  finish(token, true);
+  table.sweep.finish();
+  g = original;
+}
+
 int main() {
   test_code_ranges();
   const char* base = getenv("TMPDIR");
@@ -222,6 +284,7 @@ int main() {
   snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/.ikernel-shm", root);
   shm::init();
   memobj::init();
+  test_sweep_claims();
   memobj::g_test_local_lock = &memobj::g_local_lock;
   test_short_code_write();
   for (bool before : {true, false}) {
