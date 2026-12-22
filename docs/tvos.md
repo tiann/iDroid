@@ -56,6 +56,21 @@ recenter it. The picture moves only along edges that extend beyond the phone.
 Lift both fingers before using the one-finger remote again. Zooming changes
 only the view on Android, so the guest keeps its resolution and focus.
 
+## On an external display
+
+Connect a display over USB-C (the Android device must support video output) or cast to a
+wireless one that Android offers as a second screen. The TV moves to it by itself and this
+device stays the remote, with the same gestures except the two-finger zoom. It turns
+upright when held so, and has buttons for Back and Home. A physical
+keyboard, D-pad or controller works too. After 15 seconds without a touch this device's
+screen goes dark. The remote keeps working in the dark, and any touch lights it again.
+
+The button in the corner brings the picture back, or sends it out again. Unplugging the
+display brings it back too. Keep iDroid in front: leaving the app or locking the device
+ends the output. Android chooses the display's mode and scales the TV's picture to it. The
+guest takes its refresh rate at boot, so connect the display before starting the TV to
+use the display's rate. There is no sound, here as on the device itself.
+
 Use the normal device switcher to return to another guest. Delete the TV from
 Settings like any installed system.
 

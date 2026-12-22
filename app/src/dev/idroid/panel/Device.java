@@ -271,7 +271,7 @@ enum Device {
     /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
     static int[] macTargetDisplayMetrics(Context c) {
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
-        android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
+        android.view.Display disp = ExternalDisplay.pickBootDisplay(c);
         if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         return displayMetrics(c, disp);
     }
@@ -316,7 +316,7 @@ enum Device {
 
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
-        android.view.Display external = MacExternalDisplay.pickBootDisplay(c);
+        android.view.Display external = ExternalDisplay.pickBootDisplay(c);
         int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
         return MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,

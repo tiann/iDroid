@@ -115,7 +115,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (page == Page.MAC_DESKTOP) {
-            String desc = describeDisplay(MacExternalDisplay.pickDisplay(this));
+            String desc = describeDisplay(ExternalDisplay.pickDisplay(this));
             if (!desc.equals(lastMacDisplayDesc)) render();
         }
     }
@@ -2481,7 +2481,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private String desktopSummary() {
-        Display ext = MacExternalDisplay.pickDisplay(this);
+        Display ext = ExternalDisplay.pickDisplay(this);
         if (ext != null) return getString(R.string.mac_desktop_summary_connected, describeDisplay(ext));
         MacDesktop.Config cfg = MacDesktopPrefs.load(this);
         if (!cfg.enabled) return getString(R.string.mac_desktop_summary_off);
@@ -2495,7 +2495,7 @@ public final class SettingsActivity extends Activity {
         java.util.Set<MacDesktop.VideoCodec> availableCodecs = cfg.mode.usesScrcpy()
                 ? MacDesktopPrefs.availableVideoCodecs() : java.util.Collections.emptySet();
         int[] dm = currentTargetDisplayMetrics();
-        Display ext = MacExternalDisplay.pickDisplay(this);
+        Display ext = ExternalDisplay.pickDisplay(this);
         lastMacDisplayDesc = describeDisplay(ext);
         boolean devOn = Setup.developerOptions(this);
         boolean adbOn = MacDesktopPrefs.isUsbDebuggingEnabled(this);

@@ -155,7 +155,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean portraitLocked;   // UI thread
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
-    private SurfaceHolder externalHolder;  // guarded by lock; macOS external display when connected
+    private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
     private int externalWidth, externalHeight;  // guarded by lock
     private int surfaceWidth, surfaceHeight;  // guarded by lock
     private int layoutWidth, layoutHeight;  // guarded by lock
@@ -723,7 +723,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 externalHolder = holder;
                 externalWidth = width;
                 externalHeight = height;
-                if (targetChanged) surfaceCleared = false;
+                surfaceCleared = false;
+                if (routingChanged && remote != null) {  // the remote magnifies only this screen's picture
+                    zoom = 1f;
+                    zoomX = zoomY = 0.5f;
+                }
                 if (holder != null) {
                     trackpadDrawn = false;
                     activeView = view;
@@ -739,6 +743,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (routingChanged) {
                 cancelTouches();
+                zooming = false;
                 touchMode = currentTouchMode();
             }
             if (targetChanged) {
@@ -982,7 +987,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // can have opposite aspect ratios. Keep screen in view pixels for
             // touches and zoom, and map both edges into the layer's parent.
             float sx = 1, sy = 1;
-            if (!watch && !mac) {
+            if (!watch && !mac && externalHolder == null) {
                 sx = PhoneDisplay.surfaceScale(layoutWidth, surfaceWidth);
                 sy = PhoneDisplay.surfaceScale(layoutHeight, surfaceHeight);
             }
@@ -1111,7 +1116,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             cleared = false;
                         }
                         synchronized (lock) {
-                            surfaceCleared = cleared && (watch || mac
+                            surfaceCleared = cleared && (watch || mac || externalHolder != null
                                     || (width == surfaceWidth && height == surfaceHeight));
                         }
                     }
@@ -1159,10 +1164,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             p.setTextAlign(Paint.Align.CENTER);
             p.setColor(0xFFAEAEB2);
             p.setTextSize(16f * d);
-            c.drawText("Trackpad", w / 2f, h * 0.48f, p);
+            c.drawText(remote != null ? getContext().getString(R.string.tv_remote) : "Trackpad", w / 2f, h * 0.48f, p);
             p.setColor(0xFF6E6E73);
             p.setTextSize(12f * d);
-            c.drawText("1 finger move \u00b7 Tap click \u00b7 2 fingers right-click & scroll",
+            c.drawText(remote != null ? getContext().getString(R.string.tv_remote_hint)
+                            : "1 finger move \u00b7 Tap click \u00b7 2 fingers right-click & scroll",
                     w / 2f, h * 0.48f + 24f * d, p);
             return true;
         } finally {
@@ -2352,7 +2358,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     e.getEventTime() - e.getDownTime(), ViewConfiguration.getLongPressTimeout());
             // Let the remote see POINTER_DOWN first so it cancels the pending click.
             // Keep the entire pinch, including the last finger up, in the view.
-            if (zoomTouch(e)) return true;
+            boolean elsewhere;
+            synchronized (lock) { elsewhere = externalHolder != null; }
+            if (!elsewhere && zoomTouch(e)) return true;
             if (key != 0 && showsIos()) tvPress(key);
             return true;
         }

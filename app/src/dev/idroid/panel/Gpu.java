@@ -886,7 +886,7 @@ final class Gpu {
     }
 
     /**
-     * The rate the active macOS or default display may refresh at: for macOS with a
+     * The rate the guest's or default display may refresh at: for macOS or tvOS with a
      * connected presentation display, uses that external display's active mode rate
      * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
      * mode at its current resolution at or under the peak the system allows (`saver`:
@@ -897,7 +897,7 @@ final class Gpu {
     }
 
     private static float allowedRate(Context c, Device device, boolean saver) {
-        Display d = device == Device.MAC ? MacExternalDisplay.pickDisplay(c) : null;
+        Display d = device == Device.MAC || device == Device.TV ? ExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
             DisplayManager dm = c.getSystemService(DisplayManager.class);
