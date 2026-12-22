@@ -21,7 +21,8 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  .../src/tests/driver_bugs.rs                  | 25 ++++++++++++++++++-
  .../src/tests/render_pass.rs                  |  4 ++-
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
- 7 files changed, 49 insertions(+), 4 deletions(-)
+ crates/metal2vulkan/tests/api_signatures.tsv  |  1 +
+ 8 files changed, 50 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 57a4c40751f38f0cd969dc70c1054fb279b97896..5b0bf96415df9f3d97f3c761776510e90288a19b 100644
@@ -47,7 +48,7 @@ index 57a4c40751f38f0cd969dc70c1054fb279b97896..5b0bf96415df9f3d97f3c761776510e9
              raster_order: capabilities.raster_order,
              raster_order_all: capabilities.raster_order && arm_proprietary,
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 455415bb6452417ba703e3fd4014398ec30fa1af..ee515c4a5694c259140562dd743edef9e94480d2 100644
+index 455415bb6452417ba703e3fd4014398ec30fa1af..04da9702e8dddc51aa5a3e30c8faff33a1ea324c 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -73,6 +73,16 @@ const ROWS: &[Row] = rows! {
@@ -61,7 +62,7 @@ index 455415bb6452417ba703e3fd4014398ec30fa1af..ee515c4a5694c259140562dd743edef9
 +        bug: DriverBug::SecondaryInDynamicRendering,
 +        driver: vk::DriverId::IMAGINATION_PROPRIETARY,
 +        versions: 0x006a_5136..0x006a_5137,
-+        repro: "https://github.com/tiann/iDroid/issues/3347",
++        repro: "https://github.com/tiann/iDroid/pull/4362",
 +        dies: "secondary_in_dynamic_rendering_bug_range",
 +    },
      // AMD's open-source driver (AMDVLK): a `VkPipeline` linked from graphics pipeline libraries
@@ -175,3 +176,15 @@ index c3034eb9923113b6b89fbc69ebb58a6f81dd4f86..3f3cfecc8273f30cf56cb063f7da5e56
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index b13c0adf54d0519bb42f472739b639cc00c43b7e..45d8c8f3f87f733200c87fe3501316188eaa69aa 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9385,6 +9385,7 @@ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitc
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
++variant	metal2vulkan-runtime::floor::DriverBug::SecondaryInDynamicRendering	SecondaryInDynamicRendering
+ variant	metal2vulkan-runtime::floor::Missing::Extension	Extension(&'static CStr)
+ variant	metal2vulkan-runtime::floor::Missing::Feature	Feature { structure: &'static str, member: String }
+ variant	metal2vulkan-runtime::floor::Missing::Limit	Limit { name: &'static str, device: u32, needed: u32 }
