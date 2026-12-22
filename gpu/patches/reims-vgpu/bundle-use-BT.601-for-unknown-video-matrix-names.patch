@@ -4,6 +4,7 @@ Date: Tue, 22 Dec 2026 17:13:18 +0000
 Subject: [PATCH] bundle: use BT.601 for unknown video matrix names
 
 Signed-off-by: Lancy <i@lancy.me>
+Upstream-Status: Pending
 ---
  guest/bundle/src/RgfxIOSurface.mm | 4 ++++
  guest/bundle/tests/shell_tests.mm | 2 +-
