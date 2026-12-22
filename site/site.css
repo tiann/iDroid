@@ -54,15 +54,17 @@ nav .links a:hover { color: var(--text); text-decoration: none; }
 .ghi { width: 16px; height: 16px; fill: currentColor; vertical-align: -2px; margin-right: 6px; }
 .btn .ghi { margin-right: 0; }
 .lang {
-  border: 1px solid var(--line); background: transparent; color: var(--text);
-  border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 14px; cursor: pointer;
+  display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 50%;
+  border: 1px solid var(--line); color: var(--text);
 }
-.lang { display: inline-block; white-space: nowrap; }
-.lang:hover { border-color: var(--green-dim); text-decoration: none; }
-nav .links a.guides { color: var(--text); font-weight: 600; }
-nav .links a.guides:hover { color: var(--green); }
-nav .links a.get { color: #04140a; background: var(--green); border-radius: 999px; padding: 4px 14px; font-weight: 600; }
-nav .links a.get:hover { color: #04140a; filter: brightness(1.08); }
+.lang svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+.lang:hover { border-color: var(--green-dim); color: var(--green); text-decoration: none; }
+nav .links a.guides, nav .links a.get { color: #04140a; border-radius: 999px; padding: 4px 14px; font-weight: 600; }
+nav .links a.guides { background: #fff; }
+nav .links a.get { background: var(--green); }
+nav .links a.guides:hover, nav .links a.get:hover { color: #04140a; filter: brightness(1.08); }
+nav .links a.guides:hover { filter: brightness(.88); }
+nav .links a.guides + a.get { margin-left: -10px; }
 
 /* hero */
 .hero { position: relative; overflow: hidden; padding: 88px 0 72px; }
@@ -317,6 +319,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 @media (max-width: 720px) {
   nav .wrap { gap: 16px; }
   nav .links { gap: 14px; }
+  nav .links a.guides + a.get { margin-left: -4px; }
   .hero { padding-top: 56px; }
   .stackcmp, .grid, .hl, .demo { grid-template-columns: 1fr; }
   .stack { min-width: 0; }
@@ -400,8 +403,7 @@ footer .flinks a:hover { color: var(--text); }
   nav .links { gap: 10px; }
   nav .wrap { padding: 0 16px; }
   nav .brand img { width: 26px; height: 26px; }
-  nav .links a.get { padding: 4px 11px; }
-  nav .lang { padding-left: 9px; padding-right: 9px; }
+  nav .links a.guides, nav .links a.get { padding: 4px 11px; }
   .stat { min-width: 0; padding-left: 14px; padding-right: 8px; }
   .stat .n { font-size: 28px; }
 }
@@ -417,6 +419,8 @@ footer .flinks a:hover { color: var(--text); }
 .docmenu a[aria-current] { color: var(--green); border-color: var(--green); }
 .docs pre { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; font-size: 14px; }
 .docs pre code { background: none; border: 0; padding: 0; }
+.shot { margin: 22px 0; }
+.shot img { display: block; width: 360px; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 18px; }
 .docs h2 { scroll-margin-top: 84px; }
 @media (max-width: 860px) {
   .docs .wrap { grid-template-columns: minmax(0, 1fr); }

@@ -33,7 +33,6 @@
     <p><span class="en">iDroid contains no Apple software. During setup it downloads the firmware from Apple, unpacks it and prepares the shared cache, the large file that holds iOS's own libraries, so that it can load inside an Android app. This is done once, which is why the first setup takes minutes and later starts do not.</span><span class="zh">iDroid 不包含 Apple 的软件。设置时，它从 Apple 下载固件并解包，再处理共享缓存（存放 iOS 系统库的大文件），让它能在安卓应用里加载。这一步只做一次，所以首次设置要几分钟，以后启动就不用了。</span></p>
     <h2 id="limits"><span class="en">What this design cannot do</span><span class="zh">这种设计做不到的事</span></h2>
     <ul>
-      <li><span class="en">Run apps from the App Store: they are encrypted for Apple's devices.</span><span class="zh">运行 App Store 的应用：它们是为 Apple 设备加密的。</span></li>
       <li><span class="en">Run on a processor that lacks instructions iOS uses everywhere, such as LSE atomics. Replacing them in software would be too slow.</span><span class="zh">在缺少 iOS 大量使用的指令（如 LSE 原子指令）的处理器上运行。用软件代替会太慢。</span></li>
       <li><span class="en">Behave exactly like XNU in every corner. Where it differs, an app may fail, and that is what bug reports help to find.</span><span class="zh">在每个细节上都与 XNU 完全一致。有差异的地方 App 可能会出错，问题反馈能帮助找到它们。</span></li>
     </ul>
