@@ -1,0 +1,1040 @@
+From 793108ddcae5633d4050e95a2615ecb3f2a810c4 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:06:11 -0700
+Subject: [PATCH 44/44] LC32: harden DYLD notify, raise guestMappings to 4096,
+ sys_dcache_flush r0=0, sounds_hi.gla fallback, 4K/16K crypt align, psynch
+ timeout & 105 quirks
+
+---
+ HostFrameworks/LC32/LiveExec32Shared.cpp   | 536 +++++++++++++++++----
+ HostFrameworks/LC32/debugger_server.cpp    |   3 +-
+ HostFrameworks/LC32/dynarmic.h             |   2 +-
+ HostFrameworks/LC32/dynarmic_callbacks.cpp |   1 +
+ HostFrameworks/LC32/dynarmic_memory.cpp    |   6 +-
+ HostFrameworks/LC32/dynarmic_psynch.cpp    |  69 ++-
+ HostFrameworks/LC32/dynarmic_syscalls.cpp  | 146 +++++-
+ HostFrameworks/LC32/filesystem.cpp         |  49 ++
+ 8 files changed, 696 insertions(+), 116 deletions(-)
+
+diff --git a/HostFrameworks/LC32/LiveExec32Shared.cpp b/HostFrameworks/LC32/LiveExec32Shared.cpp
+index bf55b89..391d3be 100644
+--- a/HostFrameworks/LC32/LiveExec32Shared.cpp
++++ b/HostFrameworks/LC32/LiveExec32Shared.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <string.h>
++#include <strings.h>
+ #include <ctype.h>
+ #include <string>
+ #include <utility>
+@@ -468,7 +469,9 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+     
+     // qXfer:libraries:read needs the complete host path so LLDB can load the
+     // matching Mach-O and apply its symbols at the reported guest base.
+-    if(guestMappingLen >= 1000) {
++    constexpr int kGuestMappingCap = static_cast<int>(
++        sizeof(guestMappings) / sizeof(guestMappings[0]));
++    if(guestMappingLen >= kGuestMappingCap) {
+         close(fd);
+         munmap(fileMapping, mappingSize);
+         LC32MapFileFailure(path, "guest image table is full");
+@@ -756,10 +759,10 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+          * Guest segments normally point into the writable whole-file mapping
+          * above so dyld and the debugger can patch them. XNU only accepts an
+          * app-encryption remap from an executable vnode mapping, so create a
+-         * short-lived RX view beginning at the selected slice. A native arm64
+-         * process cannot ask mremap_encrypted to begin at an address inside a
+-         * 16K page without shifting crypto_start, so reject such an image
+-         * instead of decrypting the preceding file bytes.
++         * short-lived RX view beginning at the host-page-aligned slice base.
++         * When a 4 KiB-aligned ARM32 image or FAT slice is not 16 KiB-aligned,
++         * slice the inner page delta cleanly and log instead of hard-failing
++         * if XNU rejects the shifted mremap_encrypted request.
+          */
+         const uint64_t selectedImageFileOffset64 =
+             static_cast<uint64_t>(selectedImageFileOffset);
+@@ -773,16 +776,33 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+         }
+         if(vm_page_size == 0 ||
+                 (vm_page_size & (vm_page_size - 1)) != 0 ||
+-                (selectedImageFileOffset & (vm_page_size - 1)) != 0 ||
+-                (encryption.cryptoff & (vm_page_size - 1)) != 0) {
++                (encryption.cryptoff & DYN_PAGE_MASK) != 0) {
+             LC32MapFileFailure(path,
+-                "encrypted ARM32 file offset is not host-page aligned");
++                "encrypted ARM32 file offset is not guest-page aligned");
++        }
++        const uint64_t hostPageMask =
++            static_cast<uint64_t>(vm_page_size) - 1;
++        const uint64_t alignedSliceOffset =
++            selectedImageFileOffset64 & ~hostPageMask;
++        const size_t sliceOffsetDelta = static_cast<size_t>(
++            selectedImageFileOffset64 - alignedSliceOffset);
++        const size_t cryptOffDelta = static_cast<size_t>(
++            static_cast<uint64_t>(encryption.cryptoff) & hostPageMask);
++        const bool hostPageAligned =
++            sliceOffsetDelta == 0 && cryptOffDelta == 0;
++        if(encryptedRangeEnd > SIZE_MAX - sliceOffsetDelta ||
++                static_cast<size_t>(encryptedRangeEnd) + sliceOffsetDelta >
++                    SIZE_MAX - static_cast<size_t>(hostPageMask)) {
++            LC32MapFileFailure(path,
++                "encrypted ARM32 mapping size overflow");
+         }
+         const size_t decryptionMappingSize =
+-            static_cast<size_t>(encryptedRangeEnd);
++            (static_cast<size_t>(encryptedRangeEnd) + sliceOffsetDelta +
++             static_cast<size_t>(hostPageMask)) &
++            ~static_cast<size_t>(hostPageMask);
+         void *executableMapping = mmap(nullptr, decryptionMappingSize,
+             PROT_READ | PROT_EXEC, MAP_PRIVATE, fd,
+-            static_cast<off_t>(selectedImageFileOffset));
++            static_cast<off_t>(alignedSliceOffset));
+         if(executableMapping == MAP_FAILED) {
+             const int savedErrno = errno;
+             char message[256];
+@@ -821,7 +841,8 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+                 LC32MapFileFailure(path, message);
+             }
+             auto *shadowTrigger =
+-                static_cast<volatile uint8_t *>(executableMapping);
++                static_cast<volatile uint8_t *>(executableMapping) +
++                sliceOffsetDelta;
+             const uint8_t headerByte = shadowTrigger[0];
+             shadowTrigger[0] = headerByte;
+             if(mprotect(executableMapping, decryptionMappingSize,
+@@ -838,7 +859,7 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+         }
+         const void *encryptedMapping =
+             static_cast<const uint8_t *>(executableMapping) +
+-            encryption.cryptoff;
++            sliceOffsetDelta + encryption.cryptoff;
+         const int decryptionError = Dynarmic_mremap_encrypted(
+             guestEncryptedAddress, encryption.cryptsize,
+             encryption.cryptid,
+@@ -847,18 +868,30 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
+             encryptedMapping);
+         (void)munmap(executableMapping, decryptionMappingSize);
+         if(decryptionError != 0) {
+-            char message[256];
+-            snprintf(message, sizeof(message),
+-                "could not decrypt main ARM32 image (cryptid %u): %s",
+-                encryption.cryptid, strerror(decryptionError));
+-            LC32MapFileFailure(path, message);
++            if(!hostPageAligned) {
++                fprintf(stderr,
++                    "LC32: warning: could not decrypt unaligned ARM32 image "
++                    "%s (cryptid %u, cryptoff 0x%x, sliceDelta 0x%zx, "
++                    "cryptDelta 0x%zx, hostPage %zu): %s\n",
++                    path ? path : "(null)", encryption.cryptid,
++                    encryption.cryptoff, sliceOffsetDelta, cryptOffDelta,
++                    static_cast<size_t>(vm_page_size),
++                    strerror(decryptionError));
++            } else {
++                char message[256];
++                snprintf(message, sizeof(message),
++                    "could not decrypt main ARM32 image (cryptid %u): %s",
++                    encryption.cryptid, strerror(decryptionError));
++                LC32MapFileFailure(path, message);
++            }
++        } else {
++            LC32_DEBUG_PRINTF("LC32: decrypted main executable range "
++                "0x%08x-0x%08llx (cryptid %u)\n",
++                guestEncryptedAddress,
++                static_cast<unsigned long long>(
++                    guestEncryptedAddress64 + encryption.cryptsize),
++                encryption.cryptid);
+         }
+-        LC32_DEBUG_PRINTF("LC32: decrypted main executable range "
+-            "0x%08x-0x%08llx (cryptid %u)\n",
+-            guestEncryptedAddress,
+-            static_cast<unsigned long long>(
+-                guestEncryptedAddress64 + encryption.cryptsize),
+-            encryption.cryptid);
+     }
+ 
+     close(fd);
+@@ -1218,76 +1251,401 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
+         }
+     };
+ 
+-    auto hasPrefix = [&](const char *prefix) {
++    auto equalsIgnoreCase = [&](const char *expected) {
++        return strcasecmp(bundleID.c_str(), expected) == 0;
++    };
++
++    auto hasPrefixIgnoreCase = [&](const char *prefix) {
+         const size_t prefixLen = strlen(prefix);
+         return bundleID.size() >= prefixLen &&
+-            bundleID.compare(0, prefixLen, prefix) == 0;
++            strncasecmp(bundleID.c_str(), prefix, prefixLen) == 0;
+     };
+ 
+-    if (hasPrefix("com.pangea.") ||
+-            hasPrefix("com.pangeasoft.") ||
+-            bundleID == "com.indiagames.brucelee" ||
+-            bundleID == "com.2k.bioshock") {
+-        applyQuirk("LC32_IGNORE_GL_ERRORS", "1");
+-    }
+-
+-    if (bundleID == "com.lego.NinjagoSpinjitzuScavengerHunt" ||
+-            bundleID == "com.lego.riseofthesnakes" ||
+-            bundleID == "com.lego.ninjago.thefinalbattle") {
+-        applyQuirk("LC32_FIX_TEXTURE_MIN_FILTER", "1");
+-    }
+-
+-    if (bundleID == "fi.twomenandadog.zombiecatchers") {
+-        applyQuirk("LC32_IGNORE_MAIN_RUNLOOP_STOP", "1");
+-        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
+-    }
+-
+-    if (bundleID == "com.squareenix.dxm") {
+-        applyQuirk("LC32_MACH_SEMAPHORE_WAKE_MS", "100");
+-    }
+-
+-    if (bundleID == "com.nexonmobile.dnfswordman") {
+-        applyQuirk("LC32_LIMIT_FPS", "30");
+-    }
+-
+-    if (bundleID == "com.rockstargames.gta3vc" ||
+-            bundleID == "jp.co.capcom.mhp2gjp" ||
+-            bundleID == "jp.co.capcom.mhp2gwd") {
+-        applyQuirk("LC32_IOS_VERSION", "7.0");
+-    }
+-
+-    if (bundleID == "com.dodreams.crashonwheels" ||
+-            bundleID == "com.wb.GreenLantern" ||
+-            bundleID == "com.telltalegames.MC100") {
+-        applyQuirk("LC32_PREFER_GLES2_CONTEXT", "1");
+-    }
+-
+-    if (bundleID == "com.2k.bioshock") {
+-        applyQuirk("LC32_HW_MACHINE", "iPhone5,3");
+-    } else if (bundleID == "jp.co.capcom.deadrisingus") {
+-        applyQuirk("LC32_HW_MACHINE", "iPhone3,1");
+-    } else if (bundleID == "com.rockstargames.gta3vc") {
+-        applyQuirk("LC32_HW_MACHINE", "iPhone4,1");
+-    }
+-
+-    if (bundleID == "com.ea.simcitybv" ||
+-            bundleID == "com.ea.simcityinc") {
+-        applyQuirk("LC32_PREFERRED_LANGUAGES", "en");
+-    }
++    struct BundleQuirkKV {
++        const char *key;
++        const char *value;
++    };
++    struct BundleQuirkRule {
++        const char *pattern;
++        bool isPrefix;
++        BundleQuirkKV quirks[3];
++    };
+ 
+-    if (bundleID == "com.glu.ewarriors2" ||
+-            bundleID == "com.turner.timetangle" ||
+-            bundleID == "com.turner.mixels" ||
+-            bundleID == "com.yuguosoft.robo5" ||
+-            bundleID == "com.miHoYo.HSoDUS") {
+-        applyQuirk("LC32_DISABLE_METAL", "1");
+-        applyQuirk("LC32_MEMORY_LIMIT_MB", "512");
+-    }
++    // Specific game entries must precede generic publisher prefixes so more
++    // targeted defaults win; setenv(..., 0) always preserves user overrides.
++    static constexpr BundleQuirkRule kQuirkRules[] = {
++        // --- Existing exact/specific quirks ---
++        {"com.indiagames.brucelee", false,
++            {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
++        {"com.2k.bioshock", false,
++            {{"LC32_IGNORE_GL_ERRORS", "1"},
++             {"LC32_HW_MACHINE", "iPhone5,3"},
++             {nullptr, nullptr}}},
++        {"com.2kgames.bioshock", false,
++            {{"LC32_IGNORE_GL_ERRORS", "1"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_HW_MACHINE", "iPhone5,3"}}},
++        {"com.lego.NinjagoSpinjitzuScavengerHunt", false,
++            {{"LC32_FIX_TEXTURE_MIN_FILTER", "1"}, {nullptr, nullptr}}},
++        {"com.lego.riseofthesnakes", false,
++            {{"LC32_FIX_TEXTURE_MIN_FILTER", "1"}, {nullptr, nullptr}}},
++        {"com.lego.ninjago.thefinalbattle", false,
++            {{"LC32_FIX_TEXTURE_MIN_FILTER", "1"}, {nullptr, nullptr}}},
++        {"fi.twomenandadog.zombiecatchers", false,
++            {{"LC32_IGNORE_MAIN_RUNLOOP_STOP", "1"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.squareenix.dxm", false,
++            {{"LC32_MACH_SEMAPHORE_WAKE_MS", "100"}, {nullptr, nullptr}}},
++        {"com.nexonmobile.dnfswordman", false,
++            {{"LC32_LIMIT_FPS", "30"}, {nullptr, nullptr}}},
++        {"com.dodreams.crashonwheels", false,
++            {{"LC32_PREFER_GLES2_CONTEXT", "1"}, {nullptr, nullptr}}},
++        {"com.wb.GreenLantern", false,
++            {{"LC32_PREFER_GLES2_CONTEXT", "1"}, {nullptr, nullptr}}},
++        {"com.telltalegames.MC100", false,
++            {{"LC32_PREFER_GLES2_CONTEXT", "1"}, {nullptr, nullptr}}},
++        {"com.ea.simcitybv", false,
++            {{"LC32_PREFERRED_LANGUAGES", "en"}, {nullptr, nullptr}}},
++        {"com.ea.simcityinc", false,
++            {{"LC32_PREFERRED_LANGUAGES", "en"}, {nullptr, nullptr}}},
++        {"com.glu.ewarriors2", false,
++            {{"LC32_DISABLE_METAL", "1"},
++             {"LC32_MEMORY_LIMIT_MB", "512"},
++             {nullptr, nullptr}}},
++        {"com.turner.timetangle", false,
++            {{"LC32_DISABLE_METAL", "1"},
++             {"LC32_MEMORY_LIMIT_MB", "512"},
++             {nullptr, nullptr}}},
++        {"com.turner.mixels", false,
++            {{"LC32_DISABLE_METAL", "1"},
++             {"LC32_MEMORY_LIMIT_MB", "512"},
++             {nullptr, nullptr}}},
++        {"com.yuguosoft.robo5", false,
++            {{"LC32_DISABLE_METAL", "1"},
++             {"LC32_MEMORY_LIMIT_MB", "512"},
++             {nullptr, nullptr}}},
++        {"com.miHoYo.HSoDUS", false,
++            {{"LC32_DISABLE_METAL", "1"},
++             {"LC32_MEMORY_LIMIT_MB", "512"},
++             {nullptr, nullptr}}},
++
++        // --- Targeted scale / accelerometer quirks ---
++        {"com.zynga.zombiesmash", true,
++            {{"LC32_SCREEN_SCALE", "2"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gamedoctors.zombiesmash", true,
++            {{"LC32_SCREEN_SCALE", "2"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.trinitigame.doodletruck", true,
++            {{"LC32_SCREEN_SCALE", "2"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.alawar.farmfrenzy", true,
++            {{"LC32_SCREEN_SCALE", "2"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.alawar.ifarmfrenzy", true,
++            {{"LC32_SCREEN_SCALE", "2"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.g5e.farmfrenzy", true,
++            {{"LC32_SCREEN_SCALE", "2"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.demansol.collapsethemall", true,
++            {{"LC32_SYNTHETIC_ACCELEROMETER", "1"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++
++        // --- Gameloft flagship titles (before com.gameloft. prefix) ---
++        {"com.gameloft.nova3", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.moderncombat3", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.moderncombat4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.asphalt7", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.asphalt8", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.gangstarrio", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.gangstar3", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.gangstarvegas", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.gangstar4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.dungeonhunter2", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.dungeonhunter3", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.dungeonhunter4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.tintin", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.sixguns", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.axewar", true, // Wild Blood
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.gameloft.wildblood", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++
++        // --- EA flagship titles (before com.ea. prefix) ---
++        {"com.ea.deadspace", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.masseffectinfiltrator", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.mirrorsedge", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.nfs", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.needforspeed", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.realracing", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.games.r3", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.firemint.realracing", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.redalert", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.battlefield", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.bfbc2", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.fifa", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++
++        // --- Capcom flagship titles (before jp.co.capcom. prefix) ---
++        {"jp.co.capcom.deadrisingus", false,
++            {{"LC32_HW_MACHINE", "iPhone3,1"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"}}},
++        {"jp.co.capcom.mhp2gjp", false,
++            {{"LC32_IOS_VERSION", "7.0"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"}}},
++        {"jp.co.capcom.mhp2gwd", false,
++            {{"LC32_IOS_VERSION", "7.0"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"}}},
++        {"jp.co.capcom.biohazard4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.re4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.residentevil4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.sf4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.streetfighter4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.dmc4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.devilmaycry4", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.monsterhunter", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++
++        // --- Rockstar flagship titles (before com.rockstargames. prefix) ---
++        {"com.rockstargames.gta3vc", false,
++            {{"LC32_IOS_VERSION", "7.0"},
++             {"LC32_HW_MACHINE", "iPhone4,1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"}}},
++        {"com.rockstargames.gta3", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.rockstargames.gtavc", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.rockstargames.gtactw", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.rockstargames.chinatownwars", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.rockstargames.maxpayne", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++
++        // --- Gamevil specific (Inotia) ---
++        {"com.gamevil.inotia", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++
++        // --- Generic publisher prefixes ---
++        {"com.pangea.", true,
++            {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
++        {"com.pangeasoft.", true,
++            {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
++        {"com.gameloft.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.ea.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"jp.co.capcom.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.rockstargames.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"},
++             {"LC32_IGNORE_GL_ERRORS", "1"},
++             {nullptr, nullptr}}},
++        {"com.epicgames.", true,
++            {{"LC32_IGNORE_GL_ERRORS", "1"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.chairentertainment.", true,
++            {{"LC32_IGNORE_GL_ERRORS", "1"},
++             {"LC32_DISABLE_LEGACY_ADS", "1"},
++             {nullptr, nullptr}}},
++        {"com.topgear.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.popcap.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.chillingo.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.halfbrick.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.rovio.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.disney.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.sega.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.konami.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"jp.konami.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.namco.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.namcobandai.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.namcobandaigames.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.glu.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.zynga.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.gamevil.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.kairosoft.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"net.kairosoft.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.squareenix.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.square-enix.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.firemint.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.bulkypix.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.backflipstudios.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.outfit7.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.imangi.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++        {"com.kiloo.", true,
++            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
++    };
+ 
+-    if (bundleID == "com.gameloft.uno" ||
+-            hasPrefix("com.topgear.") ||
+-            hasPrefix("com.popcap.")) {
+-        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
++    for (const BundleQuirkRule &rule : kQuirkRules) {
++        const bool matched = rule.isPrefix
++            ? hasPrefixIgnoreCase(rule.pattern)
++            : equalsIgnoreCase(rule.pattern);
++        if (!matched) {
++            continue;
++        }
++        for (const BundleQuirkKV &kv : rule.quirks) {
++            if (kv.key == nullptr) {
++                break;
++            }
++            applyQuirk(kv.key, kv.value);
++        }
+     }
+ }
+ 
+@@ -1592,7 +1950,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+             "LC32_HW_MACHINE",
+             "LC32_FIX_TEXTURE_MIN_FILTER",
+             "LC32_LIMIT_FPS",
+-            "LC32_REVERSE_ATTRIB_LOCATIONS" }) {
++            "LC32_REVERSE_ATTRIB_LOCATIONS",
++            "LC32_SCREEN_SCALE",
++            "LC32_SYNTHETIC_ACCELEROMETER" }) {
+         forwardHostVarToGuest(name);
+     }
+ 
+diff --git a/HostFrameworks/LC32/debugger_server.cpp b/HostFrameworks/LC32/debugger_server.cpp
+index 75914fd..0572db3 100644
+--- a/HostFrameworks/LC32/debugger_server.cpp
++++ b/HostFrameworks/LC32/debugger_server.cpp
+@@ -1089,7 +1089,8 @@ static void RegisterDebuggerImagesFromDyldNotification() {
+                 continue;
+             }
+         } else {
+-            if (guestMappingLen >= 1000) {
++            if (guestMappingLen >=
++                static_cast<int>(sizeof(guestMappings) / sizeof(guestMappings[0]))) {
+                 break;
+             }
+             mappingIndex = guestMappingLen++;
+diff --git a/HostFrameworks/LC32/dynarmic.h b/HostFrameworks/LC32/dynarmic.h
+index e0b6a1e..a989a6c 100644
+--- a/HostFrameworks/LC32/dynarmic.h
++++ b/HostFrameworks/LC32/dynarmic.h
+@@ -105,7 +105,7 @@ struct guest_file_mapping {
+     bool debuggerPathResolved;
+ };
+ extern int guestMappingLen;
+-extern guest_file_mapping guestMappings[1000];
++extern guest_file_mapping guestMappings[4096];
+ extern size_t guestMappingGeneration;
+ 
+ typedef struct memory_page {
+diff --git a/HostFrameworks/LC32/dynarmic_callbacks.cpp b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+index 5820ad0..d20c6b7 100644
+--- a/HostFrameworks/LC32/dynarmic_callbacks.cpp
++++ b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+@@ -3653,6 +3653,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                 return true;
+             case 1:
+                 //backend.reg_write(ArmConst.UC_ARM_REG_R0, sys_dcache_flush(emulator));
++                cpu->Regs()[0] = 0;
+                 return true;
+             case 2:
+                 LC32_DEBUG_PRINTF("TSB set to 0x%08x\n", cpu->Regs()[0]);
+diff --git a/HostFrameworks/LC32/dynarmic_memory.cpp b/HostFrameworks/LC32/dynarmic_memory.cpp
+index 5fe4926..f8b8ec1 100644
+--- a/HostFrameworks/LC32/dynarmic_memory.cpp
++++ b/HostFrameworks/LC32/dynarmic_memory.cpp
+@@ -2,7 +2,7 @@
+ 
+ ////////
+ int guestMappingLen = 0;
+-guest_file_mapping guestMappings[1000];
++guest_file_mapping guestMappings[4096];
+ size_t guestMappingGeneration = 0;
+ 
+ static void AppendDyldGuestImages(
+@@ -12,7 +12,9 @@ std::vector<GuestImageSnapshot> SnapshotGuestImages() {
+     std::vector<GuestImageSnapshot> images;
+     {
+         std::lock_guard<std::mutex> lock(guestMappingMutex);
+-        const int count = std::max(0, std::min(guestMappingLen, 1000));
++        constexpr int kGuestMappingCap = static_cast<int>(
++            sizeof(guestMappings) / sizeof(guestMappings[0]));
++        const int count = std::max(0, std::min(guestMappingLen, kGuestMappingCap));
+         images.reserve(static_cast<size_t>(count));
+         for (int index = 0; index < count; ++index) {
+             const guest_file_mapping &mapping = guestMappings[index];
+diff --git a/HostFrameworks/LC32/dynarmic_psynch.cpp b/HostFrameworks/LC32/dynarmic_psynch.cpp
+index 9fab3da..9ad7693 100644
+--- a/HostFrameworks/LC32/dynarmic_psynch.cpp
++++ b/HostFrameworks/LC32/dynarmic_psynch.cpp
+@@ -1,5 +1,6 @@
+ /* nativeGuestWaitMutex must be held by the following rwlock helpers. */
+ #include "dynarmic_internal.h"
++#include <time.h>
+ 
+ static bool TryHandleNativeGuestRwlockOverlapLocked(
+         u32 address, u32 lgen, u32 rwSequence,
+@@ -592,10 +593,70 @@ u32 GuestPsynchConditionWait(
+         return return_with_carry_direct(
+             static_cast<int>(GuestPsynchCountIncrement), false);
+     }
+-    if (timeoutSeconds != 0 ||
+-            (timeoutNanoseconds & 0x3fffffffu) != 0) {
+-        /* Cooperative mode has no independent timer source.  Mirroring the
+-         * ulock fallback, return a timeout instead of parking forever. */
++    const u32 relativeNanoseconds =
++        timeoutNanoseconds & 0x3fffffffu;
++    if (timeoutSeconds < 0 ||
++            relativeNanoseconds >= 1000000000u) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (timeoutSeconds != 0 || relativeNanoseconds != 0) {
++        /* Cooperative mode has no independent timer source. Wait/yield in
++         * small slices up to the requested timeout deadline so host wakeups
++         * and other runnable guest threads can make progress instead of
++         * spinning on immediate ETIMEDOUT returns. */
++        const auto now = std::chrono::steady_clock::now();
++        const auto maximumSeconds =
++            std::chrono::duration_cast<std::chrono::seconds>(
++                std::chrono::steady_clock::time_point::max() - now);
++        const auto deadline = timeoutSeconds >= maximumSeconds.count()
++            ? std::chrono::steady_clock::time_point::max()
++            : now + std::chrono::seconds(timeoutSeconds) +
++                std::chrono::nanoseconds(relativeNanoseconds);
++        const bool otherGuestRunnable =
++            GuestThreadCanYieldBeforeBlocking();
++        constexpr auto kSliceDuration = std::chrono::milliseconds(1);
++
++        for (;;) {
++            if (ConsumeGuestConditionPrepost(
++                    condition, conditionSequence)) {
++                return return_with_carry_direct(
++                    static_cast<int>(GuestPsynchCountIncrement), false);
++            }
++            if (debuggerInterruptRequested.load(std::memory_order_acquire) ||
++                    debuggerAllStopRequested.load(std::memory_order_acquire) ||
++                    nativeShutdownRequested.load(std::memory_order_acquire) ||
++                    guestProcessExitRequested.load(std::memory_order_acquire)) {
++                return return_with_carry_direct(EINTR, true);
++            }
++
++            const auto current = std::chrono::steady_clock::now();
++            if (current >= deadline) {
++                break;
++            }
++            const auto remaining = deadline - current;
++            const auto sleepDuration = remaining < kSliceDuration
++                ? remaining
++                : kSliceDuration;
++            const auto ns = std::chrono::duration_cast<
++                std::chrono::nanoseconds>(sleepDuration).count();
++            if (ns > 0) {
++                struct timespec ts = {};
++                ts.tv_sec = static_cast<time_t>(ns / 1000000000ll);
++                ts.tv_nsec = static_cast<long>(ns % 1000000000ll);
++                nanosleep(&ts, nullptr);
++            }
++
++            if (otherGuestRunnable) {
++                if (ConsumeGuestConditionPrepost(
++                        condition, conditionSequence)) {
++                    return return_with_carry_direct(
++                        static_cast<int>(GuestPsynchCountIncrement), false);
++                }
++                (void)GuestThreadYieldBeforeBlocking();
++                break;
++            }
++        }
++
+         int error = ETIMEDOUT;
+         if (GuestPsynchSequenceDistance(
+                 conditionSequence, conditionSSequence) <= 1) {
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.cpp b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+index c44cc98..688cb3c 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.cpp
++++ b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+@@ -2478,19 +2478,114 @@ guest_mach_msg_trap(u32 guest_msg,
+             break;
+         }
+         case DYLD_PROCESS_INFO_NOTIFY_LOAD_ID: {
+-            const dyld_process_info_notify_header *Mess = (dyld_process_info_notify_header *)host_header;
+-            const dyld_process_info_image_entry* entries = (dyld_process_info_image_entry*)((uintptr_t)Mess + Mess->imagesOffset);
+-            uintptr_t stringPool = (uintptr_t)Mess + Mess->stringsOffset;
++            if (send_size < sizeof(dyld_process_info_notify_header)) {
++                break;
++            }
++            const auto *msgBytes =
++                reinterpret_cast<const uint8_t *>(host_header);
++            const auto *Mess =
++                reinterpret_cast<const dyld_process_info_notify_header *>(
++                    host_header);
++            const uint64_t imagesEnd =
++                static_cast<uint64_t>(Mess->imagesOffset) +
++                static_cast<uint64_t>(Mess->imageCount) *
++                    sizeof(dyld_process_info_image_entry);
++            if (Mess->imageCount != 0 &&
++                    (Mess->imagesOffset <
++                        sizeof(dyld_process_info_notify_header) ||
++                     Mess->stringsOffset > send_size ||
++                     imagesEnd > send_size)) {
++                fprintf(stderr,
++                    "LC32: ignoring malformed dyld load notification "
++                    "(count=%u imagesOffset=%u stringsOffset=%u size=%u)\n",
++                    Mess->imageCount, Mess->imagesOffset,
++                    Mess->stringsOffset, send_size);
++                break;
++            }
++            const auto *entries =
++                reinterpret_cast<const dyld_process_info_image_entry *>(
++                    msgBytes + Mess->imagesOffset);
++            constexpr int kGuestMappingCap = static_cast<int>(
++                sizeof(guestMappings) / sizeof(guestMappings[0]));
+             std::lock_guard<std::mutex> mappingLock(
+                 guestMappingMutex);
+-            for(unsigned i=0; i < Mess->imageCount; ++i) {
+-                u32 imageAddress = entries[i].loadAddress;
+-                char *imagePath = (char *)(stringPool + entries[i].pathStringOffset);
+-                // Find __TEXT size
+-                struct segment_command *seg = (struct segment_command *)((uintptr_t)get_memory(imageAddress) + sizeof(struct mach_header));
+-                while(seg->cmd != LC_SEGMENT || strcmp(seg->segname, SEG_TEXT) != 0){
+-                    seg = (struct segment_command *)((uintptr_t)seg + seg->cmdsize);
++            for (unsigned i = 0; i < Mess->imageCount; ++i) {
++                if (entries[i].loadAddress == 0 ||
++                        entries[i].loadAddress > UINT32_MAX) {
++                    continue;
+                 }
++                const u32 imageAddress =
++                    static_cast<u32>(entries[i].loadAddress);
++                if (entries[i].pathStringOffset >= send_size) {
++                    continue;
++                }
++                const size_t pathMaxLen =
++                    send_size - entries[i].pathStringOffset;
++                const char *imagePath =
++                    reinterpret_cast<const char *>(
++                        msgBytes + entries[i].pathStringOffset);
++                if (strnlen(imagePath, pathMaxLen) == pathMaxLen) {
++                    continue;
++                }
++
++                // Safely read Mach-O header and load commands via guest memory
++                // helpers rather than dereferencing raw get_memory() pointers.
++                struct mach_header header = {};
++                if (Dynarmic_mem_1read(
++                        imageAddress, sizeof(header),
++                        reinterpret_cast<char *>(&header)) != 0 ||
++                        header.magic != MH_MAGIC ||
++                        header.ncmds > 4096 ||
++                        header.sizeofcmds > 1024u * 1024u ||
++                        static_cast<uint64_t>(imageAddress) +
++                            sizeof(header) + header.sizeofcmds >
++                            (UINT64_C(1) << 32)) {
++                    continue;
++                }
++                std::vector<uint8_t> loadCommands(header.sizeofcmds);
++                if (!loadCommands.empty() &&
++                        Dynarmic_mem_1read(
++                            static_cast<u64>(imageAddress) + sizeof(header),
++                            loadCommands.size(),
++                            reinterpret_cast<char *>(
++                                loadCommands.data())) != 0) {
++                    continue;
++                }
++                u32 textSize = 0;
++                bool foundText = false;
++                size_t cmdOffset = 0;
++                for (uint32_t cmdIndex = 0;
++                        cmdIndex < header.ncmds; ++cmdIndex) {
++                    if (sizeof(struct load_command) >
++                            loadCommands.size() - cmdOffset) {
++                        break;
++                    }
++                    struct load_command lc = {};
++                    memcpy(&lc, loadCommands.data() + cmdOffset, sizeof(lc));
++                    if (lc.cmdsize < sizeof(struct load_command) ||
++                            (lc.cmdsize % sizeof(uint32_t)) != 0 ||
++                            lc.cmdsize > loadCommands.size() - cmdOffset) {
++                        break;
++                    }
++                    if (lc.cmd == LC_SEGMENT &&
++                            lc.cmdsize >= sizeof(struct segment_command)) {
++                        struct segment_command seg = {};
++                        memcpy(&seg, loadCommands.data() + cmdOffset,
++                            sizeof(seg));
++                        if (strncmp(seg.segname, SEG_TEXT,
++                                sizeof(seg.segname)) == 0) {
++                            textSize = seg.vmsize;
++                            foundText = true;
++                            break;
++                        }
++                    }
++                    cmdOffset += lc.cmdsize;
++                }
++                if (!foundText || textSize == 0 ||
++                        imageAddress > UINT32_MAX - textSize) {
++                    continue;
++                }
++
+                 char hostImagePath[PATH_MAX];
+                 const bool debuggerPathResolved =
+                     ResolveDebuggerImagePath(imagePath, hostImagePath);
+@@ -2507,7 +2602,7 @@ guest_mach_msg_trap(u32 guest_msg,
+                     }
+                     free(const_cast<char *>(guestMappings[mappingIndex].name));
+                 } else {
+-                    if (guestMappingLen >= 1000) {
++                    if (guestMappingLen >= kGuestMappingCap) {
+                         fprintf(stderr,
+                                 "LC32: too many mapped images for debugger\n");
+                         break;
+@@ -2520,9 +2615,12 @@ guest_mach_msg_trap(u32 guest_msg,
+                     debuggerPathResolved;
+                 guestMappings[mappingIndex].start = imageAddress;
+                 guestMappings[mappingIndex].end =
+-                    imageAddress + seg->vmsize;
++                    imageAddress + textSize;
++                void *imageHostMemory = get_memory(imageAddress);
+                 guestMappings[mappingIndex].hostAddr =
+-                    (uintptr_t)get_memory(imageAddress);
++                    imageHostMemory != nullptr
++                        ? reinterpret_cast<uintptr_t>(imageHostMemory)
++                        : 0;
+                 // Even when ROOT_PATH only contains a dyld shared cache, LLDB
+                 // can resolve this original guest path through its matching
+                 // DeviceSupport Symbols tree.
+@@ -8967,15 +9065,16 @@ int Dynarmic_mremap_encrypted(
+             (hostPageSize & (hostPageSize - 1)) != 0) {
+         return EINVAL;
+     }
+-    if((hostStart & (hostPageSize - 1)) != 0) {
+-        /* Expanding the request backwards to a native-page boundary changes
+-         * both crypto_start and the vnode backing offset, which can make the
+-         * FairPlay pager decrypt plaintext preceding a 4K-aligned range. */
++    /* On 16 KiB host pages, 4 KiB-aligned ARM32 ranges start mid-page.
++     * Align the staging base down to vm_page_size and slice leadingBytes
++     * out after the remap; if XNU rejects the shifted crypto_start, log
++     * cleanly and return the kernel error. */
++    const uintptr_t hostBase = hostStart & ~(hostPageSize - 1);
++    const size_t leadingBytes = hostStart - hostBase;
++    if(length > SIZE_MAX - leadingBytes) {
+         return EINVAL;
+     }
+-    const uintptr_t hostBase = hostStart;
+-    const size_t leadingBytes = 0;
+-    const size_t protectedLength = length;
++    const size_t protectedLength = leadingBytes + length;
+     if(protectedLength > SIZE_MAX - (hostPageSize - 1)) {
+         return EINVAL;
+     }
+@@ -9073,6 +9172,13 @@ int Dynarmic_mremap_encrypted(
+     const bool remapFailed = threadHandle.cpsr->hasCarry();
+     threadHandle.cpsr->setCarry(originalCarry);
+     if(remapFailed) {
++        if(leadingBytes != 0) {
++            fprintf(stderr,
++                "LC32: mremap_encrypted rejected unaligned range "
++                "(start=0x%x length=0x%x cryptid=%u leading=%zu): %s\n",
++                start, length, cryptid, leadingBytes,
++                strerror(remapResult));
++        }
+         releaseStagingMapping();
+         return remapResult;
+     }
+diff --git a/HostFrameworks/LC32/filesystem.cpp b/HostFrameworks/LC32/filesystem.cpp
+index e86b4f1..b341f12 100644
+--- a/HostFrameworks/LC32/filesystem.cpp
++++ b/HostFrameworks/LC32/filesystem.cpp
+@@ -236,6 +236,47 @@ std::string ResolveCaseInsensitiveHostPath(
+     return current;
+ }
+ 
++std::string TryGameloftSoundArchiveFallback(
++        const std::string &hostPath, const std::string &allowedRoot) {
++    if(hostPath.empty()) {
++        return hostPath;
++    }
++    const size_t slash = hostPath.rfind('/');
++    const size_t baseStart = slash == std::string::npos ? 0 : slash + 1;
++    const std::string baseName = hostPath.substr(baseStart);
++
++    const char *alternateName = nullptr;
++    if(strcasecmp(baseName.c_str(), "sounds_hi.gla") == 0) {
++        alternateName = "sounds.gla";
++    } else if(strcasecmp(baseName.c_str(), "sounds.gla") == 0) {
++        alternateName = "sounds_hi.gla";
++    } else {
++        return hostPath;
++    }
++
++    const int savedErrno = errno;
++    const std::string candidate =
++        hostPath.substr(0, baseStart) + alternateName;
++    if(candidate.size() < PATH_MAX) {
++        struct stat st = {};
++        if(lstat(candidate.c_str(), &st) == 0) {
++            errno = savedErrno;
++            return candidate;
++        }
++        if(errno == ENOENT && !allowedRoot.empty()) {
++            const std::string resolved =
++                ResolveCaseInsensitiveHostPath(candidate, allowedRoot);
++            if(resolved != candidate && resolved.size() < PATH_MAX &&
++                    lstat(resolved.c_str(), &st) == 0) {
++                errno = savedErrno;
++                return resolved;
++            }
++        }
++    }
++    errno = savedErrno;
++    return hostPath;
++}
++
+ } // anonymous namespace
+ 
+ // Returns true if a target path starts with base
+@@ -369,6 +410,14 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
+                 memcpy(output, resolved.c_str(), resolved.size() + 1);
+             }
+         }
++        if(lstat(output, &st) != 0 && errno == ENOENT) {
++            const std::string currentPath(output);
++            const std::string fallback =
++                TryGameloftSoundArchiveFallback(currentPath, bestRoot);
++            if(fallback != currentPath && fallback.size() < PATH_MAX) {
++                memcpy(output, fallback.c_str(), fallback.size() + 1);
++            }
++        }
+     }
+     errno = savedErrno;
+     return true;

@@ -40,3 +40,7 @@ uikit-avplayer-overlay-v2-controls-passthrough-repeat-state.patch
 0038-LC32-scale-host_statistics-16K-4K-add-MIG-vm-notify-.patch
 0039-Media-GFX-fix-GLES-sRGB-float-mapBuffer-SRGBA8-bidir.patch
 0040-Security-TCC-add-per-app-persistent-Keychain-MediaPl.patch
+0041-CoreText-CG-add-61-CoreText-APIs-8-TypeIDs-fix-CGDat.patch
+0042-GLES-Audio-strip-UDK-GLSL-comments-replay-sharegroup.patch
+0043-UIKit-TCC-CF-fix-legacy-canvas-2x-scale-109-59-56-UI.patch
+0044-LC32-harden-DYLD-notify-raise-guestMappings-to-4096-.patch

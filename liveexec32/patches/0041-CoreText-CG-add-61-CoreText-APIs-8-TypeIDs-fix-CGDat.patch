@@ -1,0 +1,2230 @@
+From a60011cd10bd73b9a03e03af8164dacf94bce4cb Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:06:11 -0700
+Subject: [PATCH 41/44] CoreText/CG: add 61 CoreText APIs + 8 TypeIDs, fix
+ CGDataProviderCreateWithURL, legacy text, CGPathApply & CGShading
+
+---
+ GuestFrameworks/CoreGraphics/CoreGraphics.m   | 174 ++++-
+ .../CoreGraphics/LC32CoreGraphicsBridge.h     |  19 +
+ GuestFrameworks/CoreText/CoreText.m           | 469 ++++++++++++
+ GuestFrameworks/CoreText/LC32CoreTextBridge.h |  69 ++
+ HostFrameworks/CoreGraphics/CoreGraphics.mm   | 555 +++++++++++++-
+ HostFrameworks/CoreText/CoreText.mm           | 722 +++++++++++++++++-
+ HostFrameworks/LC32/Makefile                  |   2 +-
+ 7 files changed, 2001 insertions(+), 9 deletions(-)
+
+diff --git a/GuestFrameworks/CoreGraphics/CoreGraphics.m b/GuestFrameworks/CoreGraphics/CoreGraphics.m
+index 6d12afc..49439b2 100644
+--- a/GuestFrameworks/CoreGraphics/CoreGraphics.m
++++ b/GuestFrameworks/CoreGraphics/CoreGraphics.m
+@@ -634,7 +634,9 @@ void CGGradientRelease(CGGradientRef gradient) {
+ }
+ 
+ CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef url) {
+-    return nil;
++    return url ? (CGDataProviderRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpDataProviderCreateWithURL,
++        LC32_CG_HOST(url)) : NULL;
+ }
+ 
+ CGDataProviderRef CGDataProviderCreateWithFilename(const char *filename) {
+@@ -2259,3 +2261,173 @@ void CGContextDrawPDFPage(CGContextRef context, CGPDFPageRef page) {
+     LC32_CG_CALL(LC32CoreGraphicsOpContextDrawPDFPage,
+         LC32_CG_HOST(context), LC32_CG_HOST(page));
+ }
++
++#pragma mark Wave 7 CoreGraphics legacy & remaining gaps
++
++void CGContextSelectFont(CGContextRef context, const char *name, CGFloat size,
++                         CGTextEncoding textEncoding) {
++    if(!context || !name) return;
++    const size_t length = strnlen(name, LC32CoreGraphicsMaximumFilenameBytes + 1);
++    if(length > LC32CoreGraphicsMaximumFilenameBytes) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextSelectFont,
++        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)name),
++        LC32_CG_U32(length), LC32_CG_F32(size), LC32_CG_U32(textEncoding));
++}
++
++void CGContextShowText(CGContextRef context, const char *string, size_t length) {
++    if(!context || !string || !length) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextShowText,
++        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)string),
++        LC32_CG_U32(length));
++}
++
++void CGContextShowTextAtPoint(CGContextRef context, CGFloat x, CGFloat y,
++                              const char *string, size_t length) {
++    if(!context || !string || !length) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextShowTextAtPoint,
++        LC32_CG_HOST(context), LC32_CG_F32(x), LC32_CG_F32(y),
++        LC32_CG_U32((uintptr_t)string), LC32_CG_U32(length));
++}
++
++void CGContextShowGlyphsWithAdvances(CGContextRef context,
++                                     const CGGlyph *glyphs,
++                                     const CGSize *advances, size_t count) {
++    if(!context || !glyphs || !advances || !count) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextShowGlyphsWithAdvances,
++        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)glyphs),
++        LC32_CG_U32((uintptr_t)advances), LC32_CG_U32(count));
++}
++
++CGImageRef CGImageCreateWithMaskingColors(CGImageRef image,
++                                          const CGFloat *components) {
++    if(!image || !components) return NULL;
++    return (CGImageRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpImageCreateWithMaskingColors,
++        LC32_CG_HOST(image), LC32_CG_U32((uintptr_t)components));
++}
++
++void CGColorSpaceGetColorTable(CGColorSpaceRef space, uint8_t *table) {
++    if(!space || !table) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpColorSpaceGetColorTable,
++        LC32_CG_HOST(space), LC32_CG_U32((uintptr_t)table));
++}
++
++void CGContextDrawLayerInRect(CGContextRef context, CGRect rect,
++                              CGLayerRef layer) {
++    if(!context || !layer) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextDrawLayerInRect,
++        LC32_CG_HOST(context),
++        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
++        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
++        LC32_CG_HOST(layer));
++}
++
++CGPathRef CGPathCreateCopyByStrokingPath(CGPathRef path,
++                                         const CGAffineTransform *transform,
++                                         CGFloat lineWidth, CGLineCap lineCap,
++                                         CGLineJoin lineJoin,
++                                         CGFloat miterLimit) {
++    if(!path) return NULL;
++    return (CGPathRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPathCreateCopyByStrokingPath,
++        LC32_CG_HOST(path), LC32_CG_U32(transform != NULL),
++        transform ? LC32_CG_F32(transform->a) : 0,
++        transform ? LC32_CG_F32(transform->b) : 0,
++        transform ? LC32_CG_F32(transform->c) : 0,
++        transform ? LC32_CG_F32(transform->d) : 0,
++        transform ? LC32_CG_F32(transform->tx) : 0,
++        transform ? LC32_CG_F32(transform->ty) : 0,
++        LC32_CG_F32(lineWidth), LC32_CG_U32(lineCap),
++        LC32_CG_U32(lineJoin), LC32_CG_F32(miterLimit));
++}
++
++CGPathRef CGPathCreateCopyByDashingPath(CGPathRef path,
++                                        const CGAffineTransform *transform,
++                                        CGFloat phase, const CGFloat *lengths,
++                                        size_t count) {
++    if(!path) return NULL;
++    return (CGPathRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpPathCreateCopyByDashingPath,
++        LC32_CG_HOST(path), LC32_CG_U32(transform != NULL),
++        transform ? LC32_CG_F32(transform->a) : 0,
++        transform ? LC32_CG_F32(transform->b) : 0,
++        transform ? LC32_CG_F32(transform->c) : 0,
++        transform ? LC32_CG_F32(transform->d) : 0,
++        transform ? LC32_CG_F32(transform->tx) : 0,
++        transform ? LC32_CG_F32(transform->ty) : 0,
++        LC32_CG_F32(phase), LC32_CG_U32((uintptr_t)lengths),
++        LC32_CG_U32(count));
++}
++
++void CGPathApply(CGPathRef path, void *info, CGPathApplierFunction function) {
++    if(!path || !function) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpPathApply,
++        LC32_CG_HOST(path), LC32_CG_U32((uintptr_t)info),
++        LC32_CG_U32((uintptr_t)function));
++}
++
++CGShadingRef CGShadingCreateAxial(CGColorSpaceRef space, CGPoint start,
++                                  CGPoint end, CGFunctionRef function,
++                                  bool extendStart, bool extendEnd) {
++    if(!space || !function) return NULL;
++    return (CGShadingRef)LC32_CG_CALL(LC32CoreGraphicsOpShadingCreateAxial,
++        LC32_CG_HOST(space), LC32_CG_F32(start.x), LC32_CG_F32(start.y),
++        LC32_CG_F32(end.x), LC32_CG_F32(end.y), LC32_CG_HOST(function),
++        LC32_CG_U32(extendStart != false), LC32_CG_U32(extendEnd != false));
++}
++
++CGShadingRef CGShadingCreateRadial(CGColorSpaceRef space, CGPoint start,
++                                   CGFloat startRadius, CGPoint end,
++                                   CGFloat endRadius, CGFunctionRef function,
++                                   bool extendStart, bool extendEnd) {
++    if(!space || !function) return NULL;
++    return (CGShadingRef)LC32_CG_CALL(LC32CoreGraphicsOpShadingCreateRadial,
++        LC32_CG_HOST(space), LC32_CG_F32(start.x), LC32_CG_F32(start.y),
++        LC32_CG_F32(startRadius), LC32_CG_F32(end.x), LC32_CG_F32(end.y),
++        LC32_CG_F32(endRadius), LC32_CG_HOST(function),
++        LC32_CG_U32(extendStart != false), LC32_CG_U32(extendEnd != false));
++}
++
++CGShadingRef CGShadingRetain(CGShadingRef shading) {
++    return shading ? (CGShadingRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpShadingRetain, LC32_CG_HOST(shading)) : NULL;
++}
++
++void CGShadingRelease(CGShadingRef shading) {
++    if(!shading) return;
++    const uint64_t hostShading = LC32_CG_HOST(shading);
++    [(id)shading LC32_releaseGuestOwnershipOnly];
++    LC32_CG_CALL(LC32CoreGraphicsOpShadingRelease, hostShading);
++}
++
++void CGContextDrawShading(CGContextRef context, CGShadingRef shading) {
++    if(!context || !shading) return;
++    LC32_CG_CALL(LC32CoreGraphicsOpContextDrawShading,
++        LC32_CG_HOST(context), LC32_CG_HOST(shading));
++}
++
++CGFunctionRef CGFunctionCreate(void *info, size_t domainDimension,
++                               const CGFloat *domain, size_t rangeDimension,
++                               const CGFloat *range,
++                               const CGFunctionCallbacks *callbacks) {
++    if(!callbacks || callbacks->version != 0 || !callbacks->evaluate)
++        return NULL;
++    return (CGFunctionRef)LC32_CG_CALL(LC32CoreGraphicsOpFunctionCreate,
++        LC32_CG_U32((uintptr_t)info), LC32_CG_U32(domainDimension),
++        LC32_CG_U32((uintptr_t)domain), LC32_CG_U32(rangeDimension),
++        LC32_CG_U32((uintptr_t)range),
++        LC32_CG_U32((uintptr_t)callbacks->evaluate),
++        LC32_CG_U32((uintptr_t)callbacks->releaseInfo));
++}
++
++CGFunctionRef CGFunctionRetain(CGFunctionRef function) {
++    return function ? (CGFunctionRef)LC32_CG_CALL(
++        LC32CoreGraphicsOpFunctionRetain, LC32_CG_HOST(function)) : NULL;
++}
++
++void CGFunctionRelease(CGFunctionRef function) {
++    if(!function) return;
++    const uint64_t hostFunction = LC32_CG_HOST(function);
++    [(id)function LC32_releaseGuestOwnershipOnly];
++    LC32_CG_CALL(LC32CoreGraphicsOpFunctionRelease, hostFunction);
++}
+diff --git a/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h b/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h
+index a46e07f..56c60ae 100644
+--- a/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h
++++ b/GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h
+@@ -263,6 +263,25 @@ typedef enum : uint32_t {
+     LC32CoreGraphicsOpPDFPageGetBoxRect = 245,
+     LC32CoreGraphicsOpPDFPageGetDrawingTransform = 246,
+     LC32CoreGraphicsOpContextDrawPDFPage = 247,
++    LC32CoreGraphicsOpDataProviderCreateWithURL = 248,
++    LC32CoreGraphicsOpContextSelectFont = 249,
++    LC32CoreGraphicsOpContextShowText = 250,
++    LC32CoreGraphicsOpContextShowTextAtPoint = 251,
++    LC32CoreGraphicsOpContextShowGlyphsWithAdvances = 252,
++    LC32CoreGraphicsOpImageCreateWithMaskingColors = 253,
++    LC32CoreGraphicsOpColorSpaceGetColorTable = 254,
++    LC32CoreGraphicsOpContextDrawLayerInRect = 255,
++    LC32CoreGraphicsOpPathCreateCopyByStrokingPath = 256,
++    LC32CoreGraphicsOpPathCreateCopyByDashingPath = 257,
++    LC32CoreGraphicsOpPathApply = 258,
++    LC32CoreGraphicsOpShadingCreateAxial = 259,
++    LC32CoreGraphicsOpShadingCreateRadial = 260,
++    LC32CoreGraphicsOpShadingRetain = 261,
++    LC32CoreGraphicsOpShadingRelease = 262,
++    LC32CoreGraphicsOpContextDrawShading = 263,
++    LC32CoreGraphicsOpFunctionCreate = 264,
++    LC32CoreGraphicsOpFunctionRetain = 265,
++    LC32CoreGraphicsOpFunctionRelease = 266,
+ } LC32CoreGraphicsOpcode;
+ 
+ #endif
+diff --git a/GuestFrameworks/CoreText/CoreText.m b/GuestFrameworks/CoreText/CoreText.m
+index dd17430..85eaca8 100644
+--- a/GuestFrameworks/CoreText/CoreText.m
++++ b/GuestFrameworks/CoreText/CoreText.m
+@@ -69,6 +69,17 @@ static CGRect LC32CoreTextResultRect(const LC32CoreTextRect32 *rect) {
+         LC32CoreTextResultFloat(rect->height));
+ }
+ 
++static CGAffineTransform LC32CoreTextResultTransform(
++        const LC32CoreTextTransform32 *transform) {
++    return CGAffineTransformMake(
++        LC32CoreTextResultFloat(transform->a),
++        LC32CoreTextResultFloat(transform->b),
++        LC32CoreTextResultFloat(transform->c),
++        LC32CoreTextResultFloat(transform->d),
++        LC32CoreTextResultFloat(transform->tx),
++        LC32CoreTextResultFloat(transform->ty));
++}
++
+ #define LC32_CT_CALL0(opcode) \
+     LC32CoreTextDispatch((opcode), NULL, 0)
+ #define LC32_CT_CALL(opcode, ...) \
+@@ -220,6 +231,9 @@ LC32_CT_FONT_METRIC(CTFontGetLeading, LC32CoreTextOpFontGetLeading)
+ LC32_CT_FONT_METRIC(CTFontGetSize, LC32CoreTextOpFontGetSize)
+ LC32_CT_FONT_METRIC(CTFontGetSlantAngle, LC32CoreTextOpFontGetSlantAngle)
+ LC32_CT_FONT_METRIC(CTFontGetUnderlineThickness, LC32CoreTextOpFontGetUnderlineThickness)
++LC32_CT_FONT_METRIC(CTFontGetCapHeight, LC32CoreTextOpFontGetCapHeight)
++LC32_CT_FONT_METRIC(CTFontGetXHeight, LC32CoreTextOpFontGetXHeight)
++LC32_CT_FONT_METRIC(CTFontGetUnderlinePosition, LC32CoreTextOpFontGetUnderlinePosition)
+ #undef LC32_CT_FONT_METRIC
+ 
+ CTFontSymbolicTraits CTFontGetSymbolicTraits(CTFontRef font) {
+@@ -445,7 +459,10 @@ static BOOL LC32CoreTextSerializeParagraphSetting(
+         case kCTParagraphStyleSpecifierLineHeightMultiple:
+         case kCTParagraphStyleSpecifierMaximumLineHeight:
+         case kCTParagraphStyleSpecifierMinimumLineHeight:
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         case kCTParagraphStyleSpecifierLineSpacing:
++#pragma clang diagnostic pop
+         case kCTParagraphStyleSpecifierParagraphSpacing:
+         case kCTParagraphStyleSpecifierParagraphSpacingBefore:
+         case kCTParagraphStyleSpecifierMaximumLineSpacing:
+@@ -595,3 +612,455 @@ bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
+         *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
+     return ok;
+ }
++
++#pragma mark Wave 7: custom font registration & creation/fallback
++
++bool CTFontManagerRegisterFontsForURL(CFURLRef fontURL,
++                                      CTFontManagerScope scope,
++                                      CFErrorRef *error) {
++    if(error) *error = NULL;
++    if(!fontURL) return false;
++    uint64_t hostError = 0;
++    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterFontsForURL,
++        LC32_CT_HOST(fontURL), LC32_CT_U32(scope),
++        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
++    if(error && hostError)
++        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
++    return ok;
++}
++
++bool CTFontManagerUnregisterFontsForURL(CFURLRef fontURL,
++                                        CTFontManagerScope scope,
++                                        CFErrorRef *error) {
++    if(error) *error = NULL;
++    if(!fontURL) return false;
++    uint64_t hostError = 0;
++    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerUnregisterFontsForURL,
++        LC32_CT_HOST(fontURL), LC32_CT_U32(scope),
++        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
++    if(error && hostError)
++        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
++    return ok;
++}
++
++bool CTFontManagerRegisterFontsForURLs(CFArrayRef fontURLs,
++                                       CTFontManagerScope scope,
++                                       CFArrayRef *errors) {
++    if(errors) *errors = NULL;
++    if(!fontURLs) return false;
++    uint64_t hostErrors = 0;
++    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterFontsForURLs,
++        LC32_CT_HOST(fontURLs), LC32_CT_U32(scope),
++        LC32_CT_U32(errors ? (uintptr_t)&hostErrors : 0)) != 0;
++    if(errors && hostErrors)
++        *errors = (CFArrayRef)LC32HostToGuestOwnedObject(hostErrors);
++    return ok;
++}
++
++CFArrayRef CTFontManagerCreateFontDescriptorsFromURL(CFURLRef fileURL) {
++    return fileURL ? (CFArrayRef)LC32_CT_CALL(
++        LC32CoreTextOpFontManagerCreateFontDescriptorsFromURL,
++        LC32_CT_HOST(fileURL)) : NULL;
++}
++
++CTFontRef CTFontCreateForString(CTFontRef currentFont, CFStringRef string,
++                                CFRange range) {
++    if(!currentFont || !string) return NULL;
++    return (CTFontRef)LC32_CT_CALL(LC32CoreTextOpFontCreateForString,
++        LC32_CT_HOST(currentFont), LC32_CT_HOST(string),
++        LC32_CT_INDEX(range.location), LC32_CT_INDEX(range.length));
++}
++
++CTFontRef CTFontCreateCopyWithSymbolicTraits(
++        CTFontRef font, CGFloat size, const CGAffineTransform *matrix,
++        CTFontSymbolicTraits symTraitValue,
++        CTFontSymbolicTraits symTraitMask) {
++    if(!font) return NULL;
++    return (CTFontRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCreateCopyWithSymbolicTraits,
++        LC32_CT_HOST(font), LC32_CT_F32(size), LC32_CT_U32(matrix != NULL),
++        matrix ? LC32_CT_F32(matrix->a) : 0,
++        matrix ? LC32_CT_F32(matrix->b) : 0,
++        matrix ? LC32_CT_F32(matrix->c) : 0,
++        matrix ? LC32_CT_F32(matrix->d) : 0,
++        matrix ? LC32_CT_F32(matrix->tx) : 0,
++        matrix ? LC32_CT_F32(matrix->ty) : 0,
++        LC32_CT_U32(symTraitValue), LC32_CT_U32(symTraitMask));
++}
++
++CGPathRef CTFontCreatePathForGlyph(CTFontRef font, CGGlyph glyph,
++                                   const CGAffineTransform *matrix) {
++    if(!font) return NULL;
++    return (CGPathRef)LC32_CT_CALL(LC32CoreTextOpFontCreatePathForGlyph,
++        LC32_CT_HOST(font), LC32_CT_U32(glyph), LC32_CT_U32(matrix != NULL),
++        matrix ? LC32_CT_F32(matrix->a) : 0,
++        matrix ? LC32_CT_F32(matrix->b) : 0,
++        matrix ? LC32_CT_F32(matrix->c) : 0,
++        matrix ? LC32_CT_F32(matrix->d) : 0,
++        matrix ? LC32_CT_F32(matrix->tx) : 0,
++        matrix ? LC32_CT_F32(matrix->ty) : 0);
++}
++
++void CTRunDraw(CTRunRef run, CGContextRef context, CFRange range) {
++    if(!run || !context) return;
++    (void)LC32_CT_CALL(LC32CoreTextOpRunDraw, LC32_CT_HOST(run),
++        LC32_CT_HOST(context), LC32_CT_INDEX(range.location),
++        LC32_CT_INDEX(range.length));
++}
++
++#pragma mark Wave 7: font names, metrics, tables & glyph lookup
++
++CFStringRef CTFontCopyPostScriptName(CTFontRef font) {
++    return font ? (CFStringRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyPostScriptName, LC32_CT_HOST(font)) : NULL;
++}
++
++CFStringRef CTFontCopyFullName(CTFontRef font) {
++    return font ? (CFStringRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyFullName, LC32_CT_HOST(font)) : NULL;
++}
++
++CFStringRef CTFontCopyDisplayName(CTFontRef font) {
++    return font ? (CFStringRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyDisplayName, LC32_CT_HOST(font)) : NULL;
++}
++
++CFStringRef CTFontCopyName(CTFontRef font, CFStringRef nameKey) {
++    if(!font || !nameKey) return NULL;
++    return (CFStringRef)LC32_CT_CALL(LC32CoreTextOpFontCopyName,
++        LC32_CT_HOST(font), LC32_CT_HOST(nameKey));
++}
++
++CFStringRef CTFontCopyLocalizedName(CTFontRef font, CFStringRef nameKey,
++                                    CFStringRef *actualLanguage) {
++    if(actualLanguage) *actualLanguage = NULL;
++    if(!font || !nameKey) return NULL;
++    uint64_t hostLanguage = 0;
++    CFStringRef result = (CFStringRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyLocalizedName, LC32_CT_HOST(font),
++        LC32_CT_HOST(nameKey),
++        LC32_CT_U32(actualLanguage ? (uintptr_t)&hostLanguage : 0));
++    if(actualLanguage && hostLanguage)
++        *actualLanguage = (CFStringRef)LC32HostToGuestOwnedObject(hostLanguage);
++    return result;
++}
++
++CFTypeRef CTFontCopyAttribute(CTFontRef font, CFStringRef attribute) {
++    if(!font || !attribute) return NULL;
++    return (CFTypeRef)LC32_CT_CALL(LC32CoreTextOpFontCopyAttribute,
++        LC32_CT_HOST(font), LC32_CT_HOST(attribute));
++}
++
++CFDictionaryRef CTFontCopyTraits(CTFontRef font) {
++    return font ? (CFDictionaryRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyTraits, LC32_CT_HOST(font)) : NULL;
++}
++
++CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef font) {
++    return font ? (CFCharacterSetRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyCharacterSet, LC32_CT_HOST(font)) : NULL;
++}
++
++CFDataRef CTFontCopyTable(CTFontRef font, CTFontTableTag table,
++                          CTFontTableOptions options) {
++    if(!font) return NULL;
++    return (CFDataRef)LC32_CT_CALL(LC32CoreTextOpFontCopyTable,
++        LC32_CT_HOST(font), LC32_CT_U32(table), LC32_CT_U32(options));
++}
++
++CFArrayRef CTFontCopyAvailableTables(CTFontRef font,
++                                     CTFontTableOptions options) {
++    if(!font) return NULL;
++    return (CFArrayRef)LC32_CT_CALL(LC32CoreTextOpFontCopyAvailableTables,
++        LC32_CT_HOST(font), LC32_CT_U32(options));
++}
++
++CFArrayRef CTFontCopyDefaultCascadeListForLanguages(
++        CTFontRef font, CFArrayRef languagePrefList) {
++    if(!font) return NULL;
++    return (CFArrayRef)LC32_CT_CALL(
++        LC32CoreTextOpFontCopyDefaultCascadeListForLanguages,
++        LC32_CT_HOST(font), LC32_CT_HOST(languagePrefList));
++}
++
++unsigned CTFontGetUnitsPerEm(CTFontRef font) {
++    return font ? LC32_CT_CALL(
++        LC32CoreTextOpFontGetUnitsPerEm, LC32_CT_HOST(font)) : 0;
++}
++
++CGRect CTFontGetBoundingBox(CTFontRef font) {
++    LC32CoreTextRect32 rect = {};
++    if(!font || !LC32_CT_CALL(LC32CoreTextOpFontGetBoundingBox,
++            LC32_CT_HOST(font), LC32_CT_U32((uintptr_t)&rect))) {
++        return CGRectNull;
++    }
++    return LC32CoreTextResultRect(&rect);
++}
++
++CGGlyph CTFontGetGlyphWithName(CTFontRef font, CFStringRef glyphName) {
++    if(!font || !glyphName) return 0;
++    return (CGGlyph)LC32_CT_CALL(LC32CoreTextOpFontGetGlyphWithName,
++        LC32_CT_HOST(font), LC32_CT_HOST(glyphName));
++}
++
++CGAffineTransform CTFontGetMatrix(CTFontRef font) {
++    LC32CoreTextTransform32 transform = {};
++    if(!font || !LC32_CT_CALL(LC32CoreTextOpFontGetMatrix,
++            LC32_CT_HOST(font), LC32_CT_U32((uintptr_t)&transform))) {
++        return CGAffineTransformIdentity;
++    }
++    return LC32CoreTextResultTransform(&transform);
++}
++
++#pragma mark Wave 7: descriptors, frames, lines, typesetters, runs, styles, tabs & delegates
++
++CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(
++        CFStringRef name, CGFloat size) {
++    if(!name) return NULL;
++    return (CTFontDescriptorRef)LC32_CT_CALL(
++        LC32CoreTextOpFontDescriptorCreateWithNameAndSize,
++        LC32_CT_HOST(name), LC32_CT_F32(size));
++}
++
++CTFontDescriptorRef CTFontDescriptorCreateCopyWithAttributes(
++        CTFontDescriptorRef original, CFDictionaryRef attributes) {
++    if(!original || !attributes) return NULL;
++    return (CTFontDescriptorRef)LC32_CT_CALL(
++        LC32CoreTextOpFontDescriptorCreateCopyWithAttributes,
++        LC32_CT_HOST(original), LC32_CT_HOST(attributes));
++}
++
++CTFontDescriptorRef CTFontDescriptorCreateCopyWithSymbolicTraits(
++        CTFontDescriptorRef original, CTFontSymbolicTraits symTraitValue,
++        CTFontSymbolicTraits symTraitMask) {
++    if(!original) return NULL;
++    return (CTFontDescriptorRef)LC32_CT_CALL(
++        LC32CoreTextOpFontDescriptorCreateCopyWithSymbolicTraits,
++        LC32_CT_HOST(original), LC32_CT_U32(symTraitValue),
++        LC32_CT_U32(symTraitMask));
++}
++
++CFDictionaryRef CTFontDescriptorCopyAttributes(
++        CTFontDescriptorRef descriptor) {
++    return descriptor ? (CFDictionaryRef)LC32_CT_CALL(
++        LC32CoreTextOpFontDescriptorCopyAttributes,
++        LC32_CT_HOST(descriptor)) : NULL;
++}
++
++CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor,
++                                        CFStringRef attribute) {
++    if(!descriptor || !attribute) return NULL;
++    return (CFTypeRef)LC32_CT_CALL(LC32CoreTextOpFontDescriptorCopyAttribute,
++        LC32_CT_HOST(descriptor), LC32_CT_HOST(attribute));
++}
++
++CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(
++        CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
++    if(!descriptor) return NULL;
++    return (CFArrayRef)LC32_CT_CALL(
++        LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptors,
++        LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes));
++}
++
++CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(
++        CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
++    if(!descriptor) return NULL;
++    return (CTFontDescriptorRef)LC32_CT_CALL(
++        LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptor,
++        LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes));
++}
++
++CFRange CTFrameGetVisibleStringRange(CTFrameRef frame) {
++    LC32CoreTextPair32 range = {};
++    if(!frame || !LC32_CT_CALL(LC32CoreTextOpFrameGetVisibleStringRange,
++            LC32_CT_HOST(frame), LC32_CT_U32((uintptr_t)&range))) {
++        return CFRangeMake(0, 0);
++    }
++    return CFRangeMake((CFIndex)(int32_t)range.first,
++        (CFIndex)(int32_t)range.second);
++}
++
++CFRange CTFrameGetStringRange(CTFrameRef frame) {
++    LC32CoreTextPair32 range = {};
++    if(!frame || !LC32_CT_CALL(LC32CoreTextOpFrameGetStringRange,
++            LC32_CT_HOST(frame), LC32_CT_U32((uintptr_t)&range))) {
++        return CFRangeMake(0, 0);
++    }
++    return CFRangeMake((CFIndex)(int32_t)range.first,
++        (CFIndex)(int32_t)range.second);
++}
++
++CFDictionaryRef CTFrameGetFrameAttributes(CTFrameRef frame) {
++    return frame ? (CFDictionaryRef)LC32_CT_CALL(
++        LC32CoreTextOpFrameGetFrameAttributes, LC32_CT_HOST(frame)) : NULL;
++}
++
++CTLineRef CTLineCreateJustifiedLine(CTLineRef line,
++                                    CGFloat justificationFactor,
++                                    double justificationWidth) {
++    if(!line) return NULL;
++    return (CTLineRef)LC32_CT_CALL(LC32CoreTextOpLineCreateJustifiedLine,
++        LC32_CT_HOST(line), LC32_CT_F32(justificationFactor),
++        LC32CoreTextDouble(justificationWidth));
++}
++
++double CTLineGetTrailingWhitespaceWidth(CTLineRef line) {
++    double result = 0;
++    if(line) LC32_CT_CALL(LC32CoreTextOpLineGetTrailingWhitespaceWidth,
++        LC32_CT_HOST(line), LC32_CT_U32((uintptr_t)&result));
++    return result;
++}
++
++CTTypesetterRef CTTypesetterCreateWithAttributedStringAndOptions(
++        CFAttributedStringRef string, CFDictionaryRef options) {
++    if(!string) return NULL;
++    return (CTTypesetterRef)LC32_CT_CALL(
++        LC32CoreTextOpTypesetterCreateWithAttributedStringAndOptions,
++        LC32_CT_HOST(string), LC32_CT_HOST(options));
++}
++
++CTLineRef CTTypesetterCreateLineWithOffset(CTTypesetterRef typesetter,
++                                           CFRange stringRange,
++                                           double offset) {
++    if(!typesetter) return NULL;
++    return (CTLineRef)LC32_CT_CALL(LC32CoreTextOpTypesetterCreateLineWithOffset,
++        LC32_CT_HOST(typesetter), LC32_CT_INDEX(stringRange.location),
++        LC32_CT_INDEX(stringRange.length), LC32CoreTextDouble(offset));
++}
++
++CFIndex CTTypesetterSuggestLineBreakWithOffset(CTTypesetterRef typesetter,
++                                               CFIndex startIndex,
++                                               double width, double offset) {
++    return typesetter ? (CFIndex)LC32_CT_CALL(
++        LC32CoreTextOpTypesetterSuggestLineBreakWithOffset,
++        LC32_CT_HOST(typesetter), LC32_CT_INDEX(startIndex),
++        LC32CoreTextDouble(width), LC32CoreTextDouble(offset)) : 0;
++}
++
++CFIndex CTTypesetterSuggestClusterBreak(CTTypesetterRef typesetter,
++                                        CFIndex startIndex, double width) {
++    return typesetter ? (CFIndex)LC32_CT_CALL(
++        LC32CoreTextOpTypesetterSuggestClusterBreak,
++        LC32_CT_HOST(typesetter), LC32_CT_INDEX(startIndex),
++        LC32CoreTextDouble(width)) : 0;
++}
++
++CFIndex CTTypesetterSuggestClusterBreakWithOffset(CTTypesetterRef typesetter,
++                                                  CFIndex startIndex,
++                                                  double width,
++                                                  double offset) {
++    return typesetter ? (CFIndex)LC32_CT_CALL(
++        LC32CoreTextOpTypesetterSuggestClusterBreakWithOffset,
++        LC32_CT_HOST(typesetter), LC32_CT_INDEX(startIndex),
++        LC32CoreTextDouble(width), LC32CoreTextDouble(offset)) : 0;
++}
++
++CGRect CTRunGetImageBounds(CTRunRef run, CGContextRef context, CFRange range) {
++    LC32CoreTextRect32 bounds = {};
++    if(run) LC32_CT_CALL(LC32CoreTextOpRunGetImageBounds, LC32_CT_HOST(run),
++        LC32_CT_HOST(context), LC32_CT_INDEX(range.location),
++        LC32_CT_INDEX(range.length), LC32_CT_U32((uintptr_t)&bounds));
++    return LC32CoreTextResultRect(&bounds);
++}
++
++CGAffineTransform CTRunGetTextMatrix(CTRunRef run) {
++    LC32CoreTextTransform32 transform = {};
++    if(!run || !LC32_CT_CALL(LC32CoreTextOpRunGetTextMatrix,
++            LC32_CT_HOST(run), LC32_CT_U32((uintptr_t)&transform))) {
++        return CGAffineTransformIdentity;
++    }
++    return LC32CoreTextResultTransform(&transform);
++}
++
++bool CTParagraphStyleGetValueForSpecifier(CTParagraphStyleRef paragraphStyle,
++                                          CTParagraphStyleSpecifier spec,
++                                          size_t valueBufferSize,
++                                          void *valueBuffer) {
++    if(!paragraphStyle || !valueBuffer || !valueBufferSize) return false;
++    return LC32_CT_CALL(LC32CoreTextOpParagraphStyleGetValueForSpecifier,
++        LC32_CT_HOST(paragraphStyle), LC32_CT_U32(spec),
++        LC32_CT_U32(valueBufferSize), LC32_CT_U32((uintptr_t)valueBuffer)) != 0;
++}
++
++CTParagraphStyleRef CTParagraphStyleCreateCopy(
++        CTParagraphStyleRef paragraphStyle) {
++    return paragraphStyle ? (CTParagraphStyleRef)LC32_CT_CALL(
++        LC32CoreTextOpParagraphStyleCreateCopy,
++        LC32_CT_HOST(paragraphStyle)) : NULL;
++}
++
++CTTextTabRef CTTextTabCreate(CTTextAlignment alignment, double location,
++                             CFDictionaryRef options) {
++    return (CTTextTabRef)LC32_CT_CALL(LC32CoreTextOpTextTabCreate,
++        LC32_CT_U32(alignment), LC32CoreTextDouble(location),
++        LC32_CT_HOST(options));
++}
++
++CTTextAlignment CTTextTabGetAlignment(CTTextTabRef tab) {
++    return tab ? (CTTextAlignment)LC32_CT_CALL(
++        LC32CoreTextOpTextTabGetAlignment, LC32_CT_HOST(tab))
++        : kCTTextAlignmentNatural;
++}
++
++double CTTextTabGetLocation(CTTextTabRef tab) {
++    double result = 0;
++    if(tab) LC32_CT_CALL(LC32CoreTextOpTextTabGetLocation,
++        LC32_CT_HOST(tab), LC32_CT_U32((uintptr_t)&result));
++    return result;
++}
++
++CTRunDelegateRef CTRunDelegateCreate(const CTRunDelegateCallbacks *callbacks,
++                                     void *refCon) {
++    if(!callbacks || callbacks->version != kCTRunDelegateVersion1)
++        return NULL;
++    return (CTRunDelegateRef)LC32_CT_CALL(LC32CoreTextOpRunDelegateCreate,
++        LC32_CT_U32((uintptr_t)callbacks->dealloc),
++        LC32_CT_U32((uintptr_t)callbacks->getAscent),
++        LC32_CT_U32((uintptr_t)callbacks->getDescent),
++        LC32_CT_U32((uintptr_t)callbacks->getWidth),
++        LC32_CT_U32((uintptr_t)refCon));
++}
++
++void *CTRunDelegateGetRefCon(CTRunDelegateRef runDelegate) {
++    if(!runDelegate) return NULL;
++    return (void *)(uintptr_t)LC32_CT_CALL(LC32CoreTextOpRunDelegateGetRefCon,
++        LC32_CT_HOST(runDelegate));
++}
++
++#pragma mark Wave 7: CF TypeIDs
++
++CFTypeID CTRunDelegateGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpRunDelegateGetTypeID);
++}
++
++CFTypeID CTFontGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFontGetTypeID);
++}
++
++CFTypeID CTFontDescriptorGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFontDescriptorGetTypeID);
++}
++
++CFTypeID CTFrameGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFrameGetTypeID);
++}
++
++CFTypeID CTFramesetterGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFramesetterGetTypeID);
++}
++
++CFTypeID CTLineGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpLineGetTypeID);
++}
++
++CFTypeID CTRunGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpRunGetTypeID);
++}
++
++CFTypeID CTTypesetterGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpTypesetterGetTypeID);
++}
++
++CFTypeID CTParagraphStyleGetTypeID(void) {
++    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpParagraphStyleGetTypeID);
++}
+diff --git a/GuestFrameworks/CoreText/LC32CoreTextBridge.h b/GuestFrameworks/CoreText/LC32CoreTextBridge.h
+index 1f67ac4..17d2bdd 100644
+--- a/GuestFrameworks/CoreText/LC32CoreTextBridge.h
++++ b/GuestFrameworks/CoreText/LC32CoreTextBridge.h
+@@ -27,6 +27,10 @@ typedef struct {
+     uint32_t x, y, width, height;
+ } LC32CoreTextRect32;
+ 
++typedef struct {
++    uint32_t a, b, c, d, tx, ty;
++} LC32CoreTextTransform32;
++
+ typedef struct {
+     uint32_t valueLow;
+     uint32_t valueHigh;
+@@ -105,6 +109,71 @@ typedef enum : uint32_t {
+     LC32CoreTextOpTypesetterSuggestLineBreak = 54,
+     LC32CoreTextOpFontManagerRegisterGraphicsFont = 55,
+     LC32CoreTextOpFontManagerUnregisterGraphicsFont = 56,
++    /* Wave 7: custom font registration & creation/fallback */
++    LC32CoreTextOpFontManagerRegisterFontsForURL = 57,
++    LC32CoreTextOpFontManagerUnregisterFontsForURL = 58,
++    LC32CoreTextOpFontManagerRegisterFontsForURLs = 59,
++    LC32CoreTextOpFontManagerCreateFontDescriptorsFromURL = 60,
++    LC32CoreTextOpFontCreateForString = 61,
++    LC32CoreTextOpFontCreateCopyWithSymbolicTraits = 62,
++    LC32CoreTextOpFontCreatePathForGlyph = 63,
++    LC32CoreTextOpRunDraw = 64,
++    /* Wave 7: font names, metrics, tables & glyph lookup */
++    LC32CoreTextOpFontCopyPostScriptName = 65,
++    LC32CoreTextOpFontCopyFullName = 66,
++    LC32CoreTextOpFontCopyDisplayName = 67,
++    LC32CoreTextOpFontCopyName = 68,
++    LC32CoreTextOpFontCopyLocalizedName = 69,
++    LC32CoreTextOpFontCopyAttribute = 70,
++    LC32CoreTextOpFontCopyTraits = 71,
++    LC32CoreTextOpFontCopyCharacterSet = 72,
++    LC32CoreTextOpFontCopyTable = 73,
++    LC32CoreTextOpFontCopyAvailableTables = 74,
++    LC32CoreTextOpFontCopyDefaultCascadeListForLanguages = 75,
++    LC32CoreTextOpFontGetUnitsPerEm = 76,
++    LC32CoreTextOpFontGetCapHeight = 77,
++    LC32CoreTextOpFontGetXHeight = 78,
++    LC32CoreTextOpFontGetUnderlinePosition = 79,
++    LC32CoreTextOpFontGetBoundingBox = 80,
++    LC32CoreTextOpFontGetGlyphWithName = 81,
++    LC32CoreTextOpFontGetMatrix = 82,
++    /* Wave 7: descriptors, frames, lines, typesetters, runs, styles, tabs & delegates */
++    LC32CoreTextOpFontDescriptorCreateWithNameAndSize = 83,
++    LC32CoreTextOpFontDescriptorCreateCopyWithAttributes = 84,
++    LC32CoreTextOpFontDescriptorCreateCopyWithSymbolicTraits = 85,
++    LC32CoreTextOpFontDescriptorCopyAttributes = 86,
++    LC32CoreTextOpFontDescriptorCopyAttribute = 87,
++    LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptors = 88,
++    LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptor = 89,
++    LC32CoreTextOpFrameGetVisibleStringRange = 90,
++    LC32CoreTextOpFrameGetStringRange = 91,
++    LC32CoreTextOpFrameGetFrameAttributes = 92,
++    LC32CoreTextOpLineCreateJustifiedLine = 93,
++    LC32CoreTextOpLineGetTrailingWhitespaceWidth = 94,
++    LC32CoreTextOpTypesetterCreateWithAttributedStringAndOptions = 95,
++    LC32CoreTextOpTypesetterCreateLineWithOffset = 96,
++    LC32CoreTextOpTypesetterSuggestLineBreakWithOffset = 97,
++    LC32CoreTextOpTypesetterSuggestClusterBreak = 98,
++    LC32CoreTextOpTypesetterSuggestClusterBreakWithOffset = 99,
++    LC32CoreTextOpRunGetImageBounds = 100,
++    LC32CoreTextOpRunGetTextMatrix = 101,
++    LC32CoreTextOpParagraphStyleGetValueForSpecifier = 102,
++    LC32CoreTextOpParagraphStyleCreateCopy = 103,
++    LC32CoreTextOpTextTabCreate = 104,
++    LC32CoreTextOpTextTabGetAlignment = 105,
++    LC32CoreTextOpTextTabGetLocation = 106,
++    LC32CoreTextOpRunDelegateCreate = 107,
++    LC32CoreTextOpRunDelegateGetRefCon = 108,
++    LC32CoreTextOpRunDelegateGetTypeID = 109,
++    /* Wave 7: CF TypeIDs */
++    LC32CoreTextOpFontGetTypeID = 110,
++    LC32CoreTextOpFontDescriptorGetTypeID = 111,
++    LC32CoreTextOpFrameGetTypeID = 112,
++    LC32CoreTextOpFramesetterGetTypeID = 113,
++    LC32CoreTextOpLineGetTypeID = 114,
++    LC32CoreTextOpRunGetTypeID = 115,
++    LC32CoreTextOpTypesetterGetTypeID = 116,
++    LC32CoreTextOpParagraphStyleGetTypeID = 117,
+ } LC32CoreTextOpcode;
+ 
+ #endif
+diff --git a/HostFrameworks/CoreGraphics/CoreGraphics.mm b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+index 1b71895..a754db5 100644
+--- a/HostFrameworks/CoreGraphics/CoreGraphics.mm
++++ b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+@@ -1,5 +1,6 @@
+ @import Darwin;
+ @import CoreGraphics;
++@import CoreText;
+ #include "bridge.h"
+ #include "LC32CoreGraphicsHost.h"
+ #include "../../GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h"
+@@ -10,6 +11,7 @@
+ #include <cmath>
+ #include <memory>
+ #include <mutex>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ #include <atomic>
+@@ -182,6 +184,220 @@ void SequentialReleaseInfoBridge(void *info) {
+ std::mutex bitmapBackingsMutex;
+ std::unordered_map<CGContextRef, BitmapBacking *> bitmapBackings;
+ 
++struct SelectedFontState {
++    std::string fontName;
++    CGFloat fontSize = 12.0;
++    uint32_t textEncoding = 0; // 0 = FontSpecific, 1 = MacRoman
++    CGFloat charSpacing = 0.0;
++};
++
++std::mutex selectedFontsMutex;
++std::unordered_map<CGContextRef, SelectedFontState> selectedFonts;
++
++constexpr size_t kMaximumFunctionDimension = 64;
++
++struct FunctionBacking {
++    u32 guestInfo = 0;
++    u32 guestEvaluate = 0;
++    u32 guestReleaseInfo = 0;
++    size_t domainDimension = 0;
++    size_t rangeDimension = 0;
++    std::atomic<bool> releaseCalled{false};
++};
++
++void FunctionEvaluateBridge(void *info, const CGFloat *inValues,
++                            CGFloat *outValues) {
++    auto *owner = static_cast<std::shared_ptr<FunctionBacking> *>(info);
++    if(!owner || !*owner || !outValues) return;
++    const auto backing = *owner;
++    if(!backing->guestEvaluate || !Dynarmic_guest_thread_is_registered()) {
++        for(size_t i = 0; i < backing->rangeDimension; ++i) outValues[i] = 0;
++        return;
++    }
++    const size_t totalFloats = backing->domainDimension + backing->rangeDimension;
++    const size_t totalBytes = totalFloats * sizeof(float);
++    const u32 guestScratch = AllocateGuestScratch(static_cast<u32>(totalBytes));
++    if(!guestScratch) {
++        for(size_t i = 0; i < backing->rangeDimension; ++i) outValues[i] = 0;
++        return;
++    }
++    const u32 guestIn = guestScratch;
++    const u32 guestOut = guestScratch +
++        static_cast<u32>(backing->domainDimension * sizeof(float));
++    std::vector<float> narrowedIn(backing->domainDimension);
++    for(size_t i = 0; i < backing->domainDimension; ++i)
++        narrowedIn[i] = inValues ? static_cast<float>(inValues[i]) : 0.0f;
++    if(Dynarmic_mem_1write(guestIn, narrowedIn.size() * sizeof(float),
++            reinterpret_cast<char *>(narrowedIn.data())) != 0) {
++        (void)guest_free(guestScratch);
++        for(size_t i = 0; i < backing->rangeDimension; ++i) outValues[i] = 0;
++        return;
++    }
++    u32 args[] = {backing->guestInfo, guestIn, guestOut};
++    (void)LC32InvokeGuestC(backing->guestEvaluate, false, 3, args);
++    std::vector<float> narrowedOut(backing->rangeDimension, 0.0f);
++    (void)Dynarmic_mem_1read(guestOut, narrowedOut.size() * sizeof(float),
++        reinterpret_cast<char *>(narrowedOut.data()));
++    (void)guest_free(guestScratch);
++    for(size_t i = 0; i < backing->rangeDimension; ++i)
++        outValues[i] = static_cast<CGFloat>(narrowedOut[i]);
++}
++
++void FunctionReleaseInfoBridge(void *info) {
++    std::unique_ptr<std::shared_ptr<FunctionBacking>> owner(
++        static_cast<std::shared_ptr<FunctionBacking> *>(info));
++    if(!owner || !*owner) return;
++    const auto backing = *owner;
++    backing->releaseCalled.store(true, std::memory_order_release);
++    if(!backing->guestReleaseInfo) return;
++    u32 args[] = {backing->guestInfo};
++    if(Dynarmic_guest_thread_is_registered()) {
++        (void)LC32InvokeGuestC(backing->guestReleaseInfo, false, 1, args);
++        return;
++    }
++    LC32GuestBlockCallbackDescriptor descriptor = {};
++    descriptor.kind = LC32GuestBlockCallbackKindFunction;
++    descriptor.guestInvoke = backing->guestReleaseInfo;
++    descriptor.argumentCount = 1;
++    descriptor.resultKind = LC32GuestBlockValueVoid;
++    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[0].value = backing->guestInfo;
++    (void)Dynarmic_submit_guest_function_callback(&descriptor);
++}
++
++struct PathApplierContext {
++    u32 guestInfo = 0;
++    u32 guestFunction = 0;
++    u32 guestScratch = 0; // 32 bytes: [0..7] CGPathElement32, [8..31] float points[6]
++};
++
++void PathApplierBridge(void *info, const CGPathElement *element) {
++    auto *ctx = static_cast<PathApplierContext *>(info);
++    if(!ctx || !element || !ctx->guestFunction || !ctx->guestScratch) return;
++    size_t pointCount = 0;
++    switch(element->type) {
++        case kCGPathElementMoveToPoint:
++        case kCGPathElementAddLineToPoint:
++            pointCount = 1; break;
++        case kCGPathElementAddQuadCurveToPoint:
++            pointCount = 2; break;
++        case kCGPathElementAddCurveToPoint:
++            pointCount = 3; break;
++        case kCGPathElementCloseSubpath:
++        default:
++            pointCount = 0; break;
++    }
++    struct {
++        int32_t type;
++        uint32_t points;
++    } guestElement = {
++        static_cast<int32_t>(element->type),
++        ctx->guestScratch + 8u,
++    };
++    if(Dynarmic_mem_1write(ctx->guestScratch, sizeof(guestElement),
++            reinterpret_cast<char *>(&guestElement)) != 0) return;
++    if(pointCount && element->points) {
++        float points[6] = {};
++        for(size_t i = 0; i < pointCount; ++i) {
++            points[i * 2] = static_cast<float>(element->points[i].x);
++            points[i * 2 + 1] = static_cast<float>(element->points[i].y);
++        }
++        if(Dynarmic_mem_1write(ctx->guestScratch + 8u,
++                pointCount * 2 * sizeof(float),
++                reinterpret_cast<char *>(points)) != 0) return;
++    }
++    u32 args[] = {ctx->guestInfo, ctx->guestScratch};
++    (void)LC32InvokeGuestC(ctx->guestFunction, false, 2, args);
++}
++
++bool ShowLegacyText(CGContextRef context, bool atPoint, CGFloat x, CGFloat y,
++                    u32 guestString, size_t length) {
++    if(!context || !guestString || !length ||
++       length > LC32CoreGraphicsMaximumFilenameBytes ||
++       static_cast<uint64_t>(guestString) + length >
++           static_cast<uint64_t>(UINT32_MAX) + 1) {
++        return false;
++    }
++    std::vector<uint8_t> bytes(length);
++    if(Dynarmic_mem_1read(guestString, length,
++            reinterpret_cast<char *>(bytes.data())) != 0) {
++        return false;
++    }
++    SelectedFontState state;
++    {
++        std::lock_guard<std::mutex> lock(selectedFontsMutex);
++        const auto it = selectedFonts.find(context);
++        if(it != selectedFonts.end()) state = it->second;
++    }
++    const bool hasFontName = !state.fontName.empty();
++    CFStringRef fontName = CFStringCreateWithCString(
++        kCFAllocatorDefault,
++        hasFontName ? state.fontName.c_str() : "Helvetica",
++        kCFStringEncodingUTF8);
++    if(!fontName) return false;
++    CTFontRef ctFont = CTFontCreateWithName(
++        fontName, state.fontSize > 0 ? state.fontSize : 12.0, nullptr);
++    CFRelease(fontName);
++    if(!ctFont) return false;
++    if(!hasFontName) {
++        CGFontRef cgFont = CTFontCopyGraphicsFont(ctFont, nullptr);
++        if(cgFont) {
++            CGContextSetFont(context, cgFont);
++            CGContextSetFontSize(context, state.fontSize > 0 ? state.fontSize : 12.0);
++            CGFontRelease(cgFont);
++        }
++    }
++    const CFStringEncoding encoding = state.textEncoding == 1
++        ? kCFStringEncodingMacRoman : kCFStringEncodingUTF8;
++    CFStringRef cfString = CFStringCreateWithBytes(
++        kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(length),
++        encoding, false);
++    if(!cfString && encoding != kCFStringEncodingMacRoman) {
++        cfString = CFStringCreateWithBytes(
++            kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(length),
++            kCFStringEncodingMacRoman, false);
++    }
++    if(!cfString) {
++        CFRelease(ctFont);
++        return false;
++    }
++    const CFIndex charCount = CFStringGetLength(cfString);
++    if(charCount <= 0 || static_cast<size_t>(charCount) > kMaximumFontGlyphs) {
++        CFRelease(cfString);
++        CFRelease(ctFont);
++        return charCount == 0;
++    }
++    std::vector<UniChar> chars(static_cast<size_t>(charCount));
++    CFStringGetCharacters(cfString, CFRangeMake(0, charCount), chars.data());
++    CFRelease(cfString);
++
++    std::vector<CGGlyph> glyphs(chars.size(), 0);
++    (void)CTFontGetGlyphsForCharacters(
++        ctFont, chars.data(), glyphs.data(), charCount);
++    std::vector<CGSize> advances(chars.size(), CGSizeZero);
++    (void)CTFontGetAdvancesForGlyphs(
++        ctFont, kCTFontOrientationHorizontal, glyphs.data(),
++        advances.data(), charCount);
++    CFRelease(ctFont);
++
++    std::vector<CGPoint> positions(chars.size());
++    CGFloat penX = 0;
++    for(size_t i = 0; i < chars.size(); ++i) {
++        positions[i] = CGPointMake(penX, 0);
++        penX += advances[i].width + state.charSpacing;
++    }
++    if(atPoint) CGContextSetTextPosition(context, x, y);
++    BitmapBacking *backing = FindBitmapBacking(context);
++    SyncGuestToHostBitmapBacking(context, backing);
++    CGContextShowGlyphsAtPositions(
++        context, glyphs.data(), positions.data(), glyphs.size());
++    const CGAffineTransform tm = CGContextGetTextMatrix(context);
++    CGContextSetTextPosition(
++        context, tm.tx + penX * tm.a, tm.ty + penX * tm.b);
++    SyncBitmapBacking(context, backing);
++    return true;
++}
++
+ using CGContextGetFillColorSpaceFunction =
+     CGColorSpaceRef (*)(CGContextRef);
+ 
+@@ -533,6 +749,10 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
+         if(iterator != bitmapBackings.end() && iterator->second == backing)
+             bitmapBackings.erase(iterator);
+     }
++    if(backing->context) {
++        std::lock_guard<std::mutex> lock(selectedFontsMutex);
++        selectedFonts.erase(backing->context);
++    }
+     if(backing->guestReleaseCallback && !backing->ownsGuestData) {
+         InvokeBitmapReleaseCallback(backing->guestReleaseCallback,
+             backing->guestReleaseInfo, backing->guestData);
+@@ -1466,8 +1686,19 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             CGFontRef font = SlotHostObject<CGFontRef>(call, 1);
+-            if(context && font && CFGetTypeID(font) == CGFontGetTypeID())
++            if(context && font && CFGetTypeID(font) == CGFontGetTypeID()) {
+                 CGContextSetFont(context, font);
++                CFStringRef psName = CGFontCopyPostScriptName(font);
++                if(psName) {
++                    char buffer[512] = {};
++                    if(CFStringGetCString(psName, buffer, sizeof(buffer),
++                            kCFStringEncodingUTF8)) {
++                        std::lock_guard<std::mutex> lock(selectedFontsMutex);
++                        selectedFonts[context].fontName = buffer;
++                    }
++                    CFRelease(psName);
++                }
++            }
+             return 0;
+         }
+         case LC32CoreGraphicsOpContextSetCharacterSpacing:
+@@ -1475,9 +1706,16 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+             if(!context) return 0;
+-            if(opcode == LC32CoreGraphicsOpContextSetFontSize)
+-                CGContextSetFontSize(context, SlotCGFloat(call, 1));
+-            else CGContextSetCharacterSpacing(context, SlotCGFloat(call, 1));
++            const CGFloat value = SlotCGFloat(call, 1);
++            if(opcode == LC32CoreGraphicsOpContextSetFontSize) {
++                CGContextSetFontSize(context, value);
++                std::lock_guard<std::mutex> lock(selectedFontsMutex);
++                selectedFonts[context].fontSize = value;
++            } else {
++                CGContextSetCharacterSpacing(context, value);
++                std::lock_guard<std::mutex> lock(selectedFontsMutex);
++                selectedFonts[context].charSpacing = value;
++            }
+             return 0;
+         }
+         case LC32CoreGraphicsOpContextSetTextDrawingMode: {
+@@ -2973,6 +3211,315 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
+             SyncBitmapBacking(context, backing);
+             return 1;
+         }
++        case LC32CoreGraphicsOpDataProviderCreateWithURL: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
++            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
++            CGDataProviderRef provider = CGDataProviderCreateWithURL(url);
++            return provider ? LC32GuestObjectForOwnedHostObject(provider) : 0;
++        }
++        case LC32CoreGraphicsOpContextSelectFont: {
++            if(!RequireCoreGraphicsSlots(call, 5)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            const u32 guestName = SlotU32(call, 1);
++            const size_t length = SlotU32(call, 2);
++            const CGFloat size = SlotCGFloat(call, 3);
++            const uint32_t encoding = SlotU32(call, 4);
++            if(!context || !guestName ||
++               length > LC32CoreGraphicsMaximumFilenameBytes ||
++               static_cast<uint64_t>(guestName) + length + 1 >
++                   static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
++            std::vector<char> name(length + 1);
++            if(Dynarmic_mem_1read(guestName, name.size(), name.data()) != 0 ||
++               name[length] != '\0' || memchr(name.data(), '\0', length) != nullptr) {
++                return 0;
++            }
++            CFStringRef cfName = CFStringCreateWithCString(
++                kCFAllocatorDefault, name.data(), kCFStringEncodingUTF8);
++            if(!cfName) return 0;
++            CGFontRef cgFont = CGFontCreateWithFontName(cfName);
++            if(!cgFont) {
++                CTFontRef ctFont = CTFontCreateWithName(
++                    cfName, size > 0 ? size : 12.0, nullptr);
++                if(ctFont) {
++                    cgFont = CTFontCopyGraphicsFont(ctFont, nullptr);
++                    CFRelease(ctFont);
++                }
++            }
++            CFRelease(cfName);
++            if(cgFont) {
++                CGContextSetFont(context, cgFont);
++                CGContextSetFontSize(context, size);
++                CGFontRelease(cgFont);
++            }
++            {
++                std::lock_guard<std::mutex> lock(selectedFontsMutex);
++                auto &state = selectedFonts[context];
++                state.fontName.assign(name.data(), length);
++                state.fontSize = size;
++                state.textEncoding = encoding;
++            }
++            return 1;
++        }
++        case LC32CoreGraphicsOpContextShowText: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            return ShowLegacyText(
++                SlotHostObject<CGContextRef>(call, 0), false, 0, 0,
++                SlotU32(call, 1), SlotU32(call, 2)) ? 1 : 0;
++        }
++        case LC32CoreGraphicsOpContextShowTextAtPoint: {
++            if(!RequireCoreGraphicsSlots(call, 5)) return 0;
++            return ShowLegacyText(
++                SlotHostObject<CGContextRef>(call, 0), true,
++                SlotCGFloat(call, 1), SlotCGFloat(call, 2),
++                SlotU32(call, 3), SlotU32(call, 4)) ? 1 : 0;
++        }
++        case LC32CoreGraphicsOpContextShowGlyphsWithAdvances: {
++            if(!RequireCoreGraphicsSlots(call, 4)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            const u32 guestGlyphs = SlotU32(call, 1);
++            const u32 guestAdvances = SlotU32(call, 2);
++            const size_t count = SlotU32(call, 3);
++            if(!context || !guestGlyphs || !guestAdvances || !count ||
++               count > kMaximumFontGlyphs ||
++               static_cast<uint64_t>(guestGlyphs) + count * sizeof(CGGlyph) >
++                   static_cast<uint64_t>(UINT32_MAX) + 1 ||
++               static_cast<uint64_t>(guestAdvances) + count * 2 * sizeof(float) >
++                   static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
++            std::vector<CGGlyph> glyphs(count);
++            std::vector<float> rawAdvances(count * 2);
++            if(Dynarmic_mem_1read(guestGlyphs, count * sizeof(CGGlyph),
++                    reinterpret_cast<char *>(glyphs.data())) != 0 ||
++               Dynarmic_mem_1read(guestAdvances, count * 2 * sizeof(float),
++                    reinterpret_cast<char *>(rawAdvances.data())) != 0) {
++                return 0;
++            }
++            std::vector<CGPoint> positions(count);
++            CGFloat penX = 0, penY = 0;
++            for(size_t i = 0; i < count; ++i) {
++                positions[i] = CGPointMake(penX, penY);
++                penX += static_cast<CGFloat>(rawAdvances[i * 2]);
++                penY += static_cast<CGFloat>(rawAdvances[i * 2 + 1]);
++            }
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
++            CGContextShowGlyphsAtPositions(
++                context, glyphs.data(), positions.data(), count);
++            const CGAffineTransform tm = CGContextGetTextMatrix(context);
++            CGContextSetTextPosition(
++                context,
++                tm.tx + penX * tm.a + penY * tm.c,
++                tm.ty + penX * tm.b + penY * tm.d);
++            SyncBitmapBacking(context, backing);
++            return 1;
++        }
++        case LC32CoreGraphicsOpImageCreateWithMaskingColors: {
++            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
++            CGImageRef image = SlotHostObject<CGImageRef>(call, 0);
++            const u32 guestComponents = SlotU32(call, 1);
++            if(!image || !guestComponents) return 0;
++            CGColorSpaceRef space = CGImageGetColorSpace(image);
++            if(!space) return 0;
++            const size_t componentCount = CGColorSpaceGetNumberOfComponents(space);
++            if(!componentCount || componentCount > kMaximumColorComponents ||
++               componentCount > SIZE_MAX / 2) return 0;
++            std::vector<CGFloat> components;
++            const CGFloat *componentPointer = nullptr;
++            if(!ReadGuestCGFloatArray(guestComponents, componentCount * 2,
++                    false, components, componentPointer)) return 0;
++            CGImageRef result = CGImageCreateWithMaskingColors(
++                image, componentPointer);
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++        case LC32CoreGraphicsOpColorSpaceGetColorTable: {
++            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
++            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
++            const u32 guestTable = SlotU32(call, 1);
++            if(!space || !guestTable ||
++               CGColorSpaceGetModel(space) != kCGColorSpaceModelIndexed) return 0;
++            CGColorSpaceRef base = CGColorSpaceGetBaseColorSpace(space);
++            const size_t count = CGColorSpaceGetColorTableCount(space);
++            const size_t components = base
++                ? CGColorSpaceGetNumberOfComponents(base) : 0;
++            if(!count || !components || count > 256 || components > 16) return 0;
++            const size_t byteCount = count * components;
++            if(static_cast<uint64_t>(guestTable) + byteCount >
++               static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
++            std::vector<uint8_t> table(byteCount, 0);
++            CGColorSpaceGetColorTable(space, table.data());
++            return Dynarmic_mem_1write(guestTable, byteCount,
++                reinterpret_cast<char *>(table.data())) == 0;
++        }
++        case LC32CoreGraphicsOpContextDrawLayerInRect: {
++            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            CGLayerRef layer = SlotHostObject<CGLayerRef>(call, 5);
++            if(!context || !layer) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
++            CGContextDrawLayerInRect(context, SlotRect(call, 1), layer);
++            SyncBitmapBacking(context, backing);
++            return 1;
++        }
++        case LC32CoreGraphicsOpPathCreateCopyByStrokingPath: {
++            if(!RequireCoreGraphicsSlots(call, 12)) return 0;
++            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            const u32 lineCap = SlotU32(call, 9);
++            const u32 lineJoin = SlotU32(call, 10);
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform) ||
++               lineCap > kCGLineCapSquare || lineJoin > kCGLineJoinBevel) {
++                return 0;
++            }
++            CGPathRef copy = CGPathCreateCopyByStrokingPath(
++                path, transform, SlotCGFloat(call, 8),
++                static_cast<CGLineCap>(lineCap),
++                static_cast<CGLineJoin>(lineJoin),
++                SlotCGFloat(call, 11));
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++        case LC32CoreGraphicsOpPathCreateCopyByDashingPath: {
++            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
++            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
++            CGAffineTransform storage;
++            const CGAffineTransform *transform = nullptr;
++            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
++                return 0;
++            const CGFloat phase = SlotCGFloat(call, 8);
++            const u32 guestLengths = SlotU32(call, 9);
++            const size_t count = SlotU32(call, 10);
++            if(!count || !guestLengths) {
++                CGPathRef copy = CGPathCreateCopyByDashingPath(
++                    path, transform, phase, nullptr, 0);
++                return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++            }
++            if(count > 65536 ||
++               static_cast<uint64_t>(guestLengths) + count * sizeof(float) >
++                   static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
++            std::vector<float> guestValues(count);
++            if(Dynarmic_mem_1read(guestLengths, count * sizeof(float),
++                    reinterpret_cast<char *>(guestValues.data())) != 0) return 0;
++            std::vector<CGFloat> hostLengths(count);
++            for(size_t i = 0; i < count; ++i)
++                hostLengths[i] = static_cast<CGFloat>(guestValues[i]);
++            CGPathRef copy = CGPathCreateCopyByDashingPath(
++                path, transform, phase, hostLengths.data(), count);
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++        case LC32CoreGraphicsOpPathApply: {
++            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
++            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
++            const u32 guestInfo = SlotU32(call, 1);
++            const u32 guestFunction = SlotU32(call, 2);
++            if(!path || !guestFunction || !Dynarmic_guest_thread_is_registered())
++                return 0;
++            const u32 guestScratch = AllocateGuestScratch(32);
++            if(!guestScratch) return 0;
++            PathApplierContext ctx = {guestInfo, guestFunction, guestScratch};
++            CGPathApply(path, &ctx, PathApplierBridge);
++            (void)guest_free(guestScratch);
++            return 1;
++        }
++        case LC32CoreGraphicsOpShadingCreateAxial: {
++            if(!RequireCoreGraphicsSlots(call, 8)) return 0;
++            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
++            CGFunctionRef function = SlotHostObject<CGFunctionRef>(call, 5);
++            if(!space || !function ||
++               CFGetTypeID(function) != CGFunctionGetTypeID()) return 0;
++            CGShadingRef shading = CGShadingCreateAxial(
++                space,
++                CGPointMake(SlotCGFloat(call, 1), SlotCGFloat(call, 2)),
++                CGPointMake(SlotCGFloat(call, 3), SlotCGFloat(call, 4)),
++                function, SlotU32(call, 6) != 0, SlotU32(call, 7) != 0);
++            return shading ? LC32GuestObjectForOwnedHostObject(shading) : 0;
++        }
++        case LC32CoreGraphicsOpShadingCreateRadial: {
++            if(!RequireCoreGraphicsSlots(call, 10)) return 0;
++            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
++            CGFunctionRef function = SlotHostObject<CGFunctionRef>(call, 7);
++            if(!space || !function ||
++               CFGetTypeID(function) != CGFunctionGetTypeID()) return 0;
++            CGShadingRef shading = CGShadingCreateRadial(
++                space,
++                CGPointMake(SlotCGFloat(call, 1), SlotCGFloat(call, 2)),
++                SlotCGFloat(call, 3),
++                CGPointMake(SlotCGFloat(call, 4), SlotCGFloat(call, 5)),
++                SlotCGFloat(call, 6),
++                function, SlotU32(call, 8) != 0, SlotU32(call, 9) != 0);
++            return shading ? LC32GuestObjectForOwnedHostObject(shading) : 0;
++        }
++        case LC32CoreGraphicsOpShadingRetain:
++        case LC32CoreGraphicsOpShadingRelease: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CGShadingRef shading = SlotHostObject<CGShadingRef>(call, 0);
++            if(!shading || CFGetTypeID(shading) != CGShadingGetTypeID())
++                return 0;
++            if(opcode == LC32CoreGraphicsOpShadingRetain)
++                return LC32GuestObjectForOwnedHostObject(
++                    CGShadingRetain(shading));
++            CGShadingRelease(shading);
++            return 0;
++        }
++        case LC32CoreGraphicsOpContextDrawShading: {
++            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
++            CGShadingRef shading = SlotHostObject<CGShadingRef>(call, 1);
++            if(!context || !shading ||
++               CFGetTypeID(shading) != CGShadingGetTypeID()) return 0;
++            BitmapBacking *backing = FindBitmapBacking(context);
++            SyncGuestToHostBitmapBacking(context, backing);
++            CGContextDrawShading(context, shading);
++            SyncBitmapBacking(context, backing);
++            return 1;
++        }
++        case LC32CoreGraphicsOpFunctionCreate: {
++            if(!RequireCoreGraphicsSlots(call, 7)) return 0;
++            const size_t domainDim = SlotU32(call, 1);
++            const size_t rangeDim = SlotU32(call, 3);
++            const u32 guestEvaluate = SlotU32(call, 5);
++            if(!guestEvaluate || !domainDim || !rangeDim ||
++               domainDim > kMaximumFunctionDimension ||
++               rangeDim > kMaximumFunctionDimension) return 0;
++            std::vector<CGFloat> domainValues;
++            const CGFloat *domainPointer = nullptr;
++            if(!ReadGuestCGFloatArray(SlotU32(call, 2), domainDim * 2, true,
++                    domainValues, domainPointer)) return 0;
++            std::vector<CGFloat> rangeValues;
++            const CGFloat *rangePointer = nullptr;
++            if(!ReadGuestCGFloatArray(SlotU32(call, 4), rangeDim * 2, true,
++                    rangeValues, rangePointer)) return 0;
++            auto backing = std::make_shared<FunctionBacking>();
++            backing->guestInfo = SlotU32(call, 0);
++            backing->guestEvaluate = guestEvaluate;
++            backing->guestReleaseInfo = SlotU32(call, 6);
++            backing->domainDimension = domainDim;
++            backing->rangeDimension = rangeDim;
++            auto *owner = new std::shared_ptr<FunctionBacking>(backing);
++            CGFunctionCallbacks callbacks = {
++                0, FunctionEvaluateBridge, FunctionReleaseInfoBridge,
++            };
++            CGFunctionRef function = CGFunctionCreate(
++                owner, domainDim, domainPointer, rangeDim, rangePointer,
++                &callbacks);
++            if(!function &&
++               !backing->releaseCalled.load(std::memory_order_acquire)) {
++                delete owner;
++            }
++            return function ? LC32GuestObjectForOwnedHostObject(function) : 0;
++        }
++        case LC32CoreGraphicsOpFunctionRetain:
++        case LC32CoreGraphicsOpFunctionRelease: {
++            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
++            CGFunctionRef function = SlotHostObject<CGFunctionRef>(call, 0);
++            if(!function || CFGetTypeID(function) != CGFunctionGetTypeID())
++                return 0;
++            if(opcode == LC32CoreGraphicsOpFunctionRetain)
++                return LC32GuestObjectForOwnedHostObject(
++                    CGFunctionRetain(function));
++            CGFunctionRelease(function);
++            return 0;
++        }
+     }
+     return 0;
+ }
+diff --git a/HostFrameworks/CoreText/CoreText.mm b/HostFrameworks/CoreText/CoreText.mm
+index 109d953..16aa35d 100644
+--- a/HostFrameworks/CoreText/CoreText.mm
++++ b/HostFrameworks/CoreText/CoreText.mm
+@@ -6,7 +6,12 @@
+ #include "../../GuestFrameworks/CoreText/LC32CoreTextBridge.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdio>
+ #include <limits>
++#include <memory>
++#include <mutex>
++#include <unordered_set>
+ #include <vector>
+ 
+ namespace {
+@@ -114,6 +119,14 @@ LC32CoreTextRect32 NarrowRect(CGRect rect) {
+         ReturnCGFloat(rect.size.width), ReturnCGFloat(rect.size.height)};
+ }
+ 
++LC32CoreTextTransform32 NarrowTransform(CGAffineTransform transform) {
++    return {
++        ReturnCGFloat(transform.a), ReturnCGFloat(transform.b),
++        ReturnCGFloat(transform.c), ReturnCGFloat(transform.d),
++        ReturnCGFloat(transform.tx), ReturnCGFloat(transform.ty),
++    };
++}
++
+ template<typename T>
+ bool ReadGlyphArray(u32 address, CFIndex count, std::vector<T> &values) {
+     if(count < 0 || count > LC32CoreTextMaximumGlyphs ||
+@@ -177,7 +190,10 @@ bool BuildParagraphSetting(const LC32CoreTextParagraphSetting &source,
+         case kCTParagraphStyleSpecifierLineHeightMultiple:
+         case kCTParagraphStyleSpecifierMaximumLineHeight:
+         case kCTParagraphStyleSpecifierMinimumLineHeight:
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         case kCTParagraphStyleSpecifierLineSpacing:
++#pragma clang diagnostic pop
+         case kCTParagraphStyleSpecifierParagraphSpacing:
+         case kCTParagraphStyleSpecifierParagraphSpacingBefore:
+         case kCTParagraphStyleSpecifierMaximumLineSpacing:
+@@ -214,6 +230,75 @@ bool BuildParagraphSetting(const LC32CoreTextParagraphSetting &source,
+     }
+ }
+ 
++struct RunDelegateBacking {
++    u32 guestDealloc = 0;
++    u32 guestGetAscent = 0;
++    u32 guestGetDescent = 0;
++    u32 guestGetWidth = 0;
++    u32 guestRefCon = 0;
++    std::atomic<bool> deallocCalled{false};
++};
++
++std::mutex runDelegateBackingsMutex;
++std::unordered_set<void *> runDelegateBackings;
++
++void RunDelegateDeallocBridge(void *info) {
++    {
++        std::lock_guard<std::mutex> lock(runDelegateBackingsMutex);
++        runDelegateBackings.erase(info);
++    }
++    std::unique_ptr<std::shared_ptr<RunDelegateBacking>> owner(
++        static_cast<std::shared_ptr<RunDelegateBacking> *>(info));
++    const auto backing = *owner;
++    if(!backing) return;
++    backing->deallocCalled.store(true, std::memory_order_release);
++    if(!backing->guestDealloc) return;
++    u32 args[] = {backing->guestRefCon};
++    if(Dynarmic_guest_thread_is_registered()) {
++        (void)LC32InvokeGuestC(backing->guestDealloc, false, 1, args);
++        return;
++    }
++    LC32GuestBlockCallbackDescriptor descriptor = {};
++    descriptor.kind = LC32GuestBlockCallbackKindFunction;
++    descriptor.guestInvoke = backing->guestDealloc;
++    descriptor.argumentCount = 1;
++    descriptor.resultKind = LC32GuestBlockValueVoid;
++    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[0].value = backing->guestRefCon;
++    if(!Dynarmic_submit_guest_function_callback(&descriptor)) {
++        std::fprintf(stderr,
++            "LC32: could not deliver CTRunDelegate dealloc callback\n");
++    }
++}
++
++CGFloat RunDelegateCallFloat(u32 guestFn, u32 guestRefCon) {
++    if(!guestFn || !Dynarmic_guest_thread_is_registered()) return 0;
++    u32 args[] = {guestRefCon};
++    const u32 bits = static_cast<u32>(
++        LC32InvokeGuestC(guestFn, false, 1, args));
++    float value = 0;
++    memcpy(&value, &bits, sizeof(value));
++    return static_cast<CGFloat>(value);
++}
++
++CGFloat RunDelegateGetAscentBridge(void *info) {
++    auto *owner = static_cast<std::shared_ptr<RunDelegateBacking> *>(info);
++    return (owner && *owner) ? RunDelegateCallFloat(
++        (*owner)->guestGetAscent, (*owner)->guestRefCon) : 0;
++}
++
++CGFloat RunDelegateGetDescentBridge(void *info) {
++    auto *owner = static_cast<std::shared_ptr<RunDelegateBacking> *>(info);
++    return (owner && *owner) ? RunDelegateCallFloat(
++        (*owner)->guestGetDescent, (*owner)->guestRefCon) : 0;
++}
++
++CGFloat RunDelegateGetWidthBridge(void *info) {
++    auto *owner = static_cast<std::shared_ptr<RunDelegateBacking> *>(info);
++    return (owner && *owner) ? RunDelegateCallFloat(
++        (*owner)->guestGetWidth, (*owner)->guestRefCon) : 0;
++}
++
+ } // namespace
+ 
+ __BEGIN_DECLS
+@@ -328,6 +413,10 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
+         case LC32CoreTextOpFontGetSize:
+         case LC32CoreTextOpFontGetSlantAngle:
+         case LC32CoreTextOpFontGetUnderlineThickness:
++        case LC32CoreTextOpFontGetCapHeight:
++        case LC32CoreTextOpFontGetXHeight:
++        case LC32CoreTextOpFontGetUnderlinePosition:
++        case LC32CoreTextOpFontGetUnitsPerEm:
+         case LC32CoreTextOpFontGetSymbolicTraits:
+         case LC32CoreTextOpFontGetGlyphCount: {
+             if(!RequireCoreTextSlots(call, 1)) return 0;
+@@ -340,6 +429,10 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
+                 case LC32CoreTextOpFontGetSize: return ReturnCGFloat(CTFontGetSize(font));
+                 case LC32CoreTextOpFontGetSlantAngle: return ReturnCGFloat(CTFontGetSlantAngle(font));
+                 case LC32CoreTextOpFontGetUnderlineThickness: return ReturnCGFloat(CTFontGetUnderlineThickness(font));
++                case LC32CoreTextOpFontGetCapHeight: return ReturnCGFloat(CTFontGetCapHeight(font));
++                case LC32CoreTextOpFontGetXHeight: return ReturnCGFloat(CTFontGetXHeight(font));
++                case LC32CoreTextOpFontGetUnderlinePosition: return ReturnCGFloat(CTFontGetUnderlinePosition(font));
++                case LC32CoreTextOpFontGetUnitsPerEm: return static_cast<u32>(CTFontGetUnitsPerEm(font));
+                 case LC32CoreTextOpFontGetSymbolicTraits: return CTFontGetSymbolicTraits(font);
+                 default: return static_cast<u32>(CTFontGetGlyphCount(font));
+             }
+@@ -392,13 +485,32 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
+         }
+ 
+         case LC32CoreTextOpFontCopyFamilyName:
++        case LC32CoreTextOpFontCopyPostScriptName:
++        case LC32CoreTextOpFontCopyFullName:
++        case LC32CoreTextOpFontCopyDisplayName:
++        case LC32CoreTextOpFontCopyTraits:
++        case LC32CoreTextOpFontCopyCharacterSet:
+         case LC32CoreTextOpFontCopyFontDescriptor: {
+             if(!RequireCoreTextSlots(call, 1)) return 0;
+             CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
+             if(!font) return 0;
+-            CFTypeRef result = opcode == LC32CoreTextOpFontCopyFamilyName
+-                ? (CFTypeRef)CTFontCopyFamilyName(font)
+-                : (CFTypeRef)CTFontCopyFontDescriptor(font);
++            CFTypeRef result = nullptr;
++            switch(opcode) {
++                case LC32CoreTextOpFontCopyFamilyName:
++                    result = CTFontCopyFamilyName(font); break;
++                case LC32CoreTextOpFontCopyPostScriptName:
++                    result = CTFontCopyPostScriptName(font); break;
++                case LC32CoreTextOpFontCopyFullName:
++                    result = CTFontCopyFullName(font); break;
++                case LC32CoreTextOpFontCopyDisplayName:
++                    result = CTFontCopyDisplayName(font); break;
++                case LC32CoreTextOpFontCopyTraits:
++                    result = CTFontCopyTraits(font); break;
++                case LC32CoreTextOpFontCopyCharacterSet:
++                    result = CTFontCopyCharacterSet(font); break;
++                default:
++                    result = CTFontCopyFontDescriptor(font); break;
++            }
+             return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
+         }
+         case LC32CoreTextOpFontDrawGlyphs: {
+@@ -821,6 +933,610 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
+             }
+             return ok ? 1u : 0u;
+         }
++
++        // Wave 7: custom font registration & creation/fallback
++        case LC32CoreTextOpFontManagerRegisterFontsForURL:
++        case LC32CoreTextOpFontManagerUnregisterFontsForURL: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
++            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
++            const auto scope = static_cast<CTFontManagerScope>(SlotU32(call, 1));
++            const u32 guestError = SlotU32(call, 2);
++            CFErrorRef nativeError = nullptr;
++            const bool registerFont =
++                static_cast<LC32CoreTextOpcode>(opcode) ==
++                LC32CoreTextOpFontManagerRegisterFontsForURL;
++            const bool ok = registerFont
++                ? CTFontManagerRegisterFontsForURL(
++                    url, scope, guestError ? &nativeError : nullptr)
++                : CTFontManagerUnregisterFontsForURL(
++                    url, scope, guestError ? &nativeError : nullptr);
++            if(guestError && nativeError) {
++                const uint64_t hostError =
++                    reinterpret_cast<uintptr_t>(nativeError);
++                if(!WriteGuestValue(guestError, hostError)) {
++                    CFRelease(nativeError);
++                }
++            }
++            return ok ? 1u : 0u;
++        }
++
++        case LC32CoreTextOpFontManagerRegisterFontsForURLs: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CFArrayRef urls = SlotHostObject<CFArrayRef>(call, 0);
++            if(!urls || CFGetTypeID(urls) != CFArrayGetTypeID()) return 0;
++            const auto scope = static_cast<CTFontManagerScope>(SlotU32(call, 1));
++            const u32 guestErrors = SlotU32(call, 2);
++            // Implement synchronously via CTFontManagerRegisterFontsForURL so
++            // we avoid deprecated CTFontManagerRegisterFontsForURLs warnings
++            // and never risk cross-queue deadlocks from async handlers.
++            const CFIndex count = CFArrayGetCount(urls);
++            CFMutableArrayRef errorList = guestErrors
++                ? CFArrayCreateMutable(kCFAllocatorDefault, 0,
++                    &kCFTypeArrayCallBacks)
++                : nullptr;
++            bool allOk = true;
++            for(CFIndex i = 0; i < count; ++i) {
++                CFURLRef url = static_cast<CFURLRef>(
++                    CFArrayGetValueAtIndex(urls, i));
++                if(!url || CFGetTypeID(url) != CFURLGetTypeID()) {
++                    allOk = false;
++                    continue;
++                }
++                CFErrorRef nativeError = nullptr;
++                if(!CTFontManagerRegisterFontsForURL(
++                        url, scope, errorList ? &nativeError : nullptr)) {
++                    allOk = false;
++                    if(errorList && nativeError) {
++                        CFArrayAppendValue(errorList, nativeError);
++                    }
++                }
++                if(nativeError) CFRelease(nativeError);
++            }
++            if(errorList) {
++                if(CFArrayGetCount(errorList) > 0) {
++                    const uint64_t hostErrors =
++                        reinterpret_cast<uintptr_t>(errorList);
++                    if(!WriteGuestValue(guestErrors, hostErrors)) {
++                        CFRelease(errorList);
++                    }
++                } else {
++                    CFRelease(errorList);
++                }
++            }
++            return allOk ? 1u : 0u;
++        }
++
++        case LC32CoreTextOpFontManagerCreateFontDescriptorsFromURL: {
++            if(!RequireCoreTextSlots(call, 1)) return 0;
++            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
++            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
++            CFArrayRef descriptors =
++                CTFontManagerCreateFontDescriptorsFromURL(url);
++            return descriptors
++                ? LC32GuestObjectForOwnedHostObject(descriptors) : 0;
++        }
++
++        case LC32CoreTextOpFontCreateForString: {
++            if(!RequireCoreTextSlots(call, 4)) return 0;
++            CTFontRef currentFont = SlotHostObject<CTFontRef>(call, 0);
++            CFStringRef string = SlotHostObject<CFStringRef>(call, 1);
++            if(!currentFont || !string) return 0;
++            CTFontRef result = CTFontCreateForString(currentFont, string,
++                CFRangeMake(SlotIndex(call, 2), SlotIndex(call, 3)));
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++
++        case LC32CoreTextOpFontCreateCopyWithSymbolicTraits: {
++            if(!RequireCoreTextSlots(call, 11)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            if(!font) return 0;
++            CGAffineTransform transform;
++            const CGAffineTransform *transformPointer = nullptr;
++            if(SlotU32(call, 2)) {
++                transform = CGAffineTransformMake(
++                    SlotCGFloat(call, 3), SlotCGFloat(call, 4),
++                    SlotCGFloat(call, 5), SlotCGFloat(call, 6),
++                    SlotCGFloat(call, 7), SlotCGFloat(call, 8));
++                transformPointer = &transform;
++            }
++            CTFontRef result = CTFontCreateCopyWithSymbolicTraits(
++                font, SlotCGFloat(call, 1), transformPointer,
++                static_cast<CTFontSymbolicTraits>(SlotU32(call, 9)),
++                static_cast<CTFontSymbolicTraits>(SlotU32(call, 10)));
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++
++        case LC32CoreTextOpFontCreatePathForGlyph: {
++            if(!RequireCoreTextSlots(call, 9)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            if(!font) return 0;
++            CGAffineTransform transform;
++            const CGAffineTransform *transformPointer = nullptr;
++            if(SlotU32(call, 2)) {
++                transform = CGAffineTransformMake(
++                    SlotCGFloat(call, 3), SlotCGFloat(call, 4),
++                    SlotCGFloat(call, 5), SlotCGFloat(call, 6),
++                    SlotCGFloat(call, 7), SlotCGFloat(call, 8));
++                transformPointer = &transform;
++            }
++            CGPathRef path = CTFontCreatePathForGlyph(
++                font, static_cast<CGGlyph>(SlotU32(call, 1)), transformPointer);
++            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
++        }
++
++        case LC32CoreTextOpRunDraw: {
++            if(!RequireCoreTextSlots(call, 4)) return 0;
++            CTRunRef run = SlotHostObject<CTRunRef>(call, 0);
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 1);
++            if(!run || !context) return 0;
++            CTRunDraw(run, context,
++                CFRangeMake(SlotIndex(call, 2), SlotIndex(call, 3)));
++            LC32CoreGraphicsSyncBitmapBacking(context);
++            return 1;
++        }
++
++        // Wave 7: font names, metrics, tables & glyph lookup
++        case LC32CoreTextOpFontCopyName: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            CFStringRef nameKey = SlotHostObject<CFStringRef>(call, 1);
++            if(!font || !nameKey) return 0;
++            CFStringRef result = CTFontCopyName(font, nameKey);
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++
++        case LC32CoreTextOpFontCopyLocalizedName: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            CFStringRef nameKey = SlotHostObject<CFStringRef>(call, 1);
++            if(!font || !nameKey) return 0;
++            const u32 guestLanguage = SlotU32(call, 2);
++            CFStringRef actualLanguage = nullptr;
++            CFStringRef result = CTFontCopyLocalizedName(
++                font, nameKey, guestLanguage ? &actualLanguage : nullptr);
++            if(guestLanguage && actualLanguage) {
++                const uint64_t hostLanguage =
++                    reinterpret_cast<uintptr_t>(actualLanguage);
++                if(!WriteGuestValue(guestLanguage, hostLanguage)) {
++                    CFRelease(actualLanguage);
++                }
++            }
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++
++        case LC32CoreTextOpFontCopyAttribute: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            CFStringRef attribute = SlotHostObject<CFStringRef>(call, 1);
++            if(!font || !attribute) return 0;
++            CFTypeRef result = CTFontCopyAttribute(font, attribute);
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++
++        case LC32CoreTextOpFontCopyTable: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            if(!font) return 0;
++            CFDataRef table = CTFontCopyTable(font,
++                static_cast<CTFontTableTag>(SlotU32(call, 1)),
++                static_cast<CTFontTableOptions>(SlotU32(call, 2)));
++            if(!table) return 0;
++            /* Copy out of any mapped font backing so the guest's +1 result
++             * remains valid even if the font is released first. */
++            CFDataRef copy = CFDataCreate(kCFAllocatorDefault,
++                CFDataGetBytePtr(table), CFDataGetLength(table));
++            CFRelease(table);
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++
++        case LC32CoreTextOpFontCopyAvailableTables: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            if(!font) return 0;
++            CFArrayRef tables = CTFontCopyAvailableTables(
++                font, static_cast<CTFontTableOptions>(SlotU32(call, 1)));
++            return tables ? LC32GuestObjectForOwnedHostObject(tables) : 0;
++        }
++
++        case LC32CoreTextOpFontCopyDefaultCascadeListForLanguages: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            CFArrayRef languages = SlotHostObject<CFArrayRef>(call, 1);
++            if(!font) return 0;
++            CFArrayRef result =
++                CTFontCopyDefaultCascadeListForLanguages(font, languages);
++            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
++        }
++
++        case LC32CoreTextOpFontGetBoundingBox: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            return font && WriteGuestValue(
++                SlotU32(call, 1), NarrowRect(CTFontGetBoundingBox(font)));
++        }
++
++        case LC32CoreTextOpFontGetGlyphWithName: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            CFStringRef glyphName = SlotHostObject<CFStringRef>(call, 1);
++            if(!font || !glyphName) return 0;
++            return static_cast<u32>(CTFontGetGlyphWithName(font, glyphName));
++        }
++
++        case LC32CoreTextOpFontGetMatrix: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontRef font = SlotHostObject<CTFontRef>(call, 0);
++            return font && WriteGuestValue(
++                SlotU32(call, 1), NarrowTransform(CTFontGetMatrix(font)));
++        }
++
++        // Wave 7: descriptors, frames, lines, typesetters, runs, styles, tabs & delegates
++        case LC32CoreTextOpFontDescriptorCreateWithNameAndSize: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CFStringRef name = SlotHostObject<CFStringRef>(call, 0);
++            if(!name) return 0;
++            CTFontDescriptorRef descriptor =
++                CTFontDescriptorCreateWithNameAndSize(name, SlotCGFloat(call, 1));
++            return descriptor
++                ? LC32GuestObjectForOwnedHostObject(descriptor) : 0;
++        }
++
++        case LC32CoreTextOpFontDescriptorCreateCopyWithAttributes: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontDescriptorRef original =
++                SlotHostObject<CTFontDescriptorRef>(call, 0);
++            CFDictionaryRef attributes =
++                SlotHostObject<CFDictionaryRef>(call, 1);
++            if(!original || !attributes) return 0;
++            CTFontDescriptorRef copy =
++                CTFontDescriptorCreateCopyWithAttributes(original, attributes);
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++
++        case LC32CoreTextOpFontDescriptorCreateCopyWithSymbolicTraits: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CTFontDescriptorRef original =
++                SlotHostObject<CTFontDescriptorRef>(call, 0);
++            if(!original) return 0;
++            CTFontDescriptorRef copy =
++                CTFontDescriptorCreateCopyWithSymbolicTraits(original,
++                    static_cast<CTFontSymbolicTraits>(SlotU32(call, 1)),
++                    static_cast<CTFontSymbolicTraits>(SlotU32(call, 2)));
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++
++        case LC32CoreTextOpFontDescriptorCopyAttributes: {
++            if(!RequireCoreTextSlots(call, 1)) return 0;
++            CTFontDescriptorRef descriptor =
++                SlotHostObject<CTFontDescriptorRef>(call, 0);
++            if(!descriptor) return 0;
++            CFDictionaryRef attributes =
++                CTFontDescriptorCopyAttributes(descriptor);
++            return attributes
++                ? LC32GuestObjectForOwnedHostObject(attributes) : 0;
++        }
++
++        case LC32CoreTextOpFontDescriptorCopyAttribute: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontDescriptorRef descriptor =
++                SlotHostObject<CTFontDescriptorRef>(call, 0);
++            CFStringRef attribute = SlotHostObject<CFStringRef>(call, 1);
++            if(!descriptor || !attribute) return 0;
++            CFTypeRef value =
++                CTFontDescriptorCopyAttribute(descriptor, attribute);
++            return value ? LC32GuestObjectForOwnedHostObject(value) : 0;
++        }
++
++        case LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptors: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontDescriptorRef descriptor =
++                SlotHostObject<CTFontDescriptorRef>(call, 0);
++            CFSetRef mandatoryAttributes = SlotHostObject<CFSetRef>(call, 1);
++            if(!descriptor) return 0;
++            CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(
++                descriptor, mandatoryAttributes);
++            return matches ? LC32GuestObjectForOwnedHostObject(matches) : 0;
++        }
++
++        case LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptor: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFontDescriptorRef descriptor =
++                SlotHostObject<CTFontDescriptorRef>(call, 0);
++            CFSetRef mandatoryAttributes = SlotHostObject<CFSetRef>(call, 1);
++            if(!descriptor) return 0;
++            CTFontDescriptorRef match =
++                CTFontDescriptorCreateMatchingFontDescriptor(
++                    descriptor, mandatoryAttributes);
++            return match ? LC32GuestObjectForOwnedHostObject(match) : 0;
++        }
++
++        case LC32CoreTextOpFrameGetVisibleStringRange: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFrameRef frame = SlotHostObject<CTFrameRef>(call, 0);
++            return frame && WriteRange(
++                SlotU32(call, 1), CTFrameGetVisibleStringRange(frame));
++        }
++
++        case LC32CoreTextOpFrameGetStringRange: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTFrameRef frame = SlotHostObject<CTFrameRef>(call, 0);
++            return frame && WriteRange(
++                SlotU32(call, 1), CTFrameGetStringRange(frame));
++        }
++
++        case LC32CoreTextOpFrameGetFrameAttributes: {
++            if(!RequireCoreTextSlots(call, 1)) return 0;
++            CTFrameRef frame = SlotHostObject<CTFrameRef>(call, 0);
++            return frame
++                ? GuestBorrowedObject(CTFrameGetFrameAttributes(frame)) : 0;
++        }
++
++        case LC32CoreTextOpLineCreateJustifiedLine: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CTLineRef line = SlotHostObject<CTLineRef>(call, 0);
++            if(!line) return 0;
++            CTLineRef justified = CTLineCreateJustifiedLine(
++                line, SlotCGFloat(call, 1), SlotDouble(call, 2));
++            return justified ? LC32GuestObjectForOwnedHostObject(justified) : 0;
++        }
++
++        case LC32CoreTextOpLineGetTrailingWhitespaceWidth: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTLineRef line = SlotHostObject<CTLineRef>(call, 0);
++            return line && WriteGuestValue(
++                SlotU32(call, 1), CTLineGetTrailingWhitespaceWidth(line));
++        }
++
++        case LC32CoreTextOpTypesetterCreateWithAttributedStringAndOptions: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CFAttributedStringRef string =
++                SlotHostObject<CFAttributedStringRef>(call, 0);
++            CFDictionaryRef options = SlotHostObject<CFDictionaryRef>(call, 1);
++            if(!string) return 0;
++            CTTypesetterRef typesetter =
++                CTTypesetterCreateWithAttributedStringAndOptions(string, options);
++            return typesetter
++                ? LC32GuestObjectForOwnedHostObject(typesetter) : 0;
++        }
++
++        case LC32CoreTextOpTypesetterCreateLineWithOffset: {
++            if(!RequireCoreTextSlots(call, 4)) return 0;
++            CTTypesetterRef typesetter =
++                SlotHostObject<CTTypesetterRef>(call, 0);
++            if(!typesetter) return 0;
++            CTLineRef line = CTTypesetterCreateLineWithOffset(typesetter,
++                CFRangeMake(SlotIndex(call, 1), SlotIndex(call, 2)),
++                SlotDouble(call, 3));
++            return line ? LC32GuestObjectForOwnedHostObject(line) : 0;
++        }
++
++        case LC32CoreTextOpTypesetterSuggestLineBreakWithOffset: {
++            if(!RequireCoreTextSlots(call, 4)) return 0;
++            CTTypesetterRef typesetter =
++                SlotHostObject<CTTypesetterRef>(call, 0);
++            if(!typesetter) return 0;
++            uint32_t narrowed = 0;
++            return NarrowCFIndex(CTTypesetterSuggestLineBreakWithOffset(
++                typesetter, SlotIndex(call, 1), SlotDouble(call, 2),
++                SlotDouble(call, 3)), narrowed) ? narrowed : 0;
++        }
++
++        case LC32CoreTextOpTypesetterSuggestClusterBreak: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CTTypesetterRef typesetter =
++                SlotHostObject<CTTypesetterRef>(call, 0);
++            if(!typesetter) return 0;
++            uint32_t narrowed = 0;
++            return NarrowCFIndex(CTTypesetterSuggestClusterBreak(
++                typesetter, SlotIndex(call, 1), SlotDouble(call, 2)), narrowed)
++                ? narrowed : 0;
++        }
++
++        case LC32CoreTextOpTypesetterSuggestClusterBreakWithOffset: {
++            if(!RequireCoreTextSlots(call, 4)) return 0;
++            CTTypesetterRef typesetter =
++                SlotHostObject<CTTypesetterRef>(call, 0);
++            if(!typesetter) return 0;
++            uint32_t narrowed = 0;
++            return NarrowCFIndex(CTTypesetterSuggestClusterBreakWithOffset(
++                typesetter, SlotIndex(call, 1), SlotDouble(call, 2),
++                SlotDouble(call, 3)), narrowed) ? narrowed : 0;
++        }
++
++        case LC32CoreTextOpRunGetImageBounds: {
++            if(!RequireCoreTextSlots(call, 5)) return 0;
++            CTRunRef run = SlotHostObject<CTRunRef>(call, 0);
++            CGContextRef context = SlotHostObject<CGContextRef>(call, 1);
++            return run && WriteGuestValue(SlotU32(call, 4), NarrowRect(
++                CTRunGetImageBounds(run, context,
++                    CFRangeMake(SlotIndex(call, 2), SlotIndex(call, 3)))));
++        }
++
++        case LC32CoreTextOpRunGetTextMatrix: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTRunRef run = SlotHostObject<CTRunRef>(call, 0);
++            return run && WriteGuestValue(
++                SlotU32(call, 1), NarrowTransform(CTRunGetTextMatrix(run)));
++        }
++
++        case LC32CoreTextOpParagraphStyleGetValueForSpecifier: {
++            if(!RequireCoreTextSlots(call, 4)) return 0;
++            CTParagraphStyleRef style =
++                SlotHostObject<CTParagraphStyleRef>(call, 0);
++            const auto spec =
++                static_cast<CTParagraphStyleSpecifier>(SlotU32(call, 1));
++            const size_t guestSize = SlotU32(call, 2);
++            const u32 guestBuffer = SlotU32(call, 3);
++            if(!style || !guestBuffer) return 0;
++
++            switch(spec) {
++                case kCTParagraphStyleSpecifierAlignment:
++                case kCTParagraphStyleSpecifierLineBreakMode:
++                case kCTParagraphStyleSpecifierBaseWritingDirection: {
++                    if(guestSize != sizeof(uint8_t)) return 0;
++                    uint8_t value = 0;
++                    const bool explicitSet =
++                        CTParagraphStyleGetValueForSpecifier(
++                            style, spec, sizeof(value), &value);
++                    (void)WriteGuestValue(guestBuffer, value);
++                    return explicitSet ? 1u : 0u;
++                }
++                case kCTParagraphStyleSpecifierFirstLineHeadIndent:
++                case kCTParagraphStyleSpecifierHeadIndent:
++                case kCTParagraphStyleSpecifierTailIndent:
++                case kCTParagraphStyleSpecifierDefaultTabInterval:
++                case kCTParagraphStyleSpecifierLineHeightMultiple:
++                case kCTParagraphStyleSpecifierMaximumLineHeight:
++                case kCTParagraphStyleSpecifierMinimumLineHeight:
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                case kCTParagraphStyleSpecifierLineSpacing:
++#pragma clang diagnostic pop
++                case kCTParagraphStyleSpecifierParagraphSpacing:
++                case kCTParagraphStyleSpecifierParagraphSpacingBefore:
++                case kCTParagraphStyleSpecifierMaximumLineSpacing:
++                case kCTParagraphStyleSpecifierMinimumLineSpacing:
++                case kCTParagraphStyleSpecifierLineSpacingAdjustment: {
++                    if(guestSize != sizeof(float)) return 0;
++                    CGFloat value = 0;
++                    const bool explicitSet =
++                        CTParagraphStyleGetValueForSpecifier(
++                            style, spec, sizeof(value), &value);
++                    const uint32_t bits = ReturnCGFloat(value);
++                    (void)WriteGuestValue(guestBuffer, bits);
++                    return explicitSet ? 1u : 0u;
++                }
++                case kCTParagraphStyleSpecifierTabStops: {
++                    if(guestSize != sizeof(uint32_t)) return 0;
++                    CFArrayRef value = nullptr;
++                    const bool explicitSet =
++                        CTParagraphStyleGetValueForSpecifier(
++                            style, spec, sizeof(value), &value);
++                    const uint32_t guestArray = GuestBorrowedObject(value);
++                    (void)WriteGuestValue(guestBuffer, guestArray);
++                    return explicitSet ? 1u : 0u;
++                }
++                case kCTParagraphStyleSpecifierLineBoundsOptions: {
++                    if(guestSize != sizeof(uint32_t)) return 0;
++                    CTLineBoundsOptions value = 0;
++                    const bool explicitSet =
++                        CTParagraphStyleGetValueForSpecifier(
++                            style, spec, sizeof(value), &value);
++                    const uint32_t narrowed = static_cast<uint32_t>(value);
++                    (void)WriteGuestValue(guestBuffer, narrowed);
++                    return explicitSet ? 1u : 0u;
++                }
++                default:
++                    return 0;
++            }
++        }
++
++        case LC32CoreTextOpParagraphStyleCreateCopy: {
++            if(!RequireCoreTextSlots(call, 1)) return 0;
++            CTParagraphStyleRef style =
++                SlotHostObject<CTParagraphStyleRef>(call, 0);
++            if(!style) return 0;
++            CTParagraphStyleRef copy = CTParagraphStyleCreateCopy(style);
++            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
++        }
++
++        case LC32CoreTextOpTextTabCreate: {
++            if(!RequireCoreTextSlots(call, 3)) return 0;
++            CTTextTabRef tab = CTTextTabCreate(
++                static_cast<CTTextAlignment>(SlotU32(call, 0)),
++                SlotDouble(call, 1), SlotHostObject<CFDictionaryRef>(call, 2));
++            return tab ? LC32GuestObjectForOwnedHostObject(tab) : 0;
++        }
++
++        case LC32CoreTextOpTextTabGetAlignment: {
++            if(!RequireCoreTextSlots(call, 1)) return 0;
++            CTTextTabRef tab = SlotHostObject<CTTextTabRef>(call, 0);
++            return tab ? static_cast<u32>(CTTextTabGetAlignment(tab))
++                : static_cast<u32>(kCTTextAlignmentNatural);
++        }
++
++        case LC32CoreTextOpTextTabGetLocation: {
++            if(!RequireCoreTextSlots(call, 2)) return 0;
++            CTTextTabRef tab = SlotHostObject<CTTextTabRef>(call, 0);
++            return tab && WriteGuestValue(
++                SlotU32(call, 1), CTTextTabGetLocation(tab));
++        }
++
++        case LC32CoreTextOpRunDelegateCreate: {
++            if(!RequireCoreTextSlots(call, 5)) return 0;
++            auto backing = std::make_shared<RunDelegateBacking>();
++            backing->guestDealloc = SlotU32(call, 0);
++            backing->guestGetAscent = SlotU32(call, 1);
++            backing->guestGetDescent = SlotU32(call, 2);
++            backing->guestGetWidth = SlotU32(call, 3);
++            backing->guestRefCon = SlotU32(call, 4);
++            auto *owner = new std::shared_ptr<RunDelegateBacking>(backing);
++            {
++                std::lock_guard<std::mutex> lock(runDelegateBackingsMutex);
++                runDelegateBackings.insert(owner);
++            }
++            CTRunDelegateCallbacks callbacks = {
++                kCTRunDelegateVersion1,
++                RunDelegateDeallocBridge,
++                backing->guestGetAscent ? RunDelegateGetAscentBridge : nullptr,
++                backing->guestGetDescent ? RunDelegateGetDescentBridge : nullptr,
++                backing->guestGetWidth ? RunDelegateGetWidthBridge : nullptr,
++            };
++            CTRunDelegateRef delegate = CTRunDelegateCreate(&callbacks, owner);
++            if(!delegate && !backing->deallocCalled.load(std::memory_order_acquire)) {
++                {
++                    std::lock_guard<std::mutex> lock(runDelegateBackingsMutex);
++                    runDelegateBackings.erase(owner);
++                }
++                delete owner;
++                return 0;
++            }
++            return delegate ? LC32GuestObjectForOwnedHostObject(delegate) : 0;
++        }
++
++        case LC32CoreTextOpRunDelegateGetRefCon: {
++            if(!RequireCoreTextSlots(call, 1)) return 0;
++            CTRunDelegateRef delegate =
++                SlotHostObject<CTRunDelegateRef>(call, 0);
++            if(!delegate || CFGetTypeID(delegate) != CTRunDelegateGetTypeID())
++                return 0;
++            void *raw = CTRunDelegateGetRefCon(delegate);
++            std::lock_guard<std::mutex> lock(runDelegateBackingsMutex);
++            if(runDelegateBackings.find(raw) == runDelegateBackings.end())
++                return 0;
++            auto *owner = static_cast<std::shared_ptr<RunDelegateBacking> *>(raw);
++            return (owner && *owner) ? (*owner)->guestRefCon : 0;
++        }
++
++        // Wave 7: CF TypeIDs
++        case LC32CoreTextOpRunDelegateGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTRunDelegateGetTypeID());
++        case LC32CoreTextOpFontGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTFontGetTypeID());
++        case LC32CoreTextOpFontDescriptorGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTFontDescriptorGetTypeID());
++        case LC32CoreTextOpFrameGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTFrameGetTypeID());
++        case LC32CoreTextOpFramesetterGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTFramesetterGetTypeID());
++        case LC32CoreTextOpLineGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTLineGetTypeID());
++        case LC32CoreTextOpRunGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTRunGetTypeID());
++        case LC32CoreTextOpTypesetterGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTTypesetterGetTypeID());
++        case LC32CoreTextOpParagraphStyleGetTypeID:
++            if(!RequireCoreTextSlots(call, 0)) return 0;
++            return static_cast<u32>(CTParagraphStyleGetTypeID());
+     }
+     return 0;
+ }
+diff --git a/HostFrameworks/LC32/Makefile b/HostFrameworks/LC32/Makefile
+index c844ef1..a935dd8 100644
+--- a/HostFrameworks/LC32/Makefile
++++ b/HostFrameworks/LC32/Makefile
+@@ -97,7 +97,7 @@ LiveExec32Shared_OBJ_FILES = $(DYNARMIC_STATIC_LIBS)
+ LiveExec32Shared_LDFLAGS = -L../../External/mini-gdbstub/build -Wl,-weak-lMobileGestalt
+ LiveExec32Shared_LIBRARIES = gdbstub
+ LiveExec32Shared_FRAMEWORKS = \
+-	Accelerate AudioToolbox CFNetwork CoreFoundation CoreMedia CoreVideo Foundation GameKit IOKit \
++	Accelerate AudioToolbox CFNetwork CoreFoundation CoreMedia CoreText CoreVideo Foundation GameKit IOKit \
+ 	ImageIO OpenAL OpenGLES QuartzCore Security UIKit
+ LiveExec32Shared_PUBLIC_HEADERS = LiveExec32Shared.h
+ LiveExec32Shared_RESOURCE_DIRS = Resources

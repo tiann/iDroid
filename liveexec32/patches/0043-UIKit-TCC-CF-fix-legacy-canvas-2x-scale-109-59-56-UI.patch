@@ -1,0 +1,2003 @@
+From 94c7d7b3011000dca33b334a9a324814804a1cbe Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:06:11 -0700
+Subject: [PATCH 43/44] UIKit/TCC/CF: fix legacy canvas/2x scale
+ (#109/#59/#56), UIKit control/TCC guards, CoreLocation/Photos/AVCapture
+ stubs, CFRunLoopObserver & SDK-0 ATS
+
+---
+ .../AVFoundation/AVCapture+LC32TCCGuard.m     | 358 ++++++++++++++++++
+ GuestFrameworks/CoreFoundation/CFRunLoop.m    | 306 ++++++++++++++-
+ .../CoreLocation/CoreLocation+LC32Stubs.m     | 319 ++++++++++++++++
+ GuestFrameworks/Photos/Photos+LC32Stubs.m     | 120 ++++++
+ GuestMakefile/Makefile                        |  13 +
+ HostFrameworks/CFNetwork/CFNetwork.mm         |   3 +-
+ HostFrameworks/UIKit/GuestScreenMetrics.mm    | 105 +++--
+ HostFrameworks/UIKit/GuestSelectorHooks.mm    | 253 +++++++++++++
+ HostFrameworks/UIKit/LegacyNibClasses.mm      |  28 ++
+ HostFrameworks/UIKit/UIKit.mm                 | 158 ++++++--
+ include/LC32LegacyCanvas.h                    |  20 +-
+ 11 files changed, 1613 insertions(+), 70 deletions(-)
+ create mode 100644 GuestFrameworks/AVFoundation/AVCapture+LC32TCCGuard.m
+ create mode 100644 GuestFrameworks/CoreLocation/CoreLocation+LC32Stubs.m
+ create mode 100644 GuestFrameworks/Photos/Photos+LC32Stubs.m
+
+diff --git a/GuestFrameworks/AVFoundation/AVCapture+LC32TCCGuard.m b/GuestFrameworks/AVFoundation/AVCapture+LC32TCCGuard.m
+new file mode 100644
+index 0000000..3949be7
+--- /dev/null
++++ b/GuestFrameworks/AVFoundation/AVCapture+LC32TCCGuard.m
+@@ -0,0 +1,358 @@
++#import <Foundation/Foundation.h>
++#include <Block.h>
++
++/*
++ * Guest-only TCC-safe compatibility guards for AVCaptureDevice,
++ * AVCaptureSession, and AVCaptureDeviceInput.  Reports denied camera/mic
++ * authorization and no available capture devices without touching host
++ * capture hardware or triggering TCC aborts.  AVAudioPlayer, AVAssetReader,
++ * AVPlayer, and AVAudioSession remain forwarded untouched.
++ * Compiled under MRC.
++ */
++
++enum {
++    LC32AVAuthorizationStatusDenied = 2,
++    LC32AVErrorApplicationIsNotAuthorizedToUseDevice = -11852,
++};
++
++static NSError *LC32AVCaptureDeniedError(void) {
++    return [NSError errorWithDomain:@"AVFoundationErrorDomain"
++                               code:LC32AVErrorApplicationIsNotAuthorizedToUseDevice
++                           userInfo:@{
++        NSLocalizedDescriptionKey:
++            @"This application is not authorized to use the capture device"
++    }];
++}
++
++@interface AVCaptureDevice : NSObject
++
+++ (NSArray *)devices;
+++ (NSArray *)devicesWithMediaType:(NSString *)mediaType;
+++ (id)defaultDeviceWithMediaType:(NSString *)mediaType;
+++ (id)defaultDeviceWithDeviceType:(NSString *)deviceType
++                        mediaType:(NSString *)mediaType
++                         position:(NSInteger)position;
+++ (id)deviceWithUniqueID:(NSString *)deviceUniqueID;
+++ (NSInteger)authorizationStatusForMediaType:(NSString *)mediaType;
+++ (void)requestAccessForMediaType:(NSString *)mediaType
++                completionHandler:(void (^)(BOOL granted))handler;
++
++@property(nonatomic, readonly) NSString *uniqueID;
++@property(nonatomic, readonly) NSString *modelID;
++@property(nonatomic, readonly) NSString *localizedName;
++@property(nonatomic, readonly) NSInteger position;
++@property(nonatomic, readonly, getter=isConnected) BOOL connected;
++@property(nonatomic, readonly, getter=isSuspended) BOOL suspended;
++@property(nonatomic, readonly) BOOL hasFlash;
++@property(nonatomic, readonly, getter=isFlashAvailable) BOOL flashAvailable;
++@property(nonatomic, readonly) BOOL hasTorch;
++@property(nonatomic, readonly, getter=isTorchAvailable) BOOL torchAvailable;
++@property(nonatomic, readonly) NSArray *formats;
++@property(nonatomic, readonly) id activeFormat;
++
++- (BOOL)hasMediaType:(NSString *)mediaType;
++- (BOOL)supportsAVCaptureSessionPreset:(NSString *)preset;
++- (BOOL)isFocusModeSupported:(NSInteger)focusMode;
++- (BOOL)isExposureModeSupported:(NSInteger)exposureMode;
++- (BOOL)isWhiteBalanceModeSupported:(NSInteger)whiteBalanceMode;
++- (BOOL)lockForConfiguration:(NSError **)outError;
++- (void)unlockForConfiguration;
++
++@end
++
++@implementation AVCaptureDevice
++
+++ (NSArray *)devices {
++    return @[];
++}
++
+++ (NSArray *)devicesWithMediaType:(NSString *)mediaType {
++    (void)mediaType;
++    return @[];
++}
++
+++ (id)defaultDeviceWithMediaType:(NSString *)mediaType {
++    (void)mediaType;
++    return nil;
++}
++
+++ (id)defaultDeviceWithDeviceType:(NSString *)deviceType
++                        mediaType:(NSString *)mediaType
++                         position:(NSInteger)position {
++    (void)deviceType;
++    (void)mediaType;
++    (void)position;
++    return nil;
++}
++
+++ (id)deviceWithUniqueID:(NSString *)deviceUniqueID {
++    (void)deviceUniqueID;
++    return nil;
++}
++
+++ (NSInteger)authorizationStatusForMediaType:(NSString *)mediaType {
++    (void)mediaType;
++    return LC32AVAuthorizationStatusDenied;
++}
++
+++ (void)requestAccessForMediaType:(NSString *)mediaType
++                completionHandler:(void (^)(BOOL granted))handler {
++    (void)mediaType;
++    if(!handler) return;
++    void (^copied)(BOOL) = Block_copy(handler);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(NO);
++        Block_release(copied);
++    });
++}
++
++- (NSString *)uniqueID {
++    return @"";
++}
++
++- (NSString *)modelID {
++    return @"";
++}
++
++- (NSString *)localizedName {
++    return @"";
++}
++
++- (NSInteger)position {
++    return 0; // AVCaptureDevicePositionUnspecified
++}
++
++- (BOOL)isConnected {
++    return NO;
++}
++
++- (BOOL)isSuspended {
++    return YES;
++}
++
++- (BOOL)hasFlash {
++    return NO;
++}
++
++- (BOOL)isFlashAvailable {
++    return NO;
++}
++
++- (BOOL)hasTorch {
++    return NO;
++}
++
++- (BOOL)isTorchAvailable {
++    return NO;
++}
++
++- (NSArray *)formats {
++    return @[];
++}
++
++- (id)activeFormat {
++    return nil;
++}
++
++- (BOOL)hasMediaType:(NSString *)mediaType {
++    (void)mediaType;
++    return NO;
++}
++
++- (BOOL)supportsAVCaptureSessionPreset:(NSString *)preset {
++    (void)preset;
++    return NO;
++}
++
++- (BOOL)isFocusModeSupported:(NSInteger)focusMode {
++    (void)focusMode;
++    return NO;
++}
++
++- (BOOL)isExposureModeSupported:(NSInteger)exposureMode {
++    (void)exposureMode;
++    return NO;
++}
++
++- (BOOL)isWhiteBalanceModeSupported:(NSInteger)whiteBalanceMode {
++    (void)whiteBalanceMode;
++    return NO;
++}
++
++- (BOOL)lockForConfiguration:(NSError **)outError {
++    if(outError) *outError = LC32AVCaptureDeniedError();
++    return NO;
++}
++
++- (void)unlockForConfiguration {
++}
++
++@end
++
++@interface AVCaptureSession : NSObject {
++@private
++    NSString *_sessionPreset;
++}
++
++@property(nonatomic, copy) NSString *sessionPreset;
++@property(nonatomic, readonly) NSArray *inputs;
++@property(nonatomic, readonly) NSArray *outputs;
++@property(nonatomic, readonly) NSArray *connections;
++@property(nonatomic, readonly, getter=isRunning) BOOL running;
++@property(nonatomic, readonly, getter=isInterrupted) BOOL interrupted;
++
++- (BOOL)canSetSessionPreset:(NSString *)preset;
++- (BOOL)canAddInput:(id)input;
++- (void)addInput:(id)input;
++- (void)removeInput:(id)input;
++- (void)addInputWithNoConnections:(id)input;
++- (BOOL)canAddOutput:(id)output;
++- (void)addOutput:(id)output;
++- (void)removeOutput:(id)output;
++- (void)addOutputWithNoConnections:(id)output;
++- (BOOL)canAddConnection:(id)connection;
++- (void)addConnection:(id)connection;
++- (void)removeConnection:(id)connection;
++- (void)beginConfiguration;
++- (void)commitConfiguration;
++- (void)startRunning;
++- (void)stopRunning;
++
++@end
++
++@implementation AVCaptureSession
++
++@synthesize sessionPreset = _sessionPreset;
++
++- (instancetype)init {
++    self = [super init];
++    if(self) {
++        _sessionPreset = [@"AVCaptureSessionPresetHigh" copy];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    [_sessionPreset release];
++    _sessionPreset = nil;
++    [super dealloc];
++}
++
++- (NSArray *)inputs {
++    return @[];
++}
++
++- (NSArray *)outputs {
++    return @[];
++}
++
++- (NSArray *)connections {
++    return @[];
++}
++
++- (BOOL)isRunning {
++    return NO;
++}
++
++- (BOOL)isInterrupted {
++    return NO;
++}
++
++- (BOOL)canSetSessionPreset:(NSString *)preset {
++    (void)preset;
++    return NO;
++}
++
++- (BOOL)canAddInput:(id)input {
++    (void)input;
++    return NO;
++}
++
++- (void)addInput:(id)input {
++    (void)input;
++}
++
++- (void)removeInput:(id)input {
++    (void)input;
++}
++
++- (void)addInputWithNoConnections:(id)input {
++    (void)input;
++}
++
++- (BOOL)canAddOutput:(id)output {
++    (void)output;
++    return NO;
++}
++
++- (void)addOutput:(id)output {
++    (void)output;
++}
++
++- (void)removeOutput:(id)output {
++    (void)output;
++}
++
++- (void)addOutputWithNoConnections:(id)output {
++    (void)output;
++}
++
++- (BOOL)canAddConnection:(id)connection {
++    (void)connection;
++    return NO;
++}
++
++- (void)addConnection:(id)connection {
++    (void)connection;
++}
++
++- (void)removeConnection:(id)connection {
++    (void)connection;
++}
++
++- (void)beginConfiguration {
++}
++
++- (void)commitConfiguration {
++}
++
++- (void)startRunning {
++}
++
++- (void)stopRunning {
++}
++
++@end
++
++@interface AVCaptureDeviceInput : NSObject
++
++@property(nonatomic, readonly) id device;
++@property(nonatomic, readonly) NSArray *ports;
++
+++ (instancetype)deviceInputWithDevice:(id)device error:(NSError **)outError;
++- (instancetype)initWithDevice:(id)device error:(NSError **)outError;
++
++@end
++
++@implementation AVCaptureDeviceInput
++
+++ (instancetype)deviceInputWithDevice:(id)device error:(NSError **)outError {
++    return [[[self alloc] initWithDevice:device error:outError] autorelease];
++}
++
++- (instancetype)initWithDevice:(id)device error:(NSError **)outError {
++    (void)device;
++    if(outError) *outError = LC32AVCaptureDeniedError();
++    [self release];
++    return nil;
++}
++
++- (id)device {
++    return nil;
++}
++
++- (NSArray *)ports {
++    return @[];
++}
++
++@end
+diff --git a/GuestFrameworks/CoreFoundation/CFRunLoop.m b/GuestFrameworks/CoreFoundation/CFRunLoop.m
+index 5dd8d0d..cd1900f 100644
+--- a/GuestFrameworks/CoreFoundation/CFRunLoop.m
++++ b/GuestFrameworks/CoreFoundation/CFRunLoop.m
+@@ -1,5 +1,7 @@
+ #import <CoreFoundation/CoreFoundation+LC32.h>
+ 
++#include <Block.h>
++#include <pthread.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -18,6 +20,8 @@ _Static_assert(sizeof(CFRunLoopTimerContext) == 5 * sizeof(uint32_t),
+     "CFRunLoopTimerContext must retain its ARM32 layout");
+ _Static_assert(sizeof(CFRunLoopSourceContext) == 10 * sizeof(uint32_t),
+     "CFRunLoopSourceContext must retain its ARM32 layout");
++_Static_assert(sizeof(CFRunLoopObserverContext) == 5 * sizeof(uint32_t),
++    "CFRunLoopObserverContext must retain its ARM32 layout");
+ 
+ static uint64_t LC32CFRunLoopDoubleBits(double value) {
+     union {
+@@ -135,11 +139,11 @@ CFRunLoopSourceRef CFRunLoopSourceCreate(
+     if(!context) return NULL;
+ 
+     /* Retain is arbitrary guest code: snapshot the caller-owned structure
+-     * before invoking it. YouTube uses all-zero and perform-only contexts;
+-     * reject the callback shapes we cannot faithfully marshal. */
++     * before invoking it.  The host marshals perform/info/release/description;
++     * allow optional equal/hash/schedule/cancel callbacks instead of failing
++     * source creation outright. */
+     const CFRunLoopSourceContext snapshot = *context;
+-    if(snapshot.version != 0 || snapshot.equal || snapshot.hash ||
+-       snapshot.schedule || snapshot.cancel) {
++    if(snapshot.version != 0) {
+         return NULL;
+     }
+     const void *retainedInfo = snapshot.retain
+@@ -284,3 +288,297 @@ void CFRunLoopWakeUp(CFRunLoopRef runLoop) {
+     LC32_CF_CALL(LC32CoreFoundationOpRunLoopWakeUp,
+         LC32_CF_HOST(runLoop));
+ }
++
++/*
++ * Guest-side CFRunLoopObserver support (compiled under MRC).
++ * Backed by an Objective-C object (NSObject from libobjc) and a C linked list
++ * so CFRetain/CFRelease/CFEqual/CFHash work without linking Foundation.
++ */
++
++@interface LC32CFRunLoopObserver : NSObject {
++@public
++    CFOptionFlags _activities;
++    Boolean _repeats;
++    CFIndex _order;
++    Boolean _valid;
++    CFRunLoopObserverCallBack _callout;
++    void *_info;
++    CFAllocatorReleaseCallBack _releaseCallback;
++    CFAllocatorCopyDescriptionCallBack _copyDescriptionCallback;
++    void (^_block)(CFRunLoopObserverRef observer, CFRunLoopActivity activity);
++}
++- (void)lc32_releaseContext;
++@end
++
++@implementation LC32CFRunLoopObserver
++- (void)lc32_releaseContext {
++    void *info = _info;
++    CFAllocatorReleaseCallBack releaseCb = _releaseCallback;
++    void (^block)(CFRunLoopObserverRef, CFRunLoopActivity) = _block;
++    _info = NULL;
++    _releaseCallback = NULL;
++    _copyDescriptionCallback = NULL;
++    _callout = NULL;
++    _block = NULL;
++    if(block) {
++        Block_release(block);
++    }
++    if(releaseCb) {
++        releaseCb(info);
++    }
++}
++
++- (void)dealloc {
++    _valid = false;
++    [self lc32_releaseContext];
++    [super dealloc];
++}
++@end
++
++typedef struct LC32CFRunLoopObserverEntry {
++    CFRunLoopRef runLoop;
++    CFStringRef mode;
++    LC32CFRunLoopObserver *observer;
++    struct LC32CFRunLoopObserverEntry *next;
++} LC32CFRunLoopObserverEntry;
++
++static pthread_mutex_t LC32CFRunLoopObserverLock = PTHREAD_MUTEX_INITIALIZER;
++static LC32CFRunLoopObserverEntry *LC32CFRunLoopObserverHead = NULL;
++
++static void LC32CFRunLoopObserverFreeEntries(
++        LC32CFRunLoopObserverEntry *head) {
++    while(head) {
++        LC32CFRunLoopObserverEntry *next = head->next;
++        if(head->mode) CFRelease(head->mode);
++        if(head->observer) [head->observer release];
++        free(head);
++        head = next;
++    }
++}
++
++CFRunLoopObserverRef CFRunLoopObserverCreate(
++        CFAllocatorRef allocator, CFOptionFlags activities,
++        Boolean repeats, CFIndex order, CFRunLoopObserverCallBack callout,
++        CFRunLoopObserverContext *context) {
++    (void)allocator;
++    if(!callout) return NULL;
++    CFRunLoopObserverContext snapshot = {};
++    if(context) {
++        snapshot = *context;
++        if(snapshot.version != 0) return NULL;
++    }
++    void *retainedInfo = (void *)(snapshot.retain
++        ? snapshot.retain(snapshot.info)
++        : snapshot.info);
++    LC32CFRunLoopObserver *observer = [[LC32CFRunLoopObserver alloc] init];
++    if(!observer) {
++        if(snapshot.release) snapshot.release(retainedInfo);
++        return NULL;
++    }
++    observer->_activities = activities;
++    observer->_repeats = repeats != false;
++    observer->_order = order;
++    observer->_valid = true;
++    observer->_callout = callout;
++    observer->_info = retainedInfo;
++    observer->_releaseCallback = snapshot.release;
++    observer->_copyDescriptionCallback = snapshot.copyDescription;
++    return (CFRunLoopObserverRef)observer;
++}
++
++CFRunLoopObserverRef CFRunLoopObserverCreateWithHandler(
++        CFAllocatorRef allocator, CFOptionFlags activities,
++        Boolean repeats, CFIndex order,
++        void (^block)(CFRunLoopObserverRef observer,
++                      CFRunLoopActivity activity)) {
++    (void)allocator;
++    if(!block) return NULL;
++    LC32CFRunLoopObserver *observer = [[LC32CFRunLoopObserver alloc] init];
++    if(!observer) return NULL;
++    observer->_activities = activities;
++    observer->_repeats = repeats != false;
++    observer->_order = order;
++    observer->_valid = true;
++    observer->_block = Block_copy(block);
++    return (CFRunLoopObserverRef)observer;
++}
++
++void CFRunLoopAddObserver(CFRunLoopRef runLoop,
++                          CFRunLoopObserverRef observer,
++                          CFRunLoopMode mode) {
++    if(!runLoop || !observer || !mode) return;
++    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
++    CFStringRef modeCopy = CFStringCreateCopy(kCFAllocatorDefault, mode);
++    if(!modeCopy) return;
++    LC32CFRunLoopObserverEntry *newEntry =
++        (LC32CFRunLoopObserverEntry *)malloc(sizeof(*newEntry));
++    if(!newEntry) {
++        CFRelease(modeCopy);
++        return;
++    }
++    Boolean inserted = false;
++    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
++    if(obs->_valid) {
++        Boolean exists = false;
++        for(LC32CFRunLoopObserverEntry *entry = LC32CFRunLoopObserverHead;
++                entry; entry = entry->next) {
++            if(entry->runLoop == runLoop && entry->observer == obs &&
++               entry->mode && CFEqual(entry->mode, modeCopy)) {
++                exists = true;
++                break;
++            }
++        }
++        if(!exists) {
++            newEntry->runLoop = runLoop;
++            newEntry->mode = modeCopy;
++            newEntry->observer = [obs retain];
++            newEntry->next = LC32CFRunLoopObserverHead;
++            LC32CFRunLoopObserverHead = newEntry;
++            inserted = true;
++        }
++    }
++    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
++    if(!inserted) {
++        CFRelease(modeCopy);
++        free(newEntry);
++    }
++}
++
++void CFRunLoopRemoveObserver(CFRunLoopRef runLoop,
++                             CFRunLoopObserverRef observer,
++                             CFRunLoopMode mode) {
++    if(!runLoop || !observer || !mode) return;
++    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
++    LC32CFRunLoopObserverEntry *removed = NULL;
++    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
++    LC32CFRunLoopObserverEntry **link = &LC32CFRunLoopObserverHead;
++    while(*link) {
++        LC32CFRunLoopObserverEntry *entry = *link;
++        if(entry->runLoop == runLoop && entry->observer == obs &&
++           entry->mode && CFEqual(entry->mode, mode)) {
++            *link = entry->next;
++            entry->next = removed;
++            removed = entry;
++        } else {
++            link = &entry->next;
++        }
++    }
++    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
++    LC32CFRunLoopObserverFreeEntries(removed);
++}
++
++Boolean CFRunLoopContainsObserver(CFRunLoopRef runLoop,
++                                  CFRunLoopObserverRef observer,
++                                  CFRunLoopMode mode) {
++    if(!runLoop || !observer || !mode) return false;
++    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
++    Boolean found = false;
++    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
++    for(LC32CFRunLoopObserverEntry *entry = LC32CFRunLoopObserverHead;
++            entry; entry = entry->next) {
++        if(entry->runLoop == runLoop && entry->observer == obs &&
++           entry->mode && CFEqual(entry->mode, mode)) {
++            found = true;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
++    return found;
++}
++
++void CFRunLoopObserverInvalidate(CFRunLoopObserverRef observer) {
++    if(!observer) return;
++    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
++    [obs retain];
++    LC32CFRunLoopObserverEntry *removed = NULL;
++    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
++    obs->_valid = false;
++    LC32CFRunLoopObserverEntry **link = &LC32CFRunLoopObserverHead;
++    while(*link) {
++        LC32CFRunLoopObserverEntry *entry = *link;
++        if(entry->observer == obs) {
++            *link = entry->next;
++            entry->next = removed;
++            removed = entry;
++        } else {
++            link = &entry->next;
++        }
++    }
++    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
++    LC32CFRunLoopObserverFreeEntries(removed);
++    [obs lc32_releaseContext];
++    [obs release];
++}
++
++static void LC32CFRunLoopReleaseBlockContext(const void *info) {
++    if(info) {
++        Block_release(info);
++    }
++}
++
++static void LC32CFRunLoopBlockTimerCallout(CFRunLoopTimerRef timer, void *info) {
++    void (^block)(void) = (void (^)(void))info;
++    if(block) block();
++    if(timer) CFRunLoopTimerInvalidate(timer);
++}
++
++static void LC32CFRunLoopHandlerTimerCallout(CFRunLoopTimerRef timer, void *info) {
++    void (^block)(CFRunLoopTimerRef) = (void (^)(CFRunLoopTimerRef))info;
++    if(block) block(timer);
++}
++
++void CFRunLoopPerformBlock(CFRunLoopRef rl, CFTypeRef mode, void (^block)(void)) {
++    if(!rl || !mode || !block) return;
++    void (^copied)(void) = Block_copy(block);
++    CFRunLoopTimerContext context = {
++        .version = 0,
++        .info = (void *)copied,
++        .retain = NULL,
++        .release = LC32CFRunLoopReleaseBlockContext,
++        .copyDescription = NULL,
++    };
++    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
++        kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 0.0, 0, 0,
++        LC32CFRunLoopBlockTimerCallout, &context);
++    if(!timer) return;
++
++    Boolean added = false;
++    const CFTypeID modeTypeID = CFGetTypeID(mode);
++    if(modeTypeID == CFStringGetTypeID()) {
++        CFRunLoopAddTimer(rl, timer, (CFRunLoopMode)mode);
++        added = true;
++    } else if(modeTypeID == CFArrayGetTypeID()) {
++        CFArrayRef modes = (CFArrayRef)mode;
++        const CFIndex count = CFArrayGetCount(modes);
++        for(CFIndex index = 0; index < count; ++index) {
++            CFTypeRef item = CFArrayGetValueAtIndex(modes, index);
++            if(item && CFGetTypeID(item) == CFStringGetTypeID()) {
++                CFRunLoopAddTimer(rl, timer, (CFRunLoopMode)item);
++                added = true;
++            }
++        }
++    }
++    if(added) {
++        CFRunLoopWakeUp(rl);
++    } else {
++        CFRunLoopTimerInvalidate(timer);
++    }
++    CFRelease(timer);
++}
++
++CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(
++        CFAllocatorRef allocator, CFAbsoluteTime fireDate,
++        CFTimeInterval interval, CFOptionFlags flags, CFIndex order,
++        void (^block)(CFRunLoopTimerRef timer)) {
++    if(!block) return NULL;
++    void (^copied)(CFRunLoopTimerRef) = Block_copy(block);
++    CFRunLoopTimerContext context = {
++        .version = 0,
++        .info = (void *)copied,
++        .retain = NULL,
++        .release = LC32CFRunLoopReleaseBlockContext,
++        .copyDescription = NULL,
++    };
++    return CFRunLoopTimerCreate(allocator, fireDate, interval, flags, order,
++                                LC32CFRunLoopHandlerTimerCallout, &context);
++}
+diff --git a/GuestFrameworks/CoreLocation/CoreLocation+LC32Stubs.m b/GuestFrameworks/CoreLocation/CoreLocation+LC32Stubs.m
+new file mode 100644
+index 0000000..111d877
+--- /dev/null
++++ b/GuestFrameworks/CoreLocation/CoreLocation+LC32Stubs.m
+@@ -0,0 +1,319 @@
++#import <Foundation/Foundation.h>
++#import <objc/message.h>
++
++/*
++ * Guest-only TCC-safe compatibility stub for CLLocationManager.
++ * Reports denied authorization and fails location updates asynchronously
++ * without loading the host CoreLocation daemon or triggering TCC aborts.
++ * Compiled under MRC.
++ */
++
++extern NSString *const kCLErrorDomain;
++
++enum {
++    LC32CLAuthorizationStatusDenied = 2,
++    LC32CLAccuracyAuthorizationReducedAccuracy = 1,
++    LC32CLErrorDenied = 1,
++};
++
++static NSError *LC32CoreLocationDeniedError(void) {
++    NSString *domain = kCLErrorDomain ?: @"kCLErrorDomain";
++    return [NSError errorWithDomain:domain
++                               code:LC32CLErrorDenied
++                           userInfo:@{
++        NSLocalizedDescriptionKey: @"Location services are denied"
++    }];
++}
++
++@interface CLLocationManager : NSObject {
++@private
++    id _delegate;
++    double _desiredAccuracy;
++    double _distanceFilter;
++    NSInteger _activityType;
++    BOOL _pausesLocationUpdatesAutomatically;
++    BOOL _allowsBackgroundLocationUpdates;
++    BOOL _showsBackgroundLocationIndicator;
++    double _headingFilter;
++    int _headingOrientation;
++    NSString *_purpose;
++}
++
++@property(nonatomic, assign) id delegate;
++@property(nonatomic, assign) double desiredAccuracy;
++@property(nonatomic, assign) double distanceFilter;
++@property(nonatomic, assign) NSInteger activityType;
++@property(nonatomic, assign) BOOL pausesLocationUpdatesAutomatically;
++@property(nonatomic, assign) BOOL allowsBackgroundLocationUpdates;
++@property(nonatomic, assign) BOOL showsBackgroundLocationIndicator;
++@property(nonatomic, assign) double headingFilter;
++@property(nonatomic, assign) int headingOrientation;
++@property(nonatomic, copy) NSString *purpose;
++@property(nonatomic, readonly) id location;
++@property(nonatomic, readonly) id heading;
++@property(nonatomic, readonly) BOOL locationServicesEnabled;
++@property(nonatomic, readonly) BOOL headingAvailable;
++@property(nonatomic, readonly) BOOL significantLocationChangeMonitoringAvailable;
++@property(nonatomic, readonly) NSSet *monitoredRegions;
++@property(nonatomic, readonly) NSSet *rangedRegions;
++@property(nonatomic, readonly) double maximumRegionMonitoringDistance;
++@property(nonatomic, readonly) int authorizationStatus;
++@property(nonatomic, readonly) NSInteger accuracyAuthorization;
++
+++ (BOOL)locationServicesEnabled;
+++ (BOOL)headingAvailable;
+++ (BOOL)significantLocationChangeMonitoringAvailable;
+++ (BOOL)isMonitoringAvailableForClass:(Class)regionClass;
+++ (BOOL)regionMonitoringAvailable;
+++ (BOOL)regionMonitoringEnabled;
+++ (BOOL)isRangingAvailable;
+++ (BOOL)deferredLocationUpdatesAvailable;
+++ (int)authorizationStatus;
++
++- (void)requestWhenInUseAuthorization;
++- (void)requestAlwaysAuthorization;
++- (void)startUpdatingLocation;
++- (void)stopUpdatingLocation;
++- (void)requestLocation;
++- (void)startUpdatingHeading;
++- (void)stopUpdatingHeading;
++- (void)dismissHeadingCalibrationDisplay;
++- (void)startMonitoringSignificantLocationChanges;
++- (void)stopMonitoringSignificantLocationChanges;
++- (void)startMonitoringForRegion:(id)region;
++- (void)startMonitoringForRegion:(id)region desiredAccuracy:(double)accuracy;
++- (void)stopMonitoringForRegion:(id)region;
++- (void)requestStateForRegion:(id)region;
++- (void)startRangingBeaconsInRegion:(id)region;
++- (void)stopRangingBeaconsInRegion:(id)region;
++- (void)startMonitoringVisits;
++- (void)stopMonitoringVisits;
++- (void)allowDeferredLocationUpdatesUntilTraveled:(double)distance
++                                          timeout:(NSTimeInterval)timeout;
++- (void)disallowDeferredLocationUpdates;
++
++@end
++
++@implementation CLLocationManager
++
++@synthesize delegate = _delegate;
++@synthesize desiredAccuracy = _desiredAccuracy;
++@synthesize distanceFilter = _distanceFilter;
++@synthesize activityType = _activityType;
++@synthesize pausesLocationUpdatesAutomatically = _pausesLocationUpdatesAutomatically;
++@synthesize allowsBackgroundLocationUpdates = _allowsBackgroundLocationUpdates;
++@synthesize showsBackgroundLocationIndicator = _showsBackgroundLocationIndicator;
++@synthesize headingFilter = _headingFilter;
++@synthesize headingOrientation = _headingOrientation;
++@synthesize purpose = _purpose;
++
+++ (BOOL)locationServicesEnabled {
++    return NO;
++}
++
+++ (BOOL)headingAvailable {
++    return NO;
++}
++
+++ (BOOL)significantLocationChangeMonitoringAvailable {
++    return NO;
++}
++
+++ (BOOL)isMonitoringAvailableForClass:(Class)regionClass {
++    (void)regionClass;
++    return NO;
++}
++
+++ (BOOL)regionMonitoringAvailable {
++    return NO;
++}
++
+++ (BOOL)regionMonitoringEnabled {
++    return NO;
++}
++
+++ (BOOL)isRangingAvailable {
++    return NO;
++}
++
+++ (BOOL)deferredLocationUpdatesAvailable {
++    return NO;
++}
++
+++ (int)authorizationStatus {
++    return LC32CLAuthorizationStatusDenied;
++}
++
++- (instancetype)init {
++    self = [super init];
++    if(self) {
++        _desiredAccuracy = -1.0; // kCLLocationAccuracyBest
++        _distanceFilter = -1.0;  // kCLDistanceFilterNone
++        _headingFilter = 1.0;
++        _headingOrientation = 1; // CLDeviceOrientationPortrait
++        _pausesLocationUpdatesAutomatically = YES;
++    }
++    return self;
++}
++
++- (void)dealloc {
++    _delegate = nil;
++    [_purpose release];
++    _purpose = nil;
++    [super dealloc];
++}
++
++- (void)lc32_notifyAuthorizationDenied {
++    id delegate = _delegate;
++    if(!delegate) return;
++    [self retain];
++    [delegate retain];
++    dispatch_async(dispatch_get_main_queue(), ^{
++        SEL legacySel = @selector(locationManager:didChangeAuthorizationStatus:);
++        SEL modernSel = @selector(locationManagerDidChangeAuthorization:);
++        if([delegate respondsToSelector:legacySel]) {
++            ((void (*)(id, SEL, id, int))objc_msgSend)(
++                delegate, legacySel, self, LC32CLAuthorizationStatusDenied);
++        }
++        if([delegate respondsToSelector:modernSel]) {
++            ((void (*)(id, SEL, id))objc_msgSend)(
++                delegate, modernSel, self);
++        }
++        [delegate release];
++        [self release];
++    });
++}
++
++- (void)lc32_notifyLocationDenied {
++    id delegate = _delegate;
++    if(!delegate) return;
++    SEL failSel = @selector(locationManager:didFailWithError:);
++    if(![delegate respondsToSelector:failSel]) return;
++    [self retain];
++    [delegate retain];
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if([delegate respondsToSelector:failSel]) {
++            ((void (*)(id, SEL, id, NSError *))objc_msgSend)(
++                delegate, failSel, self, LC32CoreLocationDeniedError());
++        }
++        [delegate release];
++        [self release];
++    });
++}
++
++- (id)location {
++    return nil;
++}
++
++- (id)heading {
++    return nil;
++}
++
++- (BOOL)locationServicesEnabled {
++    return NO;
++}
++
++- (BOOL)headingAvailable {
++    return NO;
++}
++
++- (BOOL)significantLocationChangeMonitoringAvailable {
++    return NO;
++}
++
++- (NSSet *)monitoredRegions {
++    return [NSSet set];
++}
++
++- (NSSet *)rangedRegions {
++    return [NSSet set];
++}
++
++- (double)maximumRegionMonitoringDistance {
++    return -1.0;
++}
++
++- (int)authorizationStatus {
++    return LC32CLAuthorizationStatusDenied;
++}
++
++- (NSInteger)accuracyAuthorization {
++    return LC32CLAccuracyAuthorizationReducedAccuracy;
++}
++
++- (void)requestWhenInUseAuthorization {
++    [self lc32_notifyAuthorizationDenied];
++}
++
++- (void)requestAlwaysAuthorization {
++    [self lc32_notifyAuthorizationDenied];
++}
++
++- (void)startUpdatingLocation {
++    [self lc32_notifyLocationDenied];
++}
++
++- (void)stopUpdatingLocation {
++}
++
++- (void)requestLocation {
++    [self lc32_notifyLocationDenied];
++}
++
++- (void)startUpdatingHeading {
++}
++
++- (void)stopUpdatingHeading {
++}
++
++- (void)dismissHeadingCalibrationDisplay {
++}
++
++- (void)startMonitoringSignificantLocationChanges {
++    [self lc32_notifyLocationDenied];
++}
++
++- (void)stopMonitoringSignificantLocationChanges {
++}
++
++- (void)startMonitoringForRegion:(id)region {
++    (void)region;
++}
++
++- (void)startMonitoringForRegion:(id)region desiredAccuracy:(double)accuracy {
++    (void)region;
++    (void)accuracy;
++}
++
++- (void)stopMonitoringForRegion:(id)region {
++    (void)region;
++}
++
++- (void)requestStateForRegion:(id)region {
++    (void)region;
++}
++
++- (void)startRangingBeaconsInRegion:(id)region {
++    (void)region;
++}
++
++- (void)stopRangingBeaconsInRegion:(id)region {
++    (void)region;
++}
++
++- (void)startMonitoringVisits {
++}
++
++- (void)stopMonitoringVisits {
++}
++
++- (void)allowDeferredLocationUpdatesUntilTraveled:(double)distance
++                                          timeout:(NSTimeInterval)timeout {
++    (void)distance;
++    (void)timeout;
++}
++
++- (void)disallowDeferredLocationUpdates {
++}
++
++@end
+diff --git a/GuestFrameworks/Photos/Photos+LC32Stubs.m b/GuestFrameworks/Photos/Photos+LC32Stubs.m
+new file mode 100644
+index 0000000..7c59e12
+--- /dev/null
++++ b/GuestFrameworks/Photos/Photos+LC32Stubs.m
+@@ -0,0 +1,120 @@
++#import <Foundation/Foundation.h>
++#include <Block.h>
++
++/*
++ * Guest-only TCC-safe compatibility stub for PHPhotoLibrary.
++ * Reports denied authorization and invokes authorization/change handlers
++ * asynchronously without touching the host Photos daemon.
++ * Compiled under MRC.
++ */
++
++enum {
++    LC32PHAuthorizationStatusDenied = 2,
++};
++
++static NSError *LC32PhotosDeniedError(void) {
++    return [NSError errorWithDomain:@"PHPhotosErrorDomain"
++                               code:3311 // PHPhotosErrorAccessUserDenied
++                           userInfo:@{
++        NSLocalizedDescriptionKey: @"User denied access to photo library"
++    }];
++}
++
++@interface PHPhotoLibrary : NSObject
++
+++ (PHPhotoLibrary *)sharedPhotoLibrary;
+++ (NSInteger)authorizationStatus;
+++ (NSInteger)authorizationStatusForAccessLevel:(NSInteger)accessLevel;
+++ (void)requestAuthorization:(void (^)(NSInteger status))handler;
+++ (void)requestAuthorizationForAccessLevel:(NSInteger)accessLevel
++                                   handler:(void (^)(NSInteger status))handler;
++
++- (void)performChanges:(dispatch_block_t)changeBlock
++     completionHandler:(void (^)(BOOL success, NSError *error))completionHandler;
++- (BOOL)performChangesAndWait:(dispatch_block_t)changeBlock
++                        error:(NSError **)error;
++- (void)registerChangeObserver:(id)observer;
++- (void)unregisterChangeObserver:(id)observer;
++- (void)presentLimitedLibraryPickerFromViewController:(id)controller;
++- (void)presentLimitedLibraryPickerFromViewController:(id)controller
++                                    completionHandler:(void (^)(NSArray *))completionHandler;
++
++@end
++
++@implementation PHPhotoLibrary
++
+++ (PHPhotoLibrary *)sharedPhotoLibrary {
++    static PHPhotoLibrary *shared = nil;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        shared = [[PHPhotoLibrary alloc] init];
++    });
++    return shared;
++}
++
+++ (NSInteger)authorizationStatus {
++    return LC32PHAuthorizationStatusDenied;
++}
++
+++ (NSInteger)authorizationStatusForAccessLevel:(NSInteger)accessLevel {
++    (void)accessLevel;
++    return LC32PHAuthorizationStatusDenied;
++}
++
+++ (void)requestAuthorization:(void (^)(NSInteger status))handler {
++    if(!handler) return;
++    void (^copied)(NSInteger) = Block_copy(handler);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(LC32PHAuthorizationStatusDenied);
++        Block_release(copied);
++    });
++}
++
+++ (void)requestAuthorizationForAccessLevel:(NSInteger)accessLevel
++                                   handler:(void (^)(NSInteger status))handler {
++    (void)accessLevel;
++    [self requestAuthorization:handler];
++}
++
++- (void)performChanges:(dispatch_block_t)changeBlock
++     completionHandler:(void (^)(BOOL success, NSError *error))completionHandler {
++    (void)changeBlock;
++    if(!completionHandler) return;
++    void (^copied)(BOOL, NSError *) = Block_copy(completionHandler);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(NO, LC32PhotosDeniedError());
++        Block_release(copied);
++    });
++}
++
++- (BOOL)performChangesAndWait:(dispatch_block_t)changeBlock
++                        error:(NSError **)error {
++    (void)changeBlock;
++    if(error) *error = LC32PhotosDeniedError();
++    return NO;
++}
++
++- (void)registerChangeObserver:(id)observer {
++    (void)observer;
++}
++
++- (void)unregisterChangeObserver:(id)observer {
++    (void)observer;
++}
++
++- (void)presentLimitedLibraryPickerFromViewController:(id)controller {
++    (void)controller;
++}
++
++- (void)presentLimitedLibraryPickerFromViewController:(id)controller
++                                    completionHandler:(void (^)(NSArray *))completionHandler {
++    (void)controller;
++    if(!completionHandler) return;
++    void (^copied)(NSArray *) = Block_copy(completionHandler);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        copied(@[]);
++        Block_release(copied);
++    });
++}
++
++@end
+diff --git a/GuestMakefile/Makefile b/GuestMakefile/Makefile
+index a0120fa..5a46d94 100644
+--- a/GuestMakefile/Makefile
++++ b/GuestMakefile/Makefile
+@@ -121,6 +121,11 @@ Accelerate_LDFLAGS = \
+   -compatibility_version 1.0.0 \
+   -current_version 4.0.0
+ 
++AVFoundation_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDevice.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureSession.m \
++  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDeviceInput.m, \
++  $(call framework_sources,AVFoundation))
+ AVFoundation_LDFLAGS = \
+   -compatibility_version 1.0.0 \
+   -current_version 2.0.0 \
+@@ -266,6 +271,14 @@ NewsstandKit_FILES = $(filter-out \
+   $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKAssetDownload.m, \
+   $(call framework_sources,NewsstandKit))
+ 
++CoreLocation_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/CoreLocation/CLLocationManager.m, \
++  $(call framework_sources,CoreLocation))
++
++Photos_FILES = $(filter-out \
++  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHPhotoLibrary.m, \
++  $(call framework_sources,Photos))
++
+ # These SDK headers require ARC for weak Objective-C properties.
+ MapKit_CFLAGS = -fobjc-arc
+ StoreKit_CFLAGS = -fobjc-arc
+diff --git a/HostFrameworks/CFNetwork/CFNetwork.mm b/HostFrameworks/CFNetwork/CFNetwork.mm
+index 51d1643..fcd9d32 100644
+--- a/HostFrameworks/CFNetwork/CFNetwork.mm
++++ b/HostFrameworks/CFNetwork/CFNetwork.mm
+@@ -178,8 +178,7 @@ void LC32ConfigureLegacyAppTransportSecurity(
+             strcasecmp(overrideValue, "false") != 0 &&
+             strcasecmp(overrideValue, "no") != 0;
+         if((overridePresent && !overrideEnabled) ||
+-           (!overrideEnabled &&
+-            (guestSDKVersion == 0 || guestSDKVersion >= 0x00090000))) {
++           (!overrideEnabled && guestSDKVersion >= 0x00090000)) {
+             return;
+         }
+ 
+diff --git a/HostFrameworks/UIKit/GuestScreenMetrics.mm b/HostFrameworks/UIKit/GuestScreenMetrics.mm
+index 41fe1f6..5edc210 100644
+--- a/HostFrameworks/UIKit/GuestScreenMetrics.mm
++++ b/HostFrameworks/UIKit/GuestScreenMetrics.mm
+@@ -6,6 +6,8 @@
+ #if LC32_UIKIT_COMPATIBILITY
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
+ 
+ @interface UIScreenMode (LC32ScreenMetricsPrivate)
+ - (CGSize)_sizeWithLevel:(NSInteger)level;
+@@ -32,13 +34,30 @@ CGFloat NativeScale(UIScreen *screen) {
+     return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(screen, selector))(screen, selector);
+ }
+ 
++CGFloat EnvScreenScaleOverride() {
++    const char *env = getenv("LC32_SCREEN_SCALE");
++    if(!env || env[0] == '\0') return 0;
++    if(strcmp(env, "1") == 0 || strcmp(env, "1.0") == 0) return 1.0;
++    if(strcmp(env, "2") == 0 || strcmp(env, "2.0") == 0) return 2.0;
++    return 0;
++}
++
++bool Allow3xScale() {
++    const char *env = getenv("LC32_ALLOW_3X_SCALE");
++    return env && env[0] != '\0' && strcmp(env, "1") == 0;
++}
++
+ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+     // New UIKit has removed the caller-sensitive application-scale API.
+-    // Preserve the pre-iOS-8 main-display contract (before 3x displays), not
+-    // a game-specific scale or resolution. External screens remain native.
+-    constexpr CGFloat legacyMaximumScale = 2;
+-    return usesLegacyMetrics && std::isfinite(nativeScale) && nativeScale > legacyMaximumScale &&
+-        screen == UIScreen.mainScreen ? legacyMaximumScale : nativeScale;
++    // Preserve the pre-3x main-display contract (at most 2x unless explicitly
++    // opted in with LC32_ALLOW_3X_SCALE=1), and honor LC32_SCREEN_SCALE
++    // overrides (1 or 2). External screens remain native.
++    if(screen != UIScreen.mainScreen) return nativeScale;
++    const CGFloat overrideScale = EnvScreenScaleOverride();
++    if(overrideScale > 0) return overrideScale;
++    constexpr CGFloat legacyMaximumScale = 2.0;
++    return !Allow3xScale() && std::isfinite(nativeScale) &&
++        nativeScale > legacyMaximumScale ? legacyMaximumScale : nativeScale;
+ }
+ }
+ 
+@@ -46,19 +65,23 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+ - (CGSize)lc32_guestScreenModeSize {
+     UIScreen *main = UIScreen.mainScreen;
+     LC32ClassicScreenGeometry saved;
+-    if(self == main.currentMode && LC32GetClassicScreenGeometry(main, &saved)) return saved.modeSize;
+-    if(!usesLegacyMetrics) {
+-        const SEL selector = @selector(size);
+-        return ((CGSize (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
++    if(self == main.currentMode && LC32GetClassicScreenGeometry(main, &saved)) {
++        CGSize size = saved.modeSize;
++        const CGFloat targetScale = LegacyScale(main, saved.scale);
++        if(saved.scale > 0 && std::isfinite(saved.scale) && targetScale != saved.scale) {
++            const CGFloat ratio = targetScale / saved.scale;
++            size.width *= ratio;
++            size.height *= ratio;
++        }
++        return size;
+     }
+-    if(!hasApplicationModeSize) {
++    if(!usesLegacyMetrics || !hasApplicationModeSize) {
+         const SEL selector = @selector(size);
+         CGSize size = ((CGSize (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
+-        UIScreen *screen = UIScreen.mainScreen;
+-        if(self != screen.currentMode && ![screen.availableModes containsObject:self]) return size;
+-        const CGFloat nativeScale = NativeScale(screen);
+-        const CGFloat scale = LegacyScale(screen, nativeScale);
+-        if(nativeScale > 0 && std::isfinite(nativeScale)) {
++        if(self != main.currentMode && ![main.availableModes containsObject:self]) return size;
++        const CGFloat nativeScale = NativeScale(main);
++        const CGFloat scale = LegacyScale(main, nativeScale);
++        if(nativeScale > 0 && std::isfinite(nativeScale) && scale != nativeScale) {
+             const CGFloat ratio = scale / nativeScale;
+             size.width *= ratio;
+             size.height *= ratio;
+@@ -71,22 +94,44 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+     // pixels to a guest whose Classic Mode canvas is defined at 2x.
+     const SEL selector = @selector(_sizeWithLevel:);
+     using Getter = CGSize (*)(id, SEL, NSInteger);
+-    return ((Getter)LC32NativeHostMethod(self, selector))(self, selector, 0);
++    CGSize size = ((Getter)LC32NativeHostMethod(self, selector))(self, selector, 0);
++    if(self == main.currentMode || [main.availableModes containsObject:self]) {
++        const CGFloat nativeScale = NativeScale(main);
++        const CGFloat targetScale = LegacyScale(main, nativeScale);
++        const SEL sizeSel = @selector(size);
++        const CGSize nativeSize = ((CGSize (*)(id, SEL))LC32NativeHostMethod(self, sizeSel))(
++            self, sizeSel);
++        if(nativeSize.width > 0 && size.width > 0 &&
++                std::isfinite(nativeSize.width) && std::isfinite(size.width) &&
++                nativeScale > 0 && std::isfinite(nativeScale)) {
++            const CGFloat currentScale = nativeScale * (size.width / nativeSize.width);
++            if(targetScale != currentScale &&
++                    (EnvScreenScaleOverride() > 0 || (!Allow3xScale() && currentScale > 2.0))) {
++                const CGFloat ratio = targetScale / currentScale;
++                size.width *= ratio;
++                size.height *= ratio;
++            }
++        }
++    }
++    return size;
+ }
+ @end
+ 
+ @implementation UIScreen (LC32GuestScreenMetrics)
+ - (CGFloat)lc32_guestScreenScale {
+     LC32ClassicScreenGeometry saved;
+-    if(LC32GetClassicScreenGeometry(self, &saved)) return saved.scale;
++    if(LC32GetClassicScreenGeometry(self, &saved)) {
++        return LegacyScale(self, saved.scale);
++    }
+     const CGFloat scale = NativeScale(self);
+-    if(!usesLegacyMetrics) return scale;
+-    if(!hasApplicationModeSize) return LegacyScale(self, scale);
++    if(!usesLegacyMetrics || !hasApplicationModeSize) {
++        return LegacyScale(self, scale);
++    }
+     const SEL modeSelector = @selector(currentMode);
+     using ModeGetter = UIScreenMode *(*)(id, SEL);
+     UIScreenMode *mode = ((ModeGetter)LC32NativeHostMethod(self, modeSelector))(
+         self, modeSelector);
+-    if(!mode) return scale;
++    if(!mode) return LegacyScale(self, scale);
+ 
+     // Read both unadapted getters from this same native image, so their
+     // caller-dependent scale cancels. Do not derive pixels from window bounds
+@@ -99,13 +144,16 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+     const CGSize appSize = [mode lc32_guestScreenModeSize];
+     if(nativeSize.width <= 0 || appSize.width <= 0 ||
+             !std::isfinite(nativeSize.width) || !std::isfinite(appSize.width))
+-        return scale;
+-    return scale * (appSize.width / nativeSize.width);
++        return LegacyScale(self, scale);
++    return LegacyScale(self, scale * (appSize.width / nativeSize.width));
+ }
+ - (CGFloat)lc32_guestScreenNativeScale {
+     LC32ClassicScreenGeometry saved;
+-    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved))
++    const CGFloat nativeScale = NativeScale(self);
++    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved) ||
++            LegacyScale(self, nativeScale) != nativeScale) {
+         return [self lc32_guestScreenScale];
++    }
+     const SEL selector = @selector(nativeScale);
+     return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
+ }
+@@ -114,8 +162,11 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+     auto nativeGetter = (CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector);
+     LC32ClassicScreenGeometry saved;
+     if(LC32GetClassicScreenGeometry(self, &saved)) {
+-        const CGFloat mw = saved.modeSize.width;
+-        const CGFloat mh = saved.modeSize.height;
++        const CGFloat targetScale = LegacyScale(self, saved.scale);
++        const CGFloat ratio = (saved.scale > 0 && std::isfinite(saved.scale) &&
++            targetScale != saved.scale) ? (targetScale / saved.scale) : 1.0;
++        const CGFloat mw = saved.modeSize.width * ratio;
++        const CGFloat mh = saved.modeSize.height * ratio;
+         if(mw > 0 && mh > 0 && std::isfinite(mw) && std::isfinite(mh)) {
+             const CGFloat w = std::min(mw, mh);
+             const CGFloat h = std::max(mw, mh);
+@@ -124,11 +175,11 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
+         return nativeGetter(self, selector);
+     }
+     const CGRect nativeBounds = nativeGetter(self, selector);
+-    if(!usesLegacyMetrics) return nativeBounds;
+     const CGFloat nativeScale = NativeScale(self);
+     const CGFloat guestScale = [self lc32_guestScreenScale];
+     if(nativeScale > 0 && std::isfinite(nativeScale) &&
+-            guestScale > 0 && std::isfinite(guestScale)) {
++            guestScale > 0 && std::isfinite(guestScale) &&
++            (usesLegacyMetrics || guestScale != nativeScale)) {
+         const CGFloat ratio = guestScale / nativeScale;
+         return CGRectMake(nativeBounds.origin.x * ratio,
+             nativeBounds.origin.y * ratio,
+diff --git a/HostFrameworks/UIKit/GuestSelectorHooks.mm b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+index cbd1b18..dfd5f20 100644
+--- a/HostFrameworks/UIKit/GuestSelectorHooks.mm
++++ b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+@@ -1,4 +1,5 @@
+ #import <UIKit/UIKit.h>
++#import <objc/message.h>
+ #import "../LC32/bridge.h"
+ #import "../LC32/host_selector_hooks.h"
+ #import "LegacyNibLoading.h"
+@@ -71,6 +72,258 @@
+ }
+ @end
+ 
++static BOOL LC32HostHasInfoUsageDescription(NSString *key) {
++    id description = [NSBundle.mainBundle objectForInfoDictionaryKey:key];
++    return [description isKindOfClass:NSString.class] &&
++           [(NSString *)description length] > 0;
++}
++
++static UIView *LC32FallbackPresentationView(void) {
++    UIApplication *app = UIApplication.sharedApplication;
++    UIWindow *window = nil;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    window = app.keyWindow;
++    if(!window) window = app.windows.firstObject;
++#pragma clang diagnostic pop
++    if(!window) {
++        if(@available(iOS 13.0, *)) {
++            for(UIScene *scene in app.connectedScenes) {
++                if([scene isKindOfClass:UIWindowScene.class]) {
++                    UIWindowScene *windowScene = (UIWindowScene *)scene;
++                    for(UIWindow *candidate in windowScene.windows) {
++                        if(candidate.isKeyWindow) {
++                            window = candidate;
++                            break;
++                        }
++                        if(!window) window = candidate;
++                    }
++                    if(window) break;
++                }
++            }
++        }
++    }
++    return window.rootViewController.view ?: window;
++}
++
++static void LC32RunOnMainThread(void (^block)(void)) {
++    if(!block) return;
++    if(NSThread.isMainThread) block();
++    else dispatch_async(dispatch_get_main_queue(), block);
++}
++
++static void LC32ApplyLegacyDatePickerStyle(id picker) {
++    SEL setStyle = @selector(setPreferredDatePickerStyle:);
++    if(picker && [picker respondsToSelector:setStyle]) {
++        // UIDatePickerStyleWheels == 1 on iOS 13.4+
++        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
++            picker, setStyle, (NSInteger)1);
++    }
++}
++
++@interface UIDatePicker (LC32LegacyDatePickerStyle)
++- (instancetype)lc32_guestInitWithFrame:(CGRect)frame;
++- (instancetype)lc32_guestInitWithCoder:(NSCoder *)coder;
++@end
++
++@implementation UIDatePicker (LC32LegacyDatePickerStyle)
+++ (void)load {
++    LC32RegisterHostSelectorHook(self, @selector(initWithFrame:),
++        {@selector(lc32_guestInitWithFrame:), nullptr});
++    LC32RegisterHostSelectorHook(self, @selector(initWithCoder:),
++        {@selector(lc32_guestInitWithCoder:), nullptr});
++}
++- (instancetype)lc32_guestInitWithFrame:(CGRect)frame {
++    const SEL original = @selector(initWithFrame:);
++    using InitFrame = id (*)(id, SEL, CGRect);
++    id result = ((InitFrame)LC32NativeHostMethod(self, original))(
++        self, original, frame);
++    LC32ApplyLegacyDatePickerStyle(result);
++    return result;
++}
++- (instancetype)lc32_guestInitWithCoder:(NSCoder *)coder {
++    const SEL original = @selector(initWithCoder:);
++    using InitCoder = id (*)(id, SEL, NSCoder *);
++    id result = ((InitCoder)LC32NativeHostMethod(self, original))(
++        self, original, coder);
++    LC32ApplyLegacyDatePickerStyle(result);
++    return result;
++}
++@end
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++@interface UIActionSheet (LC32LegacyActionSheetPresentation)
++- (void)lc32_guestShowInView:(UIView *)view;
++- (void)lc32_guestShowFromToolbar:(UIToolbar *)toolbar;
++- (void)lc32_guestShowFromTabBar:(UITabBar *)tabBar;
++- (void)lc32_guestShowFromRect:(CGRect)rect
++                        inView:(UIView *)view
++                      animated:(BOOL)animated;
++@end
++
++@implementation UIActionSheet (LC32LegacyActionSheetPresentation)
+++ (void)load {
++    LC32RegisterHostSelectorHook(self, @selector(showInView:),
++        {@selector(lc32_guestShowInView:), nullptr});
++    LC32RegisterHostSelectorHook(self, @selector(showFromToolbar:),
++        {@selector(lc32_guestShowFromToolbar:), nullptr});
++    LC32RegisterHostSelectorHook(self, @selector(showFromTabBar:),
++        {@selector(lc32_guestShowFromTabBar:), nullptr});
++    LC32RegisterHostSelectorHook(self, @selector(showFromRect:inView:animated:),
++        {@selector(lc32_guestShowFromRect:inView:animated:), nullptr});
++}
++- (void)lc32_guestShowInView:(UIView *)view {
++    LC32RunOnMainThread(^{
++        UIView *targetView = view ?: LC32FallbackPresentationView();
++        if(!targetView) return;
++        const SEL original = @selector(showInView:);
++        using ShowInView = void (*)(id, SEL, UIView *);
++        ((ShowInView)LC32NativeHostMethod(self, original))(
++            self, original, targetView);
++    });
++}
++- (void)lc32_guestShowFromToolbar:(UIToolbar *)toolbar {
++    LC32RunOnMainThread(^{
++        if(toolbar) {
++            const SEL original = @selector(showFromToolbar:);
++            using ShowFromToolbar = void (*)(id, SEL, UIToolbar *);
++            ((ShowFromToolbar)LC32NativeHostMethod(self, original))(
++                self, original, toolbar);
++            return;
++        }
++        UIView *targetView = LC32FallbackPresentationView();
++        if(!targetView) return;
++        const SEL fallback = @selector(showInView:);
++        using ShowInView = void (*)(id, SEL, UIView *);
++        ((ShowInView)LC32NativeHostMethod(self, fallback))(
++            self, fallback, targetView);
++    });
++}
++- (void)lc32_guestShowFromTabBar:(UITabBar *)tabBar {
++    LC32RunOnMainThread(^{
++        if(tabBar) {
++            const SEL original = @selector(showFromTabBar:);
++            using ShowFromTabBar = void (*)(id, SEL, UITabBar *);
++            ((ShowFromTabBar)LC32NativeHostMethod(self, original))(
++                self, original, tabBar);
++            return;
++        }
++        UIView *targetView = LC32FallbackPresentationView();
++        if(!targetView) return;
++        const SEL fallback = @selector(showInView:);
++        using ShowInView = void (*)(id, SEL, UIView *);
++        ((ShowInView)LC32NativeHostMethod(self, fallback))(
++            self, fallback, targetView);
++    });
++}
++- (void)lc32_guestShowFromRect:(CGRect)rect
++                        inView:(UIView *)view
++                      animated:(BOOL)animated {
++    LC32RunOnMainThread(^{
++        UIView *targetView = view ?: LC32FallbackPresentationView();
++        if(!targetView) return;
++        const SEL original = @selector(showFromRect:inView:animated:);
++        using ShowFromRect = void (*)(id, SEL, CGRect, UIView *, BOOL);
++        ((ShowFromRect)LC32NativeHostMethod(self, original))(
++            self, original, rect, targetView, animated);
++    });
++}
++@end
++
++@interface NSObject (LC32LegacyPopoverPresentation)
++- (void)lc32_guestPresentPopoverFromRect:(CGRect)rect
++                                  inView:(UIView *)view
++                permittedArrowDirections:(UIPopoverArrowDirection)arrowDirections
++                                animated:(BOOL)animated;
++- (void)lc32_guestPresentPopoverFromBarButtonItem:(UIBarButtonItem *)item
++                         permittedArrowDirections:(UIPopoverArrowDirection)arrowDirections
++                                         animated:(BOOL)animated;
++@end
++
++@implementation NSObject (LC32LegacyPopoverPresentation)
++- (void)lc32_guestPresentPopoverFromRect:(CGRect)rect
++                                  inView:(UIView *)view
++                permittedArrowDirections:(UIPopoverArrowDirection)arrowDirections
++                                animated:(BOOL)animated {
++    LC32RunOnMainThread(^{
++        if(UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
++            return;
++        }
++        UIView *targetView = view ?: LC32FallbackPresentationView();
++        if(!targetView || !targetView.window) return;
++        const SEL original =
++            @selector(presentPopoverFromRect:inView:permittedArrowDirections:animated:);
++        using PresentRect =
++            void (*)(id, SEL, CGRect, UIView *, UIPopoverArrowDirection, BOOL);
++        ((PresentRect)LC32NativeHostMethod(self, original))(
++            self, original, rect, targetView, arrowDirections, animated);
++    });
++}
++- (void)lc32_guestPresentPopoverFromBarButtonItem:(UIBarButtonItem *)item
++                         permittedArrowDirections:(UIPopoverArrowDirection)arrowDirections
++                                         animated:(BOOL)animated {
++    LC32RunOnMainThread(^{
++        if(!item ||
++           UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
++            return;
++        }
++        const SEL original =
++            @selector(presentPopoverFromBarButtonItem:permittedArrowDirections:animated:);
++        using PresentItem =
++            void (*)(id, SEL, UIBarButtonItem *, UIPopoverArrowDirection, BOOL);
++        ((PresentItem)LC32NativeHostMethod(self, original))(
++            self, original, item, arrowDirections, animated);
++    });
++}
++@end
++
++@interface LC32LegacyPopoverHooks : NSObject
++@end
++
++@implementation LC32LegacyPopoverHooks
+++ (void)load {
++    Class popoverClass = objc_getClass("UIPopoverController");
++    if(!popoverClass) return;
++    LC32RegisterHostSelectorHook(popoverClass,
++        @selector(presentPopoverFromRect:inView:permittedArrowDirections:animated:),
++        {@selector(lc32_guestPresentPopoverFromRect:inView:permittedArrowDirections:animated:),
++         nullptr});
++    LC32RegisterHostSelectorHook(popoverClass,
++        @selector(presentPopoverFromBarButtonItem:permittedArrowDirections:animated:),
++        {@selector(lc32_guestPresentPopoverFromBarButtonItem:permittedArrowDirections:animated:),
++         nullptr});
++}
++@end
++#pragma clang diagnostic pop
++
++@interface UIImagePickerController (LC32TCCAvailabilityGuard)
+++ (BOOL)lc32_guestIsSourceTypeAvailable:(UIImagePickerControllerSourceType)sourceType;
++@end
++
++@implementation UIImagePickerController (LC32TCCAvailabilityGuard)
+++ (void)load {
++    LC32RegisterHostSelectorHook(object_getClass(self),
++        @selector(isSourceTypeAvailable:),
++        {@selector(lc32_guestIsSourceTypeAvailable:), nullptr});
++}
+++ (BOOL)lc32_guestIsSourceTypeAvailable:(UIImagePickerControllerSourceType)sourceType {
++    if(sourceType == UIImagePickerControllerSourceTypeCamera &&
++       !LC32HostHasInfoUsageDescription(@"NSCameraUsageDescription")) {
++        return NO;
++    }
++    if((sourceType == UIImagePickerControllerSourceTypePhotoLibrary ||
++        sourceType == UIImagePickerControllerSourceTypeSavedPhotosAlbum) &&
++       !LC32HostHasInfoUsageDescription(@"NSPhotoLibraryUsageDescription")) {
++        return NO;
++    }
++    const SEL original = @selector(isSourceTypeAvailable:);
++    using IsAvailable = BOOL (*)(id, SEL, UIImagePickerControllerSourceType);
++    return ((IsAvailable)LC32NativeHostMethod(self, original))(
++        self, original, sourceType);
++}
++@end
++
+ #if LC32_UIKIT_COMPATIBILITY
+ #import "LC32LegacyRotation.h"
+ #endif
+diff --git a/HostFrameworks/UIKit/LegacyNibClasses.mm b/HostFrameworks/UIKit/LegacyNibClasses.mm
+index 4ce39fd..9c439de 100644
+--- a/HostFrameworks/UIKit/LegacyNibClasses.mm
++++ b/HostFrameworks/UIKit/LegacyNibClasses.mm
+@@ -10,6 +10,32 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
+     if (cls) objc_registerClassPair(cls);
+ }
+ 
++@interface LC32FallbackSearchDisplayController : NSObject
++@end
++
++@implementation LC32FallbackSearchDisplayController
++- (instancetype)initWithCoder:(NSCoder *)coder {
++    (void)coder;
++    return [self init];
++}
++- (instancetype)initWithSearchBar:(UISearchBar *)searchBar
++               contentsController:(UIViewController *)viewController {
++    (void)searchBar;
++    (void)viewController;
++    return [self init];
++}
++- (BOOL)isActive {
++    return NO;
++}
++- (void)setActive:(BOOL)visible {
++    (void)visible;
++}
++- (void)setActive:(BOOL)visible animated:(BOOL)animated {
++    (void)visible;
++    (void)animated;
++}
++@end
++
+ @implementation LC32LegacyNibClasses
+ + (void)load {
+     // Older nibs name these removed UIKit subclasses directly. UINibDecoder
+@@ -20,5 +46,7 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
+     LC32RegisterLegacyClass("UIThreePartButton", UIButton.class);
+     LC32RegisterLegacyClass("UIPushButton", UIButton.class);
+     LC32RegisterLegacyClass("UIScroller", UIScrollView.class);
++    LC32RegisterLegacyClass("UISearchDisplayController",
++                            LC32FallbackSearchDisplayController.class);
+ }
+ @end
+diff --git a/HostFrameworks/UIKit/UIKit.mm b/HostFrameworks/UIKit/UIKit.mm
+index 6dce586..1b03c52 100644
+--- a/HostFrameworks/UIKit/UIKit.mm
++++ b/HostFrameworks/UIKit/UIKit.mm
+@@ -1131,6 +1131,25 @@ void LC32RestoreLegacyDirectWindowSublayerTransform(
+         nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ 
++bool LC32LegacyCanvasFitEnabled(void) {
++    const char *env = getenv("LC32_LEGACY_CANVAS_FIT");
++    return !(env && env[0] != '\0' && strcmp(env, "0") == 0);
++}
++
++bool LC32IsLegacyPortraitDrawableSize(CGSize size) {
++    constexpr CGFloat epsilon = 0.5;
++    return fabs(size.width - 320) < epsilon &&
++           (fabs(size.height - 480) < epsilon ||
++            fabs(size.height - 568) < epsilon);
++}
++
++bool LC32IsLegacyLandscapeDrawableSize(CGSize size) {
++    constexpr CGFloat epsilon = 0.5;
++    return fabs(size.height - 320) < epsilon &&
++           (fabs(size.width - 480) < epsilon ||
++            fabs(size.width - 568) < epsilon);
++}
++
+ bool LC32LegacyLayerPreservesPortraitCanvas(CALayer *layer) {
+     const CGRect bounds = layer.bounds;
+     const CGPoint position = layer.position;
+@@ -1138,8 +1157,7 @@ bool LC32LegacyLayerPreservesPortraitCanvas(CALayer *layer) {
+     constexpr CGFloat epsilon = 0.5;
+     return fabs(bounds.origin.x) < epsilon &&
+         fabs(bounds.origin.y) < epsilon &&
+-        fabs(bounds.size.width - 320) < epsilon &&
+-        fabs(bounds.size.height - 480) < epsilon &&
++        LC32IsLegacyPortraitDrawableSize(bounds.size) &&
+         fabs(position.x - anchor.x * bounds.size.width) < epsilon &&
+         fabs(position.y - anchor.y * bounds.size.height) < epsilon &&
+         CATransform3DIsIdentity(layer.transform) &&
+@@ -1376,14 +1394,21 @@ bool LC32ReconcileRootlessWindowPlacement(
+ }
+ 
+ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
+-    /* Do not resize the guest window: its local 480x320 bounds and every
+-     * locked 320x480 drawable must survive. Moving/scaling the native window
++    /* Do not resize the guest window: its local 480x320/568x320 bounds and
++     * every locked drawable must survive. Moving/scaling the native window
+      * also keeps UIKit hit-testing aligned with the visible content, unlike
+      * drawing enlarged sublayers beyond the original window hit region. */
++    if(!LC32LegacyCanvasFitEnabled()) {
++        LC32ReconcileRootlessWindowPlacement(window, layer, true);
++        return;
++    }
+     const CGRect bounds = layer.bounds;
+     const CGPoint anchor = layer.anchorPoint;
+-    if(LC32ObjectUsesGuestClass(window) || !window.windowScene ||
+-            !CGRectEqualToRect(bounds, CGRectMake(0, 0, 480, 320)) ||
++    constexpr CGFloat epsilon = 0.5;
++    if(!window.windowScene ||
++            fabs(bounds.origin.x) >= epsilon ||
++            fabs(bounds.origin.y) >= epsilon ||
++            !LC32IsLegacyLandscapeDrawableSize(bounds.size) ||
+             !CGPointEqualToPoint(anchor, CGPointMake(0.5, 0.5))) {
+         LC32ReconcileRootlessWindowPlacement(window, layer, true);
+         return;
+@@ -1443,6 +1468,12 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
+     NSValue *savedTransform = objc_getAssociatedObject(
+         window, LC32LegacyDirectWindowSublayerTransformKey);
+     CALayer *windowLayer = LC32NativeViewLayer(window);
++    if(!LC32LegacyCanvasFitEnabled()) {
++        LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
++        LC32RestoreLegacyDirectWindowSublayerTransform(
++            window, windowLayer, savedTransform);
++        return false;
++    }
+     UIViewController *nativeRoot = LC32NativeWindowRootViewController(window);
+     const bool rootlessPhoneCanvas = LC32WindowUsesRootlessPhoneCanvas(window);
+     if(rootlessPhoneCanvas) LC32PreserveRootlessRendererAutoresizing(window);
+@@ -1522,35 +1553,57 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
+ 
+     Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+     CALayer *portraitRenderer = nil;
++    CALayer *landscapeRenderer = nil;
+     if(rootlessPhoneCanvas && eaglLayerClass) {
+         unsigned remainingLayers = 1024;
+         for(CALayer *layer in windowLayer.sublayers) {
+             if(!LC32FindLegacyNestedPortraitRenderer(layer, eaglLayerClass,
+                     true, 0, remainingLayers, portraitRenderer)) {
+-                LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+-                LC32RestoreLegacyDirectWindowSublayerTransform(
+-                    window, windowLayer, savedTransform);
+-                return true;
++                portraitRenderer = nil;
++                break;
++            }
++        }
++        if(!portraitRenderer) {
++            for(CALayer *layer in windowLayer.sublayers) {
++                if([layer isKindOfClass:eaglLayerClass]) {
++                    const CGRect bounds = layer.bounds;
++                    if(LC32IsLegacyLandscapeDrawableSize(bounds.size)) {
++                        if(landscapeRenderer) {
++                            LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
++                            LC32RestoreLegacyDirectWindowSublayerTransform(
++                                window, windowLayer, savedTransform);
++                            return true;
++                        }
++                        landscapeRenderer = layer;
++                    }
++                }
+             }
+         }
+     } else {
+         for(CALayer *layer in windowLayer.sublayers) {
+             if(eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) {
+                 const CGRect bounds = layer.bounds;
+-                if(fabs(bounds.size.width - 320) < 0.5 &&
+-                        fabs(bounds.size.height - 480) < 0.5) {
++                if(LC32IsLegacyPortraitDrawableSize(bounds.size)) {
+                     if(portraitRenderer) {
+                         LC32RestoreLegacyDirectWindowSublayerTransform(
+                             window, windowLayer, savedTransform);
+                         return true;
+                     }
+                     portraitRenderer = layer;
++                } else if(LC32IsLegacyLandscapeDrawableSize(bounds.size)) {
++                    if(landscapeRenderer) {
++                        LC32RestoreLegacyDirectWindowSublayerTransform(
++                            window, windowLayer, savedTransform);
++                        return true;
++                    }
++                    landscapeRenderer = layer;
+                 }
+             }
+         }
+     }
+-    if(!portraitRenderer || !LC32TransformNearlyEquals(
+-            portraitRenderer.affineTransform,
++    CALayer *targetRenderer = portraitRenderer ?: landscapeRenderer;
++    if(!targetRenderer || !LC32TransformNearlyEquals(
++            targetRenderer.affineTransform,
+             CGAffineTransformIdentity)) {
+         LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+         LC32RestoreLegacyDirectWindowSublayerTransform(
+@@ -1558,19 +1611,31 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
+         return true;
+     }
+ 
+-    const UIInterfaceOrientation orientation =
+-        rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
+-                            : LC32GuestInterfacePolicy().preferredOrientation;
+-    CGFloat angle;
+-    if(orientation == UIInterfaceOrientationLandscapeLeft) {
+-        angle = M_PI_2;
+-    } else if(orientation == UIInterfaceOrientationLandscapeRight) {
+-        angle = -M_PI_2;
+-    } else {
+-        LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+-        LC32RestoreLegacyDirectWindowSublayerTransform(
+-            window, windowLayer, savedTransform);
+-        return true;
++    const bool isPortraitDrawable = portraitRenderer != nil;
++    CGFloat angle = 0;
++    if(isPortraitDrawable) {
++        UIInterfaceOrientation orientation =
++            rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
++                                : LC32GuestInterfacePolicy().preferredOrientation;
++        if(!UIInterfaceOrientationIsLandscape(orientation)) {
++            const UIInterfaceOrientationMask declared =
++                LC32GuestInterfacePolicy().declaredOrientations;
++            const UIInterfaceOrientation fallback =
++                LC32FirstOrientationInMask(declared);
++            if(UIInterfaceOrientationIsLandscape(fallback)) {
++                orientation = fallback;
++            }
++        }
++        if(orientation == UIInterfaceOrientationLandscapeLeft) {
++            angle = M_PI_2;
++        } else if(orientation == UIInterfaceOrientationLandscapeRight) {
++            angle = -M_PI_2;
++        } else {
++            LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
++            LC32RestoreLegacyDirectWindowSublayerTransform(
++                window, windowLayer, savedTransform);
++            return true;
++        }
+     }
+ 
+     if(!savedTransform) {
+@@ -1583,8 +1648,10 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
+             savedTransform, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     }
+ 
+-    constexpr CGSize logicalSize = {320, 480};
+-    const CGSize turnedSize = {logicalSize.height, logicalSize.width};
++    const CGSize logicalSize = targetRenderer.bounds.size;
++    const CGSize turnedSize = isPortraitDrawable
++        ? CGSizeMake(logicalSize.height, logicalSize.width)
++        : logicalSize;
+     const CGFloat scale = MIN(
+         windowBounds.size.width / turnedSize.width,
+         windowBounds.size.height / turnedSize.height);
+@@ -3784,6 +3851,12 @@ u32 LC32_UIKit_UIImagePNGRepresentation(u32 imageLow, u32 imageHigh, u32) {
+     return data ? data.guest_self : 0;
+ }
+ 
++static BOOL LC32HostHasUsageDescription(NSString *key) {
++    id description = [NSBundle.mainBundle objectForInfoDictionaryKey:key];
++    return [description isKindOfClass:NSString.class] &&
++           [(NSString *)description length] > 0;
++}
++
+ void LC32_UIKit_UIImageWriteToSavedPhotosAlbum(
+         u32 imageLow, u32 imageHigh, u32 sp) {
+     UIImage *image = reinterpret_cast<UIImage *>(static_cast<uintptr_t>(
+@@ -3800,7 +3873,32 @@ void LC32_UIKit_UIImageWriteToSavedPhotosAlbum(
+             << 32)));
+     void *contextInfo = reinterpret_cast<void *>(static_cast<uintptr_t>(
+         Dynarmic_current_user_callbacks()->MemoryRead32(sp + 16)));
+-    if(image) UIImageWriteToSavedPhotosAlbum(
++    if(!image) return;
++    if(!LC32HostHasUsageDescription(@"NSPhotoLibraryAddUsageDescription") &&
++       !LC32HostHasUsageDescription(@"NSPhotoLibraryUsageDescription")) {
++        if(completionTarget && completionSelector &&
++                [completionTarget respondsToSelector:completionSelector]) {
++            UIImage *retainedImage = [image retain];
++            id retainedTarget = [completionTarget retain];
++            dispatch_async(dispatch_get_main_queue(), ^{
++                NSError *error = [NSError errorWithDomain:NSCocoaErrorDomain
++                                                     code:NSFileWriteNoPermissionError
++                                                 userInfo:@{
++                    NSLocalizedDescriptionKey:
++                        @"Photo library access is unavailable"
++                }];
++                if([retainedTarget respondsToSelector:completionSelector]) {
++                    using Callback = void (*)(id, SEL, UIImage *, NSError *, void *);
++                    ((Callback)objc_msgSend)(retainedTarget, completionSelector,
++                        retainedImage, error, contextInfo);
++                }
++                [retainedTarget release];
++                [retainedImage release];
++            });
++        }
++        return;
++    }
++    UIImageWriteToSavedPhotosAlbum(
+         image, completionTarget, completionSelector, contextInfo);
+ }
+ 
+diff --git a/include/LC32LegacyCanvas.h b/include/LC32LegacyCanvas.h
+index 41a6aa2..4fc9f01 100644
+--- a/include/LC32LegacyCanvas.h
++++ b/include/LC32LegacyCanvas.h
+@@ -164,7 +164,7 @@ static inline LC32LegacyIPadCanvasKind LC32BundleLegacyIPadCanvasKind(
+     if(families.supportsPad && !families.supportsPhone) {
+         return LC32LegacyIPadCanvasDeclared;
+     }
+-    if(!families.supportsPad || !families.supportsPhone || sdkVersion == 0 ||
++    if(!families.supportsPad || !families.supportsPhone ||
+             sdkVersion >= 0x00080000) {
+         return LC32LegacyIPadCanvasNone;
+     }
+@@ -251,13 +251,19 @@ static inline BOOL LC32BundleDeclaresStableLandscapeSide(NSBundle *bundle) {
+         orientations = [info objectForKey:
+             @"UISupportedInterfaceOrientations"];
+     }
+-    if([orientations count] != 1) return NO;
++    const NSUInteger count = [orientations count];
++    if(count != 1 && count != 2) return NO;
+ 
+-    NSString *onlyOrientation = [orientations firstObject];
+-    return [onlyOrientation isEqualToString:
+-                @"UIInterfaceOrientationLandscapeLeft"] ||
+-           [onlyOrientation isEqualToString:
+-                @"UIInterfaceOrientationLandscapeRight"];
++    for(id orientation in orientations) {
++        if(![orientation isKindOfClass:NSString.class]) return NO;
++        if(![orientation isEqualToString:
++                @"UIInterfaceOrientationLandscapeLeft"] &&
++           ![orientation isEqualToString:
++                @"UIInterfaceOrientationLandscapeRight"]) {
++            return NO;
++        }
++    }
++    return YES;
+ }
+ 
+ static inline BOOL LC32BundleUsesFixedLandscapeIPadCanvas(
