@@ -228,7 +228,8 @@ final class LiveExec32Runtime {
                 byte[] bytes = Files.readAllBytes(meta.toPath());
                 if (bytes.length >= 6 && bytes[0] == 'b' && bytes[1] == 'p' && bytes[2] == 'l'
                         && bytes[3] == 'i' && bytes[4] == 's' && bytes[5] == 't') {
-                    return containerDir.getName();
+                    String id = readBplistIdentifier(bytes);
+                    return id != null ? id : containerDir.getName();
                 }
                 String xml = new String(bytes, StandardCharsets.UTF_8);
                 Matcher m = MCM_IDENTIFIER.matcher(xml);
@@ -241,6 +242,123 @@ final class LiveExec32Runtime {
             }
         }
         return containerDir.getName();
+    }
+
+    private static String readBplistIdentifier(byte[] data) {
+        if (data == null || data.length < 40) return null;
+        if (data[0] != 'b' || data[1] != 'p' || data[2] != 'l' || data[3] != 'i'
+                || data[4] != 's' || data[5] != 't' || data[6] != '0' || data[7] != '0') {
+            return null;
+        }
+        int trailer = data.length - 32;
+        int offsetIntSize = data[trailer + 6] & 0xff;
+        int objectRefSize = data[trailer + 7] & 0xff;
+        if (!isValidOffsetSize(offsetIntSize) || !isValidObjectRefSize(objectRefSize)) {
+            return null;
+        }
+        long numObjects = readBigEndianUnsigned(data, trailer + 8, 8);
+        long topObject = readBigEndianUnsigned(data, trailer + 16, 8);
+        long offsetTableOff = readBigEndianUnsigned(data, trailer + 24, 8);
+        if (numObjects <= 0 || topObject < 0 || topObject >= numObjects
+                || offsetTableOff < 8 || offsetTableOff > trailer) {
+            return null;
+        }
+        int offsetTableStart = (int) offsetTableOff;
+        if (numObjects > (trailer - offsetTableStart) / offsetIntSize) {
+            return null;
+        }
+        int topOff = readBplistObjectOffset(data, offsetTableStart, offsetIntSize, numObjects, topObject);
+        if (topOff < 0 || (data[topOff] & 0xf0) != 0xd0) return null;
+        int[] nextPos = new int[1];
+        long entryCountLong = readBplistLength(data, topOff, offsetTableStart, nextPos);
+        if (entryCountLong < 0) return null;
+        int refsStart = nextPos[0];
+        if (entryCountLong > (offsetTableStart - refsStart) / (2L * objectRefSize)) {
+            return null;
+        }
+        int entryCount = (int) entryCountLong;
+        int valsStart = refsStart + entryCount * objectRefSize;
+        for (int i = 0; i < entryCount; i++) {
+            long keyIdx = readBigEndianUnsigned(data, refsStart + i * objectRefSize, objectRefSize);
+            int keyOff = readBplistObjectOffset(data, offsetTableStart, offsetIntSize, numObjects, keyIdx);
+            if (keyOff < 0) return null;
+            String key = readBplistString(data, keyOff, offsetTableStart);
+            if ("MCMMetadataIdentifier".equals(key)) {
+                long valIdx = readBigEndianUnsigned(data, valsStart + i * objectRefSize, objectRefSize);
+                int valOff = readBplistObjectOffset(data, offsetTableStart, offsetIntSize, numObjects, valIdx);
+                if (valOff < 0) return null;
+                String val = readBplistString(data, valOff, offsetTableStart);
+                if (val == null) return null;
+                String id = val.trim();
+                return id.isEmpty() ? null : id;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isValidOffsetSize(int size) {
+        return size == 1 || size == 2 || size == 4 || size == 8;
+    }
+
+    private static boolean isValidObjectRefSize(int size) {
+        return size == 1 || size == 2 || size == 4;
+    }
+
+    private static int readBplistObjectOffset(byte[] data, int offsetTableStart,
+            int offsetIntSize, long numObjects, long index) {
+        if (index < 0 || index >= numObjects) return -1;
+        int pos = offsetTableStart + (int) (index * offsetIntSize);
+        long off = readBigEndianUnsigned(data, pos, offsetIntSize);
+        if (off < 8 || off >= offsetTableStart) return -1;
+        return (int) off;
+    }
+
+    private static long readBigEndianUnsigned(byte[] data, int offset, int size) {
+        if (offset < 0 || size <= 0 || size > 8 || offset > data.length - size) {
+            return -1L;
+        }
+        long value = 0;
+        for (int i = 0; i < size; i++) {
+            value = (value << 8) | (data[offset + i] & 0xffL);
+        }
+        return value < 0 ? -1L : value;
+    }
+
+    private static long readBplistLength(byte[] data, int off, int limit, int[] outNextPos) {
+        if (off < 8 || off >= limit) return -1L;
+        int count = data[off] & 0x0f;
+        int next = off + 1;
+        if (count == 0x0f) {
+            if (next >= limit) return -1L;
+            int intMarker = data[next] & 0xff;
+            if ((intMarker & 0xf0) != 0x10) return -1L;
+            int exp = intMarker & 0x0f;
+            if (exp > 3) return -1L;
+            int intSize = 1 << exp;
+            if (intSize > limit - (next + 1)) return -1L;
+            long extended = readBigEndianUnsigned(data, next + 1, intSize);
+            if (extended < 0) return -1L;
+            outNextPos[0] = next + 1 + intSize;
+            return extended;
+        }
+        outNextPos[0] = next;
+        return count;
+    }
+
+    private static String readBplistString(byte[] data, int off, int limit) {
+        if (off < 8 || off >= limit) return null;
+        int type = data[off] & 0xf0;
+        if (type != 0x50 && type != 0x60) return null;
+        int[] nextPos = new int[1];
+        long countLong = readBplistLength(data, off, limit, nextPos);
+        if (countLong < 0) return null;
+        int payloadPos = nextPos[0];
+        if (type == 0x50) {
+            if (countLong > limit - payloadPos) return null;
+            return new String(data, payloadPos, (int) countLong, StandardCharsets.US_ASCII);
+        }
+        if (countLong > (limit - payloadPos) / 2) return null;
+        return new String(data, payloadPos, (int) (countLong * 2), StandardCharsets.UTF_16BE);
     }
 
     static String readLogTail(File file, int maxBytes) throws IOException {

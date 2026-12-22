@@ -44,3 +44,6 @@ uikit-avplayer-overlay-v2-controls-passthrough-repeat-state.patch
 0042-GLES-Audio-strip-UDK-GLSL-comments-replay-sharegroup.patch
 0043-UIKit-TCC-CF-fix-legacy-canvas-2x-scale-109-59-56-UI.patch
 0044-LC32-harden-DYLD-notify-raise-guestMappings-to-4096-.patch
+0045-Security-UIKit-Fixes-fix-5-audit-bugs-bridge-Securit.patch
+0046-Accelerate-CFNetwork-GLKit-add-79-vDSP-FFT-vForce-cb.patch
+0047-LC32-fix-mem_write-const-log.m-crash-populate-commpa.patch

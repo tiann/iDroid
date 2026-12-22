@@ -1,0 +1,2503 @@
+From 99fa951c03e7b7689e73162aa0dcb7ac632475cc Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:32:33 -0700
+Subject: [PATCH 46/47] Accelerate/CFNetwork/GLKit: add 79
+ vDSP/FFT/vForce/cblas/vImage APIs, async CFHost/CFStream/CFNetService (77
+ ops) & GLKit null guard
+
+---
+ GuestFrameworks/Accelerate/Accelerate.m       | 1321 +++++++++++++++++
+ GuestFrameworks/CFNetwork/CFNetwork.m         |  348 +++++
+ .../CFNetwork/LC32CFNetworkBridge.h           |   20 +-
+ GuestFrameworks/GLKit/GLKit+LC32Math.m        |    9 +-
+ HostFrameworks/CFNetwork/CFNetwork.mm         |  682 ++++++++-
+ 5 files changed, 2375 insertions(+), 5 deletions(-)
+
+diff --git a/GuestFrameworks/Accelerate/Accelerate.m b/GuestFrameworks/Accelerate/Accelerate.m
+index 5e4a62f..07487f4 100644
+--- a/GuestFrameworks/Accelerate/Accelerate.m
++++ b/GuestFrameworks/Accelerate/Accelerate.m
+@@ -1,7 +1,16 @@
+ #import <Accelerate/Accelerate.h>
+ #import <LC32/LC32.h>
+ #include "LC32AccelerateBridge.h"
++#include <limits.h>
++#include <math.h>
+ #include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifndef M_PI
++#define M_PI 3.14159265358979323846
++#endif
+ 
+ static pthread_once_t dispatcherOnce = PTHREAD_ONCE_INIT;
+ static uint64_t dispatcher;
+@@ -67,3 +76,1315 @@ void vDSP_dotpr(const float *a, vDSP_Stride strideA,
+ void vDSP_svesq(const float *a, vDSP_Stride strideA, float *output, vDSP_Length count) {
+     Dispatch(LC32AccelerateSVESq, a, strideA, NULL, 0, output, 0, NULL, count);
+ }
++
++/* ==========================================================================
++ * Pure guest C implementations: vDSP vector & matrix (single + double)
++ * ========================================================================== */
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++void vDSP_vclr(float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = 0.0f;
++    }
++}
++
++void vDSP_vfill(const float *__A, float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    const float value = *__A;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = value;
++    }
++}
++
++void vDSP_vsadd(const float *__A, vDSP_Stride __IA, const float *__B,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    const float b = *__B;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = __A[(vDSP_Stride)i * __IA] + b;
++    }
++}
++
++void vDSP_vma(const float *__A, vDSP_Stride __IA,
++        const float *__B, vDSP_Stride __IB,
++        const float *__C, vDSP_Stride __IC,
++        float *__D, vDSP_Stride __ID, vDSP_Length __N) {
++    if(!__A || !__B || !__C || !__D) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __D[(vDSP_Stride)i * __ID] =
++            __A[(vDSP_Stride)i * __IA] * __B[(vDSP_Stride)i * __IB] +
++            __C[(vDSP_Stride)i * __IC];
++    }
++}
++
++void vDSP_vsma(const float *__A, vDSP_Stride __IA, const float *__B,
++        const float *__C, vDSP_Stride __IC,
++        float *__D, vDSP_Stride __ID, vDSP_Length __N) {
++    if(!__A || !__B || !__C || !__D) return;
++    const float b = *__B;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __D[(vDSP_Stride)i * __ID] =
++            __A[(vDSP_Stride)i * __IA] * b + __C[(vDSP_Stride)i * __IC];
++    }
++}
++
++void vDSP_vclip(const float *__A, vDSP_Stride __IA,
++        const float *__B, const float *__C,
++        float *__D, vDSP_Stride __ID, vDSP_Length __N) {
++    if(!__A || !__B || !__C || !__D) return;
++    const float lo = *__B;
++    const float hi = *__C;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        float v = __A[(vDSP_Stride)i * __IA];
++        if(v < lo) v = lo;
++        else if(v > hi) v = hi;
++        __D[(vDSP_Stride)i * __ID] = v;
++    }
++}
++
++void vDSP_vabs(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = fabsf(__A[(vDSP_Stride)i * __IA]);
++    }
++}
++
++void vDSP_maxv(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Length __N) {
++    if(!__C) return;
++    if(!__A || __N == 0) {
++        *__C = -INFINITY;
++        return;
++    }
++    float best = __A[0];
++    for(vDSP_Length i = 1; i < __N; ++i) {
++        const float v = __A[(vDSP_Stride)i * __IA];
++        if(v > best) best = v;
++    }
++    *__C = best;
++}
++
++void vDSP_minv(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Length __N) {
++    if(!__C) return;
++    if(!__A || __N == 0) {
++        *__C = INFINITY;
++        return;
++    }
++    float best = __A[0];
++    for(vDSP_Length i = 1; i < __N; ++i) {
++        const float v = __A[(vDSP_Stride)i * __IA];
++        if(v < best) best = v;
++    }
++    *__C = best;
++}
++
++void vDSP_sve(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Length __N) {
++    if(!__C) return;
++    double sum = 0.0;
++    if(__A) {
++        for(vDSP_Length i = 0; i < __N; ++i) {
++            sum += (double)__A[(vDSP_Stride)i * __IA];
++        }
++    }
++    *__C = (float)sum;
++}
++
++void vDSP_meanv(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Length __N) {
++    if(!__C) return;
++    if(!__A || __N == 0) {
++        *__C = 0.0f;
++        return;
++    }
++    double sum = 0.0;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        sum += (double)__A[(vDSP_Stride)i * __IA];
++    }
++    *__C = (float)(sum / (double)__N);
++}
++
++void vDSP_rmsqv(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Length __N) {
++    if(!__C) return;
++    if(!__A || __N == 0) {
++        *__C = 0.0f;
++        return;
++    }
++    double sum = 0.0;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        const double v = (double)__A[(vDSP_Stride)i * __IA];
++        sum += v * v;
++    }
++    *__C = (float)sqrt(sum / (double)__N);
++}
++
++static short LC32ClampFloatToInt16(double value) {
++    if(isnan(value)) return 0;
++    if(value >= (double)INT16_MAX) return INT16_MAX;
++    if(value <= (double)INT16_MIN) return INT16_MIN;
++    return (short)value;
++}
++
++static int LC32ClampFloatToInt32(double value) {
++    if(isnan(value)) return 0;
++    if(value >= (double)INT32_MAX) return INT32_MAX;
++    if(value <= (double)INT32_MIN) return INT32_MIN;
++    return (int)value;
++}
++
++void vDSP_vflt16(const short *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = (float)__A[(vDSP_Stride)i * __IA];
++    }
++}
++
++void vDSP_vfix16(const float *__A, vDSP_Stride __IA,
++        short *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            LC32ClampFloatToInt16(trunc((double)__A[(vDSP_Stride)i * __IA]));
++    }
++}
++
++void vDSP_vfixr16(const float *__A, vDSP_Stride __IA,
++        short *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            LC32ClampFloatToInt16(rint((double)__A[(vDSP_Stride)i * __IA]));
++    }
++}
++
++void vDSP_vflt32(const int *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = (float)__A[(vDSP_Stride)i * __IA];
++    }
++}
++
++void vDSP_vfix32(const float *__A, vDSP_Stride __IA,
++        int *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            LC32ClampFloatToInt32(trunc((double)__A[(vDSP_Stride)i * __IA]));
++    }
++}
++
++void vDSP_hann_window(float *__C, vDSP_Length __N, int __Flag) {
++    if(!__C || __N == 0) return;
++    const vDSP_Length count = (__Flag & vDSP_HALF_WINDOW)
++        ? ((__N + 1) / 2) : __N;
++    const double weight = (__Flag & vDSP_HANN_NORM)
++        ? sqrt(2.0 / 3.0) : 0.5;
++    const double scale = (2.0 * M_PI) / (double)__N;
++    for(vDSP_Length i = 0; i < count; ++i) {
++        __C[i] = (float)(weight * (1.0 - cos(scale * (double)i)));
++    }
++}
++
++void vDSP_hamm_window(float *__C, vDSP_Length __N, int __Flag) {
++    if(!__C || __N == 0) return;
++    const vDSP_Length count = (__Flag & vDSP_HALF_WINDOW)
++        ? ((__N + 1) / 2) : __N;
++    const double scale = (2.0 * M_PI) / (double)__N;
++    for(vDSP_Length i = 0; i < count; ++i) {
++        __C[i] = (float)(0.54 - 0.46 * cos(scale * (double)i));
++    }
++}
++
++void vDSP_blkman_window(float *__C, vDSP_Length __N, int __Flag) {
++    if(!__C || __N == 0) return;
++    const vDSP_Length count = (__Flag & vDSP_HALF_WINDOW)
++        ? ((__N + 1) / 2) : __N;
++    const double scale = (2.0 * M_PI) / (double)__N;
++    for(vDSP_Length i = 0; i < count; ++i) {
++        const double angle = scale * (double)i;
++        __C[i] = (float)(0.42 - 0.5 * cos(angle) + 0.08 * cos(2.0 * angle));
++    }
++}
++
++void vDSP_zvmags(const DSPSplitComplex *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__A->realp || !__A->imagp || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        const float re = __A->realp[(vDSP_Stride)i * __IA];
++        const float im = __A->imagp[(vDSP_Stride)i * __IA];
++        __C[(vDSP_Stride)i * __IC] = re * re + im * im;
++    }
++}
++
++void vDSP_vdbcon(const float *__A, vDSP_Stride __IA, const float *__B,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N, unsigned int __F) {
++    if(!__A || !__B || !__C) return;
++    const double alpha = (__F == 0) ? 10.0 : 20.0;
++    const double ref = (double)*__B;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        const double ratio = (double)__A[(vDSP_Stride)i * __IA] / ref;
++        __C[(vDSP_Stride)i * __IC] = (float)(alpha * log10(ratio));
++    }
++}
++
++void vDSP_vneg(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = -__A[(vDSP_Stride)i * __IA];
++    }
++}
++
++void vDSP_vsq(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        const float v = __A[(vDSP_Stride)i * __IA];
++        __C[(vDSP_Stride)i * __IC] = v * v;
++    }
++}
++
++void vDSP_vrvrs(float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__C || __N < 2) return;
++    const vDSP_Length half = __N / 2;
++    for(vDSP_Length i = 0; i < half; ++i) {
++        const vDSP_Stride left = (vDSP_Stride)i * __IC;
++        const vDSP_Stride right = (vDSP_Stride)(__N - 1 - i) * __IC;
++        const float tmp = __C[left];
++        __C[left] = __C[right];
++        __C[right] = tmp;
++    }
++}
++
++void vDSP_vgen(const float *__A, const float *__B,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C || __N == 0) return;
++    const double start = (double)*__A;
++    if(__N == 1) {
++        __C[0] = (float)start;
++        return;
++    }
++    const double step = ((double)*__B - start) / (double)(__N - 1);
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = (float)(start + (double)i * step);
++    }
++}
++
++void vDSP_vramp(const float *__A, const float *__B,
++        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    const double start = (double)*__A;
++    const double step = (double)*__B;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = (float)(start + (double)i * step);
++    }
++}
++
++void vDSP_mmul(const float *__A, vDSP_Stride __IA,
++        const float *__B, vDSP_Stride __IB,
++        float *__C, vDSP_Stride __IC,
++        vDSP_Length __M, vDSP_Length __N, vDSP_Length __P) {
++    if(!__A || !__B || !__C || __M == 0 || __N == 0) return;
++    for(vDSP_Length r = 0; r < __M; ++r) {
++        for(vDSP_Length c = 0; c < __N; ++c) {
++            double sum = 0.0;
++            for(vDSP_Length k = 0; k < __P; ++k) {
++                sum += (double)__A[(vDSP_Stride)(r * __P + k) * __IA] *
++                       (double)__B[(vDSP_Stride)(k * __N + c) * __IB];
++            }
++            __C[(vDSP_Stride)(r * __N + c) * __IC] = (float)sum;
++        }
++    }
++}
++
++void vDSP_mtrans(const float *__A, vDSP_Stride __IA,
++        float *__C, vDSP_Stride __IC,
++        vDSP_Length __M, vDSP_Length __N) {
++    if(!__A || !__C || __M == 0 || __N == 0) return;
++    const vDSP_Length total = __M * __N;
++    float *temp = NULL;
++    const float *src = __A;
++    vDSP_Stride srcStride = __IA;
++    if(__A == __C) {
++        temp = (float *)malloc(total * sizeof(float));
++        if(!temp) return;
++        for(vDSP_Length i = 0; i < total; ++i) {
++            temp[i] = __A[(vDSP_Stride)i * __IA];
++        }
++        src = temp;
++        srcStride = 1;
++    }
++    /* M = rows of C (cols of A), N = cols of C (rows of A). */
++    for(vDSP_Length r = 0; r < __M; ++r) {
++        for(vDSP_Length c = 0; c < __N; ++c) {
++            __C[(vDSP_Stride)(r * __N + c) * __IC] =
++                src[(vDSP_Stride)(c * __M + r) * srcStride];
++        }
++    }
++    free(temp);
++}
++
++void vDSP_vaddD(const double *__A, vDSP_Stride __IA,
++        const double *__B, vDSP_Stride __IB,
++        double *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            __A[(vDSP_Stride)i * __IA] + __B[(vDSP_Stride)i * __IB];
++    }
++}
++
++/* Public positional order: vDSP_vsubD(B, IB, A, IA, C, IC, N) => C = A - B. */
++void vDSP_vsubD(const double *__B, vDSP_Stride __IB,
++        const double *__A, vDSP_Stride __IA,
++        double *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            __A[(vDSP_Stride)i * __IA] - __B[(vDSP_Stride)i * __IB];
++    }
++}
++
++void vDSP_vmulD(const double *__A, vDSP_Stride __IA,
++        const double *__B, vDSP_Stride __IB,
++        double *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            __A[(vDSP_Stride)i * __IA] * __B[(vDSP_Stride)i * __IB];
++    }
++}
++
++/* Public positional order: vDSP_vdivD(B, IB, A, IA, C, IC, N) => C = A / B. */
++void vDSP_vdivD(const double *__B, vDSP_Stride __IB,
++        const double *__A, vDSP_Stride __IA,
++        double *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] =
++            __A[(vDSP_Stride)i * __IA] / __B[(vDSP_Stride)i * __IB];
++    }
++}
++
++void vDSP_vsmulD(const double *__A, vDSP_Stride __IA, const double *__B,
++        double *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__B || !__C) return;
++    const double b = *__B;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = __A[(vDSP_Stride)i * __IA] * b;
++    }
++}
++
++void vDSP_dotprD(const double *__A, vDSP_Stride __IA,
++        const double *__B, vDSP_Stride __IB,
++        double *__C, vDSP_Length __N) {
++    if(!__C) return;
++    double sum = 0.0;
++    if(__A && __B) {
++        for(vDSP_Length i = 0; i < __N; ++i) {
++            sum += __A[(vDSP_Stride)i * __IA] * __B[(vDSP_Stride)i * __IB];
++        }
++    }
++    *__C = sum;
++}
++
++void vDSP_vclrD(double *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__C) return;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = 0.0;
++    }
++}
++
++void vDSP_vfillD(const double *__A, double *__C,
++        vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__A || !__C) return;
++    const double value = *__A;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        __C[(vDSP_Stride)i * __IC] = value;
++    }
++}
++
++void vDSP_mmulD(const double *__A, vDSP_Stride __IA,
++        const double *__B, vDSP_Stride __IB,
++        double *__C, vDSP_Stride __IC,
++        vDSP_Length __M, vDSP_Length __N, vDSP_Length __P) {
++    if(!__A || !__B || !__C || __M == 0 || __N == 0) return;
++    for(vDSP_Length r = 0; r < __M; ++r) {
++        for(vDSP_Length c = 0; c < __N; ++c) {
++            double sum = 0.0;
++            for(vDSP_Length k = 0; k < __P; ++k) {
++                sum += __A[(vDSP_Stride)(r * __P + k) * __IA] *
++                       __B[(vDSP_Stride)(k * __N + c) * __IB];
++            }
++            __C[(vDSP_Stride)(r * __N + c) * __IC] = sum;
++        }
++    }
++}
++
++/* ==========================================================================
++ * Pure guest C implementations: vDSP radix-2 FFT (Cooley-Tukey iterative)
++ * ========================================================================== */
++
++typedef struct {
++    vDSP_Length log2n;
++    FFTRadix radix;
++    size_t halfCount;
++    double *cosTable;
++    double *sinTable;
++} LC32FFTSetup;
++
++FFTSetup vDSP_create_fftsetup(vDSP_Length __Log2n, FFTRadix __Radix) {
++    if(__Log2n > 24) return NULL;
++    LC32FFTSetup *setup = (LC32FFTSetup *)calloc(1, sizeof(LC32FFTSetup));
++    if(!setup) return NULL;
++    setup->log2n = __Log2n;
++    setup->radix = __Radix;
++    if(__Log2n >= 1) {
++        const size_t n = (size_t)1 << __Log2n;
++        const size_t half = n / 2;
++        setup->cosTable = (double *)malloc(half * sizeof(double));
++        setup->sinTable = (double *)malloc(half * sizeof(double));
++        if(!setup->cosTable || !setup->sinTable) {
++            free(setup->cosTable);
++            free(setup->sinTable);
++            free(setup);
++            return NULL;
++        }
++        setup->halfCount = half;
++        const double angleStep = (2.0 * M_PI) / (double)n;
++        for(size_t k = 0; k < half; ++k) {
++            const double angle = angleStep * (double)k;
++            setup->cosTable[k] = cos(angle);
++            setup->sinTable[k] = sin(angle);
++        }
++    }
++    return (FFTSetup)setup;
++}
++
++void vDSP_destroy_fftsetup(FFTSetup __setup) {
++    LC32FFTSetup *setup = (LC32FFTSetup *)__setup;
++    if(!setup) return;
++    free(setup->cosTable);
++    free(setup->sinTable);
++    free(setup);
++}
++
++void vDSP_ctoz(const DSPComplex *__C, vDSP_Stride __IC,
++        const DSPSplitComplex *__Z, vDSP_Stride __IZ, vDSP_Length __N) {
++    if(!__C || !__Z || !__Z->realp || !__Z->imagp) return;
++    const float *raw = (const float *)__C;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        const vDSP_Stride idx = (vDSP_Stride)i * __IC;
++        __Z->realp[(vDSP_Stride)i * __IZ] = raw[idx];
++        __Z->imagp[(vDSP_Stride)i * __IZ] = raw[idx + 1];
++    }
++}
++
++void vDSP_ztoc(const DSPSplitComplex *__Z, vDSP_Stride __IZ,
++        DSPComplex *__C, vDSP_Stride __IC, vDSP_Length __N) {
++    if(!__Z || !__Z->realp || !__Z->imagp || !__C) return;
++    float *raw = (float *)__C;
++    for(vDSP_Length i = 0; i < __N; ++i) {
++        const vDSP_Stride idx = (vDSP_Stride)i * __IC;
++        raw[idx] = __Z->realp[(vDSP_Stride)i * __IZ];
++        raw[idx + 1] = __Z->imagp[(vDSP_Stride)i * __IZ];
++    }
++}
++
++static void LC32FFTBitReverse(float *realp, float *imagp,
++        vDSP_Stride stride, size_t n) {
++    size_t j = 0;
++    for(size_t i = 0; i < n; ++i) {
++        if(i < j) {
++            const vDSP_Stride si = (vDSP_Stride)i * stride;
++            const vDSP_Stride sj = (vDSP_Stride)j * stride;
++            const float tr = realp[si];
++            const float ti = imagp[si];
++            realp[si] = realp[sj];
++            imagp[si] = imagp[sj];
++            realp[sj] = tr;
++            imagp[sj] = ti;
++        }
++        size_t bit = n >> 1;
++        while(bit && (j & bit)) {
++            j ^= bit;
++            bit >>= 1;
++        }
++        j ^= bit;
++    }
++}
++
++static void LC32ComplexFFT(const LC32FFTSetup *setup,
++        float *realp, float *imagp, vDSP_Stride stride,
++        vDSP_Length log2n, FFTDirection direction) {
++    if(log2n == 0) return;
++    const size_t n = (size_t)1 << log2n;
++    const double dirSign = (direction == kFFTDirection_Forward) ? -1.0 : 1.0;
++    const int useTable = setup && log2n <= setup->log2n && setup->cosTable && setup->sinTable;
++    const size_t tableShift = useTable ? (size_t)(setup->log2n - log2n) : 0;
++
++    LC32FFTBitReverse(realp, imagp, stride, n);
++
++    for(size_t size = 2; size <= n; size <<= 1) {
++        const size_t half = size >> 1;
++        const size_t step = useTable ? ((n / size) << tableShift) : 0;
++        const double angleStep = dirSign * (2.0 * M_PI) / (double)size;
++        for(size_t start = 0; start < n; start += size) {
++            for(size_t k = 0; k < half; ++k) {
++                double wr, wi;
++                if(useTable) {
++                    const size_t idx = k * step;
++                    wr = setup->cosTable[idx];
++                    wi = dirSign * setup->sinTable[idx];
++                } else {
++                    const double angle = angleStep * (double)k;
++                    wr = cos(angle);
++                    wi = sin(angle);
++                }
++                const vDSP_Stride evenIdx = (vDSP_Stride)(start + k) * stride;
++                const vDSP_Stride oddIdx = (vDSP_Stride)(start + k + half) * stride;
++                const double er = (double)realp[evenIdx];
++                const double ei = (double)imagp[evenIdx];
++                const double or_ = (double)realp[oddIdx];
++                const double oi = (double)imagp[oddIdx];
++                const double tr = wr * or_ - wi * oi;
++                const double ti = wr * oi + wi * or_;
++                realp[evenIdx] = (float)(er + tr);
++                imagp[evenIdx] = (float)(ei + ti);
++                realp[oddIdx] = (float)(er - tr);
++                imagp[oddIdx] = (float)(ei - ti);
++            }
++        }
++    }
++}
++
++void vDSP_fft_zip(FFTSetup __Setup, const DSPSplitComplex *__C,
++        vDSP_Stride __IC, vDSP_Length __Log2N, FFTDirection __Direction) {
++    if(!__C || !__C->realp || !__C->imagp || __Log2N == 0 || __Log2N > 24) {
++        return;
++    }
++    LC32ComplexFFT((const LC32FFTSetup *)__Setup,
++        __C->realp, __C->imagp, __IC, __Log2N, __Direction);
++}
++
++void vDSP_fft_zrip(FFTSetup __Setup, const DSPSplitComplex *__C,
++        vDSP_Stride __IC, vDSP_Length __Log2N, FFTDirection __Direction) {
++    if(!__C || !__C->realp || !__C->imagp || __Log2N == 0 || __Log2N > 24) {
++        return;
++    }
++    const LC32FFTSetup *setup = (const LC32FFTSetup *)__Setup;
++    float *re = __C->realp;
++    float *im = __C->imagp;
++    if(__Log2N == 1) {
++        const double r0 = (double)re[0];
++        const double i0 = (double)im[0];
++        if(__Direction == kFFTDirection_Forward) {
++            re[0] = (float)(2.0 * (r0 + i0));
++            im[0] = (float)(2.0 * (r0 - i0));
++        } else {
++            re[0] = (float)(r0 + i0);
++            im[0] = (float)(r0 - i0);
++        }
++        return;
++    }
++
++    const size_t n = (size_t)1 << __Log2N;
++    const size_t m = n >> 1;
++    const double baseAngle = (2.0 * M_PI) / (double)n;
++    const int useTable = setup && __Log2N <= setup->log2n && setup->cosTable && setup->sinTable;
++    const size_t tableShift = useTable ? (size_t)(setup->log2n - __Log2N) : 0;
++
++    if(__Direction == kFFTDirection_Forward) {
++        LC32ComplexFFT(setup, re, im, __IC, __Log2N - 1, kFFTDirection_Forward);
++
++        const double z0r = (double)re[0];
++        const double z0i = (double)im[0];
++        re[0] = (float)(2.0 * (z0r + z0i));
++        im[0] = (float)(2.0 * (z0r - z0i));
++
++        for(size_t k = 1; k <= m / 2; ++k) {
++            const size_t mk = m - k;
++            const vDSP_Stride ik = (vDSP_Stride)k * __IC;
++            const vDSP_Stride imk = (vDSP_Stride)mk * __IC;
++            const double zkr = (double)re[ik];
++            const double zki = (double)im[ik];
++            const double zmkr = (double)re[imk];
++            const double zmki = (double)im[imk];
++
++            const double gr = zkr + zmkr;
++            const double gi = zki - zmki;
++            const double hr = zki + zmki;
++            const double hi = zmkr - zkr;
++
++            double c, s;
++            if(useTable) {
++                const size_t idx = k << tableShift;
++                c = setup->cosTable[idx];
++                s = setup->sinTable[idx];
++            } else {
++                const double angle = baseAngle * (double)k;
++                c = cos(angle);
++                s = sin(angle);
++            }
++
++            const double wr = c * hr + s * hi;
++            const double wi = c * hi - s * hr;
++            re[ik] = (float)(gr + wr);
++            im[ik] = (float)(gi + wi);
++            if(mk != k) {
++                re[imk] = (float)(gr - wr);
++                im[imk] = (float)(-gi + wi);
++            }
++        }
++    } else {
++        const double x0 = (double)re[0];
++        const double xm = (double)im[0];
++        re[0] = (float)(x0 + xm);
++        im[0] = (float)(x0 - xm);
++
++        for(size_t k = 1; k <= m / 2; ++k) {
++            const size_t mk = m - k;
++            const vDSP_Stride ik = (vDSP_Stride)k * __IC;
++            const vDSP_Stride imk = (vDSP_Stride)mk * __IC;
++            const double xkr = (double)re[ik];
++            const double xki = (double)im[ik];
++            const double xmkr = (double)re[imk];
++            const double xmki = (double)im[imk];
++
++            const double gr = xkr + xmkr;
++            const double gi = xki - xmki;
++            const double tr = xkr - xmkr;
++            const double ti = xki + xmki;
++
++            double c, s;
++            if(useTable) {
++                const size_t idx = k << tableShift;
++                c = setup->cosTable[idx];
++                s = setup->sinTable[idx];
++            } else {
++                const double angle = baseAngle * (double)k;
++                c = cos(angle);
++                s = sin(angle);
++            }
++
++            const double hr = c * tr - s * ti;
++            const double hi = c * ti + s * tr;
++            re[ik] = (float)(gr - hi);
++            im[ik] = (float)(gi + hr);
++            if(mk != k) {
++                re[imk] = (float)(gr + hi);
++                im[imk] = (float)(-gi + hr);
++            }
++        }
++
++        LC32ComplexFFT(setup, re, im, __IC, __Log2N - 1, kFFTDirection_Inverse);
++    }
++}
++
++/* ==========================================================================
++ * Pure guest C implementations: vForce
++ * ========================================================================== */
++
++#define LC32_VFORCE_UNARY_F(name, expr) \
++    void name(float *y, const float *x, const int *n) { \
++        if(!y || !x || !n || *n <= 0) return; \
++        const int count = *n; \
++        for(int i = 0; i < count; ++i) { \
++            const float v = x[i]; \
++            y[i] = (expr); \
++        } \
++    }
++
++LC32_VFORCE_UNARY_F(vvsqrtf, sqrtf(v))
++LC32_VFORCE_UNARY_F(vvrsqrtf, 1.0f / sqrtf(v))
++LC32_VFORCE_UNARY_F(vvsinf, sinf(v))
++LC32_VFORCE_UNARY_F(vvcosf, cosf(v))
++LC32_VFORCE_UNARY_F(vvtanf, tanf(v))
++LC32_VFORCE_UNARY_F(vvexpf, expf(v))
++LC32_VFORCE_UNARY_F(vvlogf, logf(v))
++LC32_VFORCE_UNARY_F(vvlog10f, log10f(v))
++LC32_VFORCE_UNARY_F(vvfabsf, fabsf(v))
++LC32_VFORCE_UNARY_F(vvceilf, ceilf(v))
++LC32_VFORCE_UNARY_F(vvfloorf, floorf(v))
++LC32_VFORCE_UNARY_F(vvrecf, 1.0f / v)
++
++void vvsincosf(float *z, float *y, const float *x, const int *n) {
++    if(!z || !y || !x || !n || *n <= 0) return;
++    const int count = *n;
++    for(int i = 0; i < count; ++i) {
++        const float v = x[i];
++        z[i] = sinf(v);
++        y[i] = cosf(v);
++    }
++}
++
++/* Public vForce order: z[i] = x[i] ^ y[i] (exponent y before base x). */
++void vvpowf(float *z, const float *y, const float *x, const int *n) {
++    if(!z || !y || !x || !n || *n <= 0) return;
++    const int count = *n;
++    for(int i = 0; i < count; ++i) {
++        z[i] = powf(x[i], y[i]);
++    }
++}
++
++#define LC32_VFORCE_UNARY_D(name, expr) \
++    void name(double *y, const double *x, const int *n) { \
++        if(!y || !x || !n || *n <= 0) return; \
++        const int count = *n; \
++        for(int i = 0; i < count; ++i) { \
++            const double v = x[i]; \
++            y[i] = (expr); \
++        } \
++    }
++
++LC32_VFORCE_UNARY_D(vvsqrt, sqrt(v))
++LC32_VFORCE_UNARY_D(vvsin, sin(v))
++LC32_VFORCE_UNARY_D(vvcos, cos(v))
++LC32_VFORCE_UNARY_D(vvexp, exp(v))
++LC32_VFORCE_UNARY_D(vvlog, log(v))
++
++/* ==========================================================================
++ * Pure guest C implementations: cblas
++ * ========================================================================== */
++
++static inline int LC32CblasIndex(int n, int inc) {
++    return (inc < 0) ? (1 - n) * inc : 0;
++}
++
++float cblas_sdot(const int N, const float *X, const int incX,
++        const float *Y, const int incY) {
++    if(N <= 0 || !X || !Y) return 0.0f;
++    int ix = LC32CblasIndex(N, incX);
++    int iy = LC32CblasIndex(N, incY);
++    double sum = 0.0;
++    for(int i = 0; i < N; ++i) {
++        sum += (double)X[ix] * (double)Y[iy];
++        ix += incX;
++        iy += incY;
++    }
++    return (float)sum;
++}
++
++double cblas_ddot(const int N, const double *X, const int incX,
++        const double *Y, const int incY) {
++    if(N <= 0 || !X || !Y) return 0.0;
++    int ix = LC32CblasIndex(N, incX);
++    int iy = LC32CblasIndex(N, incY);
++    double sum = 0.0;
++    for(int i = 0; i < N; ++i) {
++        sum += X[ix] * Y[iy];
++        ix += incX;
++        iy += incY;
++    }
++    return sum;
++}
++
++void cblas_saxpy(const int N, const float alpha, const float *X,
++        const int incX, float *Y, const int incY) {
++    if(N <= 0 || alpha == 0.0f || !X || !Y) return;
++    int ix = LC32CblasIndex(N, incX);
++    int iy = LC32CblasIndex(N, incY);
++    for(int i = 0; i < N; ++i) {
++        Y[iy] += alpha * X[ix];
++        ix += incX;
++        iy += incY;
++    }
++}
++
++void cblas_daxpy(const int N, const double alpha, const double *X,
++        const int incX, double *Y, const int incY) {
++    if(N <= 0 || alpha == 0.0 || !X || !Y) return;
++    int ix = LC32CblasIndex(N, incX);
++    int iy = LC32CblasIndex(N, incY);
++    for(int i = 0; i < N; ++i) {
++        Y[iy] += alpha * X[ix];
++        ix += incX;
++        iy += incY;
++    }
++}
++
++void cblas_sscal(const int N, const float alpha, float *X, const int incX) {
++    if(N <= 0 || incX <= 0 || !X) return;
++    for(int i = 0; i < N; ++i) {
++        X[i * incX] *= alpha;
++    }
++}
++
++void cblas_scopy(const int N, const float *X, const int incX,
++        float *Y, const int incY) {
++    if(N <= 0 || !X || !Y) return;
++    int ix = LC32CblasIndex(N, incX);
++    int iy = LC32CblasIndex(N, incY);
++    for(int i = 0; i < N; ++i) {
++        Y[iy] = X[ix];
++        ix += incX;
++        iy += incY;
++    }
++}
++
++float cblas_snrm2(const int N, const float *X, const int incX) {
++    if(N <= 0 || incX <= 0 || !X) return 0.0f;
++    double scale = 0.0;
++    double ssq = 1.0;
++    for(int i = 0; i < N; ++i) {
++        const double v = fabs((double)X[i * incX]);
++        if(v != 0.0) {
++            if(scale < v) {
++                const double r = scale / v;
++                ssq = 1.0 + ssq * r * r;
++                scale = v;
++            } else {
++                const double r = v / scale;
++                ssq += r * r;
++            }
++        }
++    }
++    return (float)(scale * sqrt(ssq));
++}
++
++void cblas_sgemv(const enum CBLAS_ORDER Order, const enum CBLAS_TRANSPOSE TransA,
++        const int M, const int N, const float alpha,
++        const float *A, const int lda,
++        const float *X, const int incX,
++        const float beta, float *Y, const int incY) {
++    if(M <= 0 || N <= 0 || !A || !X || !Y || incX == 0 || incY == 0) return;
++    const int noTrans = (TransA == CblasNoTrans);
++    const int lenX = noTrans ? N : M;
++    const int lenY = noTrans ? M : N;
++    const int startX = LC32CblasIndex(lenX, incX);
++    const int startY = LC32CblasIndex(lenY, incY);
++
++    if(beta != 1.0f) {
++        int iy = startY;
++        for(int i = 0; i < lenY; ++i) {
++            Y[iy] = (beta == 0.0f) ? 0.0f : (beta * Y[iy]);
++            iy += incY;
++        }
++    }
++    if(alpha == 0.0f) return;
++
++    const int rowMajor = (Order == CblasRowMajor);
++    int iy = startY;
++    for(int i = 0; i < lenY; ++i) {
++        double sum = 0.0;
++        int ix = startX;
++        for(int j = 0; j < lenX; ++j) {
++            const int row = noTrans ? i : j;
++            const int col = noTrans ? j : i;
++            const int idx = rowMajor ? (row * lda + col) : (col * lda + row);
++            sum += (double)A[idx] * (double)X[ix];
++            ix += incX;
++        }
++        Y[iy] = (float)((double)Y[iy] + (double)alpha * sum);
++        iy += incY;
++    }
++}
++
++void cblas_sgemm(const enum CBLAS_ORDER Order,
++        const enum CBLAS_TRANSPOSE TransA, const enum CBLAS_TRANSPOSE TransB,
++        const int M, const int N, const int K,
++        const float alpha, const float *A, const int lda,
++        const float *B, const int ldb,
++        const float beta, float *C, const int ldc) {
++    if(M <= 0 || N <= 0 || !C) return;
++    const int rowMajor = (Order == CblasRowMajor);
++    const int transA = (TransA != CblasNoTrans);
++    const int transB = (TransB != CblasNoTrans);
++
++    for(int i = 0; i < M; ++i) {
++        for(int j = 0; j < N; ++j) {
++            const int cIdx = rowMajor ? (i * ldc + j) : (j * ldc + i);
++            const double base = (beta == 0.0f) ? 0.0 : ((double)beta * (double)C[cIdx]);
++            if(alpha == 0.0f || K <= 0 || !A || !B) {
++                C[cIdx] = (float)base;
++                continue;
++            }
++            double sum = 0.0;
++            for(int k = 0; k < K; ++k) {
++                const int aRow = transA ? k : i;
++                const int aCol = transA ? i : k;
++                const int bRow = transB ? j : k;
++                const int bCol = transB ? k : j;
++                const int aIdx = rowMajor ? (aRow * lda + aCol) : (aCol * lda + aRow);
++                const int bIdx = rowMajor ? (bRow * ldb + bCol) : (bCol * ldb + bRow);
++                sum += (double)A[aIdx] * (double)B[bIdx];
++            }
++            C[cIdx] = (float)(base + (double)alpha * sum);
++        }
++    }
++}
++
++void cblas_dgemm(const enum CBLAS_ORDER Order,
++        const enum CBLAS_TRANSPOSE TransA, const enum CBLAS_TRANSPOSE TransB,
++        const int M, const int N, const int K,
++        const double alpha, const double *A, const int lda,
++        const double *B, const int ldb,
++        const double beta, double *C, const int ldc) {
++    if(M <= 0 || N <= 0 || !C) return;
++    const int rowMajor = (Order == CblasRowMajor);
++    const int transA = (TransA != CblasNoTrans);
++    const int transB = (TransB != CblasNoTrans);
++
++    for(int i = 0; i < M; ++i) {
++        for(int j = 0; j < N; ++j) {
++            const int cIdx = rowMajor ? (i * ldc + j) : (j * ldc + i);
++            const double base = (beta == 0.0) ? 0.0 : (beta * C[cIdx]);
++            if(alpha == 0.0 || K <= 0 || !A || !B) {
++                C[cIdx] = base;
++                continue;
++            }
++            double sum = 0.0;
++            for(int k = 0; k < K; ++k) {
++                const int aRow = transA ? k : i;
++                const int aCol = transA ? i : k;
++                const int bRow = transB ? j : k;
++                const int bCol = transB ? k : j;
++                const int aIdx = rowMajor ? (aRow * lda + aCol) : (aCol * lda + aRow);
++                const int bIdx = rowMajor ? (bRow * ldb + bCol) : (bCol * ldb + bRow);
++                sum += A[aIdx] * B[bIdx];
++            }
++            C[cIdx] = base + alpha * sum;
++        }
++    }
++}
++
++#pragma clang diagnostic pop
++
++/* ==========================================================================
++ * Pure guest C implementations: vImage ARGB8888 core
++ * ========================================================================== */
++
++static inline uint8_t LC32ClampByte(int64_t value) {
++    if(value < 0) return 0;
++    if(value > 255) return 255;
++    return (uint8_t)value;
++}
++
++static int LC32BuffersMayOverlap(const vImage_Buffer *src,
++        const vImage_Buffer *dest) {
++    if(!src->data || !dest->data || src->height == 0 || dest->height == 0) {
++        return 0;
++    }
++    const uint8_t *sStart = (const uint8_t *)src->data;
++    const uint8_t *dStart = (const uint8_t *)dest->data;
++    const size_t sBytes = (size_t)src->height * src->rowBytes;
++    const size_t dBytes = (size_t)dest->height * dest->rowBytes;
++    return (sStart < dStart + dBytes) && (dStart < sStart + sBytes);
++}
++
++static uint8_t *LC32CopyBufferPacked(const vImage_Buffer *src) {
++    const size_t packedRow = (size_t)src->width * 4;
++    if(src->height == 0 || packedRow == 0) return NULL;
++    uint8_t *copy = (uint8_t *)malloc((size_t)src->height * packedRow);
++    if(!copy) return NULL;
++    const uint8_t *srcBytes = (const uint8_t *)src->data;
++    for(vImagePixelCount y = 0; y < src->height; ++y) {
++        memcpy(copy + (size_t)y * packedRow,
++               srcBytes + (size_t)y * src->rowBytes,
++               packedRow);
++    }
++    return copy;
++}
++
++vImage_Error vImagePermuteChannels_ARGB8888(const vImage_Buffer *src,
++        const vImage_Buffer *dest, const uint8_t permuteMap[4],
++        vImage_Flags flags) {
++    (void)flags;
++    if(!src || !dest || !permuteMap || !src->data || !dest->data) {
++        return kvImageNullPointerArgument;
++    }
++    if(src->width != dest->width || src->height != dest->height) {
++        return kvImageBufferSizeMismatch;
++    }
++    for(int c = 0; c < 4; ++c) {
++        if(permuteMap[c] > 3) return kvImageInvalidParameter;
++    }
++    const uint8_t m0 = permuteMap[0];
++    const uint8_t m1 = permuteMap[1];
++    const uint8_t m2 = permuteMap[2];
++    const uint8_t m3 = permuteMap[3];
++
++    const uint8_t *srcBase = (const uint8_t *)src->data;
++    uint8_t *dstBase = (uint8_t *)dest->data;
++    for(vImagePixelCount y = 0; y < src->height; ++y) {
++        const uint8_t *sRow = srcBase + (size_t)y * src->rowBytes;
++        uint8_t *dRow = dstBase + (size_t)y * dest->rowBytes;
++        for(vImagePixelCount x = 0; x < src->width; ++x) {
++            const uint8_t *sp = sRow + (size_t)x * 4;
++            uint8_t *dp = dRow + (size_t)x * 4;
++            const uint8_t p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
++            const uint8_t tmp[4] = {p0, p1, p2, p3};
++            dp[0] = tmp[m0];
++            dp[1] = tmp[m1];
++            dp[2] = tmp[m2];
++            dp[3] = tmp[m3];
++        }
++    }
++    return kvImageNoError;
++}
++
++vImage_Error vImagePremultiplyData_ARGB8888(const vImage_Buffer *src,
++        const vImage_Buffer *dest, vImage_Flags flags) {
++    (void)flags;
++    if(!src || !dest || !src->data || !dest->data) {
++        return kvImageNullPointerArgument;
++    }
++    if(src->width != dest->width || src->height != dest->height) {
++        return kvImageBufferSizeMismatch;
++    }
++    const uint8_t *srcBase = (const uint8_t *)src->data;
++    uint8_t *dstBase = (uint8_t *)dest->data;
++    for(vImagePixelCount y = 0; y < src->height; ++y) {
++        const uint8_t *sRow = srcBase + (size_t)y * src->rowBytes;
++        uint8_t *dRow = dstBase + (size_t)y * dest->rowBytes;
++        for(vImagePixelCount x = 0; x < src->width; ++x) {
++            const uint8_t *sp = sRow + (size_t)x * 4;
++            uint8_t *dp = dRow + (size_t)x * 4;
++            const uint32_t a = sp[0];
++            dp[0] = (uint8_t)a;
++            dp[1] = (uint8_t)((sp[1] * a + 127u) / 255u);
++            dp[2] = (uint8_t)((sp[2] * a + 127u) / 255u);
++            dp[3] = (uint8_t)((sp[3] * a + 127u) / 255u);
++        }
++    }
++    return kvImageNoError;
++}
++
++vImage_Error vImageUnpremultiplyData_ARGB8888(const vImage_Buffer *src,
++        const vImage_Buffer *dest, vImage_Flags flags) {
++    (void)flags;
++    if(!src || !dest || !src->data || !dest->data) {
++        return kvImageNullPointerArgument;
++    }
++    if(src->width != dest->width || src->height != dest->height) {
++        return kvImageBufferSizeMismatch;
++    }
++    const uint8_t *srcBase = (const uint8_t *)src->data;
++    uint8_t *dstBase = (uint8_t *)dest->data;
++    for(vImagePixelCount y = 0; y < src->height; ++y) {
++        const uint8_t *sRow = srcBase + (size_t)y * src->rowBytes;
++        uint8_t *dRow = dstBase + (size_t)y * dest->rowBytes;
++        for(vImagePixelCount x = 0; x < src->width; ++x) {
++            const uint8_t *sp = sRow + (size_t)x * 4;
++            uint8_t *dp = dRow + (size_t)x * 4;
++            const uint32_t a = sp[0];
++            dp[0] = (uint8_t)a;
++            if(a == 0) {
++                dp[1] = 0;
++                dp[2] = 0;
++                dp[3] = 0;
++            } else {
++                const uint32_t half = a / 2u;
++                uint32_t r = (sp[1] * 255u + half) / a;
++                uint32_t g = (sp[2] * 255u + half) / a;
++                uint32_t b = (sp[3] * 255u + half) / a;
++                dp[1] = (uint8_t)(r > 255u ? 255u : r);
++                dp[2] = (uint8_t)(g > 255u ? 255u : g);
++                dp[3] = (uint8_t)(b > 255u ? 255u : b);
++            }
++        }
++    }
++    return kvImageNoError;
++}
++
++vImage_Error vImageMatrixMultiply_ARGB8888(const vImage_Buffer *src,
++        const vImage_Buffer *dest, const int16_t *matrix, int32_t divisor,
++        const int16_t *pre_bias, const int32_t *post_bias,
++        vImage_Flags flags) {
++    (void)flags;
++    if(!src || !dest || !matrix || !src->data || !dest->data) {
++        return kvImageNullPointerArgument;
++    }
++    if(src->width != dest->width || src->height != dest->height) {
++        return kvImageBufferSizeMismatch;
++    }
++    if(divisor == 0) return kvImageInvalidParameter;
++
++    const int64_t div = (int64_t)divisor;
++    const uint8_t *srcBase = (const uint8_t *)src->data;
++    uint8_t *dstBase = (uint8_t *)dest->data;
++    for(vImagePixelCount y = 0; y < src->height; ++y) {
++        const uint8_t *sRow = srcBase + (size_t)y * src->rowBytes;
++        uint8_t *dRow = dstBase + (size_t)y * dest->rowBytes;
++        for(vImagePixelCount x = 0; x < src->width; ++x) {
++            const uint8_t *sp = sRow + (size_t)x * 4;
++            uint8_t *dp = dRow + (size_t)x * 4;
++            int64_t in[4];
++            for(int i = 0; i < 4; ++i) {
++                in[i] = (int64_t)sp[i] + (pre_bias ? (int64_t)pre_bias[i] : 0);
++            }
++            for(int j = 0; j < 4; ++j) {
++                int64_t acc = post_bias ? (int64_t)post_bias[j] : 0;
++                for(int i = 0; i < 4; ++i) {
++                    acc += in[i] * (int64_t)matrix[i * 4 + j];
++                }
++                int64_t result = acc / div;
++                dp[j] = LC32ClampByte(result);
++            }
++        }
++    }
++    return kvImageNoError;
++}
++
++vImage_Error vImageScale_ARGB8888(const vImage_Buffer *src,
++        const vImage_Buffer *dest, void *tempBuffer, vImage_Flags flags) {
++    (void)tempBuffer;
++    if(!src || !dest) return kvImageNullPointerArgument;
++    if(flags & kvImageGetTempBufferSize) return 0;
++    if(!src->data || !dest->data) return kvImageNullPointerArgument;
++    if(dest->width == 0 || dest->height == 0) return kvImageNoError;
++    if(src->width == 0 || src->height == 0) return kvImageInvalidParameter;
++
++    uint8_t *tempSrc = NULL;
++    const uint8_t *srcBase = (const uint8_t *)src->data;
++    size_t srcRowBytes = src->rowBytes;
++    if(LC32BuffersMayOverlap(src, dest)) {
++        tempSrc = LC32CopyBufferPacked(src);
++        if(!tempSrc) return kvImageMemoryAllocationError;
++        srcBase = tempSrc;
++        srcRowBytes = (size_t)src->width * 4;
++    }
++
++    const double scaleX = (double)src->width / (double)dest->width;
++    const double scaleY = (double)src->height / (double)dest->height;
++    const vImagePixelCount maxSX = src->width - 1;
++    const vImagePixelCount maxSY = src->height - 1;
++    uint8_t *dstBase = (uint8_t *)dest->data;
++
++    for(vImagePixelCount dy = 0; dy < dest->height; ++dy) {
++        double sy = ((double)dy + 0.5) * scaleY - 0.5;
++        if(sy < 0.0) sy = 0.0;
++        if(sy > (double)maxSY) sy = (double)maxSY;
++        const vImagePixelCount y0 = (vImagePixelCount)sy;
++        const vImagePixelCount y1 = (y0 < maxSY) ? (y0 + 1) : maxSY;
++        const double fy = sy - (double)y0;
++        const uint8_t *sRow0 = srcBase + (size_t)y0 * srcRowBytes;
++        const uint8_t *sRow1 = srcBase + (size_t)y1 * srcRowBytes;
++        uint8_t *dRow = dstBase + (size_t)dy * dest->rowBytes;
++
++        for(vImagePixelCount dx = 0; dx < dest->width; ++dx) {
++            double sx = ((double)dx + 0.5) * scaleX - 0.5;
++            if(sx < 0.0) sx = 0.0;
++            if(sx > (double)maxSX) sx = (double)maxSX;
++            const vImagePixelCount x0 = (vImagePixelCount)sx;
++            const vImagePixelCount x1 = (x0 < maxSX) ? (x0 + 1) : maxSX;
++            const double fx = sx - (double)x0;
++            const uint8_t *p00 = sRow0 + (size_t)x0 * 4;
++            const uint8_t *p10 = sRow0 + (size_t)x1 * 4;
++            const uint8_t *p01 = sRow1 + (size_t)x0 * 4;
++            const uint8_t *p11 = sRow1 + (size_t)x1 * 4;
++            uint8_t *dp = dRow + (size_t)dx * 4;
++
++            for(int c = 0; c < 4; ++c) {
++                const double top = (double)p00[c] + fx * ((double)p10[c] - (double)p00[c]);
++                const double bot = (double)p01[c] + fx * ((double)p11[c] - (double)p01[c]);
++                const double val = top + fy * (bot - top);
++                dp[c] = LC32ClampByte((int64_t)(val + 0.5));
++            }
++        }
++    }
++
++    free(tempSrc);
++    return kvImageNoError;
++}
++
++vImage_Error vImageBoxConvolve_ARGB8888(const vImage_Buffer *src,
++        const vImage_Buffer *dest, void *tempBuffer,
++        vImagePixelCount srcOffsetToROI_X, vImagePixelCount srcOffsetToROI_Y,
++        uint32_t kernel_height, uint32_t kernel_width,
++        const Pixel_8 backgroundColor[4], vImage_Flags flags) {
++    (void)tempBuffer;
++    if(!src || !dest) return kvImageNullPointerArgument;
++    if(flags & kvImageGetTempBufferSize) return 0;
++    if(!src->data || !dest->data) return kvImageNullPointerArgument;
++    if(kernel_height == 0 || kernel_width == 0) return kvImageInvalidKernelSize;
++    if(dest->width == 0 || dest->height == 0) return kvImageNoError;
++    if(src->width == 0 || src->height == 0) return kvImageInvalidParameter;
++
++    const int useBg = (flags & kvImageBackgroundColorFill) != 0;
++    const int useEdge = (flags & kvImageEdgeExtend) != 0;
++    const int useTrunc = (flags & kvImageTruncateKernel) != 0;
++    if(useBg && !backgroundColor) return kvImageNullPointerArgument;
++
++    uint8_t *tempSrc = NULL;
++    const uint8_t *srcBase = (const uint8_t *)src->data;
++    size_t srcRowBytes = src->rowBytes;
++    if(LC32BuffersMayOverlap(src, dest)) {
++        tempSrc = LC32CopyBufferPacked(src);
++        if(!tempSrc) return kvImageMemoryAllocationError;
++        srcBase = tempSrc;
++        srcRowBytes = (size_t)src->width * 4;
++    }
++
++    const int64_t halfW = (int64_t)(kernel_width / 2);
++    const int64_t halfH = (int64_t)(kernel_height / 2);
++    const int64_t srcW = (int64_t)src->width;
++    const int64_t srcH = (int64_t)src->height;
++    const Pixel_8 zeroBg[4] = {0, 0, 0, 0};
++    const Pixel_8 *bg = useBg ? backgroundColor : zeroBg;
++    uint8_t *dstBase = (uint8_t *)dest->data;
++
++    for(vImagePixelCount dy = 0; dy < dest->height; ++dy) {
++        const int64_t centerY = (int64_t)srcOffsetToROI_Y + (int64_t)dy;
++        uint8_t *dRow = dstBase + (size_t)dy * dest->rowBytes;
++        for(vImagePixelCount dx = 0; dx < dest->width; ++dx) {
++            const int64_t centerX = (int64_t)srcOffsetToROI_X + (int64_t)dx;
++            uint64_t sum[4] = {0, 0, 0, 0};
++            uint64_t count = 0;
++            for(uint32_t ky = 0; ky < kernel_height; ++ky) {
++                int64_t sy = centerY + (int64_t)ky - halfH;
++                int yOOB = (sy < 0 || sy >= srcH);
++                if(yOOB && useEdge) {
++                    sy = (sy < 0) ? 0 : (srcH - 1);
++                    yOOB = 0;
++                }
++                for(uint32_t kx = 0; kx < kernel_width; ++kx) {
++                    int64_t sx = centerX + (int64_t)kx - halfW;
++                    int xOOB = (sx < 0 || sx >= srcW);
++                    if(xOOB && useEdge) {
++                        sx = (sx < 0) ? 0 : (srcW - 1);
++                        xOOB = 0;
++                    }
++                    if(yOOB || xOOB) {
++                        if(!useTrunc) {
++                            sum[0] += bg[0];
++                            sum[1] += bg[1];
++                            sum[2] += bg[2];
++                            sum[3] += bg[3];
++                            ++count;
++                        }
++                    } else {
++                        const uint8_t *sp = srcBase +
++                            (size_t)sy * srcRowBytes + (size_t)sx * 4;
++                        sum[0] += sp[0];
++                        sum[1] += sp[1];
++                        sum[2] += sp[2];
++                        sum[3] += sp[3];
++                        ++count;
++                    }
++                }
++            }
++            uint8_t *dp = dRow + (size_t)dx * 4;
++            if(count == 0) {
++                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
++            } else {
++                const uint64_t half = count / 2u;
++                dp[0] = (uint8_t)((sum[0] + half) / count);
++                dp[1] = (uint8_t)((sum[1] + half) / count);
++                dp[2] = (uint8_t)((sum[2] + half) / count);
++                dp[3] = (uint8_t)((sum[3] + half) / count);
++            }
++        }
++    }
++
++    free(tempSrc);
++    return kvImageNoError;
++}
+diff --git a/GuestFrameworks/CFNetwork/CFNetwork.m b/GuestFrameworks/CFNetwork/CFNetwork.m
+index 509f378..b053832 100644
+--- a/GuestFrameworks/CFNetwork/CFNetwork.m
++++ b/GuestFrameworks/CFNetwork/CFNetwork.m
+@@ -1,8 +1,13 @@
+ #import <CFNetwork/CFNetwork.h>
++#import <Foundation/Foundation.h>
+ #import <LC32/LC32.h>
+ 
+ #import "LC32CFNetworkBridge.h"
+ 
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++
+ uint32_t LC32CFNetworkDispatch(LC32CFNetworkOpcode opcode,
+                                const uint64_t *slots,
+                                uint32_t slotCount);
+@@ -535,3 +540,346 @@ CFDataRef CFNetServiceCreateTXTDataWithDictionary(
+         LC32CFNetworkOpNetServiceCreateTXTDataWithDictionary,
+         LC32_CFNETWORK_HOST(keyValuePairs)) : NULL;
+ }
++
++typedef struct {
++    CFStreamError errorSlot; /* offset 0: staged by host on foreign-thread callback */
++    void *info;
++    void (*release)(void *);
++    uint32_t browser;
++    uint32_t callback;
++} LC32CFNetworkClientBox;
++
++_Static_assert(offsetof(LC32CFNetworkClientBox, errorSlot) == 0,
++               "errorSlot must remain at offset 0 for host writes");
++#if defined(__arm__) && !defined(__LP64__)
++_Static_assert(sizeof(CFStreamError) == 8,
++               "guest CFStreamError must be 8 bytes");
++#endif
++
++static void LC32CFNetworkClientBoxRelease(void *boxPtr) {
++    LC32CFNetworkClientBox *box = (LC32CFNetworkClientBox *)boxPtr;
++    if(!box) return;
++    void (*releaseFn)(void *) = box->release;
++    void *info = box->info;
++    free(box);
++    if(releaseFn) releaseFn(info);
++}
++
++@interface LC32CFNetServiceBrowserTrampoline : NSObject
+++ (void)lc32_invokeWithBox:(uint32_t)boxPtr
++                     flags:(uint32_t)flags
++                      item:(id)item
++                     error:(uint32_t)errorPtr;
++@end
++
++@implementation LC32CFNetServiceBrowserTrampoline
+++ (void)lc32_invokeWithBox:(uint32_t)boxPtr
++                     flags:(uint32_t)flags
++                      item:(id)item
++                     error:(uint32_t)errorPtr {
++    LC32CFNetworkClientBox *box =
++        (LC32CFNetworkClientBox *)(uintptr_t)boxPtr;
++    if(!box || !box->callback) return;
++    CFNetServiceBrowserClientCallBack cb =
++        (CFNetServiceBrowserClientCallBack)(uintptr_t)box->callback;
++    cb((CFNetServiceBrowserRef)(uintptr_t)box->browser,
++       (CFOptionFlags)flags,
++       (CFTypeRef)item,
++       (CFStreamError *)(uintptr_t)errorPtr,
++       box->info);
++}
++@end
++
++Boolean CFHostSetClient(CFHostRef theHost,
++                        CFHostClientCallBack clientCB,
++                        CFHostClientContext *clientContext) {
++    if(!theHost) return false;
++    if(!clientCB) {
++        return LC32_CFNETWORK_CALL(
++            LC32CFNetworkOpHostSetClient,
++            LC32_CFNETWORK_HOST(theHost),
++            LC32_CFNETWORK_U32((uintptr_t)theHost),
++            0, 0, 0, 0, 0) != 0;
++    }
++
++    CFHostClientContext context = {0, NULL, NULL, NULL, NULL};
++    if(clientContext) {
++        context = *clientContext;
++        if(context.version != 0) return false;
++    }
++    LC32CFNetworkClientBox *box =
++        (LC32CFNetworkClientBox *)calloc(1, sizeof(LC32CFNetworkClientBox));
++    if(!box) return false;
++
++    const void *retainedInfo = context.retain
++        ? context.retain(context.info)
++        : context.info;
++    box->info = (void *)retainedInfo;
++    box->release = context.release;
++    box->callback = (uint32_t)(uintptr_t)clientCB;
++
++    /* Host consumes box (and invokes LC32CFNetworkClientBoxRelease) even if
++     * native CFHostSetClient rejects the registration. */
++    return LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpHostSetClient,
++        LC32_CFNETWORK_HOST(theHost),
++        LC32_CFNETWORK_U32((uintptr_t)theHost),
++        LC32_CFNETWORK_U32((uintptr_t)clientCB),
++        LC32_CFNETWORK_U32((uintptr_t)retainedInfo),
++        LC32_CFNETWORK_U32((uintptr_t)LC32CFNetworkClientBoxRelease),
++        LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
++        LC32_CFNETWORK_U32((uintptr_t)box)) != 0;
++}
++
++void CFHostScheduleWithRunLoop(CFHostRef theHost,
++                               CFRunLoopRef runLoop,
++                               CFStringRef runLoopMode) {
++    if(!theHost || !runLoop || !runLoopMode) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpHostScheduleWithRunLoop,
++        LC32_CFNETWORK_HOST(theHost),
++        LC32_CFNETWORK_HOST(runLoop),
++        LC32_CFNETWORK_HOST(runLoopMode));
++}
++
++void CFHostUnscheduleFromRunLoop(CFHostRef theHost,
++                                 CFRunLoopRef runLoop,
++                                 CFStringRef runLoopMode) {
++    if(!theHost || !runLoop || !runLoopMode) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpHostUnscheduleFromRunLoop,
++        LC32_CFNETWORK_HOST(theHost),
++        LC32_CFNETWORK_HOST(runLoop),
++        LC32_CFNETWORK_HOST(runLoopMode));
++}
++
++void CFStreamCreatePairWithSocketToCFHost(CFAllocatorRef alloc,
++                                          CFHostRef host,
++                                          SInt32 port,
++                                          CFReadStreamRef *readStream,
++                                          CFWriteStreamRef *writeStream) {
++    (void)alloc;
++    if(readStream) *readStream = NULL;
++    if(writeStream) *writeStream = NULL;
++    if(!host || (!readStream && !writeStream)) return;
++    if(readStream && writeStream &&
++       (const void *)readStream == (const void *)writeStream) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpStreamCreatePairWithSocketToCFHost,
++        LC32_CFNETWORK_HOST(host),
++        LC32_CFNETWORK_U32(port),
++        LC32_CFNETWORK_U32((uintptr_t)readStream),
++        LC32_CFNETWORK_U32((uintptr_t)writeStream));
++}
++
++void CFStreamCreatePairWithSocketToNetService(CFAllocatorRef alloc,
++                                              CFNetServiceRef service,
++                                              CFReadStreamRef *readStream,
++                                              CFWriteStreamRef *writeStream) {
++    (void)alloc;
++    if(readStream) *readStream = NULL;
++    if(writeStream) *writeStream = NULL;
++    if(!service || (!readStream && !writeStream)) return;
++    if(readStream && writeStream &&
++       (const void *)readStream == (const void *)writeStream) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpStreamCreatePairWithSocketToNetService,
++        LC32_CFNETWORK_HOST(service),
++        LC32_CFNETWORK_U32((uintptr_t)readStream),
++        LC32_CFNETWORK_U32((uintptr_t)writeStream));
++}
++
++Boolean CFNetServiceSetClient(CFNetServiceRef theService,
++                              CFNetServiceClientCallBack clientCB,
++                              CFNetServiceClientContext *clientContext) {
++    if(!theService) return false;
++    if(!clientCB) {
++        return LC32_CFNETWORK_CALL(
++            LC32CFNetworkOpNetServiceSetClient,
++            LC32_CFNETWORK_HOST(theService),
++            LC32_CFNETWORK_U32((uintptr_t)theService),
++            0, 0, 0, 0, 0) != 0;
++    }
++
++    CFNetServiceClientContext context = {0, NULL, NULL, NULL, NULL};
++    if(clientContext) {
++        context = *clientContext;
++        if(context.version != 0) return false;
++    }
++    LC32CFNetworkClientBox *box =
++        (LC32CFNetworkClientBox *)calloc(1, sizeof(LC32CFNetworkClientBox));
++    if(!box) return false;
++
++    const void *retainedInfo = context.retain
++        ? context.retain(context.info)
++        : context.info;
++    box->info = (void *)retainedInfo;
++    box->release = context.release;
++    box->callback = (uint32_t)(uintptr_t)clientCB;
++
++    /* Host consumes box even when native CFNetServiceSetClient rejects it. */
++    return LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceSetClient,
++        LC32_CFNETWORK_HOST(theService),
++        LC32_CFNETWORK_U32((uintptr_t)theService),
++        LC32_CFNETWORK_U32((uintptr_t)clientCB),
++        LC32_CFNETWORK_U32((uintptr_t)retainedInfo),
++        LC32_CFNETWORK_U32((uintptr_t)LC32CFNetworkClientBoxRelease),
++        LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
++        LC32_CFNETWORK_U32((uintptr_t)box)) != 0;
++}
++
++void CFNetServiceScheduleWithRunLoop(CFNetServiceRef theService,
++                                     CFRunLoopRef runLoop,
++                                     CFStringRef runLoopMode) {
++    if(!theService || !runLoop || !runLoopMode) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceScheduleWithRunLoop,
++        LC32_CFNETWORK_HOST(theService),
++        LC32_CFNETWORK_HOST(runLoop),
++        LC32_CFNETWORK_HOST(runLoopMode));
++}
++
++void CFNetServiceUnscheduleFromRunLoop(CFNetServiceRef theService,
++                                       CFRunLoopRef runLoop,
++                                       CFStringRef runLoopMode) {
++    if(!theService || !runLoop || !runLoopMode) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceUnscheduleFromRunLoop,
++        LC32_CFNETWORK_HOST(theService),
++        LC32_CFNETWORK_HOST(runLoop),
++        LC32_CFNETWORK_HOST(runLoopMode));
++}
++
++Boolean CFNetServiceResolveWithTimeout(CFNetServiceRef theService,
++                                       CFTimeInterval timeout,
++                                       CFStreamError *error) {
++    if(!theService) return false;
++    uint64_t timeoutBits = 0;
++    memcpy(&timeoutBits, &timeout, sizeof(timeoutBits));
++    return LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceResolveWithTimeout,
++        LC32_CFNETWORK_HOST(theService),
++        timeoutBits,
++        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
++}
++
++Boolean CFNetServiceRegisterWithOptions(CFNetServiceRef theService,
++                                        CFOptionFlags options,
++                                        CFStreamError *error) {
++    if(!theService || (options & ~(CFOptionFlags)UINT32_MAX)) return false;
++    return LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceRegisterWithOptions,
++        LC32_CFNETWORK_HOST(theService),
++        LC32_CFNETWORK_U32(options),
++        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
++}
++
++void CFNetServiceCancel(CFNetServiceRef theService) {
++    if(!theService) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceCancel,
++        LC32_CFNETWORK_HOST(theService));
++}
++
++CFNetServiceBrowserRef CFNetServiceBrowserCreate(
++        CFAllocatorRef alloc,
++        CFNetServiceBrowserClientCallBack clientCB,
++        CFNetServiceClientContext *clientContext) {
++    (void)alloc;
++    if(!clientCB) return NULL;
++
++    CFNetServiceClientContext context = {0, NULL, NULL, NULL, NULL};
++    if(clientContext) {
++        context = *clientContext;
++        if(context.version != 0) return NULL;
++    }
++    LC32CFNetworkClientBox *box =
++        (LC32CFNetworkClientBox *)calloc(1, sizeof(LC32CFNetworkClientBox));
++    if(!box) return NULL;
++
++    const void *retainedInfo = context.retain
++        ? context.retain(context.info)
++        : context.info;
++    box->info = (void *)retainedInfo;
++    box->release = context.release;
++    box->callback = (uint32_t)(uintptr_t)clientCB;
++
++    /* Host consumes box even if CFNetServiceBrowserCreate returns NULL. */
++    CFNetServiceBrowserRef browser =
++        (CFNetServiceBrowserRef)LC32_CFNETWORK_CALL(
++            LC32CFNetworkOpNetServiceBrowserCreate,
++            LC32_CFNETWORK_U32((uintptr_t)clientCB),
++            LC32_CFNETWORK_U32((uintptr_t)retainedInfo),
++            LC32_CFNETWORK_U32((uintptr_t)LC32CFNetworkClientBoxRelease),
++            LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
++            LC32_CFNETWORK_U32((uintptr_t)box),
++            LC32_CFNETWORK_U32((uintptr_t)[LC32CFNetServiceBrowserTrampoline class]),
++            LC32_CFNETWORK_U32((uintptr_t)@selector(lc32_invokeWithBox:flags:item:error:)));
++    if(browser) {
++        box->browser = (uint32_t)(uintptr_t)browser;
++    }
++    return browser;
++}
++
++void CFNetServiceBrowserInvalidate(CFNetServiceBrowserRef browser) {
++    if(!browser) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceBrowserInvalidate,
++        LC32_CFNETWORK_HOST(browser));
++}
++
++void CFNetServiceBrowserScheduleWithRunLoop(CFNetServiceBrowserRef browser,
++                                            CFRunLoopRef runLoop,
++                                            CFStringRef runLoopMode) {
++    if(!browser || !runLoop || !runLoopMode) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop,
++        LC32_CFNETWORK_HOST(browser),
++        LC32_CFNETWORK_HOST(runLoop),
++        LC32_CFNETWORK_HOST(runLoopMode));
++}
++
++void CFNetServiceBrowserUnscheduleFromRunLoop(CFNetServiceBrowserRef browser,
++                                              CFRunLoopRef runLoop,
++                                              CFStringRef runLoopMode) {
++    if(!browser || !runLoop || !runLoopMode) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop,
++        LC32_CFNETWORK_HOST(browser),
++        LC32_CFNETWORK_HOST(runLoop),
++        LC32_CFNETWORK_HOST(runLoopMode));
++}
++
++Boolean CFNetServiceBrowserSearchForDomains(CFNetServiceBrowserRef browser,
++                                            Boolean registrationDomains,
++                                            CFStreamError *error) {
++    if(!browser) return false;
++    return LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceBrowserSearchForDomains,
++        LC32_CFNETWORK_HOST(browser),
++        LC32_CFNETWORK_U32(registrationDomains != false),
++        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
++}
++
++Boolean CFNetServiceBrowserSearchForServices(CFNetServiceBrowserRef browser,
++                                             CFStringRef domain,
++                                             CFStringRef serviceType,
++                                             CFStreamError *error) {
++    if(!browser || !serviceType) return false;
++    return LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceBrowserSearchForServices,
++        LC32_CFNETWORK_HOST(browser),
++        LC32_CFNETWORK_HOST(domain),
++        LC32_CFNETWORK_HOST(serviceType),
++        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
++}
++
++void CFNetServiceBrowserStopSearch(CFNetServiceBrowserRef browser,
++                                   CFStreamError *error) {
++    if(!browser) return;
++    LC32_CFNETWORK_CALL(
++        LC32CFNetworkOpNetServiceBrowserStopSearch,
++        LC32_CFNETWORK_HOST(browser),
++        LC32_CFNETWORK_U32((uintptr_t)error));
++}
+diff --git a/GuestFrameworks/CFNetwork/LC32CFNetworkBridge.h b/GuestFrameworks/CFNetwork/LC32CFNetworkBridge.h
+index db011ea..529b331 100644
+--- a/GuestFrameworks/CFNetwork/LC32CFNetworkBridge.h
++++ b/GuestFrameworks/CFNetwork/LC32CFNetworkBridge.h
+@@ -5,7 +5,7 @@
+ 
+ enum {
+     LC32CFNetworkABIVersion = 1,
+-    LC32CFNetworkMaxSlots = 6,
++    LC32CFNetworkMaxSlots = 8,
+ };
+ 
+ typedef struct {
+@@ -74,6 +74,24 @@ typedef enum : uint32_t {
+     LC32CFNetworkOpReadStreamCreateForStreamedHTTPRequest = 57,
+     LC32CFNetworkOpHostStartInfoResolution = 58,
+     LC32CFNetworkOpHostCancelInfoResolution = 59,
++    LC32CFNetworkOpHostSetClient = 60,
++    LC32CFNetworkOpHostScheduleWithRunLoop = 61,
++    LC32CFNetworkOpHostUnscheduleFromRunLoop = 62,
++    LC32CFNetworkOpStreamCreatePairWithSocketToCFHost = 63,
++    LC32CFNetworkOpStreamCreatePairWithSocketToNetService = 64,
++    LC32CFNetworkOpNetServiceSetClient = 65,
++    LC32CFNetworkOpNetServiceScheduleWithRunLoop = 66,
++    LC32CFNetworkOpNetServiceUnscheduleFromRunLoop = 67,
++    LC32CFNetworkOpNetServiceResolveWithTimeout = 68,
++    LC32CFNetworkOpNetServiceRegisterWithOptions = 69,
++    LC32CFNetworkOpNetServiceCancel = 70,
++    LC32CFNetworkOpNetServiceBrowserCreate = 71,
++    LC32CFNetworkOpNetServiceBrowserInvalidate = 72,
++    LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop = 73,
++    LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop = 74,
++    LC32CFNetworkOpNetServiceBrowserSearchForDomains = 75,
++    LC32CFNetworkOpNetServiceBrowserSearchForServices = 76,
++    LC32CFNetworkOpNetServiceBrowserStopSearch = 77,
+ } LC32CFNetworkOpcode;
+ 
+ #endif
+diff --git a/GuestFrameworks/GLKit/GLKit+LC32Math.m b/GuestFrameworks/GLKit/GLKit+LC32Math.m
+index b290445..3bce32e 100644
+--- a/GuestFrameworks/GLKit/GLKit+LC32Math.m
++++ b/GuestFrameworks/GLKit/GLKit+LC32Math.m
+@@ -127,6 +127,9 @@ GLKMatrix4 GLKMatrix4InvertAndTranspose(
+ 
+ GLKVector3 GLKMathProject(GLKVector3 object, GLKMatrix4 model,
+         GLKMatrix4 projection, int *viewport) {
++    if(!viewport) {
++        return GLKVector3Make(0.0f, 0.0f, 0.0f);
++    }
+     GLKVector4 projected = GLKMatrix4MultiplyVector4(
+         GLKMatrix4Multiply(projection, model),
+         GLKVector4Make(object.x, object.y, object.z, 1.0f));
+@@ -141,10 +144,14 @@ GLKVector3 GLKMathProject(GLKVector3 object, GLKMatrix4 model,
+ 
+ GLKVector3 GLKMathUnproject(GLKVector3 window, GLKMatrix4 model,
+         GLKMatrix4 projection, int *viewport, bool *success) {
++    if(!viewport || viewport[2] == 0 || viewport[3] == 0) {
++        if(success) *success = false;
++        return GLKVector3Make(0.0f, 0.0f, 0.0f);
++    }
+     bool invertible = false;
+     GLKMatrix4 inverse = GLKMatrix4Invert(
+         GLKMatrix4Multiply(projection, model), &invertible);
+-    if(!invertible || viewport[2] == 0 || viewport[3] == 0) {
++    if(!invertible) {
+         if(success) *success = false;
+         return GLKVector3Make(0.0f, 0.0f, 0.0f);
+     }
+diff --git a/HostFrameworks/CFNetwork/CFNetwork.mm b/HostFrameworks/CFNetwork/CFNetwork.mm
+index fcd9d32..f68bfaf 100644
+--- a/HostFrameworks/CFNetwork/CFNetwork.mm
++++ b/HostFrameworks/CFNetwork/CFNetwork.mm
+@@ -4,10 +4,12 @@
+ #include "bridge.h"
+ #include "../../GuestFrameworks/CFNetwork/LC32CFNetworkBridge.h"
+ 
++#include <atomic>
+ #include <climits>
+ #include <cstdlib>
+ #include <cstdint>
+ #include <cstring>
++#include <mutex>
+ #include <netdb.h>
+ #include <strings.h>
+ #include <vector>
+@@ -149,6 +151,297 @@ bool WriteGuestCreatedObject(u32 guestAddress, CFTypeRef object) {
+         reinterpret_cast<char *>(&guestObject)) == 0;
+ }
+ 
++bool WriteGuestU32(u32 guestAddress, u32 value) {
++    return !guestAddress || (GuestRangeIsValid(guestAddress, sizeof(value)) &&
++        Dynarmic_mem_1write(guestAddress, sizeof(value),
++            reinterpret_cast<char *>(&value)) == 0);
++}
++
++bool IsOfflineModeEnabled() {
++    const char *offlineEnv = getenv("LC32_OFFLINE_MODE");
++    return offlineEnv != nullptr && offlineEnv[0] != '\0' &&
++        strcmp(offlineEnv, "0") != 0;
++}
++
++bool InvokeGuestVoidFunction(u32 function, const u32 *arguments,
++                             size_t argumentCount) {
++    if(!function || argumentCount >
++            LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS) {
++        return false;
++    }
++    if(Dynarmic_guest_thread_is_registered()) {
++        (void)LC32InvokeGuestC(function, false,
++            static_cast<int>(argumentCount),
++            const_cast<u32 *>(arguments));
++        return true;
++    }
++
++    LC32GuestBlockCallbackDescriptor descriptor = {};
++    descriptor.kind = LC32GuestBlockCallbackKindFunction;
++    descriptor.guestInvoke = function;
++    descriptor.argumentCount = static_cast<uint32_t>(argumentCount);
++    descriptor.resultKind = LC32GuestBlockValueVoid;
++    for(size_t index = 0; index < argumentCount; ++index) {
++        descriptor.arguments[index].kind = LC32GuestBlockValueUnsigned32;
++        descriptor.arguments[index].value = arguments[index];
++    }
++    return Dynarmic_submit_guest_function_callback(&descriptor);
++}
++
++class GuestStackCFStreamError {
++public:
++    explicit GuestStackCFStreamError(const CFStreamError *error) {
++        if(!error || !threadHandle.jit) return;
++        if(error->domain < INT32_MIN || error->domain > INT32_MAX) return;
++        std::array<std::uint32_t, 16> &registers =
++            threadHandle.jit->Regs();
++        originalStackPointer_ = registers[Reg::SP];
++        if(originalStackPointer_ < sizeof(uint64_t)) return;
++        guestAddress_ =
++            (originalStackPointer_ - sizeof(uint64_t)) & ~7u;
++        if(!GuestRangeIsValid(guestAddress_,
++                sizeof(LC32GuestCFStreamError))) {
++            guestAddress_ = 0;
++            return;
++        }
++        LC32GuestCFStreamError guestError = {
++            static_cast<int32_t>(error->domain), error->error,
++        };
++        registers[Reg::SP] = guestAddress_;
++        if(Dynarmic_mem_1write(guestAddress_, sizeof(guestError),
++                reinterpret_cast<char *>(&guestError)) != 0) {
++            registers[Reg::SP] = originalStackPointer_;
++            guestAddress_ = 0;
++        }
++    }
++
++    ~GuestStackCFStreamError() {
++        if(guestAddress_ && threadHandle.jit) {
++            threadHandle.jit->Regs()[Reg::SP] = originalStackPointer_;
++        }
++    }
++
++    GuestStackCFStreamError(const GuestStackCFStreamError &) = delete;
++    GuestStackCFStreamError &operator=(
++        const GuestStackCFStreamError &) = delete;
++
++    u32 address() const { return guestAddress_; }
++
++private:
++    u32 originalStackPointer_ = 0;
++    u32 guestAddress_ = 0;
++};
++
++struct LC32CFNetworkClientContext {
++    std::atomic<uint32_t> referenceCount{1};
++    std::mutex dispatchMutex;
++    u32 guestObject = 0;
++    u32 guestCallback = 0;
++    u32 guestInfo = 0;
++    u32 guestBoxRelease = 0;
++    u32 guestCopyDescription = 0;
++    u32 guestBox = 0;
++    u32 guestTrampolineClass = 0;
++    u32 guestTrampolineSel = 0;
++    const char *label = "LC32 CFNetwork client";
++};
++
++void ReleaseIncomingClientBox(u32 guestBoxRelease, u32 guestBox,
++                              const char *label) {
++    if(!guestBoxRelease || !guestBox) return;
++    const u32 arguments[] = {guestBox};
++    if(!InvokeGuestVoidFunction(guestBoxRelease, arguments, 1)) {
++        fprintf(stderr,
++            "LC32: could not release rejected %s context box 0x%08x\n",
++            label, guestBox);
++    }
++}
++
++void *RetainClientContext(void *rawContext) {
++    LC32CFNetworkClientContext *context =
++        static_cast<LC32CFNetworkClientContext *>(rawContext);
++    if(context) {
++        context->referenceCount.fetch_add(1, std::memory_order_relaxed);
++    }
++    return context;
++}
++
++void ReleaseClientContext(void *rawContext) {
++    LC32CFNetworkClientContext *context =
++        static_cast<LC32CFNetworkClientContext *>(rawContext);
++    if(!context || context->referenceCount.fetch_sub(
++            1, std::memory_order_acq_rel) != 1) {
++        return;
++    }
++    if(context->guestBoxRelease && context->guestBox) {
++        const u32 arguments[] = {context->guestBox};
++        if(!InvokeGuestVoidFunction(
++                context->guestBoxRelease, arguments, 1)) {
++            fprintf(stderr,
++                "LC32: could not dispatch %s context release 0x%08x\n",
++                context->label, context->guestBoxRelease);
++        }
++    }
++    delete context;
++}
++
++CFStringRef CopyClientContextDescription(void *rawContext) {
++    const LC32CFNetworkClientContext *context =
++        static_cast<const LC32CFNetworkClientContext *>(rawContext);
++    if(!context) {
++        return CFStringCreateCopy(
++            kCFAllocatorDefault, CFSTR("LC32 CFNetwork client"));
++    }
++    return CFStringCreateWithFormat(kCFAllocatorDefault, nullptr,
++        CFSTR("%s callback=0x%08x info=0x%08x description=0x%08x"),
++        context->label, context->guestCallback,
++        context->guestInfo, context->guestCopyDescription);
++}
++
++void HostClientCallback(CFHostRef, CFHostInfoType typeInfo,
++                        const CFStreamError *error, void *rawContext) {
++    LC32CFNetworkClientContext *context =
++        static_cast<LC32CFNetworkClientContext *>(rawContext);
++    if(!context || !context->guestCallback) return;
++
++    if(Dynarmic_guest_thread_is_registered()) {
++        GuestStackCFStreamError guestError(error);
++        const u32 arguments[] = {
++            context->guestObject,
++            static_cast<u32>(typeInfo),
++            error ? guestError.address() : 0u,
++            context->guestInfo,
++        };
++        (void)LC32InvokeGuestC(
++            context->guestCallback, false, 4, const_cast<u32 *>(arguments));
++        return;
++    }
++
++    std::lock_guard<std::mutex> lock(context->dispatchMutex);
++    u32 errorPtr = 0;
++    if(error && context->guestBox &&
++       WriteGuestCFStreamError(context->guestBox, *error)) {
++        errorPtr = context->guestBox;
++    }
++    const u32 arguments[] = {
++        context->guestObject,
++        static_cast<u32>(typeInfo),
++        errorPtr,
++        context->guestInfo,
++    };
++    if(!InvokeGuestVoidFunction(context->guestCallback, arguments, 4)) {
++        fprintf(stderr,
++            "LC32: could not dispatch CFHost client callback 0x%08x\n",
++            context->guestCallback);
++    }
++}
++
++void NetServiceClientCallback(CFNetServiceRef, CFStreamError *error,
++                              void *rawContext) {
++    LC32CFNetworkClientContext *context =
++        static_cast<LC32CFNetworkClientContext *>(rawContext);
++    if(!context || !context->guestCallback) return;
++
++    if(Dynarmic_guest_thread_is_registered()) {
++        GuestStackCFStreamError guestError(error);
++        const u32 arguments[] = {
++            context->guestObject,
++            error ? guestError.address() : 0u,
++            context->guestInfo,
++        };
++        (void)LC32InvokeGuestC(
++            context->guestCallback, false, 3, const_cast<u32 *>(arguments));
++        return;
++    }
++
++    std::lock_guard<std::mutex> lock(context->dispatchMutex);
++    u32 errorPtr = 0;
++    if(error && context->guestBox &&
++       WriteGuestCFStreamError(context->guestBox, *error)) {
++        errorPtr = context->guestBox;
++    }
++    const u32 arguments[] = {
++        context->guestObject,
++        errorPtr,
++        context->guestInfo,
++    };
++    if(!InvokeGuestVoidFunction(context->guestCallback, arguments, 3)) {
++        fprintf(stderr,
++            "LC32: could not dispatch CFNetService client callback 0x%08x\n",
++            context->guestCallback);
++    }
++}
++
++void NetServiceBrowserClientCallback(CFNetServiceBrowserRef browser,
++                                     CFOptionFlags flags,
++                                     CFTypeRef domainOrService,
++                                     CFStreamError *error,
++                                     void *rawContext) {
++    LC32CFNetworkClientContext *context =
++        static_cast<LC32CFNetworkClientContext *>(rawContext);
++    if(!context || !context->guestCallback) return;
++
++    if(Dynarmic_guest_thread_is_registered()) {
++        @autoreleasepool {
++            GuestStackCFStreamError guestError(error);
++            const u32 guestBrowser = GuestForBorrowedObject(browser);
++            const u32 guestItem = domainOrService
++                ? LC32GuestObjectForBorrowedHostResult(
++                    (__bridge id)domainOrService)
++                : 0;
++            const u32 arguments[] = {
++                guestBrowser,
++                static_cast<u32>(flags),
++                guestItem,
++                error ? guestError.address() : 0u,
++                context->guestInfo,
++            };
++            (void)LC32InvokeGuestC(
++                context->guestCallback, false, 5,
++                const_cast<u32 *>(arguments));
++        }
++        return;
++    }
++
++    if(!context->guestTrampolineClass || !context->guestTrampolineSel) {
++        fprintf(stderr,
++            "LC32: missing CFNetServiceBrowser trampoline for callback "
++            "0x%08x\n", context->guestCallback);
++        return;
++    }
++
++    std::lock_guard<std::mutex> lock(context->dispatchMutex);
++    u32 errorPtr = 0;
++    if(error && context->guestBox &&
++       WriteGuestCFStreamError(context->guestBox, *error)) {
++        errorPtr = context->guestBox;
++    }
++    if(domainOrService) CFRetain(domainOrService);
++    LC32GuestBlockCallbackDescriptor descriptor = {};
++    descriptor.kind = LC32GuestBlockCallbackKindSelector;
++    descriptor.guestBlock = context->guestTrampolineClass;
++    descriptor.guestInvoke = context->guestTrampolineSel;
++    descriptor.argumentCount = 4;
++    descriptor.resultKind = LC32GuestBlockValueVoid;
++    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[0].value = context->guestBox;
++    descriptor.arguments[1].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[1].value = static_cast<uint32_t>(flags);
++    descriptor.arguments[2].kind = LC32GuestBlockValueObject;
++    descriptor.arguments[2].value =
++        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(domainOrService));
++    descriptor.arguments[3].kind = LC32GuestBlockValueUnsigned32;
++    descriptor.arguments[3].value = errorPtr;
++    const bool submitted =
++        Dynarmic_submit_guest_selector_callback(&descriptor);
++    if(domainOrService) CFRelease(domainOrService);
++    if(!submitted) {
++        fprintf(stderr,
++            "LC32: could not dispatch CFNetServiceBrowser client callback "
++            "0x%08x\n", context->guestCallback);
++    }
++}
++
+ } // namespace
+ 
+ __BEGIN_DECLS
+@@ -466,9 +759,7 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
+             const u32 guestError = SlotU32(call, 2);
+             CFStreamError error = {};
+             if(!host || !ReadGuestCFStreamError(guestError, error)) return 0;
+-            const char *offlineEnv = getenv("LC32_OFFLINE_MODE");
+-            if(offlineEnv != nullptr && offlineEnv[0] != '\0' &&
+-               strcmp(offlineEnv, "0") != 0) {
++            if(IsOfflineModeEnabled()) {
+                 if(guestError) {
+                     error.domain = kCFStreamErrorDomainNetDB;
+                     error.error = EAI_NONAME;
+@@ -578,6 +869,391 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
+             return RequireSlots(call, 1) ? GuestForCreatedObject(
+                 CFNetServiceCreateTXTDataWithDictionary(kCFAllocatorDefault,
+                     SlotHostObject<CFDictionaryRef>(call, 0))) : 0;
++        case LC32CFNetworkOpHostSetClient: {
++            if(!RequireSlots(call, 7)) return 0;
++            CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
++            const u32 guestHost = SlotU32(call, 1);
++            const u32 guestCallback = SlotU32(call, 2);
++            if(!guestCallback) {
++                return host && CFHostSetClient(host, nullptr, nullptr);
++            }
++            const u32 guestInfo = SlotU32(call, 3);
++            const u32 guestBoxRelease = SlotU32(call, 4);
++            const u32 guestCopyDesc = SlotU32(call, 5);
++            const u32 guestBox = SlotU32(call, 6);
++            if(!host || !guestHost || !guestBox) {
++                ReleaseIncomingClientBox(
++                    guestBoxRelease, guestBox, "CFHost");
++                return 0;
++            }
++            LC32CFNetworkClientContext *context =
++                new(std::nothrow) LC32CFNetworkClientContext;
++            if(!context) {
++                ReleaseIncomingClientBox(
++                    guestBoxRelease, guestBox, "CFHost");
++                return 0;
++            }
++            context->guestObject = guestHost;
++            context->guestCallback = guestCallback;
++            context->guestInfo = guestInfo;
++            context->guestBoxRelease = guestBoxRelease;
++            context->guestCopyDescription = guestCopyDesc;
++            context->guestBox = guestBox;
++            context->label = "LC32 CFHost client";
++
++            CFHostClientContext nativeContext = {
++                0,
++                context,
++                RetainClientContext,
++                ReleaseClientContext,
++                context->guestCopyDescription
++                    ? CopyClientContextDescription : nullptr,
++            };
++            const Boolean result = CFHostSetClient(
++                host, HostClientCallback, &nativeContext);
++            ReleaseClientContext(context);
++            return result;
++        }
++        case LC32CFNetworkOpHostScheduleWithRunLoop:
++            if(RequireSlots(call, 3)) {
++                CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
++                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
++                if(host && runLoop && mode) {
++                    CFHostScheduleWithRunLoop(host, runLoop, mode);
++                }
++            }
++            return 0;
++        case LC32CFNetworkOpHostUnscheduleFromRunLoop:
++            if(RequireSlots(call, 3)) {
++                CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
++                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
++                if(host && runLoop && mode) {
++                    CFHostUnscheduleFromRunLoop(host, runLoop, mode);
++                }
++            }
++            return 0;
++        case LC32CFNetworkOpStreamCreatePairWithSocketToCFHost: {
++            if(!RequireSlots(call, 4)) return 0;
++            CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
++            const SInt32 port = static_cast<SInt32>(SlotU32(call, 1));
++            const u32 guestReadStream = SlotU32(call, 2);
++            const u32 guestWriteStream = SlotU32(call, 3);
++            if(!host || (!guestReadStream && !guestWriteStream) ||
++               (guestReadStream && guestWriteStream &&
++                    guestReadStream == guestWriteStream)) {
++                return 0;
++            }
++            if((guestReadStream && !WriteGuestU32(guestReadStream, 0)) ||
++               (guestWriteStream && !WriteGuestU32(guestWriteStream, 0))) {
++                return 0;
++            }
++            CFReadStreamRef readStream = nullptr;
++            CFWriteStreamRef writeStream = nullptr;
++            CFStreamCreatePairWithSocketToCFHost(
++                kCFAllocatorDefault, host, port,
++                guestReadStream ? &readStream : nullptr,
++                guestWriteStream ? &writeStream : nullptr);
++            if(!WriteGuestCreatedObject(guestReadStream, readStream)) {
++                if(writeStream) CFRelease(writeStream);
++                return 0;
++            }
++            return WriteGuestCreatedObject(guestWriteStream, writeStream);
++        }
++        case LC32CFNetworkOpStreamCreatePairWithSocketToNetService: {
++            if(!RequireSlots(call, 3)) return 0;
++            CFNetServiceRef service =
++                SlotHostObject<CFNetServiceRef>(call, 0);
++            const u32 guestReadStream = SlotU32(call, 1);
++            const u32 guestWriteStream = SlotU32(call, 2);
++            if(!service || (!guestReadStream && !guestWriteStream) ||
++               (guestReadStream && guestWriteStream &&
++                    guestReadStream == guestWriteStream)) {
++                return 0;
++            }
++            if((guestReadStream && !WriteGuestU32(guestReadStream, 0)) ||
++               (guestWriteStream && !WriteGuestU32(guestWriteStream, 0))) {
++                return 0;
++            }
++            CFReadStreamRef readStream = nullptr;
++            CFWriteStreamRef writeStream = nullptr;
++            CFStreamCreatePairWithSocketToNetService(
++                kCFAllocatorDefault, service,
++                guestReadStream ? &readStream : nullptr,
++                guestWriteStream ? &writeStream : nullptr);
++            if(!WriteGuestCreatedObject(guestReadStream, readStream)) {
++                if(writeStream) CFRelease(writeStream);
++                return 0;
++            }
++            return WriteGuestCreatedObject(guestWriteStream, writeStream);
++        }
++        case LC32CFNetworkOpNetServiceSetClient: {
++            if(!RequireSlots(call, 7)) return 0;
++            CFNetServiceRef service =
++                SlotHostObject<CFNetServiceRef>(call, 0);
++            const u32 guestService = SlotU32(call, 1);
++            const u32 guestCallback = SlotU32(call, 2);
++            if(!guestCallback) {
++                return service &&
++                    CFNetServiceSetClient(service, nullptr, nullptr);
++            }
++            const u32 guestInfo = SlotU32(call, 3);
++            const u32 guestBoxRelease = SlotU32(call, 4);
++            const u32 guestCopyDesc = SlotU32(call, 5);
++            const u32 guestBox = SlotU32(call, 6);
++            if(!service || !guestService || !guestBox) {
++                ReleaseIncomingClientBox(
++                    guestBoxRelease, guestBox, "CFNetService");
++                return 0;
++            }
++            LC32CFNetworkClientContext *context =
++                new(std::nothrow) LC32CFNetworkClientContext;
++            if(!context) {
++                ReleaseIncomingClientBox(
++                    guestBoxRelease, guestBox, "CFNetService");
++                return 0;
++            }
++            context->guestObject = guestService;
++            context->guestCallback = guestCallback;
++            context->guestInfo = guestInfo;
++            context->guestBoxRelease = guestBoxRelease;
++            context->guestCopyDescription = guestCopyDesc;
++            context->guestBox = guestBox;
++            context->label = "LC32 CFNetService client";
++
++            CFNetServiceClientContext nativeContext = {
++                0,
++                context,
++                RetainClientContext,
++                ReleaseClientContext,
++                context->guestCopyDescription
++                    ? CopyClientContextDescription : nullptr,
++            };
++            const Boolean result = CFNetServiceSetClient(
++                service, NetServiceClientCallback, &nativeContext);
++            ReleaseClientContext(context);
++            return result;
++        }
++        case LC32CFNetworkOpNetServiceScheduleWithRunLoop:
++            if(RequireSlots(call, 3)) {
++                CFNetServiceRef service =
++                    SlotHostObject<CFNetServiceRef>(call, 0);
++                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
++                if(service && runLoop && mode) {
++                    CFNetServiceScheduleWithRunLoop(service, runLoop, mode);
++                }
++            }
++            return 0;
++        case LC32CFNetworkOpNetServiceUnscheduleFromRunLoop:
++            if(RequireSlots(call, 3)) {
++                CFNetServiceRef service =
++                    SlotHostObject<CFNetServiceRef>(call, 0);
++                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
++                if(service && runLoop && mode) {
++                    CFNetServiceUnscheduleFromRunLoop(service, runLoop, mode);
++                }
++            }
++            return 0;
++        case LC32CFNetworkOpNetServiceResolveWithTimeout: {
++            if(!RequireSlots(call, 3)) return 0;
++            CFNetServiceRef service =
++                SlotHostObject<CFNetServiceRef>(call, 0);
++            CFTimeInterval timeout = 0.0;
++            const uint64_t timeoutBits = call.slots[1];
++            memcpy(&timeout, &timeoutBits, sizeof(timeout));
++            const u32 guestError = SlotU32(call, 2);
++            CFStreamError error = {};
++            if(!service || !ReadGuestCFStreamError(guestError, error)) {
++                return 0;
++            }
++            if(IsOfflineModeEnabled()) {
++                if(guestError) {
++                    error.domain = kCFStreamErrorDomainNetServices;
++                    error.error = kCFNetServicesErrorUnknown;
++                    (void)WriteGuestCFStreamError(guestError, error);
++                }
++                return 0;
++            }
++            Boolean result;
++            {
++                NativeCFHostResolutionScope scope;
++                result = CFNetServiceResolveWithTimeout(
++                    service, timeout, guestError ? &error : nullptr);
++            }
++            return WriteGuestCFStreamError(guestError, error) && result;
++        }
++        case LC32CFNetworkOpNetServiceRegisterWithOptions: {
++            if(!RequireSlots(call, 3)) return 0;
++            CFNetServiceRef service =
++                SlotHostObject<CFNetServiceRef>(call, 0);
++            const CFOptionFlags options =
++                static_cast<CFOptionFlags>(SlotU32(call, 1));
++            const u32 guestError = SlotU32(call, 2);
++            CFStreamError error = {};
++            if(!service || !ReadGuestCFStreamError(guestError, error)) {
++                return 0;
++            }
++            if(IsOfflineModeEnabled()) {
++                if(guestError) {
++                    error.domain = kCFStreamErrorDomainNetServices;
++                    error.error = kCFNetServicesErrorUnknown;
++                    (void)WriteGuestCFStreamError(guestError, error);
++                }
++                return 0;
++            }
++            Boolean result;
++            {
++                NativeCFHostResolutionScope scope;
++                result = CFNetServiceRegisterWithOptions(
++                    service, options, guestError ? &error : nullptr);
++            }
++            return WriteGuestCFStreamError(guestError, error) && result;
++        }
++        case LC32CFNetworkOpNetServiceCancel:
++            if(RequireSlots(call, 1)) {
++                CFNetServiceRef service =
++                    SlotHostObject<CFNetServiceRef>(call, 0);
++                if(service) CFNetServiceCancel(service);
++            }
++            return 0;
++        case LC32CFNetworkOpNetServiceBrowserCreate: {
++            if(!RequireSlots(call, 7)) return 0;
++            const u32 guestCallback = SlotU32(call, 0);
++            const u32 guestInfo = SlotU32(call, 1);
++            const u32 guestBoxRelease = SlotU32(call, 2);
++            const u32 guestCopyDesc = SlotU32(call, 3);
++            const u32 guestBox = SlotU32(call, 4);
++            const u32 guestTrampolineClass = SlotU32(call, 5);
++            const u32 guestTrampolineSel = SlotU32(call, 6);
++            if(!guestCallback || !guestBox) {
++                ReleaseIncomingClientBox(
++                    guestBoxRelease, guestBox, "CFNetServiceBrowser");
++                return 0;
++            }
++            LC32CFNetworkClientContext *context =
++                new(std::nothrow) LC32CFNetworkClientContext;
++            if(!context) {
++                ReleaseIncomingClientBox(
++                    guestBoxRelease, guestBox, "CFNetServiceBrowser");
++                return 0;
++            }
++            context->guestCallback = guestCallback;
++            context->guestInfo = guestInfo;
++            context->guestBoxRelease = guestBoxRelease;
++            context->guestCopyDescription = guestCopyDesc;
++            context->guestBox = guestBox;
++            context->guestTrampolineClass = guestTrampolineClass;
++            context->guestTrampolineSel = guestTrampolineSel;
++            context->label = "LC32 CFNetServiceBrowser client";
++
++            CFNetServiceClientContext nativeContext = {
++                0,
++                context,
++                RetainClientContext,
++                ReleaseClientContext,
++                context->guestCopyDescription
++                    ? CopyClientContextDescription : nullptr,
++            };
++            CFNetServiceBrowserRef browser = CFNetServiceBrowserCreate(
++                kCFAllocatorDefault, NetServiceBrowserClientCallback,
++                &nativeContext);
++            ReleaseClientContext(context);
++            return GuestForCreatedObject(browser);
++        }
++        case LC32CFNetworkOpNetServiceBrowserInvalidate:
++            if(RequireSlots(call, 1)) {
++                CFNetServiceBrowserRef browser =
++                    SlotHostObject<CFNetServiceBrowserRef>(call, 0);
++                if(browser) CFNetServiceBrowserInvalidate(browser);
++            }
++            return 0;
++        case LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop:
++            if(RequireSlots(call, 3)) {
++                CFNetServiceBrowserRef browser =
++                    SlotHostObject<CFNetServiceBrowserRef>(call, 0);
++                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
++                if(browser && runLoop && mode) {
++                    CFNetServiceBrowserScheduleWithRunLoop(
++                        browser, runLoop, mode);
++                }
++            }
++            return 0;
++        case LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop:
++            if(RequireSlots(call, 3)) {
++                CFNetServiceBrowserRef browser =
++                    SlotHostObject<CFNetServiceBrowserRef>(call, 0);
++                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
++                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
++                if(browser && runLoop && mode) {
++                    CFNetServiceBrowserUnscheduleFromRunLoop(
++                        browser, runLoop, mode);
++                }
++            }
++            return 0;
++        case LC32CFNetworkOpNetServiceBrowserSearchForDomains: {
++            if(!RequireSlots(call, 3)) return 0;
++            CFNetServiceBrowserRef browser =
++                SlotHostObject<CFNetServiceBrowserRef>(call, 0);
++            const Boolean registrationDomains = SlotU32(call, 1) != 0;
++            const u32 guestError = SlotU32(call, 2);
++            CFStreamError error = {};
++            if(!browser || !ReadGuestCFStreamError(guestError, error)) {
++                return 0;
++            }
++            if(IsOfflineModeEnabled()) {
++                if(guestError) {
++                    error.domain = kCFStreamErrorDomainNetServices;
++                    error.error = kCFNetServicesErrorUnknown;
++                    (void)WriteGuestCFStreamError(guestError, error);
++                }
++                return 0;
++            }
++            const Boolean result = CFNetServiceBrowserSearchForDomains(
++                browser, registrationDomains, guestError ? &error : nullptr);
++            return WriteGuestCFStreamError(guestError, error) && result;
++        }
++        case LC32CFNetworkOpNetServiceBrowserSearchForServices: {
++            if(!RequireSlots(call, 4)) return 0;
++            CFNetServiceBrowserRef browser =
++                SlotHostObject<CFNetServiceBrowserRef>(call, 0);
++            CFStringRef domain = SlotHostObject<CFStringRef>(call, 1);
++            CFStringRef serviceType = SlotHostObject<CFStringRef>(call, 2);
++            const u32 guestError = SlotU32(call, 3);
++            CFStreamError error = {};
++            if(!browser || !serviceType ||
++               !ReadGuestCFStreamError(guestError, error)) {
++                return 0;
++            }
++            if(IsOfflineModeEnabled()) {
++                if(guestError) {
++                    error.domain = kCFStreamErrorDomainNetServices;
++                    error.error = kCFNetServicesErrorUnknown;
++                    (void)WriteGuestCFStreamError(guestError, error);
++                }
++                return 0;
++            }
++            const Boolean result = CFNetServiceBrowserSearchForServices(
++                browser, domain, serviceType, guestError ? &error : nullptr);
++            return WriteGuestCFStreamError(guestError, error) && result;
++        }
++        case LC32CFNetworkOpNetServiceBrowserStopSearch: {
++            if(!RequireSlots(call, 2)) return 0;
++            CFNetServiceBrowserRef browser =
++                SlotHostObject<CFNetServiceBrowserRef>(call, 0);
++            const u32 guestError = SlotU32(call, 1);
++            CFStreamError error = {};
++            if(!browser || !ReadGuestCFStreamError(guestError, error)) {
++                return 0;
++            }
++            CFNetServiceBrowserStopSearch(
++                browser, guestError ? &error : nullptr);
++            (void)WriteGuestCFStreamError(guestError, error);
++            return 0;
++        }
+     }
+     return 0;
+ }

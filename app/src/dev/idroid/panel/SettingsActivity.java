@@ -1689,7 +1689,9 @@ public final class SettingsActivity extends Activity {
                             .setMessage(R.string.settings_liveexec32_warning)
                             .setNegativeButton(android.R.string.cancel, null)
                             .setPositiveButton(R.string.settings_liveexec32_enable, (dialog, which) -> {
-                                if (LiveExec32Runtime.isInstalled(root)) {
+                                String stamp = GuestFiles.bundledLiveExec32Stamp(this);
+                                if (LiveExec32Runtime.isInstalled(root)
+                                        && !LiveExec32Runtime.needsUpgrade(root, stamp)) {
                                     prefs.edit().putBoolean(lc32Key, true).apply();
                                     render();
                                 } else {

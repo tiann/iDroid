@@ -1,0 +1,872 @@
+From eecfcca8a32be369bdd5c282d7568b371c1165b6 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:32:33 -0700
+Subject: [PATCH 47/47] LC32: fix mem_write const & log.m crash, populate
+ commpage time & global.env, add kevent64/getfsstat/aio/sysctl & IOKit
+ pack-ramdisk
+
+---
+ GuestMakefile/pack-ramdisk.sh                |  52 ++--
+ HostFrameworks/LC32/LiveExec32Shared.cpp     |  12 +-
+ HostFrameworks/LC32/darwin_file_syscalls.cpp | 235 +++++++++++++++++-
+ HostFrameworks/LC32/darwin_file_syscalls.h   |   3 +
+ HostFrameworks/LC32/dynarmic_callbacks.cpp   |  35 +++
+ HostFrameworks/LC32/dynarmic_syscalls.cpp    | 242 ++++++++++++++++++-
+ HostFrameworks/LC32/dynarmic_syscalls.h      |   5 +
+ HostFrameworks/LC32/log.m                    |   9 +-
+ 8 files changed, 563 insertions(+), 30 deletions(-)
+
+diff --git a/GuestMakefile/pack-ramdisk.sh b/GuestMakefile/pack-ramdisk.sh
+index c5c7aa9..b050dd2 100755
+--- a/GuestMakefile/pack-ramdisk.sh
++++ b/GuestMakefile/pack-ramdisk.sh
+@@ -188,6 +188,22 @@ for source_dir in \
+     framework_names="$framework_names $framework_name"
+ done
+ 
++ensure_compatibility_symlink() {
++    link_path=$1
++    link_target=$2
++    if [ -L "$link_path" ]; then
++        if [ "$(readlink "$link_path")" != "$link_target" ]; then
++            echo "Unexpected compatibility symlink: $link_path" >&2
++            exit 1
++        fi
++    elif [ -e "$link_path" ]; then
++        echo "Refusing to replace non-symlink path: $link_path" >&2
++        exit 1
++    else
++        ln -s "$link_target" "$link_path"
++    fi
++}
++
+ for framework_name in $framework_names; do
+     source_dir="$REPO_ROOT/GuestFrameworks/$framework_name"
+     if [ ! -d "$source_dir" ]; then
+@@ -195,6 +211,7 @@ for framework_name in $framework_names; do
+     fi
+     source_binary="$BUILD_ROOT/$framework_name.framework/$framework_name"
+ 
++    relative_binary=""
+     case "$framework_name" in
+         AVFAudio)
+             relative_bundle=System/Library/Frameworks/AVFAudio.framework
+@@ -202,6 +219,10 @@ for framework_name in $framework_names; do
+         FileProvider)
+             relative_bundle=System/Library/PrivateFrameworks/FileProvider.framework
+             ;;
++        IOKit)
++            relative_bundle=System/Library/Frameworks/IOKit.framework
++            relative_binary="$relative_bundle/Versions/A/$framework_name"
++            ;;
+         LC32)
+             relative_bundle=System/Library/Frameworks/LC32.framework
+             ;;
+@@ -209,6 +230,9 @@ for framework_name in $framework_names; do
+             relative_bundle="System/Library/Frameworks/$framework_name.framework"
+             ;;
+     esac
++    if [ -z "$relative_binary" ]; then
++        relative_binary="$relative_bundle/$framework_name"
++    fi
+ 
+     if [ "$framework_name" = LC32 ]; then
+         source_plist="$REPO_ROOT/GuestFrameworks/LC32/Info.plist"
+@@ -221,9 +245,9 @@ for framework_name in $framework_names; do
+         source_plist="$FRAMEWORK_INFO_ROOT/$framework_name.plist"
+     fi
+ 
+-    expected_id="/$relative_bundle/$framework_name"
++    expected_id="/$relative_binary"
+     destination_bundle="$RAMDISK_ROOT/$relative_bundle"
+-    destination_binary="$destination_bundle/$framework_name"
++    destination_binary="$RAMDISK_ROOT/$relative_binary"
+ 
+     if [ ! -f "$source_binary" ]; then
+         echo "Missing built framework: $source_binary" >&2
+@@ -244,7 +268,7 @@ for framework_name in $framework_names; do
+         exit 1
+     fi
+ 
+-    install -d -m 0755 "$destination_bundle"
++    install -d -m 0755 "$destination_bundle" "$(dirname "$destination_binary")"
+     if [ "$source_plist" != "$destination_bundle/Info.plist" ]; then
+         install -m 0644 "$source_plist" "$destination_bundle/Info.plist"
+     fi
+@@ -257,6 +281,12 @@ for framework_name in $framework_names; do
+     framework_count=$((framework_count + 1))
+ done
+ 
++iokit_bundle="$RAMDISK_ROOT/System/Library/Frameworks/IOKit.framework"
++if [ -f "$iokit_bundle/Versions/A/IOKit" ]; then
++    ensure_compatibility_symlink "$iokit_bundle/Versions/Current" A
++    ensure_compatibility_symlink "$iokit_bundle/IOKit" Versions/A/IOKit
++fi
++
+ avfaudio_link="$RAMDISK_ROOT/System/Library/Frameworks/AVFoundation.framework/libAVFAudio.dylib"
+ avfaudio_target=Frameworks/AVFAudio.framework/AVFAudio
+ avfaudio_compat_bundle="$RAMDISK_ROOT/System/Library/Frameworks/AVFoundation.framework/Frameworks/AVFAudio.framework"
+@@ -308,22 +338,6 @@ install -d -m 0755 "$RAMDISK_ROOT/usr/local/OpenSourceLicenses"
+ install -m 0644 "$libiconv_license_source" \
+     "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/libiconv.txt"
+ 
+-ensure_compatibility_symlink() {
+-    link_path=$1
+-    link_target=$2
+-    if [ -L "$link_path" ]; then
+-        if [ "$(readlink "$link_path")" != "$link_target" ]; then
+-            echo "Unexpected libiconv compatibility symlink: $link_path" >&2
+-            exit 1
+-        fi
+-    elif [ -e "$link_path" ]; then
+-        echo "Refusing to replace non-symlink path: $link_path" >&2
+-        exit 1
+-    else
+-        ln -s "$link_target" "$link_path"
+-    fi
+-}
+-
+ ensure_compatibility_symlink \
+     "$RAMDISK_ROOT/usr/lib/libiconv.2.4.0.dylib" libiconv.2.dylib
+ ensure_compatibility_symlink \
+diff --git a/HostFrameworks/LC32/LiveExec32Shared.cpp b/HostFrameworks/LC32/LiveExec32Shared.cpp
+index 391d3be..98e83eb 100644
+--- a/HostFrameworks/LC32/LiveExec32Shared.cpp
++++ b/HostFrameworks/LC32/LiveExec32Shared.cpp
+@@ -1769,6 +1769,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+         LC32ApplyEnvFileIfPresent(
+             "/private/var/idroid/lc32-env/" + bundleID + ".env", &envFileKeys);
+     }
++    LC32ApplyEnvFileIfPresent(
++        "/private/var/idroid/lc32-env/global.env", &envFileKeys);
+     LC32ApplyBuiltInBundleQuirks(bundleID);
+ 
+     /* Publish the executable only after its load commands have populated the
+@@ -1889,10 +1891,12 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
+         }
+     }
+     sharedHandle.ucb->MemoryWrite32(commpage + 0x38, memoryLimitBytes); // max memory size
+-    // TODO: mach time stuff
+-    //sharedHandle.ucb->MemoryWrite64(commpage + 0x40, 0x4141414141414141); // FIXME
+-    //sharedHandle.ucb->MemoryWrite64(commpage + 0x80, 0x41414141); // FIXME
+-    sharedHandle.ucb->MemoryWrite64(commpage + 0x84, 1); // dev firmware
++    // _COMM_PAGE_TIME_DATA_START (+0x40) stays zeroed from MAP_ANONYMOUS
++    // (nt_generation=0, gtod_generation=0) so libc falls back safely.
++    const uint32_t approxTime = static_cast<uint32_t>(time(nullptr));
++    sharedHandle.ucb->MemoryWrite32(commpage + 0x80, approxTime); // _COMM_PAGE_APPROX_TIME
++    sharedHandle.ucb->MemoryWrite32(commpage + 0x84, 0);          // zero upper word (no overlap with +0x88)
++    sharedHandle.ucb->MemoryWrite8(commpage + 0x88, 0);           // _COMM_PAGE_APPROX_TIME_SUPPORTED = 0
+     
+     // allocate stack guards and stack buffer for dyld
+     constexpr u32 InvalidGuestMapping = static_cast<u32>(-1);
+diff --git a/HostFrameworks/LC32/darwin_file_syscalls.cpp b/HostFrameworks/LC32/darwin_file_syscalls.cpp
+index a190fec..8bdb63f 100644
+--- a/HostFrameworks/LC32/darwin_file_syscalls.cpp
++++ b/HostFrameworks/LC32/darwin_file_syscalls.cpp
+@@ -2,6 +2,7 @@
+ #include "dynarmic_syscalls.h"
+ #include "darwin_file_syscalls.h"
+ 
++#include <aio.h>
+ #include <limits.h>
+ #include <poll.h>
+ #include <stddef.h>
+@@ -49,6 +50,7 @@ static_assert(offsetof(GuestAiocb, fileDescriptor) == 0 &&
+ struct GuestAioCompletion {
+     int error = EINPROGRESS;
+     int32_t result = -1;
++    int fileDescriptor = -1;
+ };
+ 
+ std::mutex guestAioOperationsMutex;
+@@ -838,7 +840,8 @@ int guest_aio_read(u32 guest_control_block) {
+         std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
+         try {
+             const auto inserted = guestAioOperations.emplace(
+-                guest_control_block, GuestAioCompletion{});
++                guest_control_block,
++                GuestAioCompletion{EINPROGRESS, -1, controlBlock.fileDescriptor});
+             if (!inserted.second) {
+                 return return_with_carry_direct(EAGAIN, true);
+             }
+@@ -900,6 +903,236 @@ int guest_aio_read(u32 guest_control_block) {
+     return return_with_carry_direct(0, false);
+ }
+ 
++int guest_aio_write(u32 guest_control_block) {
++    GuestAiocb controlBlock = {};
++    if (!read_guest_memory_with_permissions(
++            guest_control_block, &controlBlock,
++            sizeof(controlBlock), PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++
++    if (controlBlock.notificationType != SIGEV_NONE) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    const off_t offset = GuestAiocbOffset(controlBlock);
++    if (controlBlock.buffer == 0 || offset < 0) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (controlBlock.byteCount > INT_MAX) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (controlBlock.byteCount > LC32MaximumStagedIOBytes) {
++        return return_with_carry_direct(EAGAIN, true);
++    }
++
++    errno = 0;
++    const int descriptorFlags = fcntl(
++        controlBlock.fileDescriptor, F_GETFL);
++    if (descriptorFlags == -1) {
++        return return_with_carry_direct(
++            errno != 0 ? errno : EBADF, true);
++    }
++    if ((descriptorFlags & O_ACCMODE) == O_RDONLY) {
++        return return_with_carry_direct(EBADF, true);
++    }
++    struct stat descriptorStatus = {};
++    if (fstat(controlBlock.fileDescriptor, &descriptorStatus) != 0) {
++        return return_with_carry_direct(
++            errno != 0 ? errno : EBADF, true);
++    }
++    if (S_ISFIFO(descriptorStatus.st_mode) ||
++            S_ISSOCK(descriptorStatus.st_mode)) {
++        return return_with_carry_direct(ESPIPE, true);
++    }
++
++    std::vector<char> buffer;
++    try {
++        buffer.resize(controlBlock.byteCount);
++    } catch (const std::bad_alloc &) {
++        return return_with_carry_direct(EAGAIN, true);
++    }
++    if (controlBlock.byteCount != 0 && !read_guest_memory_with_permissions(
++            controlBlock.buffer, buffer.data(),
++            buffer.size(), PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
++        try {
++            const auto inserted = guestAioOperations.emplace(
++                guest_control_block,
++                GuestAioCompletion{EINPROGRESS, -1, controlBlock.fileDescriptor});
++            if (!inserted.second) {
++                return return_with_carry_direct(EAGAIN, true);
++            }
++        } catch (const std::bad_alloc &) {
++            return return_with_carry_direct(EAGAIN, true);
++        }
++    }
++
++    const bool appendMode = (descriptorFlags & O_APPEND) != 0;
++    struct HostResult {
++        ssize_t value;
++        int error;
++    };
++    const bool workqueue_may_block = NativeGuestWorkqueueIsCurrent();
++    if (workqueue_may_block) {
++        NativeGuestWorkqueueHostBlockEnter();
++    }
++    const HostResult hostResult = debugger_aware_host_wait(
++        [&] {
++            errno = 0;
++            const ssize_t value = appendMode
++                ? write(controlBlock.fileDescriptor,
++                    buffer.empty() ? nullptr : buffer.data(),
++                    buffer.size())
++                : pwrite(controlBlock.fileDescriptor,
++                    buffer.empty() ? nullptr : buffer.data(),
++                    buffer.size(), offset);
++            return HostResult{
++                value,
++                value < 0 ? (errno != 0 ? errno : EIO) : 0,
++            };
++        },
++        HostResult{-1, EINTR});
++    if (workqueue_may_block) {
++        NativeGuestWorkqueueHostBlockExit();
++    }
++
++    int completionError = hostResult.error;
++    int32_t completionResult = -1;
++    if (completionError == 0) {
++        if (hostResult.value < 0 || hostResult.value > INT32_MAX) {
++            completionError = EIO;
++        } else {
++            completionResult = static_cast<int32_t>(hostResult.value);
++        }
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
++        auto operation = guestAioOperations.find(guest_control_block);
++        if (operation != guestAioOperations.end()) {
++            operation->second.error = completionError;
++            operation->second.result = completionResult;
++        }
++    }
++    return return_with_carry_direct(0, false);
++}
++
++int guest_aio_suspend(u32 guest_list, int nent, u32 guest_timeout) {
++    constexpr int MaximumAioSuspendEntries = 1024;
++    if (nent < 0 || nent > MaximumAioSuspendEntries) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (nent == 0) {
++        return return_with_carry_direct(0, false);
++    }
++
++    bool hasTimeout = false;
++    std::chrono::steady_clock::time_point deadline = {};
++    if (guest_timeout != 0) {
++        timespec_32 guestTimeout = {};
++        if (!read_guest_memory_with_permissions(
++                guest_timeout, &guestTimeout,
++                sizeof(guestTimeout), PROT_READ)) {
++            return return_with_carry_direct(EFAULT, true);
++        }
++        if (guestTimeout.tv_sec < 0 || guestTimeout.tv_nsec < 0 ||
++                guestTimeout.tv_nsec >= 1000000000) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        hasTimeout = true;
++        deadline = std::chrono::steady_clock::now() +
++            std::chrono::seconds(guestTimeout.tv_sec) +
++            std::chrono::nanoseconds(guestTimeout.tv_nsec);
++    }
++
++    std::vector<u32> entries(static_cast<size_t>(nent), 0);
++    if (!read_guest_memory_with_permissions(
++            guest_list, entries.data(),
++            entries.size() * sizeof(u32), PROT_READ)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++
++    auto hasInProgressOnly = [&] {
++        std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
++        bool sawInProgress = false;
++        for (u32 entry : entries) {
++            if (entry == 0) {
++                continue;
++            }
++            const auto it = guestAioOperations.find(entry);
++            if (it == guestAioOperations.end()) {
++                return false;
++            }
++            if (it->second.error != EINPROGRESS) {
++                return false;
++            }
++            sawInProgress = true;
++        }
++        return sawInProgress;
++    };
++
++    if (!hasInProgressOnly()) {
++        return return_with_carry_direct(0, false);
++    }
++
++    const bool workqueue_may_block = NativeGuestWorkqueueIsCurrent();
++    if (workqueue_may_block) {
++        NativeGuestWorkqueueHostBlockEnter();
++    }
++    const int waitResult = debugger_aware_host_wait(
++        [&] {
++            while (hasInProgressOnly()) {
++                if (hasTimeout &&
++                        std::chrono::steady_clock::now() >= deadline) {
++                    return return_with_carry_direct(EAGAIN, true);
++                }
++                struct timespec sleepInterval = {0, 1000000};
++                nanosleep(&sleepInterval, nullptr);
++            }
++            return return_with_carry_direct(0, false);
++        },
++        return_with_carry_direct(EINTR, true));
++    if (workqueue_may_block) {
++        NativeGuestWorkqueueHostBlockExit();
++    }
++    return waitResult;
++}
++
++int guest_aio_cancel(int fildes, u32 guest_control_block) {
++    errno = 0;
++    if (fcntl(fildes, F_GETFL) == -1) {
++        return return_with_carry_direct(
++            errno != 0 ? errno : EBADF, true);
++    }
++
++    std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
++    if (guest_control_block != 0) {
++        const auto operation = guestAioOperations.find(guest_control_block);
++        if (operation == guestAioOperations.end()) {
++            return return_with_carry_direct(AIO_ALLDONE, false);
++        }
++        if (operation->second.fileDescriptor != fildes) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        if (operation->second.error == EINPROGRESS) {
++            return return_with_carry_direct(AIO_NOTCANCELED, false);
++        }
++        return return_with_carry_direct(AIO_ALLDONE, false);
++    }
++
++    for (const auto &entry : guestAioOperations) {
++        if (entry.second.fileDescriptor == fildes &&
++                entry.second.error == EINPROGRESS) {
++            return return_with_carry_direct(AIO_NOTCANCELED, false);
++        }
++    }
++    return return_with_carry_direct(AIO_ALLDONE, false);
++}
++
+ int guest_aio_error(u32 guest_control_block) {
+     std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
+     const auto operation = guestAioOperations.find(guest_control_block);
+diff --git a/HostFrameworks/LC32/darwin_file_syscalls.h b/HostFrameworks/LC32/darwin_file_syscalls.h
+index f008ad7..ef09505 100644
+--- a/HostFrameworks/LC32/darwin_file_syscalls.h
++++ b/HostFrameworks/LC32/darwin_file_syscalls.h
+@@ -51,6 +51,9 @@ ssize_t guest_pwrite(int syscall_number, int fildes,
+                      off_t offset);
+ 
+ int guest_aio_read(u32 guest_control_block);
++int guest_aio_write(u32 guest_control_block);
++int guest_aio_suspend(u32 guest_list, int nent, u32 guest_timeout);
++int guest_aio_cancel(int fildes, u32 guest_control_block);
+ int guest_aio_error(u32 guest_control_block);
+ int guest_aio_return(u32 guest_control_block);
+ void ClearGuestAioOperations();
+diff --git a/HostFrameworks/LC32/dynarmic_callbacks.cpp b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+index d20c6b7..a66edac 100644
+--- a/HostFrameworks/LC32/dynarmic_callbacks.cpp
++++ b/HostFrameworks/LC32/dynarmic_callbacks.cpp
+@@ -2185,6 +2185,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                     case SYS_proc_info:
+                     case SYS_bsdthread_register:
+                     case SYS_guarded_open_dprotected_np:
++                    case SYS_kevent64:
+                         spilledWords = 1;
+                         break;
+                     case SYS_kevent_qos:
+@@ -2497,6 +2498,18 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+             case SYS_aio_read:
+                 cpu->Regs()[0] = guest_aio_read(cpu->Regs()[0]);
+                 break;
++            case SYS_aio_write: // 319
++                cpu->Regs()[0] = guest_aio_write(cpu->Regs()[0]);
++                break;
++            case SYS_aio_suspend: // 315
++                cpu->Regs()[0] = guest_aio_suspend(
++                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
++                    cpu->Regs()[2]);
++                break;
++            case SYS_aio_cancel: // 316
++                cpu->Regs()[0] = guest_aio_cancel(
++                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
++                break;
+             case SYS_connect: // 98
+             case SYS_connect_nocancel: // 409
+                 cpu->Regs()[0] = guest_connect(
+@@ -3034,6 +3047,20 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                 cpu->Regs()[0] = guest_fstatfs(
+                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
+                 break;
++            case SYS_getfsstat: // 18
++                cpu->Regs()[0] = guest_getfsstat(
++                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
++                    static_cast<int>(cpu->Regs()[2]));
++                break;
++            case SYS_getfsstat64: // 347
++                cpu->Regs()[0] = guest_getfsstat64(
++                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
++                    static_cast<int>(cpu->Regs()[2]));
++                break;
++            case SYS_getattrlistbulk: // 461
++                cpu->Regs()[0] =
++                    return_with_carry_direct(ENOTSUP, true);
++                break;
+             case SYS_fsgetpath: // 427
+                 cpu->Regs()[0] =
+                     return_with_carry_direct(ENOTSUP, true);
+@@ -3083,6 +3110,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
+                     cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
+                     cpu->Regs()[5]);
+                 break;
++            case SYS_kevent64: // 369
++                /* r4/r5/r6 hold nevents, flags, and timeout in armv7 SVC ABI. */
++                cpu->Regs()[0] = guest_kevent64(
++                    static_cast<int>(cpu->Regs()[0]),
++                    cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
++                    cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
++                    cpu->Regs()[5], cpu->Regs()[6]);
++                break;
+             case SYS_bsdthread_register:
+                 cpu->Regs()[0] = guest_bsdthread_register(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4], cpu->Regs()[5] | ((u64)cpu->Regs()[6] << 32));
+                 break;
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.cpp b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+index 688cb3c..e7bc472 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.cpp
++++ b/HostFrameworks/LC32/dynarmic_syscalls.cpp
+@@ -471,6 +471,13 @@ static bool HandleGuestSysctlByName(
+             value, sizeof(value), guest_oldp, guest_oldlenp);
+         return true;
+     }
++    if (strcmp(name, "kern.usrstack") == 0 ||
++            strcmp(name, "kern.usrstack32") == 0) {
++        const uint32_t value = 0x80100000u;
++        *outResult = WriteGuestSysctlValue(
++            &value, sizeof(value), guest_oldp, guest_oldlenp);
++        return true;
++    }
+     if (strcmp(name, "kern.version") == 0) {
+         const char value[] =
+             "Darwin Kernel Version 16.7.0: Mon Jun 19 20:09:20 PDT 2017; "
+@@ -502,6 +509,11 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+             else if(host_name[1] == KERN_OSRELEASE) mappedName = "kern.osrelease";
+             else if(host_name[1] == KERN_OSVERSION) mappedName = "kern.osversion";
+             else if(host_name[1] == KERN_HOSTNAME) mappedName = "kern.hostname";
++#ifdef KERN_USRSTACK32
++            else if(host_name[1] == KERN_USRSTACK32) mappedName = "kern.usrstack";
++#else
++            else if(host_name[1] == 35) mappedName = "kern.usrstack";
++#endif
+         } else if(host_name[0] == CTL_HW) {
+             if(host_name[1] == HW_MACHINE) mappedName = "hw.machine";
+             else if(host_name[1] == HW_MODEL) mappedName = "hw.model";
+@@ -557,7 +569,9 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+      */
+     constexpr int GuestCtlKern = 1;
+     constexpr int GuestKernProc = 14;
++    constexpr int GuestKernProcAll = 0;
+     constexpr int GuestKernProcPid = 1;
++    constexpr int GuestKernProcUid = 3;
+     constexpr u32 GuestKinfoProc32Size = 492;
+     constexpr size_t GuestExternProcFlagOffset = 16;
+     constexpr size_t GuestExternProcStatusOffset = 20;
+@@ -565,9 +579,9 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+     constexpr size_t GuestExternProcOriginalParentPidOffset = 28;
+     constexpr int GuestProcessFlagLp64 = 0x00000004;
+     constexpr int GuestProcessFlagTraced = 0x00000800;
+-    if(namelen == 4 && host_name[0] == GuestCtlKern &&
+-            host_name[1] == GuestKernProc &&
+-            host_name[2] == GuestKernProcPid && !guest_newp && newlen == 0) {
++
++    auto writeTranslatedKinfoProc32 = [&](const int *queryName,
++            u_int queryNamelen, bool emptyResult) -> int {
+         if(guest_oldp && !guest_oldlenp) {
+             return return_with_carry_direct(EFAULT, true);
+         }
+@@ -579,10 +593,20 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+             return return_with_carry_direct(EFAULT, true);
+         }
+ 
++        if(emptyResult) {
++            u32 zeroLength = 0;
++            if(guest_oldlenp && Dynarmic_mem_1write(
++                    guest_oldlenp, sizeof(zeroLength),
++                    reinterpret_cast<char *>(&zeroLength)) != 0) {
++                return return_with_carry_direct(EFAULT, true);
++            }
++            return return_with_carry_direct(0, false);
++        }
++
+         struct kinfo_proc hostProcess = {};
+         size_t hostLength = sizeof(hostProcess);
+         const int hostResult = syscallRetCarry(
+-            SYS_sysctl, host_name, namelen,
++            SYS_sysctl, queryName, queryNamelen,
+             &hostProcess, &hostLength, nullptr, 0, 0);
+         if(threadHandle.cpsr->hasCarry()) return hostResult;
+ 
+@@ -624,6 +648,26 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
+             return return_with_carry_direct(EFAULT, true);
+         }
+         return return_with_carry_direct(0, false);
++    };
++
++    if(namelen == 4 && host_name[0] == GuestCtlKern &&
++            host_name[1] == GuestKernProc &&
++            host_name[2] == GuestKernProcPid && !guest_newp && newlen == 0) {
++        return writeTranslatedKinfoProc32(host_name, namelen, false);
++    }
++    if(namelen >= 3 && namelen <= 4 && host_name[0] == GuestCtlKern &&
++            host_name[1] == GuestKernProc &&
++            (host_name[2] == GuestKernProcAll ||
++             (host_name[2] == GuestKernProcUid && namelen == 4)) &&
++            !guest_newp && newlen == 0) {
++        const bool emptyResult = host_name[2] == GuestKernProcUid &&
++            static_cast<uid_t>(host_name[3]) != getuid() &&
++            static_cast<uid_t>(host_name[3]) != geteuid();
++        int selfName[4] = {
++            GuestCtlKern, GuestKernProc, GuestKernProcPid,
++            static_cast<int>(getpid())
++        };
++        return writeTranslatedKinfoProc32(selfName, 4, emptyResult);
+     }
+ 
+     GuestSysctlStorage storage;
+@@ -2061,7 +2105,7 @@ guest_mach_msg_trap(u32 guest_msg,
+             }
+             if (Dynarmic_mem_1write(
+                     guestPage, sizeof(cpuTicks),
+-                    reinterpret_cast<const char *>(cpuTicks.data())) != 0) {
++                    reinterpret_cast<char *>(cpuTicks.data())) != 0) {
+                 (void)Dynarmic_munmap(guestPage, DYN_PAGE_SIZE);
+                 writeError(KERN_FAILURE);
+                 break;
+@@ -5311,6 +5355,74 @@ int guest_fstatfs(int fildes, u32 guest_buf) {
+     return result;
+ }
+ 
++static int QuerySanitizedRootStatfs64(struct statfs &hostBuf) {
++    hostBuf = {};
++    char hostRoot[PATH_MAX] = {};
++    if (sharedHandle.fs != nullptr &&
++            sharedHandle.fs->pathGuestToHost("/", hostRoot) &&
++            hostRoot[0] != '\0') {
++        if (statfs(hostRoot, &hostBuf) == 0) {
++            strlcpy(hostBuf.f_mntonname, "/", sizeof(hostBuf.f_mntonname));
++            SanitizeGuestStatfs64(hostBuf);
++            return 0;
++        }
++    }
++    if (statfs("/", &hostBuf) != 0) {
++        return errno != 0 ? errno : EIO;
++    }
++    strlcpy(hostBuf.f_mntonname, "/", sizeof(hostBuf.f_mntonname));
++    SanitizeGuestStatfs64(hostBuf);
++    return 0;
++}
++
++int guest_getfsstat64(u32 guest_buf, int bufsize, int flags) {
++    (void)flags;
++    if (guest_buf == 0) {
++        return return_with_carry_direct(1, false);
++    }
++    if (bufsize < 0) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (static_cast<size_t>(bufsize) < sizeof(struct statfs)) {
++        return return_with_carry_direct(0, false);
++    }
++    struct statfs host_buf = {};
++    const int err = QuerySanitizedRootStatfs64(host_buf);
++    if (err != 0) {
++        return return_with_carry_direct(err, true);
++    }
++    if (!write_guest_memory_with_permissions(
++            guest_buf, &host_buf, sizeof(host_buf), PROT_WRITE)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    return return_with_carry_direct(1, false);
++}
++
++int guest_getfsstat(u32 guest_buf, int bufsize, int flags) {
++    (void)flags;
++    if (guest_buf == 0) {
++        return return_with_carry_direct(1, false);
++    }
++    if (bufsize < 0) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++    if (static_cast<size_t>(bufsize) < sizeof(Statfs32)) {
++        return return_with_carry_direct(0, false);
++    }
++    struct statfs host_buf = {};
++    const int err = QuerySanitizedRootStatfs64(host_buf);
++    if (err != 0) {
++        return return_with_carry_direct(err, true);
++    }
++    Statfs32 guest_statfs_buf = {};
++    CopyStatfs64ToLegacy32(host_buf, guest_statfs_buf);
++    if (!write_guest_memory_with_permissions(
++            guest_buf, &guest_statfs_buf, sizeof(guest_statfs_buf), PROT_WRITE)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    return return_with_carry_direct(1, false);
++}
++
+ int guest_msync(u32 guest_addr, size_t len, int flags) {
+     (void)flags;
+     if (!GuestAddressRangeIsValid32(guest_addr, len)) {
+@@ -5713,6 +5825,126 @@ int guest_workq_kernreturn(int options, u32 item, int arg2, int arg3) {
+     }
+ }
+ 
++int guest_kevent64(int kqueueDescriptor, u32 guestChanges,
++        int changeCount, u32 guestEvents, int eventCount,
++        unsigned int flags, u32 guestTimeout) {
++    static_assert(sizeof(struct kevent64_s) == 48,
++        "unexpected Darwin kevent64_s layout");
++
++    changeCount = std::max(changeCount, 0);
++    eventCount = std::max(eventCount, 0);
++    constexpr int MaximumStagedKevents = 4096;
++    if (changeCount > MaximumStagedKevents ||
++            eventCount > MaximumStagedKevents) {
++        return return_with_carry_direct(EINVAL, true);
++    }
++
++    std::vector<struct kevent64_s> changeStorage;
++    std::vector<struct kevent64_s> eventStorage;
++    try {
++        changeStorage.resize(static_cast<size_t>(changeCount));
++        eventStorage.resize(static_cast<size_t>(eventCount));
++    } catch (const std::exception &) {
++        return return_with_carry_direct(ENOMEM, true);
++    }
++
++    if (changeCount != 0 && (guestChanges == 0 ||
++            !read_guest_memory_with_permissions(
++                guestChanges, changeStorage.data(),
++                changeStorage.size() * sizeof(struct kevent64_s),
++                PROT_READ))) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++
++    struct timespec hostTimeout = {};
++    const struct timespec *hostTimeoutPointer = nullptr;
++    if (guestTimeout != 0) {
++        timespec_32 guestTimespec = {};
++        if (!read_guest_memory_with_permissions(
++                guestTimeout, &guestTimespec,
++                sizeof(guestTimespec), PROT_READ)) {
++            return return_with_carry_direct(EFAULT, true);
++        }
++        if (guestTimespec.tv_sec < 0 || guestTimespec.tv_nsec < 0 ||
++                guestTimespec.tv_nsec >= 1000000000) {
++            return return_with_carry_direct(EINVAL, true);
++        }
++        hostTimeout.tv_sec = guestTimespec.tv_sec;
++        hostTimeout.tv_nsec = guestTimespec.tv_nsec;
++        hostTimeoutPointer = &hostTimeout;
++    }
++
++    const bool potentiallyBlocking =
++        eventCount > 0 &&
++        (flags & KEVENT_FLAG_IMMEDIATE) == 0 &&
++        (hostTimeoutPointer == nullptr || hostTimeout.tv_sec != 0 ||
++         hostTimeout.tv_nsec != 0);
++
++    const auto invokeHost = [&](const struct timespec *timeout,
++                                unsigned int callFlags,
++                                bool includeChanges = true) -> int {
++        errno = 0;
++        const int rv = ::kevent64(
++            kqueueDescriptor,
++            includeChanges && changeCount != 0 ? changeStorage.data() : nullptr,
++            includeChanges ? changeCount : 0,
++            eventCount != 0 ? eventStorage.data() : nullptr,
++            eventCount,
++            callFlags,
++            timeout);
++        if (rv < 0) {
++            return return_with_carry_direct(errno != 0 ? errno : EIO, true);
++        }
++        return return_with_carry_direct(rv, false);
++    };
++
++    const auto invokeBlockingHost = [&](bool includeChanges = true) -> int {
++        const bool workqueueMayBlock = NativeGuestWorkqueueIsCurrent();
++        if (workqueueMayBlock) {
++            NativeGuestWorkqueueHostBlockEnter();
++        }
++        const int hostResult = debugger_aware_host_wait(
++            [&] {
++                return invokeHost(hostTimeoutPointer, flags, includeChanges);
++            },
++            return_with_carry_direct(EINTR, true));
++        if (workqueueMayBlock) {
++            NativeGuestWorkqueueHostBlockExit();
++        }
++        return hostResult;
++    };
++
++    int result = 0;
++    if (potentiallyBlocking && GuestThreadCanYieldBeforeBlocking()) {
++        const struct timespec immediate = {};
++        result = invokeHost(&immediate, flags | KEVENT_FLAG_IMMEDIATE, true);
++        if (!threadHandle.cpsr->hasCarry() && result == 0) {
++            if (GuestThreadYieldBeforeBlocking()) {
++                return return_with_carry_direct(EINTR, true);
++            }
++            result = invokeBlockingHost(false);
++        }
++    } else if (potentiallyBlocking) {
++        result = invokeBlockingHost(true);
++    } else {
++        result = invokeHost(hostTimeoutPointer, flags, true);
++    }
++
++    if (threadHandle.cpsr->hasCarry() || result <= 0) {
++        return result;
++    }
++    if (result > eventCount || guestEvents == 0) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    if (!write_guest_memory_with_permissions(
++            guestEvents, eventStorage.data(),
++            static_cast<size_t>(result) * sizeof(struct kevent64_s),
++            PROT_WRITE)) {
++        return return_with_carry_direct(EFAULT, true);
++    }
++    return result;
++}
++
+ int guest_kevent_qos(int kq, u32 changelist, int nchanges,
+         u32 eventlist, int nevents, u32 data_out, u32 data_available,
+         unsigned int flags) {
+diff --git a/HostFrameworks/LC32/dynarmic_syscalls.h b/HostFrameworks/LC32/dynarmic_syscalls.h
+index 50662ed..1754387 100644
+--- a/HostFrameworks/LC32/dynarmic_syscalls.h
++++ b/HostFrameworks/LC32/dynarmic_syscalls.h
+@@ -65,6 +65,8 @@ int guest_statfs64(u32 guest_path, u32 guest_buffer);
+ int guest_fstatfs64(int fildes, u32 guest_buffer);
+ int guest_statfs(u32 guest_path, u32 guest_buffer);
+ int guest_fstatfs(int fildes, u32 guest_buffer);
++int guest_getfsstat64(u32 guest_buffer, int bufsize, int flags);
++int guest_getfsstat(u32 guest_buffer, int bufsize, int flags);
+ void guest_stat_copy(struct stat *host_buf, struct stat_32 *host_buf_32);
+ int guest_msync(u32 guest_addr, size_t len, int flags);
+ int guest_getrusage(int who, u32 guest_rusage);
+@@ -80,6 +82,9 @@ LC32_DYNARMIC_HIDDEN int guest_kevent(
+     int kqueue_descriptor, u32 guest_changes,
+     int change_count, u32 guest_events, int event_count,
+     u32 guest_timeout);
++int guest_kevent64(int kqueue_descriptor, u32 guest_changes,
++                   int change_count, u32 guest_events, int event_count,
++                   unsigned int flags, u32 guest_timeout);
+ int guest_kevent_qos(int kqueue_descriptor, u32 guest_changes,
+                      int change_count, u32 guest_events, int event_count,
+                      u32 guest_data_out, u32 data_available,
+diff --git a/HostFrameworks/LC32/log.m b/HostFrameworks/LC32/log.m
+index b216d3d..7e63576 100644
+--- a/HostFrameworks/LC32/log.m
++++ b/HostFrameworks/LC32/log.m
+@@ -44,6 +44,11 @@ __attribute__((constructor)) void logToFileIfNeeded() {
+     NSFileManager *fm = NSFileManager.defaultManager;
+     NSString *home = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]
+         .lastObject.path;
++    if(!home.length) {
++        fprintf(stderr, "LC32: WARNING: Documents directory unavailable; continuing with stderr logging.\n");
++        return;
++    }
++    [fm createDirectoryAtPath:home withIntermediateDirectories:YES attributes:nil error:nil];
+     NSString *currName = [home stringByAppendingPathComponent:@"LiveExec32.log"];
+     NSString *oldName = [home stringByAppendingPathComponent:@"LiveExec32.old.log"];
+     [fm removeItemAtPath:oldName error:nil];
+@@ -56,7 +61,9 @@ __attribute__((constructor)) void logToFileIfNeeded() {
+     NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:currName];
+ 
+     if(!file) {
+-        assert(0 && "Failed to open LiveExec32.log. Check oslog for more details.");
++        fprintf(stderr, "LC32: WARNING: Failed to open %s; continuing with stderr logging.\n",
++            currName.UTF8String ?: "LiveExec32.log");
++        return;
+     }
+ 
+     setvbuf(stdout, 0, _IOLBF, 0); // make stdout line-buffered

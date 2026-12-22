@@ -204,16 +204,23 @@ final class Installer {
         if (!enabled) return null;
         File root = new File(home, "root");
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!LiveExec32Runtime.isInstalled(root)) {
+        String stamp = GuestFiles.bundledLiveExec32Stamp(c);
+        boolean needInstall = !LiveExec32Runtime.isInstalled(root);
+        boolean needUpgrade = !needInstall && LiveExec32Runtime.needsUpgrade(root, stamp);
+        if (needInstall || needUpgrade) {
             if (!GuestFiles.hasBundledLiveExec32(c) || !LiveExec32Runtime.ramdiskReady(home)) {
-                return null;
-            }
-            File stage = LiveExec32Runtime.bundleStageDir(home);
-            try {
-                GuestFiles.extractBundledLiveExec32(c, stage);
-                LiveExec32Runtime.assemble(fwprep, stage, LiveExec32Runtime.ramdiskFile(home), root);
-            } finally {
-                LiveExec32Runtime.deleteRecursively(stage);
+                if (needInstall) return null;
+            } else {
+                File stage = LiveExec32Runtime.bundleStageDir(home);
+                try {
+                    GuestFiles.extractBundledLiveExec32(c, stage);
+                    LiveExec32Runtime.assemble(fwprep, stage, LiveExec32Runtime.ramdiskFile(home), root);
+                    if (stamp != null && !stamp.isEmpty()) {
+                        LiveExec32Runtime.writeBundleStamp(root, stamp);
+                    }
+                } finally {
+                    LiveExec32Runtime.deleteRecursively(stage);
+                }
             }
         }
         File payload = new File(staging, "Payload");

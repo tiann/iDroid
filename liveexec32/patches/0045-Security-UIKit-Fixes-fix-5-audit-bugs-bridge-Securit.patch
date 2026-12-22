@@ -1,0 +1,1812 @@
+From 39efd819ec1b2a1d1c7262572612422f75faaec4 Mon Sep 17 00:00:00 2001
+From: bomchii <bomchii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:32:32 -0700
+Subject: [PATCH 45/47] Security/UIKit/Fixes: fix 5 audit bugs, bridge Security
+ certs/policy/trust/RSA (33 ops), add legacy AVAudioSession & UIWebView
+ fallback
+
+---
+ GuestFrameworks/GameKit/GKSession+LC32.m      |  89 ++-
+ GuestFrameworks/Security/LC32SecurityBridge.h |  48 +-
+ GuestFrameworks/Security/Security.m           | 505 ++++++++++++-----
+ GuestFrameworks/Security/SecurityStubs.m      |  79 ---
+ GuestFrameworks/UIKit/UIKit.m                 |   2 +-
+ HostFrameworks/CoreGraphics/CoreGraphics.mm   |   4 +
+ HostFrameworks/OpenGLES/OpenGLES.mm           |   3 +
+ HostFrameworks/Security/Security.mm           | 523 +++++++++++++++++-
+ HostFrameworks/UIKit/GuestSelectorHooks.mm    | 142 +++++
+ HostFrameworks/UIKit/LegacyNibClasses.mm      |  62 +++
+ 10 files changed, 1224 insertions(+), 233 deletions(-)
+
+diff --git a/GuestFrameworks/GameKit/GKSession+LC32.m b/GuestFrameworks/GameKit/GKSession+LC32.m
+index 751f4bf..8fa1614 100644
+--- a/GuestFrameworks/GameKit/GKSession+LC32.m
++++ b/GuestFrameworks/GameKit/GKSession+LC32.m
+@@ -10,8 +10,7 @@
+  * GameKit is compiled with:
+  *   -Xclang -disable-objc-default-synthesize-properties
+  *   -Werror=objc-property-implementation
+- * Every @property below therefore has an explicit @synthesize or explicit
+- * getter and setter.
++ * Every @property below therefore has explicit getter and setter methods.
+  */
+ 
+ #pragma clang diagnostic push
+@@ -56,15 +55,61 @@ typedef int LC32GKPeerConnectionState;
+     void *_dataReceiveContext;
+ }
+ 
+-@synthesize delegate = _delegate;
+-@synthesize sessionID = _sessionID;
+-@synthesize displayName = _displayName;
+-@synthesize sessionMode = _sessionMode;
+-@synthesize peerID = _peerID;
+-@synthesize available = _available;
+-@synthesize busy = _busy;
+-@synthesize wifiEnabled = _wifiEnabled;
+-@synthesize disconnectTimeout = _disconnectTimeout;
++- (id)delegate {
++    return _delegate;
++}
++
++- (void)setDelegate:(id)delegate {
++    _delegate = delegate;
++}
++
++- (NSString *)sessionID {
++    return _sessionID;
++}
++
++- (NSString *)displayName {
++    return _displayName;
++}
++
++- (LC32GKSessionMode)sessionMode {
++    return _sessionMode;
++}
++
++- (NSString *)peerID {
++    return _peerID;
++}
++
++- (BOOL)isAvailable {
++    return _available;
++}
++
++- (void)setAvailable:(BOOL)available {
++    _available = available;
++}
++
++- (BOOL)isBusy {
++    return _busy;
++}
++
++- (void)setBusy:(BOOL)busy {
++    _busy = busy;
++}
++
++- (BOOL)wifiEnabled {
++    return _wifiEnabled;
++}
++
++- (void)setWifiEnabled:(BOOL)wifiEnabled {
++    _wifiEnabled = wifiEnabled;
++}
++
++- (NSTimeInterval)disconnectTimeout {
++    return _disconnectTimeout;
++}
++
++- (void)setDisconnectTimeout:(NSTimeInterval)disconnectTimeout {
++    _disconnectTimeout = disconnectTimeout;
++}
+ 
+ - (instancetype)initWithSessionID:(NSString *)sessionID
+                       displayName:(NSString *)name
+@@ -203,9 +248,25 @@ typedef NSUInteger LC32GKPeerPickerConnectionType;
+     BOOL _visible;
+ }
+ 
+-@synthesize connectionTypesMask = _connectionTypesMask;
+-@synthesize delegate = _delegate;
+-@synthesize visible = _visible;
++- (LC32GKPeerPickerConnectionType)connectionTypesMask {
++    return _connectionTypesMask;
++}
++
++- (void)setConnectionTypesMask:(LC32GKPeerPickerConnectionType)connectionTypesMask {
++    _connectionTypesMask = connectionTypesMask;
++}
++
++- (id)delegate {
++    return _delegate;
++}
++
++- (void)setDelegate:(id)delegate {
++    _delegate = delegate;
++}
++
++- (BOOL)isVisible {
++    return _visible;
++}
+ 
+ - (instancetype)init {
+     self = [super init];
+diff --git a/GuestFrameworks/Security/LC32SecurityBridge.h b/GuestFrameworks/Security/LC32SecurityBridge.h
+index fbff655..b514b2d 100644
+--- a/GuestFrameworks/Security/LC32SecurityBridge.h
++++ b/GuestFrameworks/Security/LC32SecurityBridge.h
+@@ -6,13 +6,14 @@
+ 
+ enum {
+     LC32SecurityABIVersion = 1,
+-    LC32SecurityMaxSlots = 2,
++    LC32SecurityMaxSlots = 6,
+ };
+ 
+ /*
+- * The dispatcher returns an owned guest object address in r0 and writes the
+- * OSStatus here.  Keeping the two values separate preserves the full signed
+- * status range without exposing a native pointer to ARM32 code.
++ * The dispatcher returns a guest object address in r0 (owned for Create/Copy
++ * opcodes, borrowed for Get opcodes) and writes the OSStatus here.  Keeping
++ * the two values separate preserves the full signed status range without
++ * exposing a native pointer to ARM32 code.
+  */
+ typedef struct {
+     uint32_t version;
+@@ -23,12 +24,12 @@ typedef struct {
+ } LC32SecurityCall;
+ 
+ #if defined(__cplusplus)
+-static_assert(sizeof(LC32SecurityCall) == 32,
++static_assert(sizeof(LC32SecurityCall) == 64,
+               "Security bridge ABI size changed");
+ static_assert(offsetof(LC32SecurityCall, slots) == 16,
+               "Security bridge ABI slot offset changed");
+ #else
+-_Static_assert(sizeof(LC32SecurityCall) == 32,
++_Static_assert(sizeof(LC32SecurityCall) == 64,
+                "Security bridge ABI size changed");
+ _Static_assert(offsetof(LC32SecurityCall, slots) == 16,
+                "Security bridge ABI slot offset changed");
+@@ -40,6 +41,41 @@ typedef enum : uint32_t {
+     LC32SecurityOpItemDelete = 3,
+     LC32SecurityOpItemUpdate = 4,
+     LC32SecurityOpTrustCopyInfo = 5,
++
++    /* Certificates */
++    LC32SecurityOpCertificateCreateWithData = 6,
++    LC32SecurityOpCertificateCreateWithBytes = 7,
++    LC32SecurityOpCertificateCopyData = 8,
++    LC32SecurityOpCertificateCopySubjectSummary = 9,
++    LC32SecurityOpCertificateCopyPublicKey = 10,
++    LC32SecurityOpCertificateGetTypeID = 11,
++
++    /* Policies */
++    LC32SecurityOpPolicyCreateBasicX509 = 12,
++    LC32SecurityOpPolicyCreateSSL = 13,
++    LC32SecurityOpPolicyGetTypeID = 14,
++
++    /* Trust */
++    LC32SecurityOpTrustCreateWithCertificates = 15,
++    LC32SecurityOpTrustEvaluate = 16,
++    LC32SecurityOpTrustCopyPublicKey = 17,
++    LC32SecurityOpTrustSetAnchorCertificates = 18,
++    LC32SecurityOpTrustSetAnchorCertificatesOnly = 19,
++    LC32SecurityOpTrustSetVerifyDate = 20,
++    LC32SecurityOpTrustGetTrustResult = 21,
++    LC32SecurityOpTrustGetCertificateCount = 22,
++    LC32SecurityOpTrustGetCertificateAtIndex = 23,
++    LC32SecurityOpTrustGetTypeID = 24,
++
++    /* Keys */
++    LC32SecurityOpKeyGetBlockSize = 25,
++    LC32SecurityOpKeyEncrypt = 26,
++    LC32SecurityOpKeyDecrypt = 27,
++    LC32SecurityOpKeyRawSign = 28,
++    LC32SecurityOpKeyRawVerify = 29,
++    LC32SecurityOpKeyCreateWithData = 30,
++    LC32SecurityOpKeyVerifySignature = 31,
++    LC32SecurityOpKeyGetTypeID = 32,
+ } LC32SecurityOpcode;
+ 
+ #endif
+diff --git a/GuestFrameworks/Security/Security.m b/GuestFrameworks/Security/Security.m
+index 2239439..0cb05b4 100644
+--- a/GuestFrameworks/Security/Security.m
++++ b/GuestFrameworks/Security/Security.m
+@@ -1,4 +1,4 @@
+-// Minimal Security.framework compatibility for legacy applications.
++// Security.framework compatibility bridge for legacy applications.
+ //
+ // Keep these values in guest memory. A legacy binary binds to the address of
+ // each exported variable and then dereferences it to obtain the CFStringRef;
+@@ -10,6 +10,8 @@
+ 
+ #import "LC32SecurityBridge.h"
+ 
++#include <Block.h>
++#include <dispatch/dispatch.h>
+ #include <stdlib.h>
+ 
+ /* Private iOS 10 Security ABI used by the bundled CoreTLS image. */
+@@ -115,6 +117,8 @@ static inline uint64_t LC32SecurityHostObject(const void *object) {
+         (const uint64_t[]){__VA_ARGS__}, \
+         (uint32_t)(sizeof((const uint64_t[]){__VA_ARGS__}) / \
+                    sizeof(uint64_t)), (status))
++#define LC32_SECURITY_CALL0(opcode, status) \
++    LC32SecurityDispatch((opcode), NULL, 0, (status))
+ #define LC32_SECURITY_HOST(value) \
+     LC32SecurityHostObject((const void *)(value))
+ 
+@@ -130,6 +134,25 @@ static OSStatus LC32SecurityFinishItemResult(OSStatus status,
+     return status;
+ }
+ 
++static CFTypeRef LC32SecurityFinishOwnedObject(OSStatus status,
++                                               uint32_t guestResult) {
++    if(status == errSecSuccess) {
++        return (CFTypeRef)(uintptr_t)guestResult;
++    }
++    if(guestResult) {
++        CFRelease((CFTypeRef)(uintptr_t)guestResult);
++    }
++    return NULL;
++}
++
++static CFTypeID LC32SecurityCallTypeID(LC32SecurityOpcode opcode) {
++    uint32_t typeID = 0;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(opcode, &status,
++        (uint64_t)(uintptr_t)&typeID);
++    return status == errSecSuccess ? (CFTypeID)typeID : 0;
++}
++
+ OSStatus SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+     if(result) *result = NULL;
+     OSStatus status = errSecUnimplemented;
+@@ -172,14 +195,7 @@ CFDictionaryRef SecTrustCopyInfo(SecTrustRef trust) {
+     const uint32_t guestResult = LC32_SECURITY_CALL(
+         LC32SecurityOpTrustCopyInfo, &status,
+         LC32_SECURITY_HOST(trust));
+-    if(status == errSecSuccess) {
+-        return (CFDictionaryRef)(uintptr_t)guestResult;
+-    }
+-    if(guestResult) {
+-        /* Balance a host Copy result if status copyout did not succeed. */
+-        CFRelease((CFTypeRef)(uintptr_t)guestResult);
+-    }
+-    return NULL;
++    return (CFDictionaryRef)LC32SecurityFinishOwnedObject(status, guestResult);
+ }
+ 
+ /*
+@@ -284,32 +300,63 @@ OSStatus SSLSetProtocolVersionMin(SSLContextRef context,
+     return errSecUnimplemented;
+ }
+ 
+-OSStatus SecKeyRawVerify(SecKeyRef key, SecPadding padding,
+-                         const uint8_t *signedData,
+-                         size_t signedDataLength,
+-                         const uint8_t *signature,
+-                         size_t signatureLength) {
+-    (void)key;
+-    (void)padding;
+-    (void)signedData;
+-    (void)signedDataLength;
+-    (void)signature;
+-    (void)signatureLength;
+-    return errSecVerifyFailed;
++/* ---- Certificates (bridged to host Security.framework) ---- */
++
++SecCertificateRef SecCertificateCreateWithData(CFAllocatorRef allocator,
++                                               CFDataRef data) {
++    (void)allocator;
++    if(!data) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpCertificateCreateWithData, &status,
++        LC32_SECURITY_HOST(data));
++    return (SecCertificateRef)LC32SecurityFinishOwnedObject(
++        status, guestResult);
+ }
+ 
+-/*
+- * These entry points satisfy lazy binds made by the bundled iOS 10 CoreTLS
+- * and libnetwork images. Security CF objects cannot be forwarded as native
+- * pointers, so object-producing APIs fail without exposing host pointers.
+- */
+ SecCertificateRef SecCertificateCreateWithBytes(CFAllocatorRef allocator,
+-                                                 const UInt8 *bytes,
+-                                                 CFIndex length) {
++                                                const UInt8 *bytes,
++                                                CFIndex length) {
+     (void)allocator;
+-    (void)bytes;
+-    (void)length;
+-    return NULL;
++    if(!bytes || length <= 0) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpCertificateCreateWithBytes, &status,
++        (uint64_t)(uintptr_t)bytes,
++        (uint64_t)(uint32_t)length);
++    return (SecCertificateRef)LC32SecurityFinishOwnedObject(
++        status, guestResult);
++}
++
++CFDataRef SecCertificateCopyData(SecCertificateRef certificate) {
++    if(!certificate) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpCertificateCopyData, &status,
++        LC32_SECURITY_HOST(certificate));
++    return (CFDataRef)LC32SecurityFinishOwnedObject(status, guestResult);
++}
++
++CFStringRef SecCertificateCopySubjectSummary(SecCertificateRef certificate) {
++    if(!certificate) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpCertificateCopySubjectSummary, &status,
++        LC32_SECURITY_HOST(certificate));
++    return (CFStringRef)LC32SecurityFinishOwnedObject(status, guestResult);
++}
++
++SecKeyRef SecCertificateCopyPublicKey(SecCertificateRef certificate) {
++    if(!certificate) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpCertificateCopyPublicKey, &status,
++        LC32_SECURITY_HOST(certificate));
++    return (SecKeyRef)LC32SecurityFinishOwnedObject(status, guestResult);
++}
++
++CFTypeID SecCertificateGetTypeID(void) {
++    return LC32SecurityCallTypeID(LC32SecurityOpCertificateGetTypeID);
+ }
+ 
+ const UInt8 *SecCertificateGetBytePtr(SecCertificateRef certificate) {
+@@ -322,108 +369,158 @@ CFIndex SecCertificateGetLength(SecCertificateRef certificate) {
+     return 0;
+ }
+ 
+-CFTypeID SecCertificateGetTypeID(void) {
+-    return 0;
+-}
++/* ---- Policies (bridged to host Security.framework) ---- */
+ 
+-CFDataRef SecECKeyCopyPublicBits(SecKeyRef key) {
+-    (void)key;
+-    return NULL;
++SecPolicyRef SecPolicyCreateBasicX509(void) {
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL0(
++        LC32SecurityOpPolicyCreateBasicX509, &status);
++    return (SecPolicyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+ }
+ 
+-SecECNamedCurve SecECKeyGetNamedCurve(SecKeyRef key) {
+-    (void)key;
+-    return kSecECCurveNone;
++SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname) {
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpPolicyCreateSSL, &status,
++        (uint64_t)(server ? 1 : 0),
++        LC32_SECURITY_HOST(hostname));
++    return (SecPolicyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+ }
+ 
+-OSStatus SecIdentityCopyCertificate(SecIdentityRef identity,
+-                                    SecCertificateRef *certificate) {
+-    (void)identity;
+-    if(certificate) *certificate = NULL;
+-    return errSecUnimplemented;
++CFTypeID SecPolicyGetTypeID(void) {
++    return LC32SecurityCallTypeID(LC32SecurityOpPolicyGetTypeID);
+ }
+ 
+-OSStatus SecIdentityCopyPrivateKey(SecIdentityRef identity,
+-                                   SecKeyRef *privateKey) {
+-    (void)identity;
+-    if(privateKey) *privateKey = NULL;
+-    return errSecUnimplemented;
+-}
++/* ---- Trust (bridged to host Security.framework) ---- */
+ 
+-CFTypeID SecIdentityGetTypeID(void) {
+-    return 0;
++OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates,
++                                        CFTypeRef policies,
++                                        SecTrustRef *trust) {
++    if(trust) *trust = NULL;
++    if(!certificates || !trust) return errSecParam;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpTrustCreateWithCertificates, &status,
++        LC32_SECURITY_HOST(certificates),
++        LC32_SECURITY_HOST(policies));
++    return LC32SecurityFinishItemResult(
++        status, guestResult, (CFTypeRef *)trust);
+ }
+ 
+-CFDataRef SecKeyCopyExponent(SecKeyRef key) {
+-    (void)key;
+-    return NULL;
++OSStatus SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
++    if(result) *result = kSecTrustResultInvalid;
++    if(!trust) return errSecParam;
++    uint32_t outResult = (uint32_t)kSecTrustResultInvalid;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpTrustEvaluate, &status,
++        LC32_SECURITY_HOST(trust),
++        (uint64_t)(uintptr_t)(result ? &outResult : NULL));
++    if(status == errSecSuccess && result) {
++        *result = (SecTrustResultType)outResult;
++    }
++    return status;
+ }
+ 
+-CFDataRef SecKeyCopyModulus(SecKeyRef key) {
+-    (void)key;
+-    return NULL;
++OSStatus SecTrustEvaluateAsync(SecTrustRef trust, dispatch_queue_t queue,
++                               SecTrustCallback result) {
++    if(!trust || !queue || !result) return errSecParam;
++    SecTrustCallback resultCopy = Block_copy(result);
++    if(!resultCopy) return errSecAllocate;
++    CFRetain(trust);
++    dispatch_async(queue, ^{
++        SecTrustResultType trustResult = kSecTrustResultInvalid;
++        (void)SecTrustEvaluate(trust, &trustResult);
++        resultCopy(trust, trustResult);
++        Block_release(resultCopy);
++        CFRelease(trust);
++    });
++    return errSecSuccess;
+ }
+ 
+-CFDataRef SecKeyCreateSignature(SecKeyRef key,
+-                                SecKeyAlgorithm algorithm,
+-                                CFDataRef dataToSign,
+-                                CFErrorRef *error) {
+-    (void)key;
+-    (void)algorithm;
+-    (void)dataToSign;
+-    if(error) *error = NULL;
+-    return NULL;
++SecKeyRef SecTrustCopyPublicKey(SecTrustRef trust) {
++    if(!trust) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpTrustCopyPublicKey, &status,
++        LC32_SECURITY_HOST(trust));
++    return (SecKeyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+ }
+ 
+-OSStatus SecKeyDecrypt(SecKeyRef key, SecPadding padding,
+-                       const uint8_t *cipherText, size_t cipherTextLen,
+-                       uint8_t *plainText, size_t *plainTextLen) {
+-    (void)key;
+-    (void)padding;
+-    (void)cipherText;
+-    (void)cipherTextLen;
+-    (void)plainText;
+-    if(plainTextLen) *plainTextLen = 0;
+-    return errSecUnimplemented;
++OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust,
++                                       CFArrayRef anchors) {
++    if(!trust) return errSecParam;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpTrustSetAnchorCertificates, &status,
++        LC32_SECURITY_HOST(trust),
++        LC32_SECURITY_HOST(anchors));
++    return status;
+ }
+ 
+-CFIndex SecKeyGetAlgorithmId(SecKeyRef key) {
+-    (void)key;
+-    return 0;
++OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef trust,
++                                           Boolean anchorsOnly) {
++    if(!trust) return errSecParam;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpTrustSetAnchorCertificatesOnly, &status,
++        LC32_SECURITY_HOST(trust),
++        (uint64_t)(anchorsOnly ? 1 : 0));
++    return status;
+ }
+ 
+-OSStatus SecKeyRawSign(SecKeyRef key, SecPadding padding,
+-                       const uint8_t *dataToSign, size_t dataToSignLen,
+-                       uint8_t *signature, size_t *signatureLen) {
+-    (void)key;
+-    (void)padding;
+-    (void)dataToSign;
+-    (void)dataToSignLen;
+-    (void)signature;
+-    if(signatureLen) *signatureLen = 0;
+-    return errSecUnimplemented;
++OSStatus SecTrustSetVerifyDate(SecTrustRef trust, CFDateRef verifyDate) {
++    if(!trust || !verifyDate) return errSecParam;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpTrustSetVerifyDate, &status,
++        LC32_SECURITY_HOST(trust),
++        LC32_SECURITY_HOST(verifyDate));
++    return status;
+ }
+ 
+-SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname) {
+-    (void)server;
+-    (void)hostname;
+-    return NULL;
++OSStatus SecTrustGetTrustResult(SecTrustRef trust,
++                                SecTrustResultType *result) {
++    if(result) *result = kSecTrustResultInvalid;
++    if(!trust || !result) return errSecParam;
++    uint32_t outResult = (uint32_t)kSecTrustResultInvalid;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpTrustGetTrustResult, &status,
++        LC32_SECURITY_HOST(trust),
++        (uint64_t)(uintptr_t)&outResult);
++    if(status == errSecSuccess) {
++        *result = (SecTrustResultType)outResult;
++    }
++    return status;
+ }
+ 
+-CFTypeID SecPolicyGetTypeID(void) {
+-    return 0;
++CFIndex SecTrustGetCertificateCount(SecTrustRef trust) {
++    if(!trust) return 0;
++    int32_t count = 0;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpTrustGetCertificateCount, &status,
++        LC32_SECURITY_HOST(trust),
++        (uint64_t)(uintptr_t)&count);
++    return status == errSecSuccess ? (CFIndex)count : 0;
+ }
+ 
+-OSStatus SecTrustEvaluateAsync(SecTrustRef trust, dispatch_queue_t queue,
+-                               SecTrustCallback result) {
+-    (void)trust;
+-    (void)queue;
+-    (void)result;
+-    return errSecUnimplemented;
++SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
++                                                CFIndex index) {
++    if(!trust || index < 0) return NULL;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpTrustGetCertificateAtIndex, &status,
++        LC32_SECURITY_HOST(trust),
++        (uint64_t)(uint32_t)index);
++    /* SecTrustGetCertificateAtIndex follows the Core Foundation Get rule. */
++    return status == errSecSuccess
++        ? (SecCertificateRef)(uintptr_t)guestResult : NULL;
+ }
+ 
+ CFTypeID SecTrustGetTypeID(void) {
+-    return 0;
++    return LC32SecurityCallTypeID(LC32SecurityOpTrustGetTypeID);
+ }
+ 
+ OSStatus SecTrustSetOCSPResponse(SecTrustRef trust,
+@@ -440,52 +537,196 @@ OSStatus SecTrustSetSignedCertificateTimestamps(SecTrustRef trust,
+     return errSecUnimplemented;
+ }
+ 
+-SecCertificateRef SecCertificateCreateWithData(CFAllocatorRef allocator,
+-                                                CFDataRef data) {
+-    (void)allocator;
+-    (void)data;
+-    return NULL;
++/* ---- Keys (bridged to host Security.framework) ---- */
++
++size_t SecKeyGetBlockSize(SecKeyRef key) {
++    if(!key) return 0;
++    uint32_t blockSize = 0;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpKeyGetBlockSize, &status,
++        LC32_SECURITY_HOST(key),
++        (uint64_t)(uintptr_t)&blockSize);
++    return status == errSecSuccess ? (size_t)blockSize : 0;
+ }
+ 
+-SecPolicyRef SecPolicyCreateBasicX509(void) {
++OSStatus SecKeyEncrypt(SecKeyRef key, SecPadding padding,
++                       const uint8_t *plainText, size_t plainTextLen,
++                       uint8_t *cipherText, size_t *cipherTextLen) {
++    if(!key || !cipherTextLen) return errSecParam;
++    if(plainTextLen && !plainText) return errSecParam;
++    uint32_t ioLen = (uint32_t)(*cipherTextLen);
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpKeyEncrypt, &status,
++        LC32_SECURITY_HOST(key),
++        (uint64_t)(uint32_t)padding,
++        (uint64_t)(uintptr_t)plainText,
++        (uint64_t)(uint32_t)plainTextLen,
++        (uint64_t)(uintptr_t)cipherText,
++        (uint64_t)(uintptr_t)&ioLen);
++    *cipherTextLen = (size_t)ioLen;
++    return status;
++}
++
++OSStatus SecKeyDecrypt(SecKeyRef key, SecPadding padding,
++                       const uint8_t *cipherText, size_t cipherTextLen,
++                       uint8_t *plainText, size_t *plainTextLen) {
++    if(!key || !plainTextLen) return errSecParam;
++    if(cipherTextLen && !cipherText) return errSecParam;
++    uint32_t ioLen = (uint32_t)(*plainTextLen);
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpKeyDecrypt, &status,
++        LC32_SECURITY_HOST(key),
++        (uint64_t)(uint32_t)padding,
++        (uint64_t)(uintptr_t)cipherText,
++        (uint64_t)(uint32_t)cipherTextLen,
++        (uint64_t)(uintptr_t)plainText,
++        (uint64_t)(uintptr_t)&ioLen);
++    *plainTextLen = (size_t)ioLen;
++    return status;
++}
++
++OSStatus SecKeyRawSign(SecKeyRef key, SecPadding padding,
++                       const uint8_t *dataToSign, size_t dataToSignLen,
++                       uint8_t *signature, size_t *signatureLen) {
++    if(!key || !signatureLen) return errSecParam;
++    if(dataToSignLen && !dataToSign) return errSecParam;
++    uint32_t ioLen = (uint32_t)(*signatureLen);
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpKeyRawSign, &status,
++        LC32_SECURITY_HOST(key),
++        (uint64_t)(uint32_t)padding,
++        (uint64_t)(uintptr_t)dataToSign,
++        (uint64_t)(uint32_t)dataToSignLen,
++        (uint64_t)(uintptr_t)signature,
++        (uint64_t)(uintptr_t)&ioLen);
++    *signatureLen = (size_t)ioLen;
++    return status;
++}
++
++OSStatus SecKeyRawVerify(SecKeyRef key, SecPadding padding,
++                         const uint8_t *signedData,
++                         size_t signedDataLength,
++                         const uint8_t *signature,
++                         size_t signatureLength) {
++    if(!key) return errSecParam;
++    if((signedDataLength && !signedData) ||
++       (signatureLength && !signature)) {
++        return errSecParam;
++    }
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpKeyRawVerify, &status,
++        LC32_SECURITY_HOST(key),
++        (uint64_t)(uint32_t)padding,
++        (uint64_t)(uintptr_t)signedData,
++        (uint64_t)(uint32_t)signedDataLength,
++        (uint64_t)(uintptr_t)signature,
++        (uint64_t)(uint32_t)signatureLength);
++    return status;
++}
++
++SecKeyRef SecKeyCreateWithData(CFDataRef keyData,
++                               CFDictionaryRef attributes,
++                               CFErrorRef *error) {
++    if(error) *error = NULL;
++    if(!keyData || !attributes) return NULL;
++    uint32_t guestError = 0;
++    OSStatus status = errSecUnimplemented;
++    const uint32_t guestResult = LC32_SECURITY_CALL(
++        LC32SecurityOpKeyCreateWithData, &status,
++        LC32_SECURITY_HOST(keyData),
++        LC32_SECURITY_HOST(attributes),
++        (uint64_t)(uintptr_t)(error ? &guestError : NULL));
++    if(error && guestError) {
++        *error = (CFErrorRef)(uintptr_t)guestError;
++    }
++    return (SecKeyRef)LC32SecurityFinishOwnedObject(status, guestResult);
++}
++
++Boolean SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm algorithm,
++                              CFDataRef signedData, CFDataRef signature,
++                              CFErrorRef *error) {
++    if(error) *error = NULL;
++    if(!key || !algorithm || !signedData || !signature) return false;
++    uint32_t guestError = 0;
++    uint8_t verified = 0;
++    OSStatus status = errSecUnimplemented;
++    (void)LC32_SECURITY_CALL(
++        LC32SecurityOpKeyVerifySignature, &status,
++        LC32_SECURITY_HOST(key),
++        LC32_SECURITY_HOST(algorithm),
++        LC32_SECURITY_HOST(signedData),
++        LC32_SECURITY_HOST(signature),
++        (uint64_t)(uintptr_t)(error ? &guestError : NULL),
++        (uint64_t)(uintptr_t)&verified);
++    if(error && guestError) {
++        *error = (CFErrorRef)(uintptr_t)guestError;
++    }
++    return status == errSecSuccess && verified != 0;
++}
++
++CFTypeID SecKeyGetTypeID(void) {
++    return LC32SecurityCallTypeID(LC32SecurityOpKeyGetTypeID);
++}
++
++/* Remaining CoreTLS / Identity lazy-bind stubs. */
++
++CFDataRef SecECKeyCopyPublicBits(SecKeyRef key) {
++    (void)key;
+     return NULL;
+ }
+ 
+-OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates,
+-                                        CFTypeRef policies,
+-                                        SecTrustRef *trust) {
+-    (void)certificates;
+-    (void)policies;
+-    if(trust) *trust = NULL;
++SecECNamedCurve SecECKeyGetNamedCurve(SecKeyRef key) {
++    (void)key;
++    return kSecECCurveNone;
++}
++
++OSStatus SecIdentityCopyCertificate(SecIdentityRef identity,
++                                    SecCertificateRef *certificate) {
++    (void)identity;
++    if(certificate) *certificate = NULL;
+     return errSecUnimplemented;
+ }
+ 
+-OSStatus SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
+-    (void)trust;
+-    if(result) *result = kSecTrustResultInvalid;
++OSStatus SecIdentityCopyPrivateKey(SecIdentityRef identity,
++                                   SecKeyRef *privateKey) {
++    (void)identity;
++    if(privateKey) *privateKey = NULL;
+     return errSecUnimplemented;
+ }
+ 
+-SecKeyRef SecTrustCopyPublicKey(SecTrustRef trust) {
+-    (void)trust;
++CFTypeID SecIdentityGetTypeID(void) {
++    return 0;
++}
++
++CFDataRef SecKeyCopyExponent(SecKeyRef key) {
++    (void)key;
+     return NULL;
+ }
+ 
+-size_t SecKeyGetBlockSize(SecKeyRef key) {
++CFDataRef SecKeyCopyModulus(SecKeyRef key) {
+     (void)key;
+-    return 0;
++    return NULL;
+ }
+ 
+-OSStatus SecKeyEncrypt(SecKeyRef key, SecPadding padding,
+-                       const uint8_t *plainText, size_t plainTextLen,
+-                       uint8_t *cipherText, size_t *cipherTextLen) {
++CFDataRef SecKeyCreateSignature(SecKeyRef key,
++                                SecKeyAlgorithm algorithm,
++                                CFDataRef dataToSign,
++                                CFErrorRef *error) {
+     (void)key;
+-    (void)padding;
+-    (void)plainText;
+-    (void)plainTextLen;
+-    (void)cipherText;
+-    if(cipherTextLen) *cipherTextLen = 0;
+-    return errSecUnimplemented;
++    (void)algorithm;
++    (void)dataToSign;
++    if(error) *error = NULL;
++    return NULL;
++}
++
++CFIndex SecKeyGetAlgorithmId(SecKeyRef key) {
++    (void)key;
++    return 0;
+ }
+ 
+ int SecRandomCopyBytes(SecRandomRef random, size_t count, uint8_t *bytes) {
+diff --git a/GuestFrameworks/Security/SecurityStubs.m b/GuestFrameworks/Security/SecurityStubs.m
+index 0e7abdc..1b5627f 100644
+--- a/GuestFrameworks/Security/SecurityStubs.m
++++ b/GuestFrameworks/Security/SecurityStubs.m
+@@ -28,17 +28,6 @@ SecAccessControlRef SecAccessControlCreateWithFlags(
+     return NULL;
+ }
+ 
+-CFDataRef SecCertificateCopyData(SecCertificateRef certificate) {
+-    (void)certificate;
+-    return NULL;
+-}
+-
+-CFStringRef SecCertificateCopySubjectSummary(
+-    SecCertificateRef certificate) {
+-    (void)certificate;
+-    return NULL;
+-}
+-
+ OSStatus SecCertificateCopyCommonName(SecCertificateRef certificate,
+                                       CFStringRef *commonName) {
+     (void)certificate;
+@@ -65,11 +54,6 @@ CFDataRef SecCertificateCopyNormalizedSubjectSequence(
+     return NULL;
+ }
+ 
+-SecKeyRef SecCertificateCopyPublicKey(SecCertificateRef certificate) {
+-    (void)certificate;
+-    return NULL;
+-}
+-
+ CFDataRef SecCertificateCopySerialNumber(SecCertificateRef certificate) {
+     (void)certificate;
+     return NULL;
+@@ -79,10 +63,6 @@ CFStringRef SecCreateSharedWebCredentialPassword(void) {
+     return NULL;
+ }
+ 
+-CFTypeID SecKeyGetTypeID(void) {
+-    return 0;
+-}
+-
+ OSStatus SecKeyGeneratePair(CFDictionaryRef parameters,
+                             SecKeyRef *publicKey,
+                             SecKeyRef *privateKey) {
+@@ -99,15 +79,6 @@ SecKeyRef SecKeyCreateRandomKey(CFDictionaryRef parameters,
+     return NULL;
+ }
+ 
+-SecKeyRef SecKeyCreateWithData(CFDataRef keyData,
+-                               CFDictionaryRef attributes,
+-                               CFErrorRef *error) {
+-    (void)keyData;
+-    (void)attributes;
+-    LC32SecurityClearError(error);
+-    return NULL;
+-}
+-
+ CFDataRef SecKeyCopyExternalRepresentation(SecKeyRef key,
+                                            CFErrorRef *error) {
+     (void)key;
+@@ -125,17 +96,6 @@ SecKeyRef SecKeyCopyPublicKey(SecKeyRef key) {
+     return NULL;
+ }
+ 
+-Boolean SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm algorithm,
+-                              CFDataRef signedData, CFDataRef signature,
+-                              CFErrorRef *error) {
+-    (void)key;
+-    (void)algorithm;
+-    (void)signedData;
+-    (void)signature;
+-    LC32SecurityClearError(error);
+-    return false;
+-}
+-
+ CFDataRef SecKeyCreateEncryptedData(SecKeyRef key,
+                                     SecKeyAlgorithm algorithm,
+                                     CFDataRef plaintext,
+@@ -229,20 +189,6 @@ OSStatus SecTrustGetNetworkFetchAllowed(SecTrustRef trust, Boolean *allow) {
+     return errSecUnimplemented;
+ }
+ 
+-OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust,
+-                                       CFArrayRef anchors) {
+-    (void)trust;
+-    (void)anchors;
+-    return errSecUnimplemented;
+-}
+-
+-OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef trust,
+-                                           Boolean anchorsOnly) {
+-    (void)trust;
+-    (void)anchorsOnly;
+-    return errSecUnimplemented;
+-}
+-
+ OSStatus SecTrustCopyCustomAnchorCertificates(SecTrustRef trust,
+                                               CFArrayRef *anchors) {
+     (void)trust;
+@@ -250,36 +196,11 @@ OSStatus SecTrustCopyCustomAnchorCertificates(SecTrustRef trust,
+     return errSecUnimplemented;
+ }
+ 
+-OSStatus SecTrustSetVerifyDate(SecTrustRef trust, CFDateRef verifyDate) {
+-    (void)trust;
+-    (void)verifyDate;
+-    return errSecUnimplemented;
+-}
+-
+ CFAbsoluteTime SecTrustGetVerifyTime(SecTrustRef trust) {
+     (void)trust;
+     return 0;
+ }
+ 
+-OSStatus SecTrustGetTrustResult(SecTrustRef trust,
+-                                SecTrustResultType *result) {
+-    (void)trust;
+-    if(result) *result = kSecTrustResultInvalid;
+-    return errSecUnimplemented;
+-}
+-
+-CFIndex SecTrustGetCertificateCount(SecTrustRef trust) {
+-    (void)trust;
+-    return 0;
+-}
+-
+-SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
+-                                                 CFIndex index) {
+-    (void)trust;
+-    (void)index;
+-    return NULL;
+-}
+-
+ CFDataRef SecTrustCopyExceptions(SecTrustRef trust) {
+     (void)trust;
+     return NULL;
+diff --git a/GuestFrameworks/UIKit/UIKit.m b/GuestFrameworks/UIKit/UIKit.m
+index 98170d9..fd043b2 100644
+--- a/GuestFrameworks/UIKit/UIKit.m
++++ b/GuestFrameworks/UIKit/UIKit.m
+@@ -1234,7 +1234,7 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
+ @property (nonatomic, weak) id delegate;
+ @property (nonatomic, assign) NSTimeInterval updateInterval;
+ @property (nonatomic, strong) NSTimer *timer;
+-@property (nonatomic, weak) id owner;
++@property (nonatomic, strong) id owner;
+ - (void)rescheduleTimer;
+ - (void)stopTimer;
+ - (void)fireTick:(NSTimer *)timer;
+diff --git a/HostFrameworks/CoreGraphics/CoreGraphics.mm b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+index a754db5..2caa0f7 100644
+--- a/HostFrameworks/CoreGraphics/CoreGraphics.mm
++++ b/HostFrameworks/CoreGraphics/CoreGraphics.mm
+@@ -310,6 +310,10 @@ void PathApplierBridge(void *info, const CGPathElement *element) {
+     (void)LC32InvokeGuestC(ctx->guestFunction, false, 2, args);
+ }
+ 
++BitmapBacking *FindBitmapBacking(CGContextRef context);
++void SyncBitmapBacking(CGContextRef context, BitmapBacking *backing);
++void SyncGuestToHostBitmapBacking(CGContextRef context, BitmapBacking *backing);
++
+ bool ShowLegacyText(CGContextRef context, bool atPoint, CGFloat x, CGFloat y,
+                     u32 guestString, size_t length) {
+     if(!context || !guestString || !length ||
+diff --git a/HostFrameworks/OpenGLES/OpenGLES.mm b/HostFrameworks/OpenGLES/OpenGLES.mm
+index 6b9345e..ad303dd 100644
+--- a/HostFrameworks/OpenGLES/OpenGLES.mm
++++ b/HostFrameworks/OpenGLES/OpenGLES.mm
+@@ -13,6 +13,7 @@
+ #include <pthread.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+@@ -5918,6 +5919,8 @@ std::string StripGlslComments(const std::string &src) {
+     return out;
+ }
+ 
++bool PatchFragmentShaderShadowSamplers(std::string &src, bool isFragment);
++
+ bool PatchGlslShaderSource(std::string &source, bool isFragment) {
+     std::string stripped = StripGlslComments(source);
+     bool modified = (stripped != source);
+diff --git a/HostFrameworks/Security/Security.mm b/HostFrameworks/Security/Security.mm
+index c08655d..b86fd03 100644
+--- a/HostFrameworks/Security/Security.mm
++++ b/HostFrameworks/Security/Security.mm
+@@ -9,17 +9,20 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <vector>
+ 
+ extern "C" CFDictionaryRef SecTrustCopyInfo(SecTrustRef trust)
+     __attribute__((weak_import));
+ 
+ namespace {
+ 
+-static_assert(sizeof(LC32SecurityCall) == 32,
++static_assert(sizeof(LC32SecurityCall) == 64,
+               "Security bridge ABI must remain ARM32-compatible");
+ static_assert(offsetof(LC32SecurityCall, slots) == 16,
+               "Security bridge slot offset changed");
+ 
++constexpr size_t kLC32SecurityMaxBufferBytes = 16u * 1024u * 1024u;
++
+ bool ReadSecurityCall(u32 guestAddress, LC32SecurityCall &call) {
+     if(!guestAddress ||
+        static_cast<uint64_t>(guestAddress) + sizeof(call) >
+@@ -633,6 +636,128 @@ u32 FinishOwnedResult(OSStatus &status, CFTypeRef nativeResult) {
+     return guestResult;
+ }
+ 
++template<typename T>
++bool ReadGuestValue(u32 guestAddress, T &value) {
++    if(!guestAddress ||
++       static_cast<uint64_t>(guestAddress) + sizeof(T) >
++           static_cast<uint64_t>(UINT32_MAX) + 1) {
++        return false;
++    }
++    return Dynarmic_mem_1read(guestAddress, sizeof(T),
++        reinterpret_cast<char *>(&value)) == 0;
++}
++
++template<typename T>
++bool WriteGuestValue(u32 guestAddress, const T &value) {
++    if(!guestAddress ||
++       static_cast<uint64_t>(guestAddress) + sizeof(T) >
++           static_cast<uint64_t>(UINT32_MAX) + 1) {
++        return false;
++    }
++    T copy = value;
++    return Dynarmic_mem_1write(guestAddress, sizeof(T),
++        reinterpret_cast<char *>(&copy)) == 0;
++}
++
++bool ReadGuestBytes(u32 guestAddress, size_t length,
++                    std::vector<uint8_t> &out) {
++    out.clear();
++    if(!length) return true;
++    if(length > kLC32SecurityMaxBufferBytes || !guestAddress ||
++       static_cast<uint64_t>(guestAddress) + length >
++           static_cast<uint64_t>(UINT32_MAX) + 1) {
++        return false;
++    }
++    out.resize(length);
++    return Dynarmic_mem_1read(guestAddress, length,
++        reinterpret_cast<char *>(out.data())) == 0;
++}
++
++bool WriteGuestBytes(u32 guestAddress, const uint8_t *data, size_t length) {
++    if(!length) return true;
++    if(!guestAddress || !data ||
++       static_cast<uint64_t>(guestAddress) + length >
++           static_cast<uint64_t>(UINT32_MAX) + 1) {
++        return false;
++    }
++    return Dynarmic_mem_1write(guestAddress, length,
++        reinterpret_cast<char *>(const_cast<uint8_t *>(data))) == 0;
++}
++
++void WriteOwnedGuestError(u32 guestErrorOutPtr, CFErrorRef cfError) {
++    if(!cfError) return;
++    if(!guestErrorOutPtr) {
++        CFRelease(cfError);
++        return;
++    }
++    const u32 guestError = LC32GuestObjectForOwnedHostObject(cfError);
++    if(!guestError) return;
++    if(!WriteGuestValue(guestErrorOutPtr, guestError)) {
++        CFRelease(cfError);
++    }
++}
++
++OSStatus WriteHostTypeID(u32 guestOutPtr, CFTypeID typeID) {
++    if(!guestOutPtr) return errSecParam;
++    if(typeID > static_cast<CFTypeID>(UINT32_MAX)) return errSecInternalComponent;
++    return WriteGuestValue(guestOutPtr, static_cast<uint32_t>(typeID))
++        ? errSecSuccess : errSecIO;
++}
++
++using KeyTransformFn = OSStatus (*)(SecKeyRef, SecPadding,
++                                    const uint8_t *, size_t,
++                                    uint8_t *, size_t *);
++
++OSStatus DispatchKeyBufferOp(const LC32SecurityCall &call,
++                             KeyTransformFn transform) {
++    if(!RequireSlots(call, 6)) return errSecParam;
++    SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
++    const SecPadding padding = static_cast<SecPadding>(call.slots[1]);
++    const u32 guestInPtr = static_cast<u32>(call.slots[2]);
++    const size_t inLen = static_cast<size_t>(call.slots[3]);
++    const u32 guestOutPtr = static_cast<u32>(call.slots[4]);
++    const u32 guestOutLenPtr = static_cast<u32>(call.slots[5]);
++    if(!key || !guestOutLenPtr) return errSecParam;
++
++    std::vector<uint8_t> inBuf;
++    if(!ReadGuestBytes(guestInPtr, inLen, inBuf)) return errSecParam;
++
++    uint32_t guestOutLen = 0;
++    if(!ReadGuestValue(guestOutLenPtr, guestOutLen)) return errSecParam;
++    if(guestOutLen > kLC32SecurityMaxBufferBytes) return errSecParam;
++
++    std::vector<uint8_t> outBuf;
++    uint8_t *outPtr = nullptr;
++    if(guestOutPtr && guestOutLen > 0) {
++        outBuf.resize(guestOutLen);
++        outPtr = outBuf.data();
++    }
++    size_t hostOutLen = guestOutLen;
++
++    OSStatus status = errSecUnimplemented;
++    {
++        SecurityHostCallQuiescence quiescence;
++        status = transform(key, padding,
++                           inBuf.empty() ? nullptr : inBuf.data(),
++                           inBuf.size(),
++                           outPtr, &hostOutLen);
++    }
++
++    if(hostOutLen > static_cast<size_t>(UINT32_MAX)) {
++        return errSecInternalComponent;
++    }
++    if(!WriteGuestValue(guestOutLenPtr, static_cast<uint32_t>(hostOutLen))) {
++        return errSecIO;
++    }
++    if(status == errSecSuccess && guestOutPtr && hostOutLen > 0) {
++        if(!outPtr || hostOutLen > outBuf.size()) return errSecInternalComponent;
++        if(!WriteGuestBytes(guestOutPtr, outBuf.data(), hostOutLen)) {
++            return errSecIO;
++        }
++    }
++    return status;
++}
++
+ } // namespace
+ 
+ __BEGIN_DECLS
+@@ -688,6 +813,402 @@ u32 LC32_Security_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
+                 guestResult = FinishOwnedResult(status, nativeResult);
+                 break;
+             }
++
++            /* Certificates */
++            case LC32SecurityOpCertificateCreateWithData: {
++                if(!RequireSlots(call, 1)) break;
++                CFDataRef data = SlotHostObject<CFDataRef>(call, 0);
++                if(!data) break;
++                SecCertificateRef cert = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    cert = SecCertificateCreateWithData(
++                        kCFAllocatorDefault, data);
++                }
++                status = cert ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, cert);
++                break;
++            }
++            case LC32SecurityOpCertificateCreateWithBytes: {
++                if(!RequireSlots(call, 2)) break;
++                const u32 guestBytes = static_cast<u32>(call.slots[0]);
++                const size_t length = static_cast<size_t>(call.slots[1]);
++                if(!length) break;
++                std::vector<uint8_t> bytes;
++                if(!ReadGuestBytes(guestBytes, length, bytes)) break;
++                SecCertificateRef cert = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    CFDataRef data = CFDataCreate(
++                        kCFAllocatorDefault, bytes.data(),
++                        static_cast<CFIndex>(bytes.size()));
++                    if(data) {
++                        cert = SecCertificateCreateWithData(
++                            kCFAllocatorDefault, data);
++                        CFRelease(data);
++                    }
++                }
++                status = cert ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, cert);
++                break;
++            }
++            case LC32SecurityOpCertificateCopyData: {
++                if(!RequireSlots(call, 1)) break;
++                SecCertificateRef cert =
++                    SlotHostObject<SecCertificateRef>(call, 0);
++                if(!cert) break;
++                CFDataRef data = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    data = SecCertificateCopyData(cert);
++                }
++                status = data ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, data);
++                break;
++            }
++            case LC32SecurityOpCertificateCopySubjectSummary: {
++                if(!RequireSlots(call, 1)) break;
++                SecCertificateRef cert =
++                    SlotHostObject<SecCertificateRef>(call, 0);
++                if(!cert) break;
++                CFStringRef summary = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    summary = SecCertificateCopySubjectSummary(cert);
++                }
++                status = summary ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, summary);
++                break;
++            }
++            case LC32SecurityOpCertificateCopyPublicKey: {
++                if(!RequireSlots(call, 1)) break;
++                SecCertificateRef cert =
++                    SlotHostObject<SecCertificateRef>(call, 0);
++                if(!cert) break;
++                SecKeyRef key = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                    key = SecCertificateCopyPublicKey(cert);
++#pragma clang diagnostic pop
++                }
++                status = key ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, key);
++                break;
++            }
++            case LC32SecurityOpCertificateGetTypeID: {
++                if(!RequireSlots(call, 1)) break;
++                status = WriteHostTypeID(
++                    static_cast<u32>(call.slots[0]),
++                    SecCertificateGetTypeID());
++                break;
++            }
++
++            /* Policies */
++            case LC32SecurityOpPolicyCreateBasicX509: {
++                if(!RequireSlots(call, 0)) break;
++                SecPolicyRef policy = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    policy = SecPolicyCreateBasicX509();
++                }
++                status = policy ? errSecSuccess : errSecAllocate;
++                guestResult = FinishOwnedResult(status, policy);
++                break;
++            }
++            case LC32SecurityOpPolicyCreateSSL: {
++                if(!RequireSlots(call, 2)) break;
++                const Boolean server = call.slots[0] != 0;
++                CFStringRef hostname = SlotHostObject<CFStringRef>(call, 1);
++                SecPolicyRef policy = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    policy = SecPolicyCreateSSL(server, hostname);
++                }
++                status = policy ? errSecSuccess : errSecAllocate;
++                guestResult = FinishOwnedResult(status, policy);
++                break;
++            }
++            case LC32SecurityOpPolicyGetTypeID: {
++                if(!RequireSlots(call, 1)) break;
++                status = WriteHostTypeID(
++                    static_cast<u32>(call.slots[0]),
++                    SecPolicyGetTypeID());
++                break;
++            }
++
++            /* Trust */
++            case LC32SecurityOpTrustCreateWithCertificates: {
++                if(!RequireSlots(call, 2)) break;
++                CFTypeRef certs = SlotHostObject<CFTypeRef>(call, 0);
++                CFTypeRef policies = SlotHostObject<CFTypeRef>(call, 1);
++                if(!certs) break;
++                SecTrustRef trust = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    status = SecTrustCreateWithCertificates(
++                        certs, policies, &trust);
++                }
++                guestResult = FinishOwnedResult(status, trust);
++                break;
++            }
++            case LC32SecurityOpTrustEvaluate: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
++                if(!trust) break;
++                SecTrustResultType trustResult = kSecTrustResultInvalid;
++                {
++                    SecurityHostCallQuiescence quiescence;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                    status = SecTrustEvaluate(trust, &trustResult);
++#pragma clang diagnostic pop
++                }
++                if(status == errSecSuccess && guestOutPtr) {
++                    if(!WriteGuestValue(
++                           guestOutPtr, static_cast<uint32_t>(trustResult))) {
++                        status = errSecIO;
++                    }
++                }
++                break;
++            }
++            case LC32SecurityOpTrustCopyPublicKey: {
++                if(!RequireSlots(call, 1)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                if(!trust) break;
++                SecKeyRef key = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                    key = SecTrustCopyPublicKey(trust);
++#pragma clang diagnostic pop
++                }
++                status = key ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, key);
++                break;
++            }
++            case LC32SecurityOpTrustSetAnchorCertificates: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                CFArrayRef anchors = SlotHostObject<CFArrayRef>(call, 1);
++                if(!trust) break;
++                SecurityHostCallQuiescence quiescence;
++                status = SecTrustSetAnchorCertificates(trust, anchors);
++                break;
++            }
++            case LC32SecurityOpTrustSetAnchorCertificatesOnly: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                if(!trust) break;
++                SecurityHostCallQuiescence quiescence;
++                status = SecTrustSetAnchorCertificatesOnly(
++                    trust, call.slots[1] != 0);
++                break;
++            }
++            case LC32SecurityOpTrustSetVerifyDate: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                CFDateRef verifyDate = SlotHostObject<CFDateRef>(call, 1);
++                if(!trust || !verifyDate) break;
++                SecurityHostCallQuiescence quiescence;
++                status = SecTrustSetVerifyDate(trust, verifyDate);
++                break;
++            }
++            case LC32SecurityOpTrustGetTrustResult: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
++                if(!trust || !guestOutPtr) break;
++                SecTrustResultType trustResult = kSecTrustResultInvalid;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    status = SecTrustGetTrustResult(trust, &trustResult);
++                }
++                if(status == errSecSuccess &&
++                   !WriteGuestValue(
++                       guestOutPtr, static_cast<uint32_t>(trustResult))) {
++                    status = errSecIO;
++                }
++                break;
++            }
++            case LC32SecurityOpTrustGetCertificateCount: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
++                if(!trust || !guestOutPtr) break;
++                CFIndex count = 0;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    count = SecTrustGetCertificateCount(trust);
++                }
++                if(count < static_cast<CFIndex>(INT32_MIN) ||
++                   count > static_cast<CFIndex>(INT32_MAX)) {
++                    status = errSecInternalComponent;
++                    break;
++                }
++                status = WriteGuestValue(
++                    guestOutPtr, static_cast<int32_t>(count))
++                    ? errSecSuccess : errSecIO;
++                break;
++            }
++            case LC32SecurityOpTrustGetCertificateAtIndex: {
++                if(!RequireSlots(call, 2)) break;
++                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
++                const CFIndex index = static_cast<CFIndex>(
++                    static_cast<int32_t>(call.slots[1]));
++                if(!trust || index < 0) break;
++                SecCertificateRef cert = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                    cert = SecTrustGetCertificateAtIndex(trust, index);
++#pragma clang diagnostic pop
++                }
++                status = errSecSuccess;
++                guestResult = cert
++                    ? LC32GuestObjectForBorrowedHostResult((__bridge id)cert)
++                    : 0;
++                break;
++            }
++            case LC32SecurityOpTrustGetTypeID: {
++                if(!RequireSlots(call, 1)) break;
++                status = WriteHostTypeID(
++                    static_cast<u32>(call.slots[0]),
++                    SecTrustGetTypeID());
++                break;
++            }
++
++            /* Keys */
++            case LC32SecurityOpKeyGetBlockSize: {
++                if(!RequireSlots(call, 2)) break;
++                SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
++                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
++                if(!key || !guestOutPtr) break;
++                size_t blockSize = 0;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    blockSize = SecKeyGetBlockSize(key);
++                }
++                if(blockSize > static_cast<size_t>(UINT32_MAX)) {
++                    status = errSecInternalComponent;
++                    break;
++                }
++                status = WriteGuestValue(
++                    guestOutPtr, static_cast<uint32_t>(blockSize))
++                    ? errSecSuccess : errSecIO;
++                break;
++            }
++            case LC32SecurityOpKeyEncrypt: {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                status = DispatchKeyBufferOp(call, SecKeyEncrypt);
++#pragma clang diagnostic pop
++                break;
++            }
++            case LC32SecurityOpKeyDecrypt: {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                status = DispatchKeyBufferOp(call, SecKeyDecrypt);
++#pragma clang diagnostic pop
++                break;
++            }
++            case LC32SecurityOpKeyRawSign: {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                status = DispatchKeyBufferOp(call, SecKeyRawSign);
++#pragma clang diagnostic pop
++                break;
++            }
++            case LC32SecurityOpKeyRawVerify: {
++                if(!RequireSlots(call, 6)) break;
++                SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
++                const SecPadding padding =
++                    static_cast<SecPadding>(call.slots[1]);
++                const u32 guestDataPtr = static_cast<u32>(call.slots[2]);
++                const size_t dataLen = static_cast<size_t>(call.slots[3]);
++                const u32 guestSigPtr = static_cast<u32>(call.slots[4]);
++                const size_t sigLen = static_cast<size_t>(call.slots[5]);
++                if(!key) break;
++                std::vector<uint8_t> dataBuf;
++                std::vector<uint8_t> sigBuf;
++                if(!ReadGuestBytes(guestDataPtr, dataLen, dataBuf) ||
++                   !ReadGuestBytes(guestSigPtr, sigLen, sigBuf)) {
++                    break;
++                }
++                SecurityHostCallQuiescence quiescence;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                status = SecKeyRawVerify(
++                    key, padding,
++                    dataBuf.empty() ? nullptr : dataBuf.data(),
++                    dataBuf.size(),
++                    sigBuf.empty() ? nullptr : sigBuf.data(),
++                    sigBuf.size());
++#pragma clang diagnostic pop
++                break;
++            }
++            case LC32SecurityOpKeyCreateWithData: {
++                if(!RequireSlots(call, 3)) break;
++                CFDataRef keyData = SlotHostObject<CFDataRef>(call, 0);
++                CFDictionaryRef attributes =
++                    SlotHostObject<CFDictionaryRef>(call, 1);
++                const u32 guestErrorOutPtr = static_cast<u32>(call.slots[2]);
++                if(!keyData || !attributes) break;
++                CFErrorRef cfError = nullptr;
++                SecKeyRef key = nullptr;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    key = SecKeyCreateWithData(
++                        keyData, attributes,
++                        guestErrorOutPtr ? &cfError : nullptr);
++                }
++                if(cfError) {
++                    WriteOwnedGuestError(guestErrorOutPtr, cfError);
++                }
++                status = key ? errSecSuccess : errSecDecode;
++                guestResult = FinishOwnedResult(status, key);
++                break;
++            }
++            case LC32SecurityOpKeyVerifySignature: {
++                if(!RequireSlots(call, 6)) break;
++                SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
++                SecKeyAlgorithm algorithm =
++                    SlotHostObject<SecKeyAlgorithm>(call, 1);
++                CFDataRef signedData = SlotHostObject<CFDataRef>(call, 2);
++                CFDataRef signature = SlotHostObject<CFDataRef>(call, 3);
++                const u32 guestErrorOutPtr = static_cast<u32>(call.slots[4]);
++                const u32 guestBoolOutPtr = static_cast<u32>(call.slots[5]);
++                if(!key || !algorithm || !signedData || !signature ||
++                   !guestBoolOutPtr) {
++                    break;
++                }
++                CFErrorRef cfError = nullptr;
++                Boolean ok = false;
++                {
++                    SecurityHostCallQuiescence quiescence;
++                    ok = SecKeyVerifySignature(
++                        key, algorithm, signedData, signature,
++                        guestErrorOutPtr ? &cfError : nullptr);
++                }
++                if(cfError) {
++                    WriteOwnedGuestError(guestErrorOutPtr, cfError);
++                }
++                status = WriteGuestValue(
++                    guestBoolOutPtr, static_cast<uint8_t>(ok ? 1 : 0))
++                    ? errSecSuccess : errSecIO;
++                break;
++            }
++            case LC32SecurityOpKeyGetTypeID: {
++                if(!RequireSlots(call, 1)) break;
++                status = WriteHostTypeID(
++                    static_cast<u32>(call.slots[0]),
++                    SecKeyGetTypeID());
++                break;
++            }
+         }
+     }
+ 
+diff --git a/HostFrameworks/UIKit/GuestSelectorHooks.mm b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+index dfd5f20..8324994 100644
+--- a/HostFrameworks/UIKit/GuestSelectorHooks.mm
++++ b/HostFrameworks/UIKit/GuestSelectorHooks.mm
+@@ -1,8 +1,11 @@
+ #import <UIKit/UIKit.h>
+ #import <objc/message.h>
++#import <objc/runtime.h>
++#import <dlfcn.h>
+ #import "../LC32/bridge.h"
+ #import "../LC32/host_selector_hooks.h"
+ #import "LegacyNibLoading.h"
++#include <cstdio>
+ #include <cstdlib>
+ 
+ @interface NSBundle (LC32GuestNibLoading)
+@@ -324,6 +327,145 @@ static void LC32ApplyLegacyDatePickerStyle(id picker) {
+ }
+ @end
+ 
++@interface LC32LegacyAVAudioSessionHooks : NSObject
++@end
++
++static const void *const kLC32AVAudioSessionDelegateKey =
++    &kLC32AVAudioSessionDelegateKey;
++
++static id LC32AVAudioSessionDelegate(id self, SEL _cmd) {
++    (void)_cmd;
++    return objc_getAssociatedObject(self, kLC32AVAudioSessionDelegateKey);
++}
++
++static void LC32AVAudioSessionSetDelegate(id self, SEL _cmd, id delegate) {
++    (void)_cmd;
++    objc_setAssociatedObject(self, kLC32AVAudioSessionDelegateKey,
++                             delegate, OBJC_ASSOCIATION_ASSIGN);
++}
++
++static BOOL LC32AVAudioSessionInputIsAvailable(id self, SEL _cmd) {
++    (void)_cmd;
++    SEL modern = @selector(isInputAvailable);
++    if(![self respondsToSelector:modern]) return NO;
++    return ((BOOL (*)(id, SEL))objc_msgSend)(self, modern);
++}
++
++static double LC32AVAudioSessionCurrentHardwareSampleRate(id self, SEL _cmd) {
++    (void)_cmd;
++    SEL modern = @selector(sampleRate);
++    if(![self respondsToSelector:modern]) return 0.0;
++    return ((double (*)(id, SEL))objc_msgSend)(self, modern);
++}
++
++static double LC32AVAudioSessionPreferredHardwareSampleRate(id self, SEL _cmd) {
++    (void)_cmd;
++    SEL modern = @selector(preferredSampleRate);
++    if(![self respondsToSelector:modern]) return 0.0;
++    return ((double (*)(id, SEL))objc_msgSend)(self, modern);
++}
++
++static BOOL LC32AVAudioSessionSetPreferredHardwareSampleRate(
++        id self, SEL _cmd, double sampleRate, NSError **outError) {
++    (void)_cmd;
++    SEL modern = @selector(setPreferredSampleRate:error:);
++    if(![self respondsToSelector:modern]) return NO;
++    return ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
++        self, modern, sampleRate, outError);
++}
++
++static NSInteger LC32AVAudioSessionCurrentHardwareInputChannels(
++        id self, SEL _cmd) {
++    (void)_cmd;
++    SEL modern = @selector(inputNumberOfChannels);
++    if(![self respondsToSelector:modern]) return 0;
++    return ((NSInteger (*)(id, SEL))objc_msgSend)(self, modern);
++}
++
++static NSInteger LC32AVAudioSessionCurrentHardwareOutputChannels(
++        id self, SEL _cmd) {
++    (void)_cmd;
++    SEL modern = @selector(outputNumberOfChannels);
++    if(![self respondsToSelector:modern]) return 0;
++    return ((NSInteger (*)(id, SEL))objc_msgSend)(self, modern);
++}
++
++static BOOL LC32AVAudioSessionSetActiveWithFlags(
++        id self, SEL _cmd, BOOL active, NSInteger flags, NSError **outError) {
++    (void)_cmd;
++    SEL modern = @selector(setActive:withOptions:error:);
++    if(![self respondsToSelector:modern]) return NO;
++    return ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))objc_msgSend)(
++        self, modern, active, static_cast<NSUInteger>(flags), outError);
++}
++
++static void LC32AddLegacyMethodIfAbsent(Class cls, SEL sel, IMP imp,
++                                        const char *types) {
++    if(!cls || !sel || !imp || !types) return;
++    if(class_getInstanceMethod(cls, sel)) return;
++    class_addMethod(cls, sel, imp, types);
++}
++
++@implementation LC32LegacyAVAudioSessionHooks
+++ (void)load {
++    if(!dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
++               RTLD_LAZY)) {
++        (void)dlopen(
++            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
++            RTLD_LAZY);
++    }
++    Class avClass = objc_getClass("AVAudioSession");
++    if(!avClass) return;
++
++    char boolTypes[16];
++    char intTypes[16];
++    char doubleTypes[16];
++    char setRateTypes[32];
++    char setActiveTypes[32];
++    snprintf(boolTypes, sizeof(boolTypes), "%s@:", @encode(BOOL));
++    snprintf(intTypes, sizeof(intTypes), "%s@:", @encode(NSInteger));
++    snprintf(doubleTypes, sizeof(doubleTypes), "%s@:", @encode(double));
++    snprintf(setRateTypes, sizeof(setRateTypes), "%s@:%s^@",
++             @encode(BOOL), @encode(double));
++    snprintf(setActiveTypes, sizeof(setActiveTypes), "%s@:%s%s^@",
++             @encode(BOOL), @encode(BOOL), @encode(NSInteger));
++
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("delegate"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionDelegate), "@@:");
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("setDelegate:"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionSetDelegate), "v@:@");
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("inputIsAvailable"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionInputIsAvailable), boolTypes);
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("currentHardwareSampleRate"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionCurrentHardwareSampleRate),
++        doubleTypes);
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("preferredHardwareSampleRate"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionPreferredHardwareSampleRate),
++        doubleTypes);
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("setPreferredHardwareSampleRate:error:"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionSetPreferredHardwareSampleRate),
++        setRateTypes);
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("currentHardwareInputNumberOfChannels"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionCurrentHardwareInputChannels),
++        intTypes);
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("currentHardwareOutputNumberOfChannels"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionCurrentHardwareOutputChannels),
++        intTypes);
++    LC32AddLegacyMethodIfAbsent(
++        avClass, sel_registerName("setActive:withFlags:error:"),
++        reinterpret_cast<IMP>(LC32AVAudioSessionSetActiveWithFlags),
++        setActiveTypes);
++}
++@end
++
+ #if LC32_UIKIT_COMPATIBILITY
+ #import "LC32LegacyRotation.h"
+ #endif
+diff --git a/HostFrameworks/UIKit/LegacyNibClasses.mm b/HostFrameworks/UIKit/LegacyNibClasses.mm
+index 9c439de..e7a8953 100644
+--- a/HostFrameworks/UIKit/LegacyNibClasses.mm
++++ b/HostFrameworks/UIKit/LegacyNibClasses.mm
+@@ -36,6 +36,65 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
+ }
+ @end
+ 
++@interface LC32FallbackUIWebView : UIView
++@end
++
++@implementation LC32FallbackUIWebView {
++@private
++    id _delegate;
++    BOOL _scalesPageToFit;
++}
++- (instancetype)initWithCoder:(NSCoder *)coder {
++    return [super initWithCoder:coder];
++}
++- (id)delegate {
++    return _delegate;
++}
++- (void)setDelegate:(id)delegate {
++    _delegate = delegate;
++}
++- (UIScrollView *)scrollView {
++    return nil;
++}
++- (NSURLRequest *)request {
++    return nil;
++}
++- (BOOL)isLoading {
++    return NO;
++}
++- (BOOL)canGoBack {
++    return NO;
++}
++- (BOOL)canGoForward {
++    return NO;
++}
++- (BOOL)scalesPageToFit {
++    return _scalesPageToFit;
++}
++- (void)setScalesPageToFit:(BOOL)scalesPageToFit {
++    _scalesPageToFit = scalesPageToFit;
++}
++- (void)loadRequest:(NSURLRequest *)request {
++    (void)request;
++}
++- (void)loadHTMLString:(NSString *)string baseURL:(NSURL *)baseURL {
++    (void)string;
++    (void)baseURL;
++}
++- (void)stopLoading {
++}
++- (void)reload {
++}
++- (void)goBack {
++}
++- (void)goForward {
++}
++- (NSString *)stringByEvaluatingJavaScriptFromString:(NSString *)script {
++    (void)script;
++    return @"";
++}
++@end
++
+ @implementation LC32LegacyNibClasses
+ + (void)load {
+     // Older nibs name these removed UIKit subclasses directly. UINibDecoder
+@@ -48,5 +107,8 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
+     LC32RegisterLegacyClass("UIScroller", UIScrollView.class);
+     LC32RegisterLegacyClass("UISearchDisplayController",
+                             LC32FallbackSearchDisplayController.class);
++    if (!NSClassFromString(@"UIWebView")) {
++        LC32RegisterLegacyClass("UIWebView", LC32FallbackUIWebView.class);
++    }
+ }
+ @end
