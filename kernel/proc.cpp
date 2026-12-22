@@ -539,6 +539,16 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = bluetooth::kTransport;
     return n;
   }
+  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
+  if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char identifier[64], host[path::kMax];
+    if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
+        std::string_view(identifier) == "com.apple.camera" &&
+        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+  }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
   if (identity::phone() &&
