@@ -56,7 +56,7 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
-        if (device.importOnly()) {
+        if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
             timeZone(root, device);

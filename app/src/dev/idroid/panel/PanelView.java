@@ -1358,6 +1358,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frame = null;
         }
         if (hadFrame) draw();
+        // A Mac's or a TV's first frame says that its system is up (up()), and may come once
+        // the animation is still: fade it now, not at readyAtLatest.
+        keepMoving();
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */

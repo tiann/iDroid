@@ -274,7 +274,6 @@
     <string name="settings_delete_system_choose">删除哪个系统？</string>
     <string name="settings_delete_system_confirm">删除 %2$s 的 %1$s？</string>
     <string name="settings_delete_system_confirm_detail">里面的应用和数据会一起删除。要再用 %1$s，需要重新下载并准备固件。</string>
-    <string name="settings_delete_import_confirm_detail">其中的应用和数据也会删除。要再次使用 %1$s，请从电脑重新导入系统。</string>
     <string name="settings_delete_system_running">%1$s 会先关机。</string>
     <string name="settings_delete_system_delete">删除</string>
     <string name="settings_delete_system_done">系统已删除，释放了 %1$s</string>

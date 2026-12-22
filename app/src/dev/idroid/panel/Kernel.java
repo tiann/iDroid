@@ -593,8 +593,6 @@ final class Kernel {
                 IosFiles.rootsChanged(c);
             }
         }
-        if (d.importOnly() && d == Device.current(c) && !d.installed(c))
-            Device.select(c, Device.PHONE);
         return moved;
     }
 

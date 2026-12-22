@@ -55,7 +55,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    downloads the IPSW members it needs (the device tree, the System volume, the OS cryptex
    and the small App cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
    the ZIP's CRCs, into `files/firmware/` (or reads them directly from a local IPSW on the
-   phone).
+   phone). For the Apple TV, which has no IPSW, it downloads the whole OTA update
+   ([tvOS](tvos.md)).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
    cryptex into the root directory, and the App cryptex (Safari's settings pane and its

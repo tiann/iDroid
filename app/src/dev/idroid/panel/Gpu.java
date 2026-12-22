@@ -217,9 +217,8 @@ final class Gpu {
             Device device = policy.device;
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
-            if (device.importOnly()) {
-                // The one-time import supplies the tvOS build of the guest driver.
-                if (!new File(bundleDst, "reims-graphics").isFile()) return Collections.emptyList();
+            if (device.tvos()) {
+                if (!installTvBundle(c, new File(dir, "watch.bundle"), bundleDst)) return Collections.emptyList();
             } else if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
@@ -1002,6 +1001,21 @@ final class Gpu {
         File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
+    }
+
+    /** tvOS's bundle, which fwprep makes of the watch's (unpacked into `watch`); false where it cannot. */
+    private static boolean installTvBundle(Context c, File watch, File to) throws IOException, InterruptedException {
+        if (!installBundle(c, WATCH_BUNDLE, watch)) return false;
+        File output = new File(watch.getParentFile(), "tv-graphics.log");
+        Process p = new ProcessBuilder(c.getApplicationInfo().nativeLibraryDir + "/libfwprep.so", "tv-graphics",
+                watch.getPath(), to.getPath())
+                .redirectErrorStream(true)
+                .redirectOutput(output)
+                .start();
+        if (BootWait.exited(p, 30) && p.exitValue() == 0) return true;
+        p.destroy();
+        Log.w(TAG, "cannot make tvOS's Metal bundle (see " + output + ")");
+        return false;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
