@@ -210,12 +210,12 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   starts at an edge.
   Android's back is iOS's where iOS has a use for it: a back gesture from the left edge is
   iOS's own back swipe (followed as the finger moves from Android 14, which tells the app of
-  the gesture; before that only the middle of the edge, kept from Android, is iOS's), and one
-  from the right edge, or the back button, is iOS's Home: Android gives a back to the app on
-  every phone, which it does not do with a swipe up from the bottom. Before Android 14 the
-  edge is the one the panel saw the touch come down at before Android took it. The whole
-  right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
-  forward) does not reach it.
+  the gesture; before that only the middle of the edge, kept from Android, is iOS's), and the
+  back button is iOS's Home: Android gives a back to the app on every phone, which it does not
+  do with a swipe up from the bottom. Before Android 14 the edge is the one the panel saw the
+  touch come down at before Android took it. On the iPhone a swipe from the right edge is iOS's
+  too (Safari's forward), unless **Right-edge back gesture goes Home** is on; the other systems
+  keep it as Android's back.
   macOS uses native touchscreen input by default, including app-supported multi-finger
   gestures. Choose a mode under **Settings → Navigation and input → macOS touch input**
   or hold the pointer button on the key bar. **Touch as mouse** positions the cursor

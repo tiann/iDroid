@@ -18,14 +18,14 @@
       <tr><td><a href="#ipados">iPadOS 27.2.1</a></td><td><span class="en">iPad mini (6th generation)</span><span class="zh">iPad mini（第六代）</span></td><td><span class="en">about 10.5 GB</span><span class="zh">约 10.5 GB</span></td><td>50 GB</td><td><span class="en">Supported</span><span class="zh">支持</span></td></tr>
       <tr><td><a href="#macos">macOS 27.2.1</a></td><td>MacBook Air (M1)</td><td><span class="en">about 14 GB</span><span class="zh">约 14 GB</span></td><td>65 GB</td><td><span class="en">Experiment</span><span class="zh">实验性</span></td></tr>
       <tr><td><a href="#watchos">watchOS 27.2</a></td><td>Apple Watch Series 9</td><td><span class="en">about 5 GB</span><span class="zh">约 5 GB</span></td><td>24 GB</td><td><span class="en">Experiment</span><span class="zh">实验性</span></td></tr>
-      <tr><td><a href="#tvos">tvOS 27.3</a></td><td>Apple TV 4K</td><td><span class="en">about 5 GB</span><span class="zh">约 5 GB</span></td><td>26 GB</td><td><span class="en">Experiment, in <a href="https://github.com/tiann/iDroid/releases/tag/beta">beta builds</a></span><span class="zh">实验性，在<a href="https://github.com/tiann/iDroid/releases/tag/beta">测试版</a>中</span></td></tr>
-      <tr><td><a href="#homeview">HomeView Software 27.3</a></td><td>Apple HomeView</td><td><span class="en">about 7.4 GB</span><span class="zh">约 7.4 GB</span></td><td>29 GB</td><td><span class="en">Experiment, in <a href="https://github.com/tiann/iDroid/releases/tag/beta">beta builds</a></span><span class="zh">实验性，在<a href="https://github.com/tiann/iDroid/releases/tag/beta">测试版</a>中</span></td></tr>
+      <tr><td><a href="#tvos">tvOS 27.3</a></td><td>Apple TV 4K</td><td><span class="en">about 5 GB</span><span class="zh">约 5 GB</span></td><td>26 GB</td><td><span class="en">Experiment</span><span class="zh">实验性</span></td></tr>
+      <tr><td><a href="#homeview">HomeView Software 27.3</a></td><td>Apple HomeView</td><td><span class="en">about 7.4 GB</span><span class="zh">约 7.4 GB</span></td><td>29 GB</td><td><span class="en">Experiment</span><span class="zh">实验性</span></td></tr>
     </table></div>
     <p><span class="en">Storage is what the installation needs free. The download is deleted after it.</span><span class="zh">“存储”是安装时需要的可用空间，装好后下载的文件会删除。</span></p>
 
     <h2 id="install"><span class="en">How to install one</span><span class="zh">怎样安装</span></h2>
     <ol class="steps-list">
-      <li><span class="en"><a href="/download/">Install iDroid</a>. For tvOS and HomeView take a <a href="https://github.com/tiann/iDroid/releases/tag/beta">beta build</a>: version 0.11 does not have them.</span><span class="zh"><a href="/download/">安装 iDroid</a>。tvOS 和 HomeView 需要<a href="https://github.com/tiann/iDroid/releases/tag/beta">测试版</a>，0.11 版里没有。</span></li>
+      <li><span class="en"><a href="/download/">Install iDroid</a>. tvOS and HomeView need version 0.12 or later.</span><span class="zh"><a href="/download/">安装 iDroid</a>。tvOS 和 HomeView 需要 0.12 或更高版本。</span></li>
       <li><span class="en">Choose the system on the welcome screen, or later in <b>Settings → Device</b>.</span><span class="zh">在欢迎页选择系统，或以后在<b>设置 → 设备</b>中选择。</span></li>
       <li><span class="en">The app downloads the firmware from Apple's servers and prepares it on the phone. No computer is needed, except on Android 12, where lifting the limit on child processes takes ADB.</span><span class="zh">App 从 Apple 的服务器下载固件，并在手机上完成准备。不需要电脑，只有 Android 12 解除子进程限制时要用 ADB。</span></li>
     </ol>
@@ -62,7 +62,7 @@
     </ul>
 
     <h2 id="tvos"><span class="en">tvOS on Android</span><span class="zh">在安卓上运行 tvOS</span></h2>
-    <p><span class="en">tvOS 27.3 as an Apple TV 4K has it. It is an experiment, for now only in <a href="https://github.com/tiann/iDroid/releases/tag/beta">beta builds</a>.</span><span class="zh">Apple TV 4K 的 tvOS 27.3。目前是实验性的，只在<a href="https://github.com/tiann/iDroid/releases/tag/beta">测试版</a>中提供。</span></p>
+    <p><span class="en">tvOS 27.3 as an Apple TV 4K has it. It is an experiment.</span><span class="zh">Apple TV 4K 的 tvOS 27.3。目前是实验性的。</span></p>
     <ul>
       <li><span class="en">The phone's screen is the remote: swipe to move, tap to select, Android's Back to go back. A keyboard or a D-pad works too.</span><span class="zh">手机屏幕就是遥控器：滑动移动焦点，轻点选择，用 Android 的返回键返回。也可以用键盘或方向键。</span></li>
       <li><span class="en">Two fingers magnify the picture up to four times.</span><span class="zh">双指可以把画面放大到四倍。</span></li>
@@ -71,7 +71,7 @@
     <p><span class="en">The <a href="/docs/tv/#tvos">Apple TV guide</a> has every gesture and key.</span><span class="zh">全部手势和按键见 <a href="/docs/tv/#tvos">Apple TV 说明</a>。</span></p>
 
     <h2 id="homeview"><span class="en">HomeView Software on Android</span><span class="zh">在安卓上运行 HomeView Software</span></h2>
-    <p><span class="en">HomeView Software 27.3, the system of Apple's square tabletop display. It is an experiment, for now only in <a href="https://github.com/tiann/iDroid/releases/tag/beta">beta builds</a>.</span><span class="zh">HomeView Software 27.3，Apple 方形桌面智能屏的系统。目前是实验性的，只在<a href="https://github.com/tiann/iDroid/releases/tag/beta">测试版</a>中提供。</span></p>
+    <p><span class="en">HomeView Software 27.3, the system of Apple's square tabletop display. It is an experiment.</span><span class="zh">HomeView Software 27.3，Apple 方形桌面智能屏的系统。目前是实验性的。</span></p>
     <ul>
       <li><span class="en">Touch the picture directly: the clock, the launcher, the calendar and the timers work.</span><span class="zh">直接触摸画面操作：时钟、应用列表、日历和计时器可以使用。</span></li>
       <li><span class="en">Swipe up from the bottom edge of the square picture to open the launcher or leave an app.</span><span class="zh">从方形画面的底边向上滑，可以打开应用列表或退出 App。</span></li>

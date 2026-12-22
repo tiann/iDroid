@@ -2,7 +2,7 @@
 
 > iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root, no CPU emulation and no hypervisor. A small program, `ikernel`, stands in for Apple's XNU kernel and answers the system calls iOS makes. The same app also runs iPadOS and, as experiments, macOS, watchOS, tvOS and HomeView Software. iDroid is open source (GPL-3.0-or-later), free, and a work in progress.
 
-This file describes version 0.11, released on December 19, 2026, and the beta builds where it says so. Newer releases: https://github.com/tiann/iDroid/releases
+This file describes version 0.12. Newer releases: https://github.com/tiann/iDroid/releases
 
 Facts to get right when describing iDroid:
 
@@ -26,8 +26,8 @@ Chosen in the setup guide or added later in Settings → Device. They are instal
 | iPadOS 27.2.1 | iPad mini (6th generation) | about 10.5 GB | 50 GB | supported |
 | macOS 27.2.1 | MacBook Air (M1) | about 14 GB | 65 GB | experiment |
 | watchOS 27.2 | Apple Watch Series 9 | about 5 GB | 24 GB | experiment |
-| tvOS 27.3 | Apple TV 4K | about 5 GB | 26 GB | experiment, in beta builds; not in 0.11 |
-| HomeView Software 27.3 | Apple HomeView | about 7.4 GB | 29 GB | experiment, in beta builds; not in 0.11 |
+| tvOS 27.3 | Apple TV 4K | about 5 GB | 26 GB | experiment, since 0.12 |
+| HomeView Software 27.3 | Apple HomeView | about 7.4 GB | 29 GB | experiment, since 0.12 |
 
 ## Requirements
 
@@ -43,7 +43,7 @@ Chosen in the setup guide or added later in Settings → Device. They are instal
 - Boots to the Home Screen in under a minute after the first boot; built-in apps such as Settings, Safari, Camera, Maps and Files open.
 - Internet access through the phone's network connection.
 - Touch, edge gestures (Home, Control Center), volume keys, sound and haptics.
-- Going back and Home: a swipe in from the left edge is iOS's back; one from the right edge (Android's Back gesture), or the Back button, goes to the Home Screen.
+- Going back and Home: a swipe in from the left edge is iOS's back; a swipe up from the bottom edge, or Android's Back button, goes to the Home Screen. A swipe in from the right edge reaches iOS, unless Settings → Navigation and input → Right-edge back gesture goes Home is on.
 - The phone's cameras, location, motion sensors and flashlight; the battery level shows in iOS's status bar.
 - Keyboards, mice and game controllers connected to Android; Bluetooth headsets paired from iOS (Android 17 or later).
 - Files both ways between Android and iOS, and copying text between them.

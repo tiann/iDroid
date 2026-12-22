@@ -50,8 +50,8 @@ Apple's other systems are built on the same kernel, so iDroid runs them too: see
 | **iPadOS 27.2.1** | iPad mini (6th generation) | Supported | 10.5 GB | 50 GB |
 | **macOS 27.2.1** | MacBook Air (M1) | Experimental | 14 GB | 65 GB |
 | **watchOS 27.2** | Apple Watch Series 9 | Experimental | 5 GB | 24 GB |
-| **tvOS 27.3** ([guide](docs/tvos.md)) | Apple TV 4K | Experimental, [beta builds](#getting-started) only | 5 GB | 26 GB |
-| **HomeView Software 27.3** ([guide](docs/homeview.md)) | Apple HomeView | Experimental, [beta builds](#getting-started) only | 7.4 GB | 29 GB |
+| **tvOS 27.3** ([guide](docs/tvos.md)) | Apple TV 4K | Experimental | 5 GB | 26 GB |
+| **HomeView Software 27.3** ([guide](docs/homeview.md)) | Apple HomeView | Experimental | 7.4 GB | 29 GB |
 
 Choose one on the welcome screen, and add others later in **Settings → Device**. The app
 downloads and prepares each of them on the phone. They are installed side by side, each with
