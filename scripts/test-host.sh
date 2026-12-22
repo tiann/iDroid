@@ -139,6 +139,7 @@ HOST_TESTS="
   vmfixedclaimtest
   qosnicetest
   stacklayouttest
+  threadreadtest
 "
 
 have_prebuilt_tests() {
@@ -319,6 +320,7 @@ if [ -x "$CXX" ]; then
   link_test fseventsidtest tests/host/fseventsidtest.cpp
   link_test qosnicetest    tests/host/qosnicetest.cpp
   link_test stacklayouttest tests/host/stacklayouttest.cpp
+  link_test threadreadtest tests/host/threadreadtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -700,6 +702,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/threadreadtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/threadreadtest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/threadreadtest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 build_workqtest() {

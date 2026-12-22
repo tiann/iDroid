@@ -129,6 +129,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--background-entry-sweep` | Experimental, launchd only. Offload routine memory-entry scans after a complete pass with many surviving mappings. Table and byte pressure still use the normal collection path. |
+| `--bundle-read-index` | Experimental. Reuse the positions of thread-register reads in large, privately mapped RX images of installed iOS apps across process launches within a single boot. Off by default. |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
@@ -149,6 +150,18 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--adaptive-phase` | Experimental hardware rendering on Android 13+. Use Android frame deadlines and buffer readiness to adjust the phase reported to Core Animation. Requires a matching app and GPU host. Falls back to measured latch timing without usable feedback. A fixed `--glass-lead US` or `--no-frame-pace` disables it. With `--log frames`, compare `frame phase:` slack and coverage with `frame info:` lead and measured latch lead. |
 | `--glass-lead US` | Experiments with the phase of Core Animation's beat under hardware rendering. The display's frame info tells iOS when each swap reached the glass, less the lead Android's compositor took the frame by (measured per frame, about 10 ms on a 60 Hz panel), so the beat falls where the compositor takes a frame and a frame has a whole refresh to make the next one. This option takes a fixed lead in microseconds off instead (`0`: the beat falls on the panel's refresh itself). `--log frames` prints each report (`frame info: swap N on the glass ...`) |
 | `--no-frame-pace` | Under hardware rendering, shows every picture as soon as it can be instead of keeping each to the refresh its swap asked for ([gpu/README.md](../gpu/README.md), "Frame timing"): for comparing the two. `--log frames` prints what the pace did with each swap (`frame pace: swap N asks for the refresh ...`) |
+
+The bundle read index assumes installed executable files are stable while mapped.
+The index uses file metadata to detect updates. Only single-link
+regular files opened read-only under an installed `.app` are eligible. Images writable
+by mobile, mappings smaller than 32 MiB and files changed in the current second
+use the normal scan. The first scan records at most 128 positions per image in
+16 shared slots. Reuse checks device, inode, size, mtime, ctime, file range and
+every recorded instruction before writing to the private mapping. Replacement
+and version changes cause a miss. Avoid the experiment if a host tool can
+modify an installed image in place without updating those timestamps, for
+example through an existing writable mapping. Restart without the option to
+disable it. Nothing is written to the bundle or persisted across boots.
 
 ## Panel link & audio link (`tools/panel.py`)
 
