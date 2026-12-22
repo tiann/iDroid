@@ -57,6 +57,11 @@ Chosen in the setup guide or added later in Settings → Device. They are instal
 - [Apple systems you can run on Android](https://idroid.run/systems/): what works and what does not in iOS, iPadOS, macOS, watchOS, tvOS and HomeView Software, with each one's download and storage. In Chinese: https://idroid.run/zh/systems/
 - [Which phones run iDroid](https://idroid.run/devices/): requirements, the GPUs tested and phones it has run on.
 - [Install IPA apps](https://idroid.run/install-ipa/): what can be installed, from Android or from inside iOS, and what an install's errors mean.
+- [Guides](https://idroid.run/docs/): how to use iDroid. In Chinese: https://idroid.run/zh/docs/
+- [Install and first start](https://idroid.run/docs/install/): the setup guide step by step, lifting Android's child-process limit, the first boot.
+- [iOS does not start or closes](https://idroid.run/docs/startup/): what to try, by symptom.
+- [GPU support and drawing problems](https://idroid.run/docs/gpu/): what the GPU check means and the driver choices.
+- [Share logs and report a problem](https://idroid.run/docs/logs/): when to take logs, what is in them, where to send them.
 - [Releases](https://idroid.run/releases/): every version's notes, newest first.
 - [GitHub Releases](https://github.com/tiann/iDroid/releases/latest): where the APK is published, with each release's notes.
 - [Source code](https://github.com/tiann/iDroid): `ikernel`, the Android app, firmware preparation and the GPU path.
