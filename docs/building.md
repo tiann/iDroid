@@ -137,6 +137,7 @@ macOS ([`ipsw`](https://github.com/blacktop/ipsw) works too):
 build/host/fwprep ls IMAGE.aea [PATH]
 build/host/fwprep extract IMAGE.aea DEST [PATH]
 build/host/fwprep decrypt IMAGE.aea OUT
+build/host/fwprep ota OTA.aea DEST [DEVICETREE]   # the System volume of a full OTA update
 ```
 
 For a Mac download, **Settings → Apps and files → Extract apps from a DMG**

@@ -17,6 +17,8 @@
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
+//	fwprep ota OTA.aea DEST [DEVICETREE]                     an OTA update's System volume (ota.go)
+//	fwprep tv-graphics WATCH.bundle TV.bundle                the watch's Metal client as tvOS's (tvgraphics.go)
 //	fwprep dmg IMAGE DEST                                    a disk image's volume, for the
 //	                                                         guest to mount (hfs.go)
 //	fwprep mac-apps HOME NAME.dmg                            expand Mac apps in Downloads
@@ -44,6 +46,10 @@ func main() {
 		err = ls(os.Args[2:])
 	case "extract":
 		err = extractCmd(os.Args[2:])
+	case "ota":
+		err = otaCmd(os.Args[2:])
+	case "tv-graphics":
+		err = tvGraphicsCmd(os.Args[2:])
 	case "dmg":
 		err = dmgCmd(os.Args[2:])
 	case "mac-apps":
@@ -80,6 +86,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
+       fwprep ota OTA.aea DEST [DEVICETREE]
+       fwprep tv-graphics WATCH.bundle TV.bundle
        fwprep dmg IMAGE DEST
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
