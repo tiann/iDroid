@@ -48,8 +48,8 @@ nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
 .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; font-size: 18px; }
 .brand:hover { text-decoration: none; }
 .brand img { width: 30px; height: 30px; }
-nav .links { display: flex; gap: 22px; margin-left: auto; font-size: 15px; }
-nav .links a { color: var(--muted); }
+nav .links { display: flex; align-items: center; gap: 22px; margin-left: auto; font-size: 15px; }
+nav .links a { color: var(--muted); white-space: nowrap; }
 nav .links a:hover { color: var(--text); text-decoration: none; }
 .ghi { width: 16px; height: 16px; fill: currentColor; vertical-align: -2px; margin-right: 6px; }
 .btn .ghi { margin-right: 0; }
@@ -59,6 +59,8 @@ nav .links a:hover { color: var(--text); text-decoration: none; }
 }
 .lang { display: inline-block; white-space: nowrap; }
 .lang:hover { border-color: var(--green-dim); text-decoration: none; }
+nav .links a.guides { color: var(--text); font-weight: 600; }
+nav .links a.guides:hover { color: var(--green); }
 nav .links a.get { color: #04140a; background: var(--green); border-radius: 999px; padding: 4px 14px; font-weight: 600; }
 nav .links a.get:hover { color: #04140a; filter: brightness(1.08); }
 
@@ -294,7 +296,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 }
 
 /* responsive */
-@media (max-width: 1040px) {
+@media (max-width: 1120px) {
   nav .links .md { display: none; }
 }
 @media (max-width: 960px) {
@@ -308,9 +310,11 @@ footer p { margin: 6px 0; max-width: 60em; }
   .works { grid-template-columns: 1fr; }
   .systems { grid-template-columns: 1fr 1fr; }
 }
-@media (max-width: 720px) {
+@media (max-width: 860px) {
   nav .links a:not(.keep) { display: none; }
   nav .links .wide { display: none; }
+}
+@media (max-width: 720px) {
   nav .wrap { gap: 16px; }
   nav .links { gap: 14px; }
   .hero { padding-top: 56px; }
@@ -325,6 +329,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 }
 /* The headline's second line has room for the longest name of a system. */
 @media (max-width: 480px) {
+  nav .links a.gh { display: none; }  /* the footer has it; the guides keep their place */
   .hero h1 { font-size: 8.6vw; }
   [data-lang="zh"] .hero h1 { font-size: 8.8vw; }
 }
@@ -387,10 +392,13 @@ footer .flinks a { color: var(--muted); }
 footer .flinks a:hover { color: var(--text); }
 
 /* The narrowest phones: the bar, the figures and the chosen system's line stay within the page. */
+@media (max-width: 400px) {
+  nav .brand { font-size: 0; gap: 0; }  /* the picture alone: the name is still read out */
+}
 @media (max-width: 350px) {
   nav .wrap { gap: 10px; }
   nav .links { gap: 10px; }
-  nav .brand { gap: 7px; font-size: 16px; }
+  nav .wrap { padding: 0 16px; }
   nav .brand img { width: 26px; height: 26px; }
   nav .links a.get { padding: 4px 11px; }
   nav .lang { padding-left: 9px; padding-right: 9px; }
