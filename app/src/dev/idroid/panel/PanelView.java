@@ -1095,8 +1095,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // reattachment to a running guest also shows) is not a reason to drop the
             // want: record it against an unknown panel and let the first power report
             // or the splash ending decide, or a quick return finds iOS still locked
-            // behind a dark panel. No press is made under the splash itself.
-            known = panelKnown && up(now) && link != null && splashStart == 0;
+            // behind a dark panel. But a guest already confirmed running (ready)
+            // under the splash has a known power state: leaving again before the
+            // splash fades must press from it, since no further report may come and
+            // the destroyed surface cannot finish the splash to reconcile later.
+            known = panelKnown && link != null && (splashStart == 0 ? up(now) : ready);
             on = panelOn;
         }
         if (lockGate.want(locking, known, on, now)) pressSideButton();
@@ -1127,8 +1130,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // The surface may be destroyed before the splash can fade, so waiting
             // for it would strand the want.
             boolean runningReport = freshReport && panelKnown
-                    && ((!panelOn && lockGate.wantsAwake())
-                            || (panelOn && ready && lockGate.wantsLocked()));
+                    && (ready || (!panelOn && lockGate.wantsAwake()));
             if (splashStart != 0 && !runningReport)
                 return;  // kept: the splash ending reconciles again
         }

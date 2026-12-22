@@ -190,6 +190,16 @@ public class UnlockAnimationTest {
         check(lock.pending() && !lock.wantsAwake() && lock.wantsLocked(),
                 "lock in flight: pending, wants locked");
 
+        // Dark reconnect, wake confirmed lit under the splash, then departure before
+        // the splash fades with no further power report: the known lit state presses
+        // the lock at once instead of stranding it on a report that never comes.
+        UnlockAnimation.LockGate splashLeave = new UnlockAnimation.LockGate();
+        check(!splashLeave.want(false, false, true, 0), "reconnect: wake recorded");
+        check(splashLeave.reconcile(true, false, 400), "dark report: wake press");
+        check(!splashLeave.reconcile(true, true, 900), "lit report confirms the wake");
+        check(splashLeave.want(true, true, true, 1000),
+                "leave before splash fades, known lit: lock press, no report needed");
+
         // The link kept up for a settling lock retires only once no want is pending
         // or the whole reconciliation window has passed, so the late wake report
         // above (5000 ms, past the old fixed deadline) still reaches the gate.
