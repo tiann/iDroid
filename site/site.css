@@ -115,6 +115,7 @@ h1 em { font-style: normal; color: var(--green); }
 .pick button[aria-pressed="true"] { color: #04140a; background: var(--green); }
 .pick .at { position: absolute; left: 0; top: 0; border-radius: 12px; background: var(--green); transition: transform .45s var(--glide), width .45s var(--glide); }
 .pick .at ~ button[aria-pressed="true"] { background: none; }
+.sysname, .pick button { -webkit-tap-highlight-color: transparent; }
 .sysname:focus-visible, .pick button:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; border-radius: 10px; }
 .picked { display: block; width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0 0 22px; color: var(--muted); font-size: 15px; }
 /* What a link leads to stays clear of the bar at the top. */
