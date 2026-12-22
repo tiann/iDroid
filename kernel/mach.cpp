@@ -276,16 +276,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       memcpy(reinterpret_cast<void*>(a[0]), tb, 8);
       return KERN_SUCCESS;
     }
-    case M_mach_wait_until_trap: {
-      const uint64_t now = commpage::absolute_time();
-      if (a[0] > now) {
-        uint64_t ns = commpage::ticks_to_ns_saturating(a[0] - now);
-        struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
-        threads::BlockingGuard bg;
-        nanosleep(&ts, nullptr);
-      }
-      return KERN_SUCCESS;
-    }
+    case M_mach_wait_until_trap: return commpage::wait_until(a[0]);
     case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
     case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
     case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);

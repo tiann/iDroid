@@ -51,15 +51,22 @@ rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
 if [ -d app/hidden-api ]; then
   javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
 fi
-RUNTIME_JARS="$(ls app/libs/runtime/*.jar 2>/dev/null || true)"
 JAVAC_CP="$JAR:$O/hidden-classes"
-for rj in $RUNTIME_JARS; do JAVAC_CP="$JAVAC_CP:$rj"; done
+# A runtime jar's name may hold a space: the glob is a list of paths, while `for rj in $RUNTIME_JARS`
+# would split such a name in two.
+for rj in app/libs/runtime/*.jar; do
+  [ -f "$rj" ] || continue
+  JAVAC_CP="$JAVAC_CP:$rj"
+done
 javac --release 8 -Xlint:-options -cp "$JAVAC_CP" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
 # d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
 # wrapper is a batch file, the shell hands it to cmd.exe, which limits what a command line
 # may carry, and the app's classes are more than that.
 find "$O/classes" -name '*.class' > "$O/dex-args.txt"
-for rj in $RUNTIME_JARS; do printf '%s\n' "$rj" >> "$O/dex-args.txt"; done
+for rj in app/libs/runtime/*.jar; do
+  [ -f "$rj" ] || continue
+  printf '%s\n' "$rj" >> "$O/dex-args.txt"
+done
 "$D8" --lib "$JAR" --min-api 26 --output "$O/dex" "@$O/dex-args.txt"
 # The SDK's dexdump reads the dex back; Windows ships it as dexdump.exe, which `-x` does not
 # accept, so the leak check below would silently not run there.
@@ -180,6 +187,14 @@ if [ -f build/camera/ISP.mediacapture ]; then
 else
   echo "build-apk.sh: no build/camera/ISP.mediacapture: guest camera unavailable"
 fi
+# The screen mirroring encoder (scripts/build-airplay.sh), put into the root at every boot as well.
+if [ -f build/guest-airplay/H264H7.videoencoder ]; then
+  mkdir -p "$O/assets/airplay"
+  cp build/guest-airplay/H264H7.videoencoder "$O/assets/airplay/"
+  (cd "$O" && zip -q base.apk assets/airplay/H264H7.videoencoder)
+else
+  echo "build-apk.sh: no build/guest-airplay: iOS cannot mirror its screen to an AirPlay receiver"
+fi
 # The speaker's driver (scripts/build-audio.sh), which the app puts into the root at every boot
 # (app/src/.../GuestFiles.java).
 if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
@@ -238,6 +253,13 @@ fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
+# Tag names and overridden version names can hide the packaging revision.
+# Exclude all tags so even an exact tag gives the full object ID. An unpacked
+# archive inside another checkout must not pick up its parent's revision.
+if [ -e .git ] && revision=$(git describe --always --exclude='*' --abbrev=64 --dirty 2>/dev/null); then
+  printf '%s\n' "$revision" > "$O/assets/revision.txt"
+  (cd "$O" && zip -q base.apk assets/revision.txt)
+fi
 "$ZIPALIGN" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore

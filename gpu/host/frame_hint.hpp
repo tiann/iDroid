@@ -36,7 +36,7 @@
 // threads, then the library's background workers (its shader compile pool and age timers): under
 // a cap of five or six neither early-TID vGPU/driver threads nor workers displace core frame
 // threads. Within `kVgpu`, sleeping daemon `rvg-queue-*` threads from boot can outnumber the
-// remaining slots of a 32-thread session and carry lower TIDs than late foreground `rvg-lane-*`
+// remaining slots of a 31-thread session and carry lower TIDs than late foreground `rvg-lane-*`
 // and `rvg-ring0-*` workers: rank active `kVgpu` threads (by `/proc/self/task/<tid>/stat`
 // `utime + stime` delta, with hysteresis against single-tick rollover) ahead of held and freshly
 // spawned `rvg-control`/`rvg-refresh`/`rvg-ring0-*` and `rvg-lane-*` workers, then held idle
@@ -71,10 +71,12 @@
 // advertised count if smaller, then halves down to one, for a session there is as for a first,
 // and one refused all the way down leaves the session as it was.
 //
-// Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
+// Never hand over more than 31 ids, however many threads there are: a refusal is recoverable,
 // but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
-// count first, and a session of 45 overflowed it into a host kernel panic (#983). Over 32 the
-// preferred order is tried truncated, and a refusal still falls back as below.
+// count first, and a session of 45 overflowed it into a host kernel panic (#983), while MediaTek's
+// powerhal (`mtkpower@impl`) checks `size >= 32` instead of `> 32` (rejecting 32 on create and
+// silently dropping 32 on oneway `setThreads`). Over 31 the preferred order is tried truncated,
+// and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
 // retry on a changed roster or a new reporter outside the accepted set. A refused handoff
@@ -129,7 +131,7 @@ class FrameHint {
 
   // Sub-roles within ThreadKind::kVgpu so foreground control/ring0, decoder lanes, and shared
   // support/display-reader/driver-event threads outrank sleeping boot-time per-client queues
-  // under the 32-thread session cap.
+  // under the 31-thread session cap.
   enum class VgpuRole : uint8_t { kControl, kLane, kOther, kQueue };
 
   struct Thread {
@@ -226,6 +228,12 @@ class FrameHint {
     return parse_proc_stat(buf, comm, ticks);
   }
 
+  // Whether `tid` is currently a live thread in this process (avoids VFS /proc access and
+  // rejects TIDs recycled into another process).
+  static bool proc_thread_alive(int32_t tid) {
+    return tid > 0 && syscall(SYS_tgkill, getpid(), static_cast<pid_t>(tid), 0) == 0;
+  }
+
   // The hint service's functions, this process's threads and clock, and what each of those
   // threads is: the platform's below, a test's where it gives them.
   struct Seams {
@@ -235,6 +243,8 @@ class FrameHint {
     ThreadKind (*thread_kind)(int32_t tid) = nullptr;
     VgpuRole (*vgpu_role)(int32_t tid) = nullptr;
     bool (*thread_ticks)(int32_t tid, uint64_t* ticks) = nullptr;
+    // Whether a thread of this process still exists before handing a cached snapshot to ADPF.
+    bool (*thread_alive)(int32_t tid) = nullptr;
     // A guest thread's name, false where the thread is gone: one that is gone or now another's
     // leaves the guest's session.
     bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
@@ -294,10 +304,19 @@ class FrameHint {
       if (!placement_scans || threads_at_ < 0)
         update_threads(now, seams_.threads(), nullptr);
       else if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) {
+        // Drop threads that exited after the placement scan before handing the snapshot to ADPF.
+        if (seams_.thread_alive) {
+          const int32_t self = seams_.self();
+          pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                        [&](const Thread& t) {
+                                          return t.tid != self && !seams_.thread_alive(t.tid);
+                                        }),
+                         pending_.end());
+        }
         std::vector<int32_t> ids;
         ids.reserve(pending_.size());
         for (const Thread& t : pending_) ids.push_back(t.tid);
-        update_threads(now, std::move(ids), pending_.data());
+        update_threads(now, std::move(ids), pending_.empty() ? nullptr : pending_.data());
       }
     }
     if (unsupported_) return;
@@ -399,8 +418,9 @@ class FrameHint {
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
-  // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
-  static constexpr size_t kMaxSessionThreads = 32;
+  // The most ids a session is ever handed (see the header): below MediaTek's `>= 32` check and
+  // within the 128-byte (32-id) vendor field.
+  static constexpr size_t kMaxSessionThreads = 31;
   // The most of iOS's threads kept as named: more than a session takes, so that one left out
   // of it is still there to take once others end.
   static constexpr size_t kMaxGuests = 128;
@@ -418,12 +438,14 @@ class FrameHint {
   // What a test leaves out: the platform's own.
   void defaults() {
     const bool proc_threads = !seams_.thread_kind;
+    const bool live_proc_threads = !seams_.threads && proc_threads;
     if (!seams_.threads) seams_.threads = &FrameHint::process_threads;
     if (!seams_.now) seams_.now = &FrameHint::now_ns;
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
     if (!seams_.thread_kind) seams_.thread_kind = &FrameHint::thread_kind;
     if (proc_threads && !seams_.vgpu_role) seams_.vgpu_role = &FrameHint::proc_vgpu_role;
     if (proc_threads && !seams_.thread_ticks) seams_.thread_ticks = &FrameHint::proc_thread_ticks;
+    if (live_proc_threads && !seams_.thread_alive) seams_.thread_alive = &FrameHint::proc_thread_alive;
     if (!seams_.guest_comm) seams_.guest_comm = &FrameHint::any_thread_comm;
   }
 
@@ -441,8 +463,13 @@ class FrameHint {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, comm, sizeof comm - 1);
+    const int err = n < 0 ? errno : (n == 0 ? ESRCH : 0);
     close(fd);
-    return n > 0;
+    if (n <= 0) {
+      errno = err;
+      return false;
+    }
+    return true;
   }
 
   // Any thread's name, by its id alone.
@@ -582,6 +609,9 @@ class FrameHint {
           has_ticks = (kind == ThreadKind::kVgpu);
         } else if (thread_comm(tid, raw_comm)) {
           from_comm(raw_comm);
+        } else if ((errno == ENOENT || errno == ESRCH) && seams_.thread_alive &&
+                   !seams_.thread_alive(tid)) {
+          continue;
         }
       } else {
         kind = seams_.thread_kind(tid);
@@ -878,8 +908,8 @@ class FrameHint {
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
   // compositor's, which every frame crosses; then at most one SpringBoard main thread (the
   // newest), which drives Dynamic Island, Home Screen and the app switcher; then all remaining
-  // app threads from the one named last. Capping shell priority at one slot keeps at least 30 of
-  // the 32 ADPF slots available to other apps.
+  // app threads from the one named last. Capping shell priority at one slot keeps at least 29 of
+  // the 31 ADPF slots available to other apps.
   std::vector<int32_t> ranked_guests() const {
     std::vector<int32_t> ranked;
     ranked.reserve(guests_.size());
@@ -937,7 +967,7 @@ class FrameHint {
     guests_changed_ = false;
     guests_at_ = now;
     prune_guests();
-    const std::vector<int32_t> ranked = ranked_guests();
+    std::vector<int32_t> ranked = ranked_guests();
     if (ranked == guest_asked_) return;
     guest_asked_ = ranked;
     if (ranked.empty()) {
@@ -947,16 +977,38 @@ class FrameHint {
       return;
     }
     size_t n = std::min(ranked.size(), kMaxSessionThreads);
-    const size_t first = n;  // the largest count handed over, for the refusal line
-    const size_t cap = platform_limit();
-    while (!try_guests(ranked, n)) {
-      if (n <= 1) {
-        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", first);
-        guest_refused_ = true;
+    if (try_guests(ranked, n)) return;
+
+    // A transient guest exit between prune_guests() and create/setThreads can cause EINVAL.
+    // Re-prune once and retry the surviving set before shrinking the session.
+    prune_guests();
+    std::vector<int32_t> fresh = ranked_guests();
+    if (fresh != ranked) {
+      const size_t fresh_n = std::min(fresh.size(), kMaxSessionThreads);
+      const bool prefix_changed =
+          fresh_n != n ||
+          !std::equal(fresh.begin(), fresh.begin() + static_cast<std::ptrdiff_t>(fresh_n),
+                      ranked.begin());
+      ranked = std::move(fresh);
+      guest_asked_ = ranked;
+      if (ranked.empty()) {
+        if (guest_session_) seams_.close(guest_session_);
+        guest_session_ = nullptr;
+        guest_tids_.clear();
         return;
       }
-      n = cap && cap < n ? cap : (n + 1) / 2;
+      n = fresh_n;
+      if (prefix_changed && try_guests(ranked, n)) return;
     }
+
+    const size_t first = n;  // the largest count handed over, for the refusal line
+    const size_t cap = platform_limit();
+    while (n > 1) {
+      n = cap && cap < n ? cap : (n + 1) / 2;
+      if (try_guests(ranked, n)) return;
+    }
+    if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", first);
+    guest_refused_ = true;
   }
 
   // The log's one line for a refused session, for as long as none is taken.

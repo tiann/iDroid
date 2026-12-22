@@ -13,6 +13,7 @@
 #include <time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -444,6 +445,29 @@ int main() {
   snprintf(ptmp, sizeof ptmp, "%s/private", dir);
   rmdir(ptmp);
 
+  // /Applications on macOS: root:admin while nothing is recorded, as on a Mac, and its
+  // contents root:wheel; an explicit root:wheel is kept, by path and by descriptor, and
+  // root:admin again is the default, so nothing is recorded.
+  o = owner_of(apps, -1);
+  check(o.uid == 0 && o.gid == 80 && !recorded(apps), "/Applications defaults to root:admin on macOS");
+  char fresh[512];
+  snprintf(fresh, sizeof fresh, "%s/Applications/fresh", dir);
+  close(open(fresh, O_CREAT | O_RDWR, 0644));
+  o = owner_of(fresh, -1);
+  check(o.uid == 0 && o.gid == 0, "a file in /Applications keeps the root:wheel default");
+  unlink(fresh);
+  check(darwin::set_owner(apps, -1, 0, 0) == 0 && owner_of(apps, -1).gid == 0 && recorded(apps),
+        "an explicit root:wheel on /Applications is kept");
+  check(darwin::set_owner(apps, -1, 0, 80) == 0 && owner_of(apps, -1).gid == 80 && !recorded(apps),
+        "root:admin on /Applications is its default, not recorded");
+  int adfd = open(apps, O_RDONLY | O_DIRECTORY);
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 0) == 0 && owner_of(nullptr, adfd).gid == 0,
+        "an explicit root:wheel on /Applications is kept by descriptor");
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 80) == 0 && owner_of(nullptr, adfd).gid == 80 &&
+            !recorded(apps),
+        "root:admin by descriptor goes back to the default");
+  if (adfd >= 0) close(adfd);
+
   darwin::g_macos_ssv = false;
   check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
 
@@ -503,17 +527,20 @@ int main() {
   if (cfd >= 0) close(cfd);
   if (pfd >= 0) close(pfd);
 
-  // A directory opened with O_SYMLINK is an O_PATH descriptor; read without following
-  // (getattrlist's FSOPT_NOFOLLOW), it is still no link and keeps its creation time.
+  // A directory opened with O_SYMLINK is the directory, as on XNU: listable (mkbom lists the
+  // folder it records through it); read without following (getattrlist's FSOPT_NOFOLLOW), it
+  // is still no link and keeps its creation time.
   char bdir[512];
   snprintf(bdir, sizeof bdir, "%s/born", dir);
   mkdir(bdir, 0755);
   int dfd = open(bdir, darwin::open_flags_to_linux(darwin::O_SYMLINK_, bdir));
   sec = nsec = 0;
-  check(dfd >= 0 && fcntl(dfd, F_GETFL) & O_PATH, "O_SYMLINK opens a directory as O_PATH");
+  char dents[512];
+  check(dfd >= 0 && !(fcntl(dfd, F_GETFL) & O_PATH) && syscall(SYS_getdents64, dfd, dents, sizeof dents) > 0,
+        "O_SYMLINK opens a directory to be listed");
   check(darwin::set_guest_crtime(bdir, -1, 1500000001, 8) == 0 &&
             darwin::get_guest_crtime(nullptr, dfd, false, &sec, &nsec) && sec == 1500000001 && nsec == 8,
-        "creation time through a directory's O_PATH descriptor, not followed");
+        "creation time through a directory's O_SYMLINK descriptor, not followed");
   if (dfd >= 0) close(dfd);
   rmdir(bdir);
 
