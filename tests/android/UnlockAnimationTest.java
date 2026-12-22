@@ -187,7 +187,21 @@ public class UnlockAnimationTest {
         check(!wake.pending() && !wake.wantsAwake(), "wake landed: settled");
         UnlockAnimation.LockGate lock = new UnlockAnimation.LockGate();
         check(lock.want(true, true, true, 0), "lock: press");
-        check(lock.pending() && !lock.wantsAwake(), "lock in flight: pending, not awake");
+        check(lock.pending() && !lock.wantsAwake() && lock.wantsLocked(),
+                "lock in flight: pending, wants locked");
+
+        // The link kept up for a settling lock retires only once no want is pending
+        // or the whole reconciliation window has passed, so the late wake report
+        // above (5000 ms, past the old fixed deadline) still reaches the gate.
+        check(!UnlockAnimation.lockLinkMayRetire(true, 4400),
+                "pending want: link stays up past the old deadline");
+        check(!UnlockAnimation.lockLinkMayRetire(true,
+                UnlockAnimation.LOCK_WANT_TIMEOUT_MS), "pending want: link stays up");
+        check(UnlockAnimation.lockLinkMayRetire(true,
+                UnlockAnimation.LOCK_WANT_TIMEOUT_MS
+                        + UnlockAnimation.SIDE_BUTTON_RETRY_MS + 1),
+                "window passed: link may retire");
+        check(UnlockAnimation.lockLinkMayRetire(false, 0), "nothing pending: retire");
     }
 
     public static void main(String[] args) {

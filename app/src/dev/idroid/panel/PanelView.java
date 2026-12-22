@@ -1121,8 +1121,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 lockGate.cancel();
                 return;
             }
-            if (splashStart != 0 && !(freshReport && panelKnown && !panelOn
-                    && lockGate.wantsAwake()))
+            // A fresh report from a running guest decides even under the splash, in
+            // either direction: dark with a wake wanted, or lit (Home Screen up, so
+            // not a fresh boot) with a lock wanted after leaving again mid-splash.
+            // The surface may be destroyed before the splash can fade, so waiting
+            // for it would strand the want.
+            boolean runningReport = freshReport && panelKnown
+                    && ((!panelOn && lockGate.wantsAwake())
+                            || (panelOn && ready && lockGate.wantsLocked()));
+            if (splashStart != 0 && !runningReport)
                 return;  // kept: the splash ending reconciles again
         }
         if (lockGate.reconcile(panelKnown, panelOn, SystemClock.uptimeMillis(), freshReport))

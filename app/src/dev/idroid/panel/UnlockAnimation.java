@@ -113,11 +113,26 @@ final class UnlockAnimation {
             return wanted != null && !wanted;
         }
 
+        /** The wanted state is locked: an automatic lock is already on its way. */
+        boolean wantsLocked() {
+            return wanted != null && wanted;
+        }
+
         /** No want after all: the setting went off, or the guest is booting or failed. */
         void cancel() {
             wanted = null;
             inFlight = null;
         }
+    }
+
+    /**
+     * Whether a panel link kept up only for a settling lock may retire: not while a
+     * want is pending inside its reconciliation window, or a report landing after
+     * the old fixed deadline (a wake slower than the retry wait) would reach a dead
+     * link and strand iOS awake behind the user. The want timeout bounds the wait.
+     */
+    static boolean lockLinkMayRetire(boolean pending, long retiringForMs) {
+        return !pending || retiringForMs > LOCK_WANT_TIMEOUT_MS + SIDE_BUTTON_RETRY_MS;
     }
 
     static final long DURATION_MS = 450;

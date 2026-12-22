@@ -1711,17 +1711,28 @@ public final class MainActivity extends Activity {
             audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, step, 0);
     }
 
-    /** How long a leaving lock may keep the panel link up to settle (see onStop). */
-    private static final long LOCK_SETTLE_MS = 4000;
+    /** How often a settling lock re-checks whether its link may retire (see onStop). */
+    private static final long LOCK_SETTLE_CHECK_MS = 1000;
 
     // The link is only being kept up for a settling lock (see onStop): boot
     // callbacks from it are stale, as if onStop had retired it at once.
     private boolean linkRetiring;
     private int startGeneration;  // main thread: bumped each onStart; boot callbacks capture it
 
-    private final Runnable stopLinkWhenLockSettles = () -> {
-        if (!started && !isDestroyed()) stopLink();
-    };
+    private long lockRetiringSince;  // main thread: when the settling lock kept the link
+
+    private final Runnable stopLinkWhenLockSettles = this::stopLinkWhenLockSettles;
+
+    private void stopLinkWhenLockSettles() {
+        if (started || isDestroyed()) return;
+        // Keep the link while the lock want is inside its reconciliation window: a
+        // report slower than any fixed deadline must still reach the gate, or iOS
+        // is stranded awake. UnlockAnimation.lockLinkMayRetire bounds the wait.
+        boolean pending = panel != null && panel.guestLockPending();
+        long retiringFor = android.os.SystemClock.uptimeMillis() - lockRetiringSince;
+        if (UnlockAnimation.lockLinkMayRetire(pending, retiringFor)) stopLink();
+        else volumeHandler.postDelayed(stopLinkWhenLockSettles, LOCK_SETTLE_CHECK_MS);
+    }
 
     /** Retires the panel link and leaves a fresh one for the next start. Main thread. */
     private void stopLink() {
@@ -1776,7 +1787,8 @@ public final class MainActivity extends Activity {
             // waking behind the user, or the pending lock is stranded on a dead link
             // and iOS stays unlocked. Bounded; onStart cancels it if the user returns.
             linkRetiring = true;
-            handler.postDelayed(stopLinkWhenLockSettles, LOCK_SETTLE_MS);
+            lockRetiringSince = android.os.SystemClock.uptimeMillis();
+            volumeHandler.postDelayed(stopLinkWhenLockSettles, LOCK_SETTLE_CHECK_MS);
         } else {
             stopLink();
         }
