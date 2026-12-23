@@ -32,6 +32,14 @@ final class AudioCatchUp {
         nextJoinFrame = writtenFrames + rate / 25;
     }
 
+    /** Haptics follow newly generated audio, behind any PCM retained during recovery. */
+    int syncLatencyMs(int trackMs, DataInputStream in, int capMs) throws IOException {
+        // Sample after the write so neither a normal read nor either side of a join
+        // counts twice. Keep this delay out of the HAL estimate.
+        long pendingMs = startupBytes == 0 ? 0 : in.available() / frame * 1000L / rate;
+        return (int) Math.min(capMs, trackMs + pendingMs);
+    }
+
     /** Bytes to join at this read. The regular lag limit still handles unrelated stalls. */
     long joinBytes(long lag, int limit, int keep, long writtenFrames) {
         if (lag <= (firstRead ? limit : limit * 2L / 3) || lag > limit + startupBytes)

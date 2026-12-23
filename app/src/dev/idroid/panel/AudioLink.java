@@ -632,7 +632,8 @@ final class AudioLink {
                         written += w / frame;
                         realEndFrame = written;
                         level = target;
-                        latencyMs = clampSyncMs(halLatencyMs + (int) (written * 1000L / rate));
+                        int queuedMs = (int) (written * 1000L / rate);
+                        latencyMs = catchUp.syncLatencyMs(halLatencyMs + queuedMs, in, MAX_SYNC_MS);
                         s.setSoTimeout(IDLE_MS);
                     } else {
                         int head = track.getPlaybackHeadPosition();
@@ -671,12 +672,10 @@ final class AudioLink {
                         long queuedFrames = Math.max(0L, written - played);
                         int queuedMs = (int) (queuedFrames * 1000L / rate);
                         int measured = measureLatencyMs(track, ts, written, rate, queuedMs);
-                        if (measured >= 0) {
+                        if (measured >= 0)
                             halLatencyMs = Math.max(0, Math.min(MAX_SYNC_MS, measured - queuedMs));
-                            latencyMs = clampSyncMs(measured);
-                        } else {
-                            latencyMs = clampSyncMs(halLatencyMs + queuedMs);
-                        }
+                        int trackMs = measured >= 0 ? measured : halLatencyMs + queuedMs;
+                        latencyMs = catchUp.syncLatencyMs(trackMs, in, MAX_SYNC_MS);
                     }
                     if (rem > 0) System.arraycopy(buf, usable, buf, 0, rem);
                     carry = rem;

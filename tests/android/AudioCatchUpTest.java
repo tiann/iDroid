@@ -89,7 +89,27 @@ public final class AudioCatchUpTest {
         check(join.joinBytes(600 * ms, limit, keep, 0) == 560 * ms);
     }
 
+    private static void syncLatency(int bits) throws Exception {
+        int ms = 48 * 2 * bits / 8;
+        byte[] buf = new byte[10 * ms];
+        AudioCatchUp join = new AudioCatchUp(48000, 2, bits, buf);
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(new byte[276 * ms]));
+        join.onStart(276, 0);
+        check(join.syncLatencyMs(50, in, 250) == 250);
+        check(join.joinBytes(301 * ms, 120 * ms, 40 * ms, 0) == 0);
+        for (int i = 0; i < 10; i++) in.readFully(buf);
+        check(join.syncLatencyMs(50, in, 250) == 226);
+        long drop = join.joinBytes(201 * ms, 120 * ms, 40 * ms, 100 * 48);
+        check(join.readJoin(in, in.available(), drop) == 2 * ms);
+        check(join.syncLatencyMs(50, in, 250) == 222); // both 2 ms spans consumed
+        for (int i = 0; i < 12; i++) in.readFully(buf);
+        check(join.joinBytes(77 * ms, 120 * ms, 40 * ms, 222 * 48) == 0);
+        check(join.syncLatencyMs(50, in, 250) == 50); // regular queue again
+    }
+
     public static void main(String[] args) throws Exception {
+        syncLatency(16);
+        syncLatency(32);
         slowStart(16);
         slowStart(32);
         for (int rate : new int[]{8000, 44100, 48000, 192000})
