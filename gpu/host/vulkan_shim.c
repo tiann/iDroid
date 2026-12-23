@@ -35,6 +35,7 @@
 #include <adrenotools/driver.h>
 
 #include "vulkan_adapt.h"
+#include "vulkan_mali.h"
 #include "vulkan_shim.h"
 
 static PFN_vkGetInstanceProcAddr target;
@@ -119,6 +120,10 @@ static int query_gralloc_modifier(const void* handle, uint64_t* modifier) {
 
 __attribute__((constructor)) static void publish_gralloc_modifier(void) {
     char spec[64];
+    char pid_prefix[24];
+    const char* cur = getenv("MESA_ANDROID_GRALLOC_MODIFIER_FN");
+    snprintf(pid_prefix, sizeof pid_prefix, "%ld:", (long)getpid());
+    if (cur && strncmp(cur, pid_prefix, strlen(pid_prefix)) == 0) return;
     snprintf(spec, sizeof spec, "%ld:%llx", (long)getpid(),
              (unsigned long long)(uintptr_t)&query_gralloc_modifier);
     setenv("MESA_ANDROID_GRALLOC_MODIFIER_FN", spec, 1);
@@ -129,15 +134,22 @@ static void open_loader(void) {
     const char* dir = getenv("IDROID_VULKAN_DRIVER_DIR");
     const char* hooks = getenv("IDROID_VULKAN_HOOK_DIR");
     const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
+    const int custom_driver = dir && hooks;
     if (!name) name = "libvulkan_freedreno.so";
-    require_panvk = strcmp(name, "libvulkan_panfrost.so") == 0;
+    require_panvk = custom_driver && strcmp(name, "libvulkan_panfrost.so") == 0;
     load_hidden_extensions(require_panvk);
     void* loader = NULL;
-    if (dir && hooks)
+    if (custom_driver) {
         loader = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, hooks, dir,
                                             name, NULL, NULL);
+    } else if (hooks && idroid_mali_g615_enabled()) {
+        // Wrap the system HAL ICD through libadrenotools so Mali-G615 fixes can intercept
+        // vkQueueSignalReleaseImageANDROID underneath Android's libvulkan.so swapchain.
+        loader = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, hooks, hooks,
+                                            "libidroid_vulkan.so", NULL, NULL);
+    }
     if (loader) {
-        fprintf(stderr, "libidroid_vulkan: the driver %s%s\n", dir, name);
+        if (custom_driver) fprintf(stderr, "libidroid_vulkan: the driver %s%s\n", dir, name);
     } else {
         if (dir) fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n", dir, name);
         loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);

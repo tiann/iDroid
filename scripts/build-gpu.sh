@@ -342,7 +342,10 @@ build_shim() {
         -I "$GPU_SRC/libadrenotools/include" -c "$REPO/gpu/host/vulkan_shim.c" -o "$A/vulkan_shim.o"
     "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
         -c "$REPO/gpu/host/vulkan_adapt.c" -o "$A/vulkan_adapt.o"
-    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" "$A/vulkan_adapt.o" \
+    "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC \
+        -c "$REPO/gpu/host/vulkan_mali.c" -o "$A/vulkan_mali.o"
+    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" \
+        "$A/vulkan_shim.o" "$A/vulkan_adapt.o" "$A/vulkan_mali.o" \
         -Wl,-soname,libvulkan.so.1 -Wl,--version-script,"$REPO/gpu/host/vulkan_shim.map" \
         -Wl,--exclude-libs,ALL "$A/libadrenotools.a" "$A/lib/linkernsbypass/liblinkernsbypass.a" \
         -landroid -ldl -llog -static-libstdc++

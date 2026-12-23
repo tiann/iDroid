@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# libidroid_vulkan.so's one exported symbol (vulkan_shim.c): what a Vulkan loader is opened for.
+# libidroid_vulkan.so's exported symbols: loader entrypoint (vulkan_shim.c) and Android
+# Vulkan HAL entrypoint when wrapping the system driver via libadrenotools (vulkan_mali.c).
 {
-  global: vkGetInstanceProcAddr;
+  global:
+    vkGetInstanceProcAddr;
+    HMI;
   local: *;
 };

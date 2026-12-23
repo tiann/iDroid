@@ -60,8 +60,13 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <unwind.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#include "vulkan_mali.h"
 
 #include <algorithm>
 #include <array>
@@ -4290,10 +4295,10 @@ static bool use_driver(const char* dir, bool adapt) {
   std::string here(exe, slash - exe + 1);
   std::string shim = here + "libidroid_vulkan.so";
   std::string driver(dir ? dir : "");
+  setenv("IDROID_VULKAN_HOOK_DIR", here.c_str(), 1);
   if (dir) {
     if (driver.empty() || driver.back() != '/') driver += '/';
     setenv("IDROID_VULKAN_DRIVER_DIR", driver.c_str(), 1);
-    setenv("IDROID_VULKAN_HOOK_DIR", here.c_str(), 1);
   }
   if (adapt) setenv("IDROID_VULKAN_ADAPT", "1", 1);
   setenv("LD_PRELOAD", shim.c_str(), 1);
@@ -4331,6 +4336,76 @@ static bool extension_filter_requested() {
   return feedback && *feedback && strcmp(feedback, "0") != 0;
 }
 
+// True when the host should wrap Android's Vulkan HAL for ARM's proprietary Mali-G615 driver.
+// Runs in a short-lived forked child before any background thread starts so inspecting
+// libvulkan.so never loads the vendor ICD into this process before libadrenotools hooks it.
+static bool mali_g615_system_driver_present() {
+  const char* disable = getenv("IDROID_VULKAN_DISABLE_MALI_FIX");
+  if (disable && *disable && strcmp(disable, "0") != 0) return false;
+  if (access("/dev/mali0", F_OK) != 0 && access("/dev/mali", F_OK) != 0) return false;
+  char exe[4096];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (n <= 0) return false;
+  exe[n] = 0;
+  const char* slash = strrchr(exe, '/');
+  if (!slash) return false;
+  std::string shim = std::string(exe, slash - exe + 1) + "libidroid_vulkan.so";
+  if (access(shim.c_str(), F_OK) != 0) return false;
+
+  const pid_t pid = fork();
+  if (pid < 0) return false;
+  if (pid == 0) {
+    alarm(3);
+    void* vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!vk) _exit(0);
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vk, "vkGetInstanceProcAddr"));
+    if (!gipa) _exit(0);
+    auto ci = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
+    if (!ci) _exit(0);
+    VkApplicationInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    ai.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici = {};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &ai;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (ci(&ici, nullptr, &inst) != VK_SUCCESS || !inst) _exit(0);
+    auto epd = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(inst, "vkEnumeratePhysicalDevices"));
+    auto gp2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        gipa(inst, "vkGetPhysicalDeviceProperties2"));
+    int found = 0;
+    if (epd && gp2) {
+      uint32_t count = 8;
+      VkPhysicalDevice pds[8];
+      const VkResult er = epd(inst, &count, pds);
+      if ((er == VK_SUCCESS || er == VK_INCOMPLETE) && count > 0) {
+        if (count > 8) count = 8;
+        for (uint32_t i = 0; i < count; ++i) {
+          VkPhysicalDeviceDriverProperties drv = {};
+          drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+          VkPhysicalDeviceProperties2 p2 = {};
+          p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+          p2.pNext = &drv;
+          gp2(pds[i], &p2);
+          if (idroid_is_mali_g615_driver(&p2.properties, &drv)) {
+            found = 1;
+            break;
+          }
+        }
+      }
+    }
+    auto di = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
+    if (di) di(inst, nullptr);
+    _exit(found ? 42 : 0);
+  }
+  int status = 0;
+  pid_t waited;
+  do waited = waitpid(pid, &status, 0);
+  while (waited < 0 && errno == EINTR);
+  return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42;
+}
+
 // Parses a positive wait in milliseconds; false on a malformed or out-of-range value.
 static bool parse_wait_ms(const char* text, int* out) {
   if (!text || !*text) return false;
@@ -4342,7 +4417,6 @@ static bool parse_wait_ms(const char* text, int* out) {
 }
 
 int main(int argc, char** argv) {
-  exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
   const char* driver = nullptr;
@@ -4440,7 +4514,13 @@ int main(int argc, char** argv) {
         ? kPresentDrawnPanVkMs : kPresentDrawnMs;
   }
   const char* path = argv[arg];
-  if ((driver || adapt || extension_filter_requested()) && !use_driver(driver, adapt)) return 1;
+  const bool mali_g615 =
+      !driver && !adapt && !extension_filter_requested() && mali_g615_system_driver_present();
+  // Start the SIGTERM waiter only after the single-threaded Mali-G615 fork probe completes.
+  exit_on_sigterm();
+  if (mali_g615) setenv("IDROID_VULKAN_MALI_G615", "1", 1);
+  if ((driver || adapt || extension_filter_requested() || mali_g615) && !use_driver(driver, adapt))
+    return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
