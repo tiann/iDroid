@@ -3925,6 +3925,7 @@ class Host {
       // Do not charge hidden-display pacing to the frame hint's swap-to-picture duration.
       since_ns = 0;
     }
+    if (since_ns && period_ns && g_frame_hint) frame_hint_.will_present(static_cast<int64_t>(since_ns));
     // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
     if (period_ns) {
       const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),

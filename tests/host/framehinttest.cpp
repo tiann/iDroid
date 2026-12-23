@@ -507,6 +507,8 @@ void test_sparse_resume() {
   for (int gap : {82, 115, 99, 99, 82}) frame(gap);
   check(fake.workload_increases.empty() && fake.reports.back() == 3000000,
         "idle Home Screen updates keep their measured duration");
+  hint.will_present(fake.now + 30000000);
+  check(fake.workload_increases.size() == 1, "animation after sparse updates gets a hint before draw");
   frame(33);
   check(fake.workload_increases.size() == 1 && fake.reports.back() == 12000000,
         "the first animation frame after sparse updates gets the resume hint");
@@ -553,6 +555,7 @@ void test_workload_increase_on_idle_resume() {
   FrameHint legacy_hint(seam_say, seams, &legacy);
   legacy_hint.report(4000000, 8000000);
   legacy.now += 250000001;
+  legacy_hint.will_present(legacy.now);
   legacy_hint.report(3000000, 8000000);
   check(legacy.reports == std::vector<int64_t>({4000000, 12000000}),
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
@@ -938,6 +941,26 @@ void test_guest_resume_and_refusal() {
   fake.now += 300000000;
   hint.report(5000000, 8000000);
   check(fake.workload_increases.size() == 2, "idle resume notifies both sessions");
+  hint.will_present(fake.now - 1);
+  hint.will_present(fake.now + 250000000);
+  check(fake.workload_increases.size() == 2, "no early notification for stale or threshold swaps");
+  fake.now += 1000000000;
+  hint.will_present(fake.now);
+  hint.will_present(fake.now + 10000000);
+  check(fake.workload_increases.size() == 4 && fake.reports.size() == 4 && fake.scans == 1,
+        "both sessions get the increase before the first picture, without a scan or extra report");
+  fake.now += 407500000;
+  hint.report(407500000, 8000000);
+  check(fake.workload_increases.size() == 4 && fake.reports.back() == 407500000,
+        "a slow first picture reports its full duration without repeating the notification");
+  fake.now += 300000000;
+  hint.will_present(fake.now);  // refused, no report
+  fake.now += 300000000;
+  hint.will_present(fake.now);
+  check(fake.workload_increases.size() == 8, "a refused present does not block the next wake");
+  hint.report(3000000, 8000000);
+  check(fake.workload_increases.size() == 8 && fake.reports.back() == 12000000,
+        "early notification preserves first-frame headroom");
 }
 
 // A session the service holds to fewer threads than iOS named still follows them: the thread it

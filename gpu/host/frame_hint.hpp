@@ -16,10 +16,10 @@
 // swap (ikernel's SwapEnd) to the window's picture of it; for a present whose wait timed out, the
 // elapsed time until that timeout, which still tells ADPF that the frame stalled. Only confirmed
 // draws enter the logged swap-to-picture times. The target is three quarters of the
-// refresh period. After an idle gap the first report requests extra headroom (and notifies API
-// 36+ PowerHAL of both CPU and GPU workload increases via APerformanceHint_notifyWorkloadIncrease),
-// while the log keeps the measured time. A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
-// at 120 Hz showed 83 to 93 frames a second
+// refresh period. After idle, notify API 36+ of the increase in CPU and GPU work before the
+// window draws. The first report requests extra headroom while the log keeps the measured time.
+// A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen at 120 Hz showed 83 to 93
+// frames a second
 // with no session (--no-frame-hint) and 100 to 109 with one over this process's threads
 // (**measured** 2026-12-11, docs/gpu/powervr.md); one over a single stage's threads did little,
 // one of no thread of this process's (the GPU's headroom alone) nothing, and one over the
@@ -288,6 +288,21 @@ class FrameHint {
     pending_.swap(threads);
   }
 
+  // SwapEnd and the report clock are both monotonic. Give an existing session a
+  // chance to speed up this picture before waiting for it (#3785). Never wait for
+  // a thread scan here. A missed notification can still go with the report.
+  void will_present(int64_t swap_ns) {
+    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+    if (!hold || !seams_.notify_workload_increase || last_report_at_ < 0 ||
+        swap_ns <= last_report_at_ || !resuming(swap_ns - last_report_at_))
+      return;
+    // A refused present has no report. Don't let it suppress the next wake
+    // indefinitely, or notify twice for overlapping presents after one gap.
+    if (notified_at_ >= 0 && swap_ns - notified_at_ <= kIdleGapNs) return;
+    notify_resume();
+    notified_at_ = swap_ns;
+  }
+
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
@@ -350,20 +365,15 @@ class FrameHint {
     // most of the interval drawing is still work, so it breaks the idle run.
     const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
     const bool active = active_interval(gap);
-    const bool resume = gap > kIdleGapNs ||
-        (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
+    const bool resume = resuming(gap);
     if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    auto send = [&](void* session, int64_t duration) {
-      if (!session) return 0;
-      if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      return seams_.report(session, duration);
-    };
+    if (resume && notified_at_ < 0) notify_resume();
+    notified_at_ = -1;
     int64_t guest_ns = reported_ns;
     if (guest_session_ && seams_.guest_runtime) {
       const int64_t cpu = guest_work_.sample(now, period_ns, seams_.guest_runtime);
@@ -374,8 +384,8 @@ class FrameHint {
         if (cpu > reported_ns) ++guest_bounds_;
       }
     }
-    send(session_, reported_ns);
-    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
+    if (session_) seams_.report(session_, reported_ns);
+    if (guest_session_ && seams_.report(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
   }
 
@@ -418,6 +428,17 @@ class FrameHint {
   }
 
  private:
+  bool resuming(int64_t gap) const {
+    return gap > kIdleGapNs ||
+           (active_interval(gap) && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
+  }
+
+  void notify_resume() {
+    if (!seams_.notify_workload_increase) return;
+    for (void* session : {session_, guest_session_})
+      if (session) seams_.notify_workload_increase(session, true, true, "idroid-resume");
+  }
+
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
@@ -1103,6 +1124,7 @@ class FrameHint {
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
+  int64_t notified_at_ = -1;
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
