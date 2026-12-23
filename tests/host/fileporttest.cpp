@@ -5,13 +5,17 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <shared_mutex>
+#include <thread>
 
 #include "../../kernel/fileport.h"
 #include "../../kernel/ipc.h"
@@ -240,11 +244,105 @@ static void limits(rlim_t soft, rlim_t hard) {
     if (now.rlim_cur > fileport::kPrivate) {
       assert(fileport::is_endpoint(fileport::kPrivate));
       read_only();
+      // A helper's descriptor goes above the guest's range.
+      const int high = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+      assert(high >= fileport::kPrivate && fileport::kernel_owned(high));
+      fileport::close_own(high);
     } else {
       int fd = open("/dev/null", O_RDONLY);
       assert(fd >= 0 && !fileport::keep(fd) && errno == EINVAL);
+      // No number above the guest's range: a helper's descriptor stays where it was made,
+      // recorded as ikernel's until ikernel closes it, and the guest's number after that.
+      const int kept = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+      assert(kept >= 0 && kept < fileport::kPrivate && fileport::kernel_owned(kept));
+      fileport::close_own(kept);
+      const int guest = socket(AF_UNIX, SOCK_STREAM, 0);
+      assert(guest == kept && !fileport::kernel_owned(guest));
+      close(guest);
+      close(fd);
     }
     _exit(0);
+  }
+  reap(child);
+}
+
+// A helper thread makes its descriptors and retires them (close_own) while a guest thread
+// dup2s a file of its own onto the same numbers and closes it, as trap::replace_guest_slot
+// and close_guest_slot do: under placing() shared, never onto one of ikernel's
+// (kernel_owned), and the number the guest's after a dup2 (disown). The helper makes one at
+// a time (host_fd) or a pipe at once under its own Placing, moving one end up and closing
+// the other, as a device's worker end does. The guest aims at the low numbers, and at the
+// first ones above the guest's range, where the helper's go. Neither gets the other's: the
+// helper's comes back its own kind and recorded, and the guest's stays its file until it
+// closes it itself. With low_limit the child's limit is under kPrivate, so the helper's stay
+// where they are made, at the numbers the guest aims at. Run after raise_open_files.
+static void placing_race(bool low_limit) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    constexpr rlim_t kLow = 1024;
+    rlimit limit;
+    assert(!getrlimit(RLIMIT_NOFILE, &limit));
+    if (low_limit) {
+      limit.rlim_cur = kLow;
+      assert(!setrlimit(RLIMIT_NOFILE, &limit));
+    } else if (limit.rlim_cur <= static_cast<rlim_t>(fileport::kPrivate) + 64) {
+      fprintf(stderr, "placing race: skipped, descriptor limit %llu\n", (unsigned long long)limit.rlim_cur);
+      _exit(0);
+    }
+    int p[2];
+    assert(!pipe(p));
+    const int guest_file = fcntl(p[0], F_DUPFD, low_limit ? 900 : 1500);
+    assert(guest_file >= 0);
+    struct stat want;
+    assert(!fstat(guest_file, &want));
+    const int low = dup(0);
+    assert(low >= 0);
+    close(low);
+    static std::atomic<bool> stop{false};
+    static std::atomic<int> bad{0};
+    std::thread helper([low_limit] {
+      for (int i = 0; i < 20000; ++i) {
+        int fd;
+        bool pipe_end = i % 2;
+        if (!pipe_end) {
+          fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+        } else {
+          fileport::Placing placing;
+          int ends[2];
+          if (pipe2(ends, O_CLOEXEC)) {
+            fd = -1;
+          } else {
+            fd = fileport::move_up(ends[1]);
+            close(ends[0]);
+          }
+        }
+        struct stat st;
+        const bool placed = low_limit ? fd >= 0 && fd < static_cast<int>(kLow) : fd >= fileport::kPrivate;
+        if (!placed || !fileport::kernel_owned(fd) || fstat(fd, &st) ||
+            (pipe_end ? !S_ISFIFO(st.st_mode) : !S_ISSOCK(st.st_mode)))
+          bad.fetch_add(1);
+        if (fd >= 0) fileport::close_own(fd);
+      }
+      stop = true;
+    });
+    for (unsigned n = 0; !stop; ++n) {
+      const int base = !low_limit && n % 2 ? fileport::kPrivate : low;
+      const int to = base + static_cast<int>(n / 2 % 4);
+      {
+        std::shared_lock<std::shared_mutex> place(fileport::placing());
+        if (fileport::kernel_owned(to) || dup2(guest_file, to) != to) continue;
+        fileport::disown(to);
+      }
+      sched_yield();
+      struct stat st;
+      if (fstat(to, &st) || st.st_ino != want.st_ino || st.st_dev != want.st_dev) bad.fetch_add(1);
+      std::shared_lock<std::shared_mutex> place(fileport::placing());
+      if (!fileport::kernel_owned(to)) close(to);
+    }
+    helper.join();
+    if (bad) fprintf(stderr, "placing race%s: %d crossed descriptors\n", low_limit ? " (low limit)" : "", bad.load());
+    _exit(bad ? 1 : 0);
   }
   reap(child);
 }
@@ -252,8 +350,12 @@ static void limits(rlim_t soft, rlim_t hard) {
 int main() {
   rlimit was, now;
   assert(fileport::raise_open_files(was, now));
+  // A larger soft limit comes down to kOpenFiles (ikernel's record of its own descriptors
+  // ends there); the hard limit stays.
   if (was.rlim_cur >= fileport::kOpenFiles)
-    assert(now.rlim_cur == was.rlim_cur && now.rlim_max == was.rlim_max);
+    assert(now.rlim_cur == fileport::kOpenFiles && now.rlim_max == was.rlim_max);
+  placing_race(false);
+  placing_race(true);
   shm::init();
   limits(1024, 1024);
   if (now.rlim_max >= 4096) limits(512, 4096);

@@ -19,6 +19,7 @@
 #include <new>
 #include <vector>
 
+#include "fileport.h"
 #include "log.h"
 #include "shm.h"
 #include "signals.h"
@@ -286,8 +287,8 @@ done:
     std::lock_guard<std::mutex> hold(g_devs_lock);
     std::erase(g_devs, d);
     refresh_has_writable_dev_locked();
-    close(d->sock);
-    if (d->wake_fd >= 0) close(d->wake_fd);
+    fileport::close_own(d->sock);
+    if (d->wake_fd >= 0) fileport::close_own(d->wake_fd);
   }
   delete d;
   return nullptr;
@@ -452,29 +453,41 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   }
   int worker_fd = -1;
   int guest_fd = -1;
-  int pair[2];
-  if (accmode == O_RDWR) {
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
-    int one = 1;
-    if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
-      const int err = errno;
-      close(pair[0]);
-      close(pair[1]);
-      errno = err;
-      return -1;
-    }
-    worker_fd = pair[0];
-    guest_fd = pair[1];
-  } else {
-    // O_DIRECT packet-mode pipes preserve exact record framing on one-way opens.
-    if (pipe2(pair, O_CLOEXEC | O_DIRECT) != 0) return -1;
-    if (accmode == O_RDONLY) {
-      guest_fd = pair[0];
-      worker_fd = pair[1];
-    } else {
+  {
+    // The worker's end is the device thread's, not the guest's: made and moved above the
+    // guest's range under one Placing, so the guest's dup2 never lands on it in between.
+    fileport::Placing placing;
+    int pair[2];
+    if (accmode == O_RDWR) {
+      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+      int one = 1;
+      if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
+        const int err = errno;
+        close(pair[0]);  // not recorded yet; close_own would wait for the Placing held here
+        close(pair[1]);
+        errno = err;
+        return -1;
+      }
       worker_fd = pair[0];
       guest_fd = pair[1];
+    } else {
+      // O_DIRECT packet-mode pipes preserve exact record framing on one-way opens.
+      if (pipe2(pair, O_CLOEXEC | O_DIRECT) != 0) return -1;
+      if (accmode == O_RDONLY) {
+        guest_fd = pair[0];
+        worker_fd = pair[1];
+      } else {
+        worker_fd = pair[0];
+        guest_fd = pair[1];
+      }
     }
+    worker_fd = fileport::move_up(worker_fd);
+  }
+  if (worker_fd < 0) {
+    const int err = errno;
+    fileport::close_own(guest_fd);
+    errno = err;
+    return -1;
   }
   fcntl(worker_fd, F_SETFL, fcntl(worker_fd, F_GETFL) | O_NONBLOCK);
   if (nonblock) fcntl(guest_fd, F_SETFL, fcntl(guest_fd, F_GETFL) | O_NONBLOCK);
@@ -493,11 +506,11 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   int wake = -1;
   uint32_t initial_gen = 0;
   if (accmode != O_WRONLY) {
-    wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
     if (wake < 0) {
       const int err = errno;
-      close(worker_fd);
-      close(guest_fd);
+      fileport::close_own(worker_fd);
+      fileport::close_own(guest_fd);
       errno = err;
       return -1;
     }
@@ -508,9 +521,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
                     : write(worker_fd, &initial, sizeof initial);
     if (w != static_cast<ssize_t>(sizeof initial)) {
       const int err = errno;
-      close(wake);
-      close(worker_fd);
-      close(guest_fd);
+      fileport::close_own(wake);
+      fileport::close_own(worker_fd);
+      fileport::close_own(guest_fd);
       errno = err;
       return -1;
     }
@@ -525,9 +538,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
                                         have_stat ? gst.st_dev : 0, have_stat ? gst.st_ino : 0,
                                         have_stat};
   if (!d) {
-    if (wake >= 0) close(wake);
-    close(worker_fd);
-    close(guest_fd);
+    if (wake >= 0) fileport::close_own(wake);
+    fileport::close_own(worker_fd);
+    fileport::close_own(guest_fd);
     errno = ENOMEM;
     return -1;
   }
@@ -557,9 +570,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
       refresh_has_writable_dev_locked();
   }
   if (err != 0) {
-    if (wake >= 0) close(wake);
-    close(worker_fd);
-    close(guest_fd);
+    if (wake >= 0) fileport::close_own(wake);
+    fileport::close_own(worker_fd);
+    fileport::close_own(guest_fd);
     delete d;
     errno = err;
     return -1;
@@ -610,8 +623,8 @@ void after_fork(bool child) {
                                       });
         if (!seen) g_inherited_writable.push_back(InheritedId{d->guest_dev, d->guest_ino});
       }
-      close(d->sock);
-      if (d->wake_fd >= 0) close(d->wake_fd);
+      fileport::close_own(d->sock);
+      if (d->wake_fd >= 0) fileport::close_own(d->wake_fd);
       delete d;
     }
     g_devs.clear();

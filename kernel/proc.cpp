@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <bitset>
 #include <vector>
 
 #include "commpage.h"
@@ -88,6 +89,7 @@ pid_t fork_guest() {
   mig::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
+  hostlink::links_before_fork();
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
@@ -112,6 +114,7 @@ pid_t fork_guest() {
     child = ::fork();
     saved_errno = errno;
   }
+  if (child == 0) fileport::renew_after_fork();
   vm::share_after_fork();
   probes_after_fork();
   sandbox::after_fork(child == 0);
@@ -135,6 +138,7 @@ pid_t fork_guest() {
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
+  hostlink::links_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   mig::after_fork(child == 0);
@@ -1473,6 +1477,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
+  // After the old image's GPU connections are gone. Not for the first program this ikernel
+  // starts, which keeps what was opened before it (its stdio, the host links' listeners).
+  static bool exec_closes = false;  // copied by fork: set in every process but the first
+  if (exec_closes) trap::close_on_exec();
+  exec_closes = true;
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -2878,7 +2887,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     set_cwd(path::process_cwd());
   }
   // File actions (copied and validated in the parent before fork/exec).
-  bool keep[1025] = {};
+  // The numbers the actions name, through the guest's whole table. On the stack: exec_image()
+  // does not return, so nothing on the heap here would be freed.
+  std::bitset<fileport::kOwnEnd> keep;
   const size_t fa_count = fa_actions.size() / 1040;
   for (size_t i = 0; i < fa_count; ++i) {
     const uint8_t* act = fa_actions.data() + i * 1040;
@@ -2891,8 +2902,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
-      if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-    } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      if (nfd >= 0 && nfd < fileport::kOwnEnd) keep[nfd] = true;
+    } else if (fd >= 0 && fd < fileport::kOwnEnd && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
     // the old socket or kqueue association on close or replacement.
     if (type == 1) {
@@ -2916,6 +2927,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = trap::spawn_open(hp, lflags, mode);
+            // XNU marks an open action's descriptor inherited (UF_INHERIT): the exec keeps
+            // it, O_CLOEXEC or not (a dup2 below gives a copy without the flag).
+            if (nfd >= 0 && nfd == fd) fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) & ~FD_CLOEXEC);
             if (nfd >= 0 && nfd != fd) {
               if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
@@ -2957,13 +2971,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   // exec_image() does not return, so release the host heap snapshot before entering it.
   std::vector<uint8_t>().swap(fa_actions);
-  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
+  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed (not ikernel's)
+    // As the exec's own sweep (trap::close_on_exec): with SETEXEC this process's host-link
+    // threads go on, and make their descriptors (fileport::host_fd) before or after it.
+    std::unique_lock<std::shared_mutex> hold(fileport::making());
+    trap::each_open_fd([&](int fd) {
+      // A number past the guest's table (the host's, kOwnEnd and above) no action can name.
+      if ((fd >= fileport::kOwnEnd || !keep[fd]) && !trap::kernel_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);
       }
+    });
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -2975,7 +2994,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) kevent::reset_after_exec();  // retire old queues after file actions
   if (spawn_proc_type) g_proc_type = spawn_proc_type;
-  trap::close_exec_pipes();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image_impl(gpath, gpath, argv, envp, setexec);
 }
@@ -3087,7 +3105,6 @@ static void prepare_exec_replace() {
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
-  trap::close_exec_pipes();
   trap::necp_reset(trap::NecpReset::Exec);
 }
 

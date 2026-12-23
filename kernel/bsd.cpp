@@ -32,11 +32,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <new>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -879,7 +879,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   uint32_t rdev;
   char image[path::kMax];
   if (disk_node(host_path, &raw, &rdev, image)) {
-    int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
+    int fd = open(image, lflags & (O_ACCMODE | O_CLOEXEC));  // close-on-exec only if asked
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
@@ -897,7 +897,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
       return Sys::fail(d::EACCES_);
     threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
-    return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
+    return host(open(fifo, O_RDONLY | O_NOFOLLOW | (lflags & (O_NONBLOCK | O_CLOEXEC))));
   }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
   // path, create the file here, or allow later writes to follow a replacement.
@@ -908,7 +908,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (const int plen = snprintf(file, sizeof file, "%s/../network-check.report", path::root());
         plen < 0 || static_cast<size_t>(plen) >= sizeof file)
       return Sys::fail(d::ENAMETOOLONG_);
-    int fd = open(file, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(file, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | (lflags & O_CLOEXEC));
     if (fd < 0) return host(fd);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
@@ -926,7 +926,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (const int plen = snprintf(file, sizeof file, "%s/../orientation-lock", path::root());
         plen < 0 || static_cast<size_t>(plen) >= sizeof file)
       return Sys::fail(d::ENAMETOOLONG_);
-    int fd = open(file, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open(file, O_WRONLY | O_CREAT | O_NOFOLLOW | (lflags & O_CLOEXEC), 0600);
     if (fd < 0) return host(fd);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
@@ -949,7 +949,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     unsigned required = codec;
     if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
     if (avc::active.mac) required |= avc::kSurfaces;
-    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
+    return open_bridge(lflags, "avc.sock", 0, required);
   }
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
@@ -1313,8 +1313,33 @@ int fcntl_flags_from_linux(int l) {
 
 void dev_synth_duplicated(int from, int to);
 
+// The guest's RLIMIT_NOFILE (B_getrlimit, B_setrlimit), kept apart from the host's: ikernel
+// places internal descriptors (log, inert control sockets, fileports) at high numbers
+// (>= 900, 2000+), and lowering the hard limit in an unprivileged process would permanently
+// break them. kInfinity until the guest sets one, the host's limit until then.
+std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity}, g_nofile_max{rlimit::kInfinity};
+
+// This process's own table: the numbers below the host's soft limit.
+int host_open_files() {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur >= static_cast<rlim_t>(INT_MAX)) return INT_MAX;
+  return static_cast<int>(rl.rlim_cur);
+}
+
+// The size of the guest's descriptor table: the numbers below its soft limit, and below
+// fileport::kOwnEnd (32768), where ikernel's record of its own descriptors ends (XNU caps the
+// table at kern.maxfilesperproc the same way).
+int guest_open_files() {
+  const uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
+  const int limit = cur == rlimit::kInfinity                 ? host_open_files()
+                    : cur >= static_cast<uint64_t>(INT_MAX) ? INT_MAX
+                                                             : static_cast<int>(cur);
+  return std::min(limit, fileport::kOwnEnd);
+}
+
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
+    fileport::disown(to);  // the guest's, whatever was recorded at the number before
     kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
     fsevents::fd_duplicated(from, to);
@@ -1333,28 +1358,6 @@ shm::Lock* g_status_lock;
 bool anonymous_pipe(int fd) {
   struct statfs fs;
   return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
-}
-
-// Guest exec replaces the image without a host execve. Host helpers also
-// own CLOEXEC pipes, so remember only guest markings. A slot may be closed,
-// reused or unmarked before exec: recheck the pipe identity and flag then.
-// Serialize the marking syscall and registration together with fork.
-Lock g_pipe_exec_lock;
-std::unordered_map<int, ino_t> g_exec_pipes;
-std::vector<int> g_pending_pipe_dups;
-
-void note_exec_pipe(int fd) {
-  struct stat st;
-  if (fd >= 0 && !fstat(fd, &st) && S_ISFIFO(st.st_mode) && anonymous_pipe(fd))
-    g_exec_pipes[fd] = st.st_ino;
-}
-
-int set_fd_flags(int fd, int flags) {
-  if (!(flags & FD_CLOEXEC)) return fcntl(fd, F_SETFD, flags);
-  Hold hold(g_pipe_exec_lock);
-  int result = fcntl(fd, F_SETFD, flags);
-  if (!result) note_exec_pipe(fd);
-  return result;
 }
 
 // A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
@@ -1416,22 +1419,54 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
-    case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
+    // The guest's table ends at its RLIMIT_NOFILE: a lowest number from there is EINVAL, and
+    // none free below it EMFILE (XNU fcntl, fdalloc). The host skips ikernel's own numbers.
+    case 0:
     case 67: {
-      int copy;
+      const int limit = guest_open_files();
+      const int from = static_cast<int>(arg);
+      if (from < 0 || from >= limit) return Sys::fail(d::EINVAL_);
+      // Under the host's own limit the host numbers nothing past the guest's.
+      if (limit >= host_open_files())
+        return duplicated(fd, fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, from));
+      // Under a lower one of the guest's, a placeholder takes the number first: a duplicate of
+      // the file made only to be closed again would drop the process's POSIX record locks on
+      // it (Linux drops them at any close of the file). The placeholder is the lowest free
+      // number; only below `from` does it look further. All under g_open_lock, which fork
+      // takes (open_before_fork) and a guest's dup2 or close onto the number waits for
+      // (change_fd): neither sees the placeholder.
+      // Only the placeholder's step is under the lock: duplicated() below takes locks that
+      // fork takes before g_open_lock (necp_before_fork).
+      int hole;
       {
-        Hold hold(g_pipe_exec_lock);
-        copy = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
-        note_exec_pipe(copy);
+        Hold hold(g_open_lock);
+        if (fcntl(fd, F_GETFD) < 0) return host(-1);
+        hole = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (hole >= 0 && hole < from) {
+          const int above = fcntl(hole, F_DUPFD_CLOEXEC, from);
+          close(hole);
+          hole = above;
+        }
+        if (hole < 0) return host(-1);
+        if (hole >= limit) {
+          close(hole);
+          return Sys::fail(d::EMFILE_);
+        }
+        if (dup3(fd, hole, cmd == 0 ? 0 : O_CLOEXEC) < 0) {
+          const int error = errno;
+          close(hole);
+          errno = error;
+          return host(-1);
+        }
       }
-      return duplicated(fd, copy);
+      return duplicated(fd, hole);
     }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
     }
     case 2: {
-      int r = set_fd_flags(fd, static_cast<int>(arg));
+      int r = fcntl(fd, F_SETFD, static_cast<int>(arg));
       if (!r) necp_clofork(fd, static_cast<int>(arg & 2));
       return host(r);
     }
@@ -2500,7 +2535,6 @@ void end_open_exec() {
   g_execing = false;
 }
 void open_before_fork() {
-  g_pipe_exec_lock.lock();
   g_open_lock.lock();
   // Also freeze the synthetic /dev cursor table: the child must not
   // inherit g_dev_synth_lock locked by a thread that exists only in the
@@ -2511,16 +2545,11 @@ void open_after_fork(bool child) {
   if (child) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
-    // A concurrent dup3 may already have installed its pipe while the old
-    // socket lingers. Only the child knows which slot it actually inherited.
-    for (int fd : g_pending_pipe_dups) note_exec_pipe(fd);
-    g_pending_pipe_dups.clear();
     g_opening = 0;
     g_execing = false;
   }
   g_dev_synth_lock.unlock();
   g_open_lock.unlock();
-  g_pipe_exec_lock.unlock();
 }
 
 int spawn_open(const char* name, int flags, unsigned mode) {
@@ -2634,51 +2663,101 @@ void reset_fd_slots_after_fork() {
 
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
+  std::shared_lock<std::shared_mutex> place(fileport::placing());
+  // ikernel's own (fileport::kernel_owned) are not in the guest's table: EBADF, as XNU's close of a
+  // number past it. A guest closing every number up to its limit leaves the host links be.
+  // Checked under placing(): a helper's descriptor is recorded before host_fd lets it go.
+  if (fileport::kernel_owned(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   return change_fd(fd, [&] { return close(fd); });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
   if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
+  std::shared_lock<std::shared_mutex> place(fileport::placing());
+  if (fileport::kernel_owned(to)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(to));
-  if (!flags) return change_fd(to, [&] { return dup2(from, to); });
-  // The slot stripe serializes replacements of this destination. Keep
-  // fork and unrelated registrations free to proceed during SO_LINGER.
-  {
-    Hold hold(g_pipe_exec_lock);
-    g_pending_pipe_dups.push_back(to);
-  }
-  int result = change_fd(to, [&] { return dup3(from, to, flags); });
-  {
-    Hold hold(g_pipe_exec_lock);
-    std::erase(g_pending_pipe_dups, to);
-    note_exec_pipe(result);
-  }
-  return result;
+  const int r = change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  if (r >= 0) fileport::disown(r);
+  return r;
 }
 
-int guest_pipe2(int* fds, int flags) {
-  if (!(flags & O_CLOEXEC)) return pipe2(fds, flags);
-  Hold hold(g_pipe_exec_lock);
-  if (pipe2(fds, flags)) return -1;
-  note_exec_pipe(fds[0]);
-  note_exec_pipe(fds[1]);
-  return 0;
+// After a guest call: a descriptor it was given is the guest's, at any number, whatever was
+// recorded there before (fileport::kernel_owned counts open numbers only, but a number ikernel
+// closed without close_own and the host gave the guest again would still read as ikernel's).
+void note_new_fds(int n, const uint64_t* a, const Sys& r) {
+  if (r.err) return;
+  auto note = [](uint64_t fd) {
+    if (fd < static_cast<uint64_t>(fileport::kOwnEnd)) fileport::disown(static_cast<int>(fd));
+  };
+  switch (n) {
+    case B_open: case B_open_nocancel: case B_openat: case B_openat_nocancel: case B_open_extended:
+    case B_open_dprotected_np: case B_openat_dprotected_np: case B_guarded_open_np:
+    case B_guarded_open_dprotected_np: case B_openbyid_np: case B_socket: case B_accept:
+    case B_accept_nocancel: case B_kqueue: case B_guarded_kqueue_np: case B_shm_open: case B_sem_open:
+    case B_fileport_makefd: case B_peeloff:
+      note(r.v0);
+      return;
+    case B_pipe: case B_pipe2:
+      note(r.v0);
+      note(r.v1);
+      return;
+    default: return;  // socketpair's are recorded where they are made (bsd_net)
+  }
 }
 
-void close_exec_pipes() {
-  // The only surviving guest thread, after spawn actions and queue reset.
-  for (auto [fd, ino] : g_exec_pipes) {
-    struct stat st;
-    if (fd == kLogFd || fstat(fd, &st) || st.st_ino != ino || !S_ISFIFO(st.st_mode) ||
-        !anonymous_pipe(fd) || fileport::is_internal_fd(fd)) continue;
-    int flags = fcntl(fd, F_GETFD);
-    if (flags >= 0 && (flags & FD_CLOEXEC)) {
-      fsevents::forget(fd);
-      close_guest_slot(fd);
+void each_open_fd(const std::function<void(int)>& f) {
+  std::vector<int> fds;
+  const int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  bool listed = dir >= 0;
+  alignas(dirent64) char buf[8192];
+  for (; listed;) {
+    const long len = syscall(SYS_getdents64, dir, buf, sizeof buf);
+    if (len < 0) listed = false;
+    if (len <= 0) break;
+    for (long pos = 0; pos < len;) {
+      auto* e = reinterpret_cast<dirent64*>(buf + pos);
+      pos += e->d_reclen;
+      if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+      const int fd = atoi(e->d_name);
+      if (fd != dir) fds.push_back(fd);
     }
   }
-  g_exec_pipes.clear();
+  if (dir >= 0) close(dir);
+  if (!listed) {
+    // No number free to list them by (a full table), or the list failed: every number below
+    // the host's limit, as many as there may be.
+    fds.clear();
+    const int end = std::min(host_open_files(), 1 << 20);
+    for (int fd = 0; fd < end; ++fd)
+      if (fcntl(fd, F_GETFD) >= 0) fds.push_back(fd);
+  }
+  for (int fd : fds) f(fd);
+}
+
+bool kernel_fd(int fd) {
+  return fd == kLogFd || fileport::is_endpoint(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
+         gpu::is_host_pidfd(fd) || is_open_receiver(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
+         wifi::is_internal_fd(fd) || fsevents::is_writer(fd) || fileport::kernel_owned(fd);
+}
+
+// XNU's exec (fdt_exec) closes every descriptor marked close-on-exec. The image is replaced
+// inside this host process, so the host's own exec never does: close the guest's here, as
+// its close() would. ikernel's own are host close-on-exec too and stay. Its threads make
+// theirs (fileport::host_fd) before the sweep or after it, never during.
+void close_on_exec() {
+  std::unique_lock<std::shared_mutex> hold(fileport::making());
+  each_open_fd([](int fd) {
+    const int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || !(flags & FD_CLOEXEC) || kernel_fd(fd)) return;
+    kevent::fd_gone(fd);
+    net_fd_closed(fd);
+    fsevents::forget(fd);
+    dev_synth_drop(fd);
+    const int lo = net_lo_closing(fd);
+    close_guest_slot(fd);
+    net_lo_closed(lo);
+  });
 }
 
 namespace {
@@ -3029,7 +3108,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) || fileport::kernel_owned(fd))
+        return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -3119,7 +3199,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         new_flags = in_flags & FD_CLOEXEC;
       }
       if (a[5] && !copy_out(a[5], &old_flags, sizeof old_flags)) return Sys::fail(d::EFAULT_);
-      if (new_flags != old_flags && set_fd_flags(fd, new_flags) < 0) return Sys::fail(d::err(errno));
+      if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
       return Sys::ok();
     }
     case B_guarded_open_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
@@ -3139,7 +3219,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      // Past the guest's table (do_fcntl's F_DUPFD): EBADF, as XNU's dup2.
+      if (to >= guest_open_files()) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to) ||
+          fileport::kernel_owned(to))
+        return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -3155,7 +3239,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to >= guest_open_files()) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to) ||
+          fileport::kernel_owned(to))
+        return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -3456,17 +3543,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             return Sys::fail(d::EFAULT_);
           if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
           int pfd[2];
-          if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+          {
+            // Keep the write end open so the fsevents reader thread blocks idle instead of
+            // spinning on EOF: ikernel's, above the guest's numbers (or known as a writer
+            // where it cannot move), so neither an exec's sweep nor the guest closes it. Made
+            // and moved up under one Placing: the guest's dup2 never lands on it in between.
+            fileport::Placing placing;
+            if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+            pfd[1] = fileport::move_up(pfd[1]);
+          }
           int32_t rfd = pfd[0];
+          fileport::disown(rfd);  // the guest's, at any number (trap::note_new_fds)
           if (!copy_out(out_fd_ptr, &rfd, sizeof rfd)) {
             close(pfd[0]);
-            close(pfd[1]);
+            fileport::close_own(pfd[1]);
             return Sys::fail(d::EFAULT_);
           }
-          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
-          static int g_fsevents_n = 0;
-          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
+          fsevents::keep_writer(pfd[1]);
           fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
           return Sys::ok();
         }
@@ -3491,7 +3584,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return copy_out(a[2], &avail, sizeof avail) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
         case 0x20006601u:  // FIOCLEX
-          return host(set_fd_flags(static_cast<int>(a[0]), FD_CLOEXEC));
+          return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
         case 0x40046501u: {  // SIOCGKEVID: the id of the last event
@@ -3750,11 +3843,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (r < 0) return Sys::fail(d::EINVAL_);
       struct rlimit rl;
       static_assert(sizeof(rl) == 16);
-      // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
-      // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
-      // the hard limit in an unprivileged process would permanently break them.
-      static std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity},
-          g_nofile_max{rlimit::kInfinity};
       // No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux
       // ~0: as Linux's, a guest reads a limit of -1 (V8 CHECKs RLIMIT_DATA's is not).
       constexpr uint64_t kDarwinInfinity = 0x7fffffffffffffffull;
@@ -3788,12 +3876,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (r == RLIMIT_NOFILE) {
         uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
         if (cur != rlimit::kInfinity) {
-          rl.rlim_cur = cur;
+          // As guest_open_files: the table ends at fileport::kOwnEnd whatever the guest set.
+          rl.rlim_cur = std::min<uint64_t>(cur, fileport::kOwnEnd);
           rl.rlim_max = g_nofile_max.load(std::memory_order_relaxed);
           return copy_out(a[1], &rl, sizeof rl) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
+      // The guest's table ends at fileport::kOwnEnd however far the host's goes
+      // (guest_open_files).
+      if (r == RLIMIT_NOFILE && rl.rlim_cur > static_cast<rlim_t>(fileport::kOwnEnd))
+        rl.rlim_cur = fileport::kOwnEnd;
       if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = kDarwinInfinity;
       if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = kDarwinInfinity;
       return copy_out(a[1], &rl, sizeof rl) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -4297,7 +4390,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = false;
           return -1;
         }
-        int fd = checked_write_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
+        int fd = checked_write_open(host, lflags & ~(O_CREAT | O_TRUNC), 0, created);
         if (fd < 0) {
           const int e = errno;
           *err_out = d::err(e);

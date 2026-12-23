@@ -39,6 +39,7 @@
 #include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
@@ -2293,6 +2294,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       memcpy(dst + at + 8, &type, 4);
       memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
       for (size_t i = 0; i < fit; ++i) {
+        fileport::disown(fds[i]);  // the guest's, at any number (trap::note_new_fds)
         set_inert_ctl(fds[i], false);
         set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
@@ -2866,18 +2868,20 @@ Sys open_socket(int domain, int type, int protocol) {
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
-  // PF_SYSTEM: configd needs an event socket even when no events arrive.
+  // PF_SYSTEM: configd needs an event socket even when no events arrive. A socket is not
+  // close-on-exec (Darwin's socket() takes no such flag); the kernel's end is the one that is.
   if (domain == 32 && protocol == 1) {
     if (wifi::enabled()) {
       int fd = wifi::open_kev_socket();
       if (fd >= 0) {
+        fcntl(fd, F_SETFD, 0);
         set_inert_ctl(fd, false);
         set_local_dgram(fd, true);
         meta_install_fresh(fd, false);
         return Sys::ok(fd);
       }
     }
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int fd = eventfd(0, EFD_NONBLOCK);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
       set_local_dgram(fd, false);
@@ -2892,6 +2896,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
+    fcntl(pair[0], F_SETFD, 0);
     set_inert_ctl(pair[0], true);
     set_local_dgram(pair[0], true);
     meta_install_fresh(pair[0], false);
@@ -5141,6 +5146,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int domain = a[0] == 1 ? AF_UNIX : int(a[0]);
       *out = host(socketpair(domain, a[1], a[2], pair));
       if (!out->err) {
+        // The guest's, at any number (trap::note_new_fds): the numbers made here, not what the
+        // guest's memory holds once they are copied out.
+        fileport::disown(pair[0]);
+        fileport::disown(pair[1]);
         if (!copy_out(a[3], pair, sizeof pair)) {
           close(pair[0]);
           close(pair[1]);

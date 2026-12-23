@@ -37,14 +37,20 @@ class GpuHostPidfdTest(unittest.TestCase):
         bsd = (ROOT / "kernel/bsd.cpp").read_text()
         info = (ROOT / "kernel/bsd_proc.cpp").read_text()
         proc = (ROOT / "kernel/proc.cpp").read_text()
-        setup = gpu[gpu.index("    const int pfd = pidfd::open(peer.pid);"):]
-        setup = setup[:setup.index("\n  }\n  ::close(fd);")]
+        setup = gpu[gpu.rindex("    fileport::Placing placing;", 0, gpu.index("const int pfd = pidfd::open(peer.pid);")):]
+        setup = setup[:setup.index("\n  }\n")]
         spawn = proc[proc.index("  // File actions ("):proc.index("  if (flags & 0x400)")]
         start = bsd.index("Sys bsd(Ctx& c,")
         front = bsd[start:bsd.index("  switch (n) {", start)]
         front = front.replace("Sys bsd(Ctx& c,", "Sys bsd_front(Ctx& c,", 1) + "  return Sys::ok();\n}\n"
         source = r'''
+#include <algorithm>
+#include <bitset>
 #include <cassert>
+#include <climits>
+#include <dirent.h>
+#include <functional>
+#include <sys/syscall.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +86,7 @@ void adopt_peer(pid_t pid) { ucred peer{}; peer.pid = g_host_pid = pid;
 namespace fileport { bool is_endpoint(int) { return false; } bool is_internal_fd(int) { return false; } }
 namespace kevent { bool is_internal_fd(int) { return false; } void fd_gone(int) {} void fd_duplicated(int, int) {} }
 namespace wifi { bool is_internal_fd(int) { return false; } }
+namespace fsevents { bool is_writer(int) { return false; } }
 namespace path {
 constexpr size_t kMax = 4096;
 int resolutions = 0;
@@ -98,11 +105,10 @@ bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
 void net_fd_closed(int) {}
 void necp_duplicated(int, int) {}
-void note_exec_pipe(int) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
-Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
-std::vector<int> g_pending_opens, g_pending_pipe_dups;
-''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
+Lock g_open_lock, fd_slots[256];
+std::vector<int> g_pending_opens;
+''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "bool kernel_fd(") + "\n" + function(bsd, "int host_open_files(") + "\n" + function(bsd, "void each_open_fd(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {
 void file_actions(uint64_t fa, bool setexec, unsigned flags) {
