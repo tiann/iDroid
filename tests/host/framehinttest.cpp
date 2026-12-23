@@ -507,8 +507,11 @@ void test_sparse_resume() {
   for (int gap : {82, 115, 99, 99, 82}) frame(gap);
   check(fake.workload_increases.empty() && fake.reports.back() == 3000000,
         "idle Home Screen updates keep their measured duration");
-  hint.will_present(fake.now + 30000000);
-  check(fake.workload_increases.size() == 1, "animation after sparse updates gets a hint before draw");
+  for (int i = 0; i < 5; ++i) {
+    hint.will_present(fake.now + 40000000);
+    frame(60, 20);
+  }
+  check(fake.workload_increases.empty(), "drawing time cannot turn steady sparse swaps into resumes");
   frame(33);
   check(fake.workload_increases.size() == 1 && fake.reports.back() == 12000000,
         "the first animation frame after sparse updates gets the resume hint");

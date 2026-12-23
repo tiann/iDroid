@@ -145,7 +145,8 @@ HOST_SETUP = r"""
 #include <mutex>
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnSuccess=0;
 constexpr unsigned kHiddenPresentWaitMs=100;
-static unsigned posts=0,shows=0;
+static unsigned posts=0,shows=0,hints=0;
+constexpr bool g_frame_hint=true;
 struct FrameTrace{};
 struct PresentStage{
  explicit PresentStage(FrameTrace*){}
@@ -163,6 +164,8 @@ struct Out{
 int64_t display_clamp_period_ns(int64_t a,uint64_t){return a;}
 struct RgfxPresentSurfaceWait;
 struct Host{
+ struct Copies { bool busy=false; bool empty() const { return !busy; } } copies_;
+ struct Hint { void will_present(int64_t ns){assert(ns==1);++hints;} } frame_hint_;
  Out out;
  Out* display_out_=&out;
  std::mutex present_lock_;
@@ -184,7 +187,11 @@ int main(){
  assert(stale==kIOReturnUnsupported && posts==after_hide && shows==0 &&
         "pre-hide requests must never re-show the old source");
  assert(h.present(8,&copied,1,8333333,h.hide_epoch_.load(),17,123456)==kIOReturnSuccess);
- assert(posts==after_hide+1 && shows==1);
+ assert(posts==after_hide+1 && shows==1 && hints==1);
+
+ h.copies_.busy=true;
+ assert(h.present(8,&copied,300000001,8333333,h.hide_epoch_.load(),17,123456)==kIOReturnSuccess);
+ assert(hints==1 && "a slow outstanding copy must not trigger another resume");
 }
 """
 

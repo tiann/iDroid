@@ -290,11 +290,12 @@ class FrameHint {
 
   // SwapEnd and the report clock are both monotonic. Give an existing session a
   // chance to speed up this picture before waiting for it (#3785). Never wait for
-  // a thread scan here. A missed notification can still go with the report.
+  // a thread scan here. Only a full idle gap is certain at swap time. Sparse
+  // updates need two completion timestamps to distinguish them from animation.
   void will_present(int64_t swap_ns) {
     std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
     if (!hold || !seams_.notify_workload_increase || last_report_at_ < 0 ||
-        swap_ns <= last_report_at_ || !resuming(swap_ns - last_report_at_))
+        swap_ns <= last_report_at_ || swap_ns - last_report_at_ <= kIdleGapNs)
       return;
     // A refused present has no report. Don't let it suppress the next wake
     // indefinitely, or notify twice for overlapping presents after one gap.
@@ -365,7 +366,8 @@ class FrameHint {
     // most of the interval drawing is still work, so it breaks the idle run.
     const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
     const bool active = active_interval(gap);
-    const bool resume = resuming(gap);
+    const bool resume = gap > kIdleGapNs ||
+        (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
     if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
@@ -428,11 +430,6 @@ class FrameHint {
   }
 
  private:
-  bool resuming(int64_t gap) const {
-    return gap > kIdleGapNs ||
-           (active_interval(gap) && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
-  }
-
   void notify_resume() {
     if (!seams_.notify_workload_increase) return;
     for (void* session : {session_, guest_session_})

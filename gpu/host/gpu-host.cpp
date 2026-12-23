@@ -3925,7 +3925,6 @@ class Host {
       // Do not charge hidden-display pacing to the frame hint's swap-to-picture duration.
       since_ns = 0;
     }
-    if (since_ns && period_ns && g_frame_hint) frame_hint_.will_present(static_cast<int64_t>(since_ns));
     // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
     if (period_ns) {
       const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),
@@ -3937,6 +3936,9 @@ class Host {
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
+    // A long draw in flight isn't an idle display, even after the idle threshold.
+    if (since_ns && period_ns && g_frame_hint && copies_.empty())
+      frame_hint_.will_present(static_cast<int64_t>(since_ns));
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
