@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Wed, 23 Dec 2026 12:34:31 +0000
+Subject: [PATCH] Use in-place XR blending past the dual-source attachment
+ limit
+
+When a synthesized source would exceed maxFragmentDualSrcAttachments, use the existing shader blend over the input attachment or tile image. Count written outputs rather than every declared attachment. The runtime can keep a linked input variant when only the optional bare variant hits the limit.
+
+Advance SEMANTICS_VERSION to 2510 for the emitted shader and RUNTIME_VERSION to 2663 for bare variant selection.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/src/render.rs     | 61 +++++++++++++---
+ crates/metal2vulkan/src/cache/mod.rs          |  4 +-
+ .../lower/stage_io/extended_unorm_color.rs    | 14 ++++
+ .../metal2vulkan/src/lower/stage_io/plan.rs   | 21 ++++++
+ .../metal2vulkan/src/pipeline/color_writes.rs | 18 ++++-
+ .../src/pipeline/link/graphics.rs             |  6 ++
+ .../tests/engine_extended_range/targets.rs    | 70 +++++++++++++++++++
+ 7 files changed, 181 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..ade6e931be2f2bb6180c646601f83c3bafd928df 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2637,13 +2637,14 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
+     let metal2vulkan::error::Error::Unsupported(u) = inner else {
+         return false;
+     };
+-    (u.feature == metal2vulkan::error::Feature::FramebufferFetch
+-        && u.needs
+-            == metal2vulkan::error::Needs::AnyOf(vec![vec![
+-                metal2vulkan::error::Capability::Feature(
+-                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
+-                ),
+-            ]]))
++    bare_needs_dual_source(inner)
++        || (u.feature == metal2vulkan::error::Feature::FramebufferFetch
++            && u.needs
++                == metal2vulkan::error::Needs::AnyOf(vec![vec![
++                    metal2vulkan::error::Capability::Feature(
++                        metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
++                    ),
++                ]]))
+         || (u.feature == metal2vulkan::error::Feature::Format
+             && u.needs == metal2vulkan::error::Needs::NotImplemented
+             && matches!(
+@@ -2669,9 +2670,49 @@ fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+         u.attachment_format,
+         Some(PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
+     );
+-    extended
+-        && u.feature == Feature::DualSourceBlending
+-        && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
++    // Link reports a draw-wide count without an attachment format. The
++    // inputs form has already linked, so only the optional bare form is lost.
++    if u.feature != Feature::DualSourceBlending {
++        return false;
++    }
++    let Needs::AnyOf(alternatives) = &u.needs else {
++        return false;
++    };
++    let [one] = alternatives.as_slice() else {
++        return false;
++    };
++    match one.as_slice() {
++        [Capability::Feature(VkFeature::DualSrcBlend)] => extended,
++        [Capability::Limit {
++            limit: metal2vulkan::device::VkLimit::MaxFragmentDualSrcAttachments,
++            required,
++            available,
++        }] => (extended || u.attachment_format.is_none()) && required > available,
++        _ => false,
++    }
++}
++
++#[test]
++fn bare_dual_source_count_can_exceed_the_limit_after_inputs_link() {
++    use metal2vulkan::device::VkLimit;
++    use metal2vulkan::error::{Capability, Feature, Unsupported};
++    let refusal = |limit| {
++        Unsupported::needs(
++            Feature::DualSourceBlending,
++            Capability::Limit {
++                limit,
++                required: 3,
++                available: 1,
++            },
++        )
++        .into()
++    };
++    assert!(bare_needs_dual_source(&refusal(
++        VkLimit::MaxFragmentDualSrcAttachments
++    )));
++    assert!(!bare_needs_dual_source(&refusal(
++        VkLimit::MaxColorAttachments
++    )));
+ }
+ 
+ #[test]
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 95e589d2ceb6376868b340d848ea1ede6e849fa8..8ef908f6331f2a6ae344a75cd7c14fa6ef559c24 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2509;
++pub const SEMANTICS_VERSION: u32 = 2510;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2662;
++pub const RUNTIME_VERSION: u32 = 2663;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 010a83bcabd6fdfe126125d02470d1a71f46f9e7..429b3c1dce66b3cc60fdf4f6584279bc17a2ee70 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -172,6 +172,20 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
+     .into()
+ }
+ 
++/// An XR blend that would synthesize a second source can instead use
++/// the existing in-place blend. A bare pass keeps the typed limit refusal.
++pub(super) fn replace_second(cx: &mut SelectCx<'_>, color: u32) -> Result<bool, Error> {
++    let Some(&e) = cx.inputs.extended_unorm_colors.get(&color) else {
++        return Ok(false);
++    };
++    let Some(b) = e.blend else { return Ok(false) };
++    if !can_read_color_in_place(cx, color) {
++        return Ok(false);
++    }
++    plan_shader_blend(cx, color, e, &b)?;
++    Ok(true)
++}
++
+ /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
+ /// `BGR10_XR`) through subpass inputs or coherent tile images.
+ ///
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 742df0038da52dc09f36a133fb6fd90fb439cc89..3ac5d622e9f44a5605cebef392b74166606c4e8d 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -2455,7 +2455,28 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             });
+         }
+     }
++    // Link checks both the location and the number of primary outputs
++    // (VUID 09239). Count after unattached outputs have been dropped, including
++    // the alpha planes and zeroed outputs still to be emitted below.
++    let limit = cx.profile.fields().limits.max_fragment_dual_src_attachments;
++    let over_limit = !seconds.is_empty()
++        && cx
++            .families
++            .stage_io
++            .interface
++            .outputs
++            .iter()
++            .filter(|o| matches!(o.role, IoRole::Color { index: 0, .. }))
++            .count()
++            + planes.len()
++            + cx.inputs.zeroed_colors.len()
++            > limit as usize;
+     for (attachment, field, form, lanes) in seconds {
++        if (attachment >= limit || over_limit)
++            && super::extended_unorm_color::replace_second(cx, attachment)?
++        {
++            continue;
++        }
+         let second = rotated_second(cx, attachment, (field, form), lanes)
+             .map_err(|e| e.at_attachment(Attachment::Color(attachment)))?;
+         cx.families.stage_io.rotated_seconds.push(second);
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index f57f01364472e90fe4c1a2a84f3caf73ac872088..87f5c5ea1925149159b6f109b36eb1232710a726 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -1013,10 +1013,26 @@ pub(crate) fn wanted_rotated_factors(
+         })
+         .collect();
+     let mut out = rotated_factors(colors, p);
+-    out.retain(|a, _| written.contains(a));
++    out.retain(|a, _| {
++        written.contains(a) && !xr_blend_over_limit(&fragment.interface, *a, written.len(), p)
++    });
+     out
+ }
+ 
++/// The XR blend reads its destination instead of synthesizing a second
++/// source when the draw would exceed the dual-source attachment limit.
++pub(crate) fn xr_blend_over_limit(
++    f: &crate::pipeline::interface::StageInterface,
++    color: u32,
++    written: usize,
++    p: &DeviceProfile,
++) -> bool {
++    let limit = p.fields().limits.max_fragment_dual_src_attachments;
++    (color >= limit || written > limit as usize)
++        && f.io.extended_unorm_colors.contains_key(&color)
++        && f.in_place_colors.contains(&color)
++}
++
+ /// The attachments of `colors` held with their channels rotated whose blend is not exact by
+ /// construction on `p` (`LoweringInputs::rotated_blends`, `rotated_blend::inexact`).
+ pub(crate) fn rotated_blends(
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 95c3acd9742f3577908a0aa5330a3716442fb676..f51d418bdbc097ab37b1e7af3789d434d9cdfbe1 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -429,6 +429,12 @@ pub fn graphics_state(
+                             && color_writes::extended_unorm_blended(a)
+                             && fs.is_some_and(|f| {
+                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
++                                if color_writes::xr_blend_over_limit(f, color, written.len(), p)
++                                    && crate::pipeline::extended_blend::extended_blend(a, p)
++                                        .is_ok_and(|blend| blend.is_some_and(|b| b.lanes.is_some()))
++                                {
++                                    return true;
++                                }
+                                 // As lowering chose: a covered blend stays Vulkan's, though
+                                 // the function may fetch the color in place itself.
+                                 if crate::pipeline::extended_blend::covered_on(
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 5c6ea93a667b93744f68d642907e769cddf62f01..10aff97f801c2677a1758a010f512c002f0653bf 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -2985,3 +2985,73 @@ fn two_plane_multiply_at_color_slot_4_keeps_fixed_blend_on_mixed_profile() {
+         "slot-4 destination-over: {e:?}"
+     );
+ }
++
++/// A source-over XR target alongside two ordinary outputs. A second source
++/// would exceed the device limit even though it is attached at location zero.
++#[test]
++fn xr_blend_obeys_dual_source_attachment_count() {
++    use crate::metal::BlendFactor;
++    let Some(bc) = fixture() else { return };
++    let three = crate::pipeline::testing::llvm_assemble_text(
++        r#"
++target triple = "air64_v28-apple-macosx26.0.0"
++define <{ <4 x float>, <4 x float>, float }> @three() {
++  ret <{ <4 x float>, <4 x float>, float }> zeroinitializer
++}
++!air.fragment = !{!0}
++!air.version = !{!5}
++!air.language_version = !{!6}
++!0 = !{ptr @three, !1, !7}
++!1 = !{!2, !3, !4}
++!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!3 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"float4"}
++!4 = !{!"air.render_target", i32 2, i32 0, !"air.arg_type_name", !"float"}
++!5 = !{i32 2, i32 8, i32 0}
++!6 = !{!"Metal", i32 3, i32 2, i32 0}
++!7 = !{}
++"#,
++    )
++    .unwrap();
++    let mut r = pipeline_of(PixelFormat::BGRA10XR, ColorWriteMask::ALL, true);
++    let a = r.color_attachments[0].as_mut().unwrap();
++    a.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++    a.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
++    r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++    r.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float));
++    for (limit, tile) in [(1, false), (1, true), (3, false)] {
++        let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
++        desc.limits.max_fragment_dual_src_attachments = limit;
++        if tile {
++            use crate::device::{VkExtension, VkFeature};
++            desc.features
++                .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
++            desc.extensions.insert(VkExtension::ExtShaderTileImage);
++            desc.features
++                .insert(VkFeature::ShaderTileImageColorReadAccess);
++        }
++        let dev = Device::from_queries(desc).unwrap();
++        let p = dev.profile();
++        let v = compile(&bc, "rt6_fill_vertex", p).unwrap();
++        let mut inputs = fragment_inputs(&r, p);
++        if limit == 1 {
++            let bare = compile_with(&three, "three", p, &inputs).unwrap();
++            assert!(matches!(link(&[&v, &bare], &render(&r), p),
++                Err(Error::Unsupported(u)) if u.feature == Feature::DualSourceBlending));
++        }
++        inputs.tile_image_attachments = tile;
++        inputs.input_attachments =
++            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++        // The same descriptor with only one written output still fits.
++        let single = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs).unwrap();
++        assert!(single.interface.io.rotated_factors.contains_key(&0));
++        link(&[&v, &single], &render(&r), p).unwrap();
++        let f = compile_with(&three, "three", p, &inputs).unwrap();
++        let linked = link(&[&v, &f], &render(&r), p).unwrap();
++        assert_eq!(f.interface.in_place_colors.contains(&0), limit == 1);
++        assert_eq!(f.interface.io.rotated_factors.contains_key(&0), limit == 3);
++        let state = linked.graphics.as_ref().unwrap().color_attachments[0].unwrap();
++        assert_eq!(state.blend.is_some(), limit == 3);
++        let words = relocate(&f, &linked.table).unwrap();
++        check_words_valid(&words, &f.requirements, p).unwrap();
++    }
++}
