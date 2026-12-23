@@ -3325,6 +3325,16 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
   return nullptr;
 }
 
+// The service the host's pointer moves: the first mouse slot with a device in it, as an iPhone
+// or an iPad matches a pointer only from a connected mouse (a pen standing in for one
+// included); else the first of the usage, as a Mac's built-in trackpad, which has no slots.
+// Lock held.
+HidService* pointer_service() {
+  for (const auto& m : g_mice)
+    if (m.node >= 0 && published(g_nodes[m.node])) return hid_service(m.node);
+  return hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+}
+
 uint64_t now_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4770,8 +4780,7 @@ void input_from_host(const hostlink::Input& in) {
       g_trackpad = {};
     }
     if (set_pointer_buttons(in.source, 0) || release) {
-      if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
-        pointer_from_host(*p, 0.0, 0.0, 0);
+      if (HidService* p = pointer_service()) pointer_from_host(*p, 0.0, 0.0, 0);
     }
     return;
   }
@@ -4976,7 +4985,7 @@ void input_from_host(const hostlink::Input& in) {
     }
     panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
-    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+    if (HidService* p = pointer_service()) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
       pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
     }

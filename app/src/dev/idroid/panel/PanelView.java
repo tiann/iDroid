@@ -2588,6 +2588,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (back != null) on.transform(back);
         try {
             if (penMouse) {  // an iPhone: the hovering pen moves iOS's pointer
+                penAsMouse(on);
                 penButtonClick(on, false);
                 int action = on.getActionMasked();
                 if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE)
@@ -2630,6 +2631,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         if (penMouse && !mac && e.getPointerCount() > 0 && isStylus(e, 0)) {  // an iPhone's pen: its button's clicks
+            penAsMouse(e);
             int pa = e.getActionMasked();
             penButtonClick(e, pa == MotionEvent.ACTION_DOWN || pa == MotionEvent.ACTION_MOVE);
         }
@@ -2661,9 +2663,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // ---- mice ----
 
     private final MouseState mice = new MouseState(this);
+    /** An iPhone's pen as a mouse of its own (MouseState.Device.pen), from its first use, or null. */
+    private MouseState.Device penDevice;
+
+    /** iOS on an iPhone draws a pointer only for a connected mouse: the pen joins as one when first used. */
+    private void penAsMouse(MotionEvent e) {
+        if (!penMouse || mac || (penDevice != null && penDevice.id == e.getDeviceId())) return;
+        android.view.InputDevice d = e.getDevice();
+        if (d == null) return;
+        penDevice = MouseState.Device.pen(d.getId(), d.getVendorId(), d.getProductId(), d.getDescriptor(), d.getName());
+        mouseDevicesChanged();
+    }
 
     void mouseDevicesChanged() {
-        mice.devicesChanged(Mouse.devices());
+        java.util.List<MouseState.Device> devices = Mouse.devices();
+        if (penDevice != null) {  // the pen as a mouse while it is there (penAsMouse)
+            if (android.view.InputDevice.getDevice(penDevice.id) == null) penDevice = null;
+            else devices.add(penDevice);
+        }
+        mice.devicesChanged(devices);
         updateMouseCapture();
     }
 

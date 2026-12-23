@@ -295,7 +295,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `UIPencilInteraction`. The iPhone and the Mac take no Pencil, so the pen is a mouse there:
   hovering puts the pointer where the pen is (an absolute pointer report), the tip is a touch
   on the iPhone and the left button on the Mac, and a click of the pen's button, or a stroke
-  begun with it held, is a right click.
+  begun with it held, is a right click. iOS on an iPhone draws a pointer only for a connected
+  mouse, so the pen joins `MouseState` as a mouse of its own when first used
+  (`MouseState.Device.pen`, which takes no pointer capture), and ikernel moves the pointer of
+  the first connected mouse (`pointer_service`).
 - **Controllers.** Up to four independent HID services appear and disappear as controllers
   connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
   arrive as extended gamepad events; system buttons are consumer keys on that service.
