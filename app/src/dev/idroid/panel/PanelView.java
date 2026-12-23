@@ -1971,6 +1971,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // A press that began on the splash stays suppressed when the connection opens.
         if (connection == 0) mouseSplashPress = false;
         stylusPointerId = -1;
+        pen.reset();  // a pen's stroke or click was the last connection's
         java.util.Arrays.fill(pointerOfFinger, -1);
         rim.reset();  // a finger held was the last connection's: its slot may be another's now
         backFinger = -1;
@@ -2390,6 +2391,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (action == MotionEvent.ACTION_CANCEL) {
             mouseHasLast = false;
+            if (penMouse(e)) penButtons(e);  // the pen's stroke ends here too (PenState.tip)
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
@@ -2411,22 +2413,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return (e.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0;
     }
 
-    /** A Mac's pen as a mouse's buttons: a stroke's (PenState.strokeButtons) while its tip is down, else none. */
+    /** A Mac's pen as a mouse's buttons, while its tip is down (PenState.tip); its pointer is the first. */
     private int penButtons(MotionEvent e) {
         int id = e.getPointerId(0);
+        PenState.Tip tip;
         switch (e.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                pen.strokeBegins(id, penButton(e));
-                return pen.strokeButtons(id);
-            case MotionEvent.ACTION_MOVE:
-                return pen.strokeButtons(id);
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                pen.strokeEnds(id);
-                return 0;
-            default:
-                return 0;
+            case MotionEvent.ACTION_DOWN: tip = PenState.Tip.DOWN; break;
+            case MotionEvent.ACTION_MOVE: tip = PenState.Tip.MOVE; break;
+            case MotionEvent.ACTION_UP: tip = PenState.Tip.UP; break;
+            case MotionEvent.ACTION_CANCEL: tip = PenState.Tip.CANCEL; break;
+            case MotionEvent.ACTION_POINTER_DOWN: tip = PenState.Tip.OTHER_DOWN; break;
+            case MotionEvent.ACTION_POINTER_UP:  // the pen's own lift, or another contact's
+                tip = e.getActionIndex() == 0 ? PenState.Tip.UP : PenState.Tip.OTHER_UP;
+                break;
+            default: return 0;
         }
+        return pen.tip(tip, id, penButton(e));
     }
 
     /**

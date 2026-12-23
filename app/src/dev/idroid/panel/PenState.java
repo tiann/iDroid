@@ -19,6 +19,9 @@ package dev.idroid.panel;
 final class PenState {
     enum Target { PENCIL, MOUSE, NONE }
 
+    /** A sample of a mouse's pen tip (tip): its own down, move, up or cancel, or another contact's. */
+    enum Tip { DOWN, MOVE, UP, CANCEL, OTHER_DOWN, OTHER_UP }
+
     /** What a click of the pen's button does (click). */
     enum Click { PENCIL_TAP, RIGHT_CLICK, NOTHING }
 
@@ -99,6 +102,26 @@ final class PenState {
         if (!rightStroke(id)) return false;
         rightId = -1;
         return true;
+    }
+
+    /**
+     * The mouse buttons a pen holds after a sample of its tip, pointer `id`: a stroke's
+     * (strokeButtons) from its DOWN to its UP or CANCEL, none after. Another contact going down
+     * or up meanwhile (a finger, a palm) leaves the stroke pressed as it was.
+     */
+    int tip(Tip tip, int id, boolean buttonHeld) {
+        switch (tip) {
+            case DOWN:
+                strokeBegins(id, buttonHeld);
+                return strokeButtons(id);
+            case MOVE:
+            case OTHER_DOWN:
+            case OTHER_UP:
+                return strokeButtons(id);
+            default:
+                strokeEnds(id);
+                return 0;
+        }
     }
 
     /** Everything let go (the touches cancelled); true when a right click was held. */

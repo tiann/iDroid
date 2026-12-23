@@ -4424,7 +4424,10 @@ bool report_fits(const HidService& d) {
   return free > 3 * 560 + 4 + sizeof(HidEventHeader) + sizeof(HidScrollEventData);
 }
 
+void pointer_report(HidService& d, const hostlink::Input& in);
+
 void deliver_report(const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kPointer) return pointer_report(*hid_service(g_mice[in.slot].node), in);
   if (in.kind == hostlink::Input::kTouch) {
     auto& service = *hid_service(g_car_touch.node);
     for (unsigned i = 0; i < 2; ++i) {
@@ -4642,7 +4645,16 @@ bool set_pointer_buttons(int source, uint32_t mask) {
 }
 
 void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute = false,
-                       uint32_t tap = 0) {
+                       uint32_t tap = 0);
+
+// The host's pointer report (kPointer): its connection's buttons, and a move.
+void pointer_report(HidService& d, const hostlink::Input& in) {
+  set_pointer_buttons(in.source, in.a & kPointerButtonMask);
+  pointer_from_host(d, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+}
+
+void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute,
+                       uint32_t tap) {
   uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
   for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
   struct Child {
@@ -4655,7 +4667,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     Child children[kPointerButtonCount];
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = registry_id(object_data(d.node));  // a mouse slot's: its current attachment
   q.h.options = absolute ? kHidOptAbsolute : 0;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -4779,6 +4791,11 @@ void input_from_host(const hostlink::Input& in) {
       release = g_trackpad.dragging;
       g_trackpad = {};
     }
+    // Its pointer reports still waiting (kPointer) would press again after this release.
+    for (auto& m : g_mice)
+      std::erase_if(m.pending, [&](const hostlink::Input& p) {
+        return p.kind == hostlink::Input::kPointer && p.source == in.source;
+      });
     if (set_pointer_buttons(in.source, 0) || release) {
       if (HidService* p = pointer_service()) pointer_from_host(*p, 0.0, 0.0, 0);
     }
@@ -4986,8 +5003,26 @@ void input_from_host(const hostlink::Input& in) {
     panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = pointer_service()) {
-      set_pointer_buttons(in.source, in.a & kPointerButtonMask);
-      pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+      // A mouse slot (an iPhone's or an iPad's, a pen's own included) takes the report once its
+      // reader has opened, as its own reports do (submit_report): a pen that has just joined as
+      // a mouse loses no click to the moment backboardd takes to open it.
+      const int mouse = g_nodes[p->node].mouse;
+      auto* pending = mouse >= 0 ? &g_mice[mouse].pending : nullptr;
+      if (pending && !pending->empty()) drain_reports(*p);
+      if (pending && (!pending->empty() || !report_fits(*p))) {
+        hostlink::Input held = in;
+        held.slot = static_cast<unsigned>(mouse);
+        constexpr size_t burst = 256;
+        // Past the burst a move keeps only the latest position: the buttons' edges stay in order.
+        if (pending->size() >= burst && pending->back().kind == hostlink::Input::kPointer &&
+            pending->back().a == in.a && pending->back().b == in.b)
+          pending->back() = held;
+        else if (pending->size() < 2 * burst)
+          pending->push_back(held);
+        if (p->queue && p->notify_port) schedule_drain();
+      } else {
+        pointer_report(*p, in);
+      }
     }
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);

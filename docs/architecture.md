@@ -298,7 +298,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   begun with it held, is a right click. iOS on an iPhone draws a pointer only for a connected
   mouse, so the pen joins `MouseState` as a mouse of its own when first used
   (`MouseState.Device.pen`, which takes no pointer capture), and ikernel moves the pointer of
-  the first connected mouse (`pointer_service`).
+  the first connected mouse (`pointer_service`), holding its reports until backboardd has
+  opened that mouse, as a mouse's own reports are held, so the pen's first click is not lost.
 - **Controllers.** Up to four independent HID services appear and disappear as controllers
   connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
   arrive as extended gamepad events; system buttons are consumer keys on that service.

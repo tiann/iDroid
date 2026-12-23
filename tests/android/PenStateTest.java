@@ -62,6 +62,23 @@ public final class PenStateTest {
         check(!mouse.button(10, false, false), "no click after reset");
         check(!mouse.reset(), "nothing to let go");
 
+        // A Mac's pen tip as a mouse's buttons (tip).
+        PenState mac = new PenState(PenState.Target.MOUSE);
+        check(mac.tip(PenState.Tip.DOWN, 3, true) == PenState.RIGHT, "button held: a right-click stroke");
+        check(mac.tip(PenState.Tip.CANCEL, 3, false) == 0, "a cancel lets go");
+        check(mac.tip(PenState.Tip.DOWN, 3, false) == PenState.LEFT, "after a cancelled right click, the same id's next stroke is the left");
+        check(mac.tip(PenState.Tip.UP, 3, false) == 0, "lift");
+
+        // Another contact (a finger, a palm) during a pen drag leaves it pressed.
+        check(mac.tip(PenState.Tip.DOWN, 0, false) == PenState.LEFT, "drag begins");
+        check(mac.tip(PenState.Tip.OTHER_DOWN, 0, false) == PenState.LEFT, "a finger lands: still pressed");
+        check(mac.tip(PenState.Tip.MOVE, 0, false) == PenState.LEFT, "drag goes on");
+        check(mac.tip(PenState.Tip.OTHER_UP, 0, false) == PenState.LEFT, "the finger lifts: still pressed");
+        check(mac.tip(PenState.Tip.UP, 0, false) == 0, "the pen lifts");
+        check(mac.tip(PenState.Tip.DOWN, 1, true) == PenState.RIGHT, "a right-click drag");
+        check(mac.tip(PenState.Tip.OTHER_DOWN, 1, false) == PenState.RIGHT, "a finger lands: still the right");
+        check(mac.tip(PenState.Tip.UP, 1, false) == 0 && !mac.rightStroke(1), "the pen's own lift ends it");
+
         System.out.println("PenStateTest: ok");
     }
 }
