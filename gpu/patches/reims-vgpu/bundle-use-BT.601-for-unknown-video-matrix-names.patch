@@ -29,7 +29,7 @@ diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.
 index 9f8bfed371c901bce3fd26068bb1f25536f57270..2fa3355c6f963347db542c919f55d4ee1588daa0 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -21671,7 +21671,7 @@ static void release(void *, uint64_t) {}
+@@ -21671,7 +21671,7 @@ void test_iosurface_planes()
  		RgfxIOSurfaceTexture *tileChroma = inside(MTLPixelFormatRG16Unorm, 16, 8, 16, 16, 1);
  		CHECK(tileChroma != nil);
  		auto fourth = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
