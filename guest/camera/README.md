@@ -13,6 +13,12 @@ The bridge sends NV12 preview and still buffers over a local socket. If Camera2
 rejects the paired streams, it uses preview frames for still capture. During a
 socket write, the bridge keeps just the most recent waiting preview. Still
 images are delivered in order.
+On 12 GB+ devices, preview prefers 1920x1440 (2K 4:3) when supported, and high-resolution
+still capture uses `ImageFormat.JPEG` (decoded back to video-range BT.601 NV12 on a serial
+worker with one-in-flight backpressure) and brief AF convergence so Android's Camera2 HAL
+applies its full still-capture ISP pipeline. If the larger preview or JPEG combination is
+rejected before the initial dimensions handshake, the bridge steps down to the display-bounded
+preview and YUV still pair before falling back to preview-only stills.
 
 The guest viewfinder skips closely spaced late frames at the preview sink,
 downstream of the recording branch. It converts NV12 to BGRA with vImage for
@@ -58,6 +64,13 @@ On D27, CameraUI assumes a combined rear camera and reapplies a 2×
 conversion when rebuilding the capture graph. CameraZoom.m loads only
 in the system Camera app and uses a 1× conversion for the separate wide
 stream published by fwprep.
+
+CameraZoom.m also forwards rear `AVCaptureFigVideoDevice` zoom changes over
+`/dev/idroid-camera-zoom` (`camera.sock` mode 10) to Android Camera2's
+`CONTROL_ZOOM_RATIO` (scaled relative to the active lens baseline, such as 0.6× for
+ultra-wide). Mode 10 opens with a 4-byte max-zoom handshake so unsupported devices keep
+iOS digital zoom and requests above the host limit retain only the residual digital crop.
+Timed ramps step exponentially and honor cancellation.
 
 With the phone stationary, switch Video from 720p to 4K and back at
 30 fps. Check both the framing and the zoom label at 1×, then repeat
