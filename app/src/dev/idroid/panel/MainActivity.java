@@ -1260,6 +1260,7 @@ public final class MainActivity extends Activity {
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         AudioLink held = BackgroundService.takeAudio();  // it played on while the panel was away
+        bluetooth.takeBackgroundOutput();
         final AudioLink startSound = held != null ? held : new AudioLink();
         sound = startSound;
         syncGuestDisplay();
@@ -1568,7 +1569,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
-        bluetooth.stop();
+        bluetooth.stop(visible == self);
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);

@@ -52,6 +52,7 @@ public final class BackgroundService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable update = this::updateControls;
     private AudioLink audio;
+    private BluetoothOutput btAudio;
     private MediaSession session;  // from the first sound the held link plays
     private boolean playing;  // what the controls show
 
@@ -69,7 +70,7 @@ public final class BackgroundService extends Service {
         if (s != null) s.stopSelf();
     }
 
-    private static boolean audioWanted(Context c) {
+    static boolean audioWanted(Context c) {
         return Device.current(c).ios()
                 && c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BACKGROUND_AUDIO, false);
     }
@@ -88,6 +89,32 @@ public final class BackgroundService extends Service {
         });
         s.audioChanged();
         return true;
+    }
+
+    /** Takes over a verified A2DP link when the panel leaves the screen. False: the caller ends it. */
+    static boolean keepBluetoothAudio(BluetoothOutput link) {
+        BackgroundService s = running;
+        if (s == null || link == null || !link.isA2dp() || !link.isAlive() || !audioWanted(s)) return false;
+        BluetoothOutput prev = s.btAudio;
+        if (prev != null && prev != link) {
+            prev.listen(null);
+            prev.stop();
+        }
+        s.btAudio = link;
+        link.listen(new AudioLink.Listener() {
+            @Override public void onPlaying() { s.main.post(s::audioChanged); }
+            @Override public void onFocusLost() {
+                s.main.post(() -> s.tap(PanelLink.USAGE_PAUSE));
+            }
+        });
+        s.audioChanged();
+        return true;
+    }
+
+    /** The held A2DP link, for the panel that is back on the screen; null: there is none. */
+    static BluetoothOutput takeBluetoothAudio() {
+        BackgroundService s = running;
+        return s == null ? null : s.releaseBluetoothAudio();
     }
 
     /** The held link, for the panel that is back on the screen; null: there is none. */
@@ -111,32 +138,64 @@ public final class BackgroundService extends Service {
         s.show();  // the service's type follows the setting
     }
 
-    private AudioLink releaseAudio() {
-        AudioLink link = audio;
-        audio = null;
+    private boolean hasAudio() {
+        return audio != null || btAudio != null;
+    }
+
+    private boolean isAudioPlaying() {
+        return (audio != null && audio.playing()) || (btAudio != null && btAudio.playing());
+    }
+
+    private void clearControlsIfUnused() {
+        if (hasAudio()) {
+            audioChanged();
+            return;
+        }
         main.removeCallbacks(update);
-        if (link != null) link.listen(null);
         if (session != null) {
             session.release();
             session = null;
             getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
         }
+    }
+
+    private AudioLink releaseAudio() {
+        AudioLink link = audio;
+        audio = null;
+        if (link != null) link.listen(null);
+        clearControlsIfUnused();
+        return link;
+    }
+
+    private BluetoothOutput releaseBluetoothAudio() {
+        BluetoothOutput link = btAudio;
+        btAudio = null;
+        if (link != null) link.listen(null);
+        clearControlsIfUnused();
         return link;
     }
 
     private void endAudio() {
-        AudioLink link = releaseAudio();
+        AudioLink link = audio;
+        audio = null;
+        BluetoothOutput bt = btAudio;
+        btAudio = null;
+        if (link != null) link.listen(null);
+        if (bt != null) bt.listen(null);
+        clearControlsIfUnused();
         if (link != null) link.stop();
+        if (bt != null) bt.stop();
     }
 
     private void audioChanged() {
-        if (audio == null) return;
+        if (!hasAudio()) return;
+        boolean nowPlaying = isAudioPlaying();
         main.removeCallbacks(update);
-        main.postDelayed(update, session == null ? CONTROLS_AFTER_MS : audio.playing() ? 0 : PAUSED_AFTER_MS);
+        main.postDelayed(update, session == null ? CONTROLS_AFTER_MS : nowPlaying ? 0 : PAUSED_AFTER_MS);
     }
 
     private void updateControls() {
-        if (audio != null) showControls(audio.playing());
+        if (hasAudio()) showControls(isAudioPlaying());
     }
 
     private void showControls(boolean on) {
@@ -163,7 +222,7 @@ public final class BackgroundService extends Service {
 
     /** Presses one of iOS's media keys, while the panel is away. */
     private void tap(int usage) {
-        if (audio == null) return;
+        if (!hasAudio()) return;
         if (session != null && (usage == PanelLink.USAGE_PLAY || usage == PanelLink.USAGE_PAUSE)) {
             main.removeCallbacks(update);
             showControls(usage == PanelLink.USAGE_PLAY);
@@ -273,8 +332,11 @@ public final class BackgroundService extends Service {
         if (running == this) running = null;
         AudioLink link = audio;
         audio = null;
+        BluetoothOutput bt = btAudio;
+        btAudio = null;
         main.removeCallbacksAndMessages(null);
-        if (link != null) link.stop();
+        if (link != null) { link.listen(null); link.stop(); }
+        if (bt != null) { bt.listen(null); bt.stop(); }
         if (session != null) session.release();
         super.onDestroy();
     }

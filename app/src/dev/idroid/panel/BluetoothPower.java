@@ -57,11 +57,19 @@ final class BluetoothPower {
         } else if (!foreground) closeLink();
     }
 
+    void takeBackgroundOutput() {
+        pairing.takeBackgroundOutput();
+    }
+
     void stop() {
+        stop(false);
+    }
+
+    void stop(boolean allowBackground) {
         focused = false;
         pairing.stopCarInquiry();
         pairing.audio.clear();
-        pairing.stop();
+        pairing.stop(allowBackground);
         closeLink();
     }
 

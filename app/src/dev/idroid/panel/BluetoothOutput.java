@@ -9,10 +9,14 @@ import android.bluetooth.EncryptionStatus;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.LocalSocket;
+import android.os.Build;
+import android.os.PowerManager;
+import android.os.Process;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -25,28 +29,86 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
-/** One foreground guest link, either verified A2DP or a selected secure iAP2 socket. */
+/** One guest link, either verified A2DP (kept alive in background when enabled) or a CarPlay iAP2 socket. */
 final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     private static final AudioAttributes MEDIA = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
 
+    private static final class FocusClaim {
+        final AudioFocusRequest request;
+        final int generation;
+        boolean abandoned;  // guarded by owning BluetoothOutput
+
+        FocusClaim(AudioFocusRequest request, int generation) {
+            this.request = request;
+            this.generation = generation;
+        }
+    }
+
     private final Context context;
+    private final AudioManager audioManager;
     private final BluetoothDevice device;
     private final LocalSocket socket;
     private final FileDescriptor fd;
     private final int generation;
     private final BluetoothCarPlay.Session car;
     private volatile boolean stopped;
+    private volatile AudioLink.Listener listener;
+    private volatile boolean playing;
+    private volatile boolean focusLostForBurst;
     private AudioTrack track;
+    private FocusClaim focus;
+    private int focusGeneration;
+    private boolean focusGranted;
+    private boolean focusPending;
+    private long nextFocusRetryMs;
+    private volatile float focusGain = 0f;
+    private float appliedGain = -1f;
+    private PowerManager.WakeLock wakeLock;
+    private boolean keepAliveHeld;
 
     BluetoothOutput(Context context, BluetoothDevice device, LocalSocket socket, BluetoothCarPlay.Session car) {
         this.context = context.getApplicationContext();
+        this.audioManager = this.context.getSystemService(AudioManager.class);
+        if (this.audioManager == null) focusGain = 1f;
         this.device = device;
         this.socket = socket;
         fd = socket.getFileDescriptor();
         generation = Kernel.generation();
         this.car = car;
+    }
+
+    boolean isA2dp() {
+        return car == null;
+    }
+
+    boolean isAlive() {
+        return !stopped;
+    }
+
+    boolean playing() {
+        return playing && !focusLostForBurst;
+    }
+
+    /** Attaches or clears the listener notified of playback state and permanent focus loss. */
+    void listen(AudioLink.Listener l) {
+        boolean notifyLost;
+        synchronized (this) {
+            listener = l;
+            notifyLost = l != null && playing && focusLostForBurst;
+        }
+        if (notifyLost) l.onFocusLost();
+    }
+
+    private void setPlaying(boolean on) {
+        AudioLink.Listener l;
+        synchronized (this) {
+            if (playing == on) return;
+            playing = on;
+            l = listener;
+        }
+        if (l != null) l.onPlaying();
     }
 
     private static boolean matches(AudioDeviceInfo port, BluetoothDevice device) {
@@ -90,7 +152,140 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         return bytes >= 7 && bytes <= 16 ? bytes : 0;
     }
 
+    private static void raiseAudioPriority() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (SecurityException | IllegalArgumentException e) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            } catch (SecurityException | IllegalArgumentException ignored) { }
+        }
+    }
+
+    private void onFocusChange(int gen, int change) {
+        AudioLink.Listener notifyLost = null;
+        synchronized (this) {
+            FocusClaim claim = focus;
+            if (stopped || claim == null || claim.abandoned || claim.generation != gen) return;
+            switch (change) {
+                case AudioManager.AUDIOFOCUS_GAIN:
+                    if (track == null) {
+                        abandonFocusLocked();
+                        break;
+                    }
+                    focusGranted = true;
+                    focusPending = false;
+                    focusLostForBurst = false;
+                    focusGain = 1f;
+                    break;
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                    focusGain = focusGranted ? 0.25f : 0f;
+                    break;
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                    focusGain = 0f;
+                    break;
+                case AudioManager.AUDIOFOCUS_LOSS:
+                    focusLostForBurst = true;
+                    releaseClaimLocked();
+                    notifyLost = listener;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (notifyLost != null) notifyLost.onFocusLost();
+    }
+
+    private void requestFocusLocked() {
+        if (audioManager == null) {
+            focusGain = 1f;
+            return;
+        }
+        if (stopped || focus != null) return;
+        focusLostForBurst = false;
+        int gen = ++focusGeneration;
+        AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(MEDIA)
+                .setOnAudioFocusChangeListener(change -> onFocusChange(gen, change))
+                .setWillPauseWhenDucked(true)
+                .setAcceptsDelayedFocusGain(true)
+                .build();
+        FocusClaim claim = new FocusClaim(req, gen);
+        focus = claim;
+        int r;
+        try {
+            r = audioManager.requestAudioFocus(claim.request);
+        } catch (RuntimeException e) {
+            r = AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+        }
+        boolean granted = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        boolean delayed = r == AudioManager.AUDIOFOCUS_REQUEST_DELAYED;
+        focusGranted = granted;
+        focusPending = delayed;
+        focusGain = granted ? 1f : 0f;
+        if (!granted && !delayed) {
+            releaseClaimLocked();
+            nextFocusRetryMs = SystemClock.elapsedRealtime() + BluetoothAudioPolicy.FOCUS_RETRY_MS;
+        } else {
+            nextFocusRetryMs = 0L;
+        }
+    }
+
+    private void retryFocusIfNeededLocked(long nowMs) {
+        if (audioManager == null || stopped || track == null) return;
+        if (BluetoothAudioPolicy.shouldRetryFocus(focus != null, focusLostForBurst, nowMs, nextFocusRetryMs)) {
+            requestFocusLocked();
+        }
+    }
+
+    private void releaseClaimLocked() {
+        FocusClaim claim = focus;
+        if (claim != null) {
+            claim.abandoned = true;
+            focus = null;
+            if (audioManager != null) {
+                try {
+                    audioManager.abandonAudioFocusRequest(claim.request);
+                } catch (RuntimeException ignored) { }
+            }
+        }
+        focusGranted = false;
+        focusPending = false;
+        focusGain = audioManager == null ? 1f : 0f;
+        appliedGain = -1f;
+    }
+
+    private void abandonFocusLocked() {
+        releaseClaimLocked();
+        nextFocusRetryMs = 0L;
+    }
+
+    private void acquireKeepAliveLocked() {
+        if (keepAliveHeld) return;
+        try {
+            if (wakeLock == null) {
+                PowerManager pm = context.getSystemService(PowerManager.class);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:bt-audio");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+        } catch (RuntimeException ignored) { }
+        requestFocusLocked();
+        keepAliveHeld = true;
+    }
+
+    private void releaseKeepAliveLocked() {
+        if (keepAliveHeld) keepAliveHeld = false;
+        abandonFocusLocked();
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (RuntimeException ignored) { }
+    }
+
     @Override public void run() {
+        if (car == null) raiseAudioPriority();
         BluetoothSink sink = car == null ? new BluetoothSink(this) : new BluetoothSink(this, car, false);
         try (LocalSocket owned = socket) {
             StructPollfd p = new StructPollfd();
@@ -139,33 +334,68 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     @Override public void play(int rate, short[] samples, int count) throws IOException {
         if (car != null) throw new IOException("No A2DP route");
         AudioTrack player;
+        boolean startedNow = false;
+        float gain;
+        boolean needVolumeUpdate;
         synchronized (this) {
             if (stopped) throw new IOException();
             if (track == null) {
                 AudioDeviceInfo target = port(context);
                 if (!matches(target, device)) throw new IOException();
+                int minBytes = AudioTrack.getMinBufferSize(
+                        rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                int bufBytes = BluetoothAudioPolicy.bufferBytes(rate, minBytes);
                 track = new AudioTrack.Builder()
                         .setAudioAttributes(MEDIA)
                         .setAudioFormat(new AudioFormat.Builder()
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                 .setSampleRate(rate).build())
-                        .setTransferMode(AudioTrack.MODE_STREAM).build();
+                        .setBufferSizeInBytes(bufBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                        .build();
                 if (!track.setPreferredDevice(target)) throw new IOException();
+                if (Build.VERSION.SDK_INT >= 31) {
+                    int bufFrames = Math.max(1, track.getBufferSizeInFrames());
+                    track.setStartThresholdInFrames(BluetoothAudioPolicy.startThresholdFrames(rate, bufFrames));
+                }
+                acquireKeepAliveLocked();
+                appliedGain = -1f;
+                track.setVolume(focusGain);
+                appliedGain = focusGain;
                 track.play();
+                startedNow = true;
+            } else {
+                retryFocusIfNeededLocked(SystemClock.elapsedRealtime());
             }
             player = track;
+            gain = focusGain;
+            needVolumeUpdate = gain != appliedGain;
+            if (needVolumeUpdate) appliedGain = gain;
         }
         // The preferred device is only a hint. Verify the actual routes
         // for every batch, including after the track has started playing.
         List<AudioDeviceInfo> routes = player.getRoutedDevices();
-        if (routes.size() != 1 || !matches(routes.get(0), device) || stopped
-                || player.write(samples, 0, count) != count) throw new IOException();
+        if (routes.size() != 1 || !matches(routes.get(0), device) || stopped) throw new IOException();
+        if (needVolumeUpdate) {
+            try {
+                player.setVolume(gain);
+            } catch (IllegalStateException e) {
+                throw new IOException(e);
+            }
+        }
+        if (startedNow) setPlaying(true);
+        if (stopped || player.write(samples, 0, count) != count) throw new IOException();
     }
 
-    @Override public synchronized void pause() {
-        AudioTrack player = track;
-        track = null;
+    @Override public void pause() {
+        AudioTrack player;
+        synchronized (this) {
+            player = track;
+            track = null;
+            releaseKeepAliveLocked();
+        }
         if (player != null) {
             try {
                 player.pause();
@@ -174,11 +404,15 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
                 player.release();
             }
         }
+        setPlaying(false);
     }
 
-    synchronized void stop() {
-        stopped = true;
-        if (car != null) car.close();
+    void stop() {
+        synchronized (this) {
+            stopped = true;
+        }
         pause();
+        if (car != null) car.close();
+        BluetoothLink.shutdown(fd);
     }
 }

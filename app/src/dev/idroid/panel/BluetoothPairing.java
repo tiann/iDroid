@@ -271,16 +271,21 @@ final class BluetoothPairing extends BroadcastReceiver {
                 && !activity.isFinishing() && !activity.isDestroyed() && !activity.isInPictureInPictureMode();
     }
 
+    private boolean keepA2dpOnBlur() {
+        return output != null && BluetoothAudioPolicy.shouldKeepOnFocusLoss(
+                output.isA2dp(), output.isAlive(), BackgroundService.audioWanted(activity));
+    }
+
     void focus(boolean foreground) {
         focused = foreground;
         if (!foreground) {
             stopCarInquiry();
             audio.input(0);
             handler.removeCallbacks(route);
-            stopOutput();
+            if (!keepA2dpOnBlur()) stopOutput(false);
         }
         if (peer == null) return;
-        if (!current() || (offered && !foreground)) stop();
+        if (!current() || (offered && !foreground)) stop(keepA2dpOnBlur());
         else if (foreground && pending == WAIT_FOCUS) prompt(false);
         else if (foreground && bonded != null) offer();
     }
@@ -393,6 +398,9 @@ final class BluetoothPairing extends BroadcastReceiver {
                     int size = car == null ? BluetoothOutput.keySize(activity, bonded) : car.keySize();
                     byte[] verified = {(byte) (car == null ? 'A' : 'S'), (byte) size};
                     if ((car == null ? size > 0 : size >= 0) && Os.write(fd, verified, 0, 2) == 2) {
+                        stopOutput(false);
+                        BluetoothOutput bg = BackgroundService.takeBluetoothAudio();
+                        if (bg != null) bg.stop();
                         BluetoothOutput sink = new BluetoothOutput(activity, bonded, peer, car);
                         car = null; // ownership passes to the output worker
                         LocalSocket owned = peer;
@@ -409,16 +417,36 @@ final class BluetoothPairing extends BroadcastReceiver {
         return 0;
     }
 
-    private void stopOutput() {
-        if (output != null) {
-            output.stop();
-            output = null;
+    void takeBackgroundOutput() {
+        BluetoothOutput held = BackgroundService.takeBluetoothAudio();
+        if (held == null) return;
+        if (!held.isAlive()) {
+            held.stop();
+            return;
         }
+        if (output != null && output != held) output.stop();
+        output = held;
+    }
+
+    private void stopOutput() {
+        stopOutput(false);
+    }
+
+    private void stopOutput(boolean allowBackground) {
+        if (output == null) return;
+        BluetoothOutput current = output;
+        output = null;
+        if (allowBackground && BackgroundService.keepBluetoothAudio(current)) return;
+        current.stop();
     }
 
     void stop() {
+        stop(false);
+    }
+
+    void stop(boolean allowBackground) {
         if (pending == WAIT_FOCUS) pending = 0;
-        stopOutput();
+        stopOutput(allowBackground);
         if (car != null) car.close();
         car = null;
         if (peer == null) return;

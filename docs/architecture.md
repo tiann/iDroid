@@ -489,9 +489,11 @@ discovery and the incoming pairing flow above.
    under **Other Devices**. Neither operation initiates a new Android bond.
 
 Android selects the physical media route. The panel cannot force a
-disconnected profile to connect. Keep the app in the foreground. Loss of
-focus, a guest disconnect or a lost route ends the virtual link. Forgetting
-the accessory in iOS leaves Android's bond intact.
+disconnected profile to connect. Keep the app in the foreground unless
+**Background playback** is enabled, in which case an active verified A2DP
+link stays alive under `BackgroundService`. Otherwise loss of focus, a
+guest disconnect or a lost route ends the virtual link. Forgetting the
+accessory in iOS leaves Android's bond intact.
 
 HCI Create Connection closes the incoming offer and ends the panel's
 inquiry. The controller sends `C` and the selected address on a fresh
