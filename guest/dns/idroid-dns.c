@@ -43,7 +43,9 @@ static bool localhost_name(const char* name, size_t len) {
   static const char label[] = "localhost";
   size_t label_len = sizeof(label) - 1;
   if (len && name[len - 1] == '.') --len;
-  if (len < label_len) return false;
+  // A dot escaped in a DNS-SD presentation name is part of a label.
+  // Leave escaped names to the existing resolver, which rejects backslashes.
+  if (len < label_len || memchr(name, '\\', len)) return false;
   size_t start = len - label_len;
   return (!start || name[start - 1] == '.') && !strncasecmp(name + start, label, label_len);
 }
