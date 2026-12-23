@@ -507,7 +507,9 @@ final class MacControls extends FrameLayout {
     }
 
     void inputDeviceRemoved(int deviceId) {
-        releasePhysicalKeys(pressedKeys.removeDevice(deviceId));
+        java.util.BitSet released = pressedKeys.removeDevice(deviceId);
+        releasePhysicalKeys(released);
+        if (MacKeyMap.HeldKeys.consumesLatch(released)) releaseLatchedModifiers();
     }
 
     private void releasePhysicalKeys(java.util.BitSet released) {

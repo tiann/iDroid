@@ -90,6 +90,7 @@ public final class MacKeyMapTest {
         checkEq(MacKeyMap.swapAltCmdUsage(MacKeyMap.HID_RGUI), MacKeyMap.HID_RALT, "swap RGUI");
         checkEq(MacKeyMap.swapAltCmdUsage(MacKeyMap.HID_LCTRL), MacKeyMap.HID_LCTRL, "unchanged LCTRL");
         testKeyboardRemoval();
+        testOneShotCommand();
     }
 
     private static void testKeyboardRemoval() {
@@ -114,5 +115,24 @@ public final class MacKeyMapTest {
         released = keys.clear();
         check(released.cardinality() == 2 && released.get(ctrl) && released.get(letter) && keys.isEmpty(),
                 "focus loss releases all held keys");
+    }
+
+    private static void testOneShotCommand() {
+        MacKeyMap.HeldKeys keys = new MacKeyMap.HeldKeys();
+        int c = MacKeyMap.androidKeyCodeToHid(31);
+        // Tap Command on the key bar, then lose the keyboard before C-up.
+        keys.press(2, c);
+        check(MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(2)), "C-up consumes one-shot Command");
+        check(!keys.release(2, c), "late C-up cannot affect another shortcut");
+        check(!MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(2)), "duplicate disconnect");
+
+        keys.press(2, MacKeyMap.HID_LSHIFT);
+        check(!MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(2)), "modifier alone keeps Command");
+        keys.press(2, c);
+        keys.press(3, c);
+        keys.press(2, MacKeyMap.HID_LCTRL);
+        check(!MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(2)), "another keyboard still holds C");
+        keys.press(3, MacKeyMap.HID_LSHIFT);
+        check(MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(3)), "last C-up with Shift consumes Command");
     }
 }

@@ -110,6 +110,13 @@ final class MacKeyMap {
             return released;
         }
 
+        // Only the final release of a non-modifier uses a one-shot shortcut.
+        static boolean consumesLatch(BitSet released) {
+            for (int key = released.nextSetBit(0); key >= 0; key = released.nextSetBit(key + 1))
+                if (!isModifier(key)) return true;
+            return false;
+        }
+
         void clear(int usage) {
             devices.values().removeIf(keys -> {
                 keys.clear(usage);
