@@ -156,6 +156,41 @@ int main() {
     puts("ok dirty tracking permissions and errors");
   }
 
+  // Jetsam picks its victims in one look at the table and kills them after it. A daemon that
+  // takes a request in between is left alone.
+  {
+    using D = p::DirtyState;
+    constexpr int64_t kNow = 100000000000LL;  // long after the daemon below went clean
+    const p::ShedLevels levels = p::shed_levels(7594836);  // 8 GB: severe 9%, critical 4%
+    const auto dirty_before = child.dirty;
+    const pid_t host = child.host_pid;
+    snprintf(child.path, sizeof child.path, "/usr/libexec/adid");
+    child.dirty = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 0);
+    calls = 0;
+    bool ok = p::shed_tier(child.path, 5, levels, child.dirty.busy(kNow)) == 1;  // picked as idle
+    child.dirty.set(true, true, kNow);
+    ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && !p::shed_picked(2, host, 1, 3, levels, kNow);
+    ok &= calls == 0 && child.killed_by == 0;
+    ok &= p::shed_picked(2, host, 2, 3, levels, kNow) && calls == 1 && target == host && signo == SIGKILL;
+    child.dirty.set(true, false, 0);
+    child.killed_by = 0;
+    ok &= !p::shed_picked(2, host + 1, 1, 5, levels, kNow) && !p::shed_picked(99999, host, 1, 5, levels, kNow);
+    child.exited = true;
+    ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 1;
+    child.exited = false;
+    ok &= p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 2 && child.killed_by == p::kKilledByJetsam;
+    child.dirty = dirty_before;
+    child.killed_by = 0;
+    child.path[0] = 0;
+    calls = 0;
+    if (!ok || table.lock.s_.load()) {
+      fprintf(stderr, "jetsam killed a daemon at work, missed an idle one or left the lock held\n");
+      return 1;
+    }
+    puts("ok jetsam leaves a daemon that went to work after it was picked");
+  }
+
   // A kevent watcher reads its EVFILT_PROC targets in one batch (one lock hold per process
   // event, not one a knote): the batch must agree with event_state for each pid, including
   // an exited child and a pid that is gone (its status then from the knote's exit watch),

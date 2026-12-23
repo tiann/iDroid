@@ -496,7 +496,7 @@ Proc* by_pid(int32_t pid) {
 // Proc::killed_by for a process this kernel's jetsam shed: it says so as it sheds it.
 constexpr int32_t kKilledByJetsam = -1;
 
-// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid or kKilledByJetsam,
+// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid (jetsam: shed_picked),
 // and records the sender first, so the parent that finds the process dead (poll_children)
 // names who ended it instead of an unknown host signal: launchd's proc_terminate and
 // RunningBoard's terminate_with_payload end processes this way, as Android's own kills
@@ -2001,6 +2001,23 @@ void ShedHistory::shed(const char* path, int64_t now_ns) {
 
 namespace {
 
+// Kills a process jetsam picked for `tier`, if it may still go there: since then it may have
+// taken a request, exited or become another program. A process needs g->lock to say that it is
+// at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
+// is not killed as an idle one. Returns whether it was killed.
+bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return false;
+  const int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
+  if (still < 0 || still > tier) return false;
+  const int32_t before = p->killed_by;
+  p->killed_by = kKilledByJetsam;  // first, as sigkill_from
+  if (::kill(host, SIGKILL) == 0) return true;
+  p->killed_by = before;
+  return false;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2086,7 +2103,7 @@ void shed_under_pressure() {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
+      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now)) continue;
       ++killed;
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
