@@ -6,12 +6,17 @@ Subject: [PATCH] Place Shared heap images separately when the image excludes
 
 The Vulkan integrated device type does not guarantee that an optimal image accepts host-cached buffer memory. Use the existing separate placement where its memory mask requires it. Keep the Private size query, range checks, block lifetime and heap hazards. An image placed this way does not alias the heap bytes.
 
+Advance RUNTIME_VERSION to 2662 because the same workload can now place
+a Shared heap texture that previously returned Gap::HeapTexture.
+
+Upstream-Status: Pending
 Signed-off-by: Lancy <i@lancy.me>
 ---
  crates/metal2vulkan-runtime/README.md         |  16 +--
  .../src/tests/sampling.rs                     | 110 +++++++-----------
  crates/metal2vulkan-runtime/src/texture.rs    |  45 ++++---
- 3 files changed, 73 insertions(+), 98 deletions(-)
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 4 files changed, 74 insertions(+), 99 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..d5739c43ef591e2e695e1e4ec22d467d38973d51 100644
@@ -314,3 +319,16 @@ index 4276dc1c22dec702becd4bcb43b65fbcf8875577..a06e20a80a2c39df82bfaeefee2912a3
      /// ([`Device::new_heap_texture`]).
      HeapOwn(Arc<Block>, HeapRange),
      /// A buffer, the texture's offset in it, its rows' pitch, and what the making does where the
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 3f3cfecc8273f30cf56cb063f7da5e565b88c533..95e589d2ceb6376868b340d848ea1ede6e849fa8 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2661;
++pub const RUNTIME_VERSION: u32 = 2662;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
