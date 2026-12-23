@@ -1794,6 +1794,50 @@ func TestLskddDisabled(t *testing.T) {
 	}
 }
 
+func TestMacPicturesForExistingHome(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "Users", macDefaultUser)
+	data := filepath.Join(home, "Library/Containers/com.apple.photolibraryd/Data")
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pictures := filepath.Join(data, "Pictures")
+	if err := os.Symlink("../../../../Pictures", pictures); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacPictures(root); err != nil {
+		t.Fatal(err)
+	}
+	library := filepath.Join(pictures, "Photos Library.photoslibrary")
+	if err := os.Mkdir(library, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacPictures(root); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(library); err != nil || !info.IsDir() {
+		t.Fatalf("existing library lost: %v", err)
+	}
+}
+
+func TestMacPicturesKeepsUserLink(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "Users", macDefaultUser)
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pictures := filepath.Join(home, "Pictures")
+	if err := os.Symlink("Offline", pictures); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacPictures(root); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(pictures); err != nil || got != "Offline" {
+		t.Fatalf("Pictures link changed: %q, %v", got, err)
+	}
+}
+
 func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	root := t.TempDir()
 	// Seed minimal SSV layout: templates, launchd.plist, and 3 sample LaunchAgents (core, disabled, non-core).
@@ -1850,6 +1894,9 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 
 	if err := prepareMacOSData(root); err != nil {
 		t.Fatalf("prepareMacOSData: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser, "Pictures")); err != nil || !info.IsDir() {
+		t.Fatalf("missing Pictures directory: %v", err)
 	}
 
 	// Verify /.resolve/33 -> .. symlink and non-0700/0600 permissions.
@@ -2756,6 +2803,81 @@ func TestMacSettingsServicesStayOnDemand(t *testing.T) {
 	for _, k := range []string{"RunAtLoad", "KeepAlive"} {
 		if _, on := agentJob[k]; on {
 			t.Errorf("com.apple.assistantd keeps %s", k)
+		}
+	}
+}
+
+func TestMacPhotoServicesRestoreOnDemand(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "System/Library/xpc")
+	agentsDir := filepath.Join(root, "System/Library/LaunchAgents")
+	for _, path := range []string{cacheDir, agentsDir, agentsDir + ".orig"} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	agentLabels := []string{"com.apple.photolibraryd", "com.apple.photoanalysisd"}
+	startup := []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"}
+	orig := map[string]any{}
+	for _, label := range agentLabels {
+		job := map[string]any{
+			"Label":        label,
+			"MachServices": map[string]any{label + ".test": true},
+			"RunAtLoad":    true, "KeepAlive": true, "StartInterval": 120,
+			"LaunchEvents":          map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+			"StartCalendarInterval": map[string]any{"Hour": 9},
+		}
+		orig["/System/Library/LaunchAgents/"+label+".plist"] = job
+		if err := writePlist(filepath.Join(agentsDir+".orig", label+".plist"), job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cachePath := filepath.Join(cacheDir, "launchd.plist")
+	for path, data := range map[string]any{
+		cachePath:           map[string]any{"LaunchDaemons": map[string]any{}},
+		cachePath + ".orig": map[string]any{"LaunchDaemons": orig},
+	} {
+		if err := writePlist(path, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, ".launchd.pruned"), []byte("mac-15\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var job map[string]any
+		if _, err := plist.Unmarshal(raw, &job); err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	cachedJobs := read(cachePath)["LaunchDaemons"].(map[string]any)
+	for _, label := range agentLabels {
+		cached, ok := cachedJobs["/System/Library/LaunchAgents/"+label+".plist"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s is missing from the launchd cache", label)
+		}
+		disk := read(filepath.Join(agentsDir, label+".plist"))
+		for _, job := range []map[string]any{cached, disk} {
+			services, _ := job["MachServices"].(map[string]any)
+			if services[label+".test"] != true {
+				t.Errorf("%s lost its Mach service", label)
+			}
+			for _, key := range startup {
+				if _, exists := job[key]; exists {
+					t.Errorf("%s still starts automatically through %s", label, key)
+				}
+			}
 		}
 	}
 }
