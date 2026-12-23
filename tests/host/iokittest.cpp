@@ -818,6 +818,49 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 4});
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
   expect("side buttons preserve a drag, ignore unknown bits and release on unplug", mouse_masks({25, 17, 1, 0}), 1);
+
+  // A stalled reader: the mouse's own reports (a boot mouse's, no connection's) and the host
+  // pointer's (kPointer) wait in the same slot. Past the burst the mouse's release must not
+  // merge into the pointer's report, nor the pointer's into the mouse's (submit_report).
+  auto* queue = const_cast<uint32_t*>(mouse);
+  constexpr uint32_t capacity = 0x10000 - 12 - 28;  // kHidQueueSize
+  uint32_t relative_mask = ~0u;
+  bool pen_hover = false;  // the pointer's report, at its own position
+  auto consume = [&] {  // as the reader does: every entry up to the tail, wrapping as told
+    const auto* entries = reinterpret_cast<const uint8_t*>(queue + 3);
+    uint32_t at = __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE), end = __atomic_load_n(&queue[2], __ATOMIC_ACQUIRE);
+    bool any = at != end;
+    while (at != end) {
+      uint32_t size;
+      memcpy(&size, entries + at, 4);
+      if (at + 4 + size > capacity) at = 0, memcpy(&size, entries, 4);
+      const uint32_t* entry = reinterpret_cast<const uint32_t*>(entries + at);
+      if (entry[9] == 17 && !(entry[5] & 1)) relative_mask = entry[1 + (28 + 40) / 4];
+      double x;
+      memcpy(&x, entries + at + 48, sizeof x);
+      if (entry[9] == 17 && (entry[5] & 1) && x == .5) pen_hover = entry[1 + (28 + 40) / 4] == 0;
+      at += 4 + size;
+    }
+    __atomic_store_n(&queue[1], end, __ATOMIC_RELEASE);
+    return any;
+  };
+  consume();
+  relative_mask = ~0u;  // what came before is read: only what follows counts
+  pen_hover = false;
+  hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .a = 1});
+  for (int i = 0; i < 1500; ++i)
+    hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .a = 1, .motion = {1.f}});
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 0, .b = 1, .x = .5f, .y = .5f});
+  hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .a = 0});
+  for (int idle = 0, round = 0; idle < 3 && round < 200; ++round) {
+    idle = consume() ? 0 : idle + 1;
+    // Another connection's pointer, elsewhere: a report drains what waited before its own.
+    hostlink::deliver_input({.kind = Input::kPointer, .source = 5, .a = 0, .b = 1, .x = .25f, .y = .25f});
+  }
+  expect("a stalled mouse's release is its own, not merged into the pointer's report", relative_mask, 0);
+  expect("the pointer's report behind it arrives as its own", pen_hover, 1);
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 5});
 }
 
 static void test_touch_startup() {
@@ -3241,6 +3284,23 @@ int main() {
   hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &replacement, .source = 3});
   expect("old mouse cannot read replacement identity",
          askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), kIOReturnNotFound);
+  {
+    // The host's pointer names the slot's current attachment, not the one it replaced.
+    std::string product;
+    putCStr(product, "<dict><key>Product</key><string>New mouse</string></dict>");
+    const bool found = ask_port(2873, mig::Kobj::kIoMain, 0, product) != ~0ull;
+    const uint64_t node = ipc::g_last_io_object;  // with its attachment's generation
+    const uint32_t generation = static_cast<uint32_t>(node >> 32);
+    uint64_t conn = 0;
+    const uint32_t* q = found ? open_hid_queue(node, conn) : nullptr;
+    expect("open the replacement mouse's queue", q && !hid_request(2818, mig::Kobj::kIoConnect, conn).ret, 1);
+    if (q) {
+      const uint32_t at = q[2];
+      hostlink::deliver_input({.kind = hostlink::Input::kPointer, .source = 3, .a = 0, .b = 1, .x = .5f, .y = .5f});
+      const uint32_t* entry = q + 3 + at / 4;
+      expect("the pointer names the replacement attachment", q[2] != at && generation != 0 && entry[4] == generation, 1);
+    }
+  }
   test_match_during_replacement();
   expect("recursive downward IOPlatformSerialNumber",
          askRec(0, "IOService", "IOPlatformSerialNumber", &recOol), 0);
