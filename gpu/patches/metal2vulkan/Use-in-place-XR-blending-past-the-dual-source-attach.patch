@@ -6,21 +6,24 @@ Subject: [PATCH] Use in-place XR blending past the dual-source attachment
 
 When a synthesized source would exceed maxFragmentDualSrcAttachments, use the existing shader blend over the input attachment or tile image. Count written outputs rather than every declared attachment. The runtime can keep a linked input variant when only the optional bare variant hits the limit.
 
-Advance SEMANTICS_VERSION to 2511 for XR channel order, blend validation and precision notes and RUNTIME_VERSION to 2663 for bare variant selection.
+Advance SEMANTICS_VERSION to 2512 for XR channel order, blend validation and precision notes and RUNTIME_VERSION to 2663 for bare variant selection.
 
 Upstream-Status: Pending
 Signed-off-by: Lancy <i@lancy.me>
 ---
  crates/metal2vulkan-runtime/src/render.rs     |  61 +++++++--
- .../src/tests/extended_range.rs               |  79 ++++++++++++
+ .../src/tests/extended_range.rs               | 113 +++++++++++++++++
  crates/metal2vulkan/src/cache/mod.rs          |   4 +-
- .../lower/stage_io/extended_unorm_color.rs    |  53 ++++++--
+ .../metal2vulkan/src/lower/fragment/color.rs  |   9 +-
+ .../metal2vulkan/src/lower/fragment/input.rs  |  20 +--
+ crates/metal2vulkan/src/lower/fragment/mod.rs |  13 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  56 ++++++---
  .../metal2vulkan/src/lower/stage_io/plan.rs   |  23 ++++
  .../metal2vulkan/src/pipeline/color_writes.rs |  18 ++-
  .../src/pipeline/extended_blend.rs            |   5 +
  .../src/pipeline/link/graphics.rs             |   6 +
  .../tests/engine_extended_range/targets.rs    | 116 ++++++++++++++++++
- 9 files changed, 340 insertions(+), 25 deletions(-)
+ 12 files changed, 391 insertions(+), 53 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..ade6e931be2f2bb6180c646601f83c3bafd928df 100644
@@ -102,19 +105,19 @@ index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..ade6e931be2f2bb6180c646601f83c3b
  
  #[test]
 diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range.rs b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
-index 50fe73c2e9a98c4000d3b4224daea1c02e6f5213..ffdb91af65fe726852d030ae2a1435124d2c172c 100644
+index 50fe73c2e9a98c4000d3b4224daea1c02e6f5213..93e8482276352b857e67b79be715873aa8cf47ed 100644
 --- a/crates/metal2vulkan-runtime/src/tests/extended_range.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
-@@ -1943,4 +1943,83 @@ mod on_device {
+@@ -1943,4 +1943,117 @@ mod on_device {
              drop((cb, queue, state, resolved, msaa, buffers));
          });
      }
 +
-+    /// A second color output forces the SourceColor blend into the shader on a
-+    /// device with one dual-source attachment. Check both swizzles and the padding.
++    /// Force shader blending on devices with one dual-source attachment.
++    /// Check the raw blend destination and a fragment's own color input.
 +    #[test]
-+    fn bgr10_xr_blends_source_color_with_two_outputs() {
-+        use crate::tests::draw::on_device::{pass, read, run, target, SIDE};
++    fn xr_blends_with_multiple_outputs() {
++        use crate::tests::draw::on_device::{pass, read, run, target};
 +        use crate::{
 +            ClearColor, ColorAttachmentDescriptor, PrimitiveType, RenderPipelineDescriptor,
 +        };
@@ -128,7 +131,11 @@ index 50fe73c2e9a98c4000d3b4224daea1c02e6f5213..ffdb91af65fe726852d030ae2a143512
 +define <{ <4 x float>, float }> @pair() {
 +  ret <{ <4 x float>, float }> <{ <4 x float> <float 0.5, float 0.0, float 0.25, float 1.0>, float 0.0 }>
 +}
-+!air.fragment = !{!0}
++define <{ <4 x float>, <4 x float>, float }> @fetch(<4 x float> %dst) {
++  %out = insertvalue <{ <4 x float>, <4 x float>, float }> zeroinitializer, <4 x float> %dst, 0
++  ret <{ <4 x float>, <4 x float>, float }> %out
++}
++!air.fragment = !{!0, !7}
 +!air.version = !{!4}
 +!air.language_version = !{!5}
 +!0 = !{ptr @pair, !1, !6}
@@ -138,19 +145,17 @@ index 50fe73c2e9a98c4000d3b4224daea1c02e6f5213..ffdb91af65fe726852d030ae2a143512
 +!4 = !{i32 2, i32 8, i32 0}
 +!5 = !{!"Metal", i32 3, i32 2, i32 0}
 +!6 = !{}
++!7 = !{ptr @fetch, !8, !11}
++!8 = !{!2, !9, !10}
++!9 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"float4"}
++!10 = !{!"air.render_target", i32 2, i32 0, !"air.arg_type_name", !"float"}
++!11 = !{!12}
++!12 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"dst"}
 +"#).unwrap();
 +        let fragment = Library::from_air(&air).unwrap();
 +        let function = |lib: &Library, name| {
 +            StageSource::Function(FunctionDescriptor::new(lib.function(name).unwrap()))
 +        };
-+        let mut pd = RenderPipelineDescriptor::new(function(&vertex, "rt6_fill_vertex"));
-+        pd.fragment = Some(function(&fragment, "pair"));
-+        let format = PixelFormat::BGR10XR;
-+        let mut color = ColorAttachmentDescriptor::new(format);
-+        color.blending_enabled = true;
-+        color.destination_rgb_blend_factor = BlendFactor::SourceColor;
-+        pd.color_attachments[0] = Some(color);
-+        pd.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float));
 +        each_device(Label::ExtendedRangeTargets, |name, _, device| {
 +            let core = device.core();
 +            if (!core.use_inputs(1) && !core.tile_reads(1))
@@ -163,34 +168,66 @@ index 50fe73c2e9a98c4000d3b4224daea1c02e6f5213..ffdb91af65fe726852d030ae2a143512
 +            {
 +                return;
 +            }
-+            let state = device
-+                .new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers)
-+                .unwrap();
-+            state.finish_pipeline().unwrap();
-+            let xr = target(&device, format, TextureUsage::RENDER_TARGET);
-+            let mut render = pass(&xr, None);
-+            render.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 0.5, 1.0);
-+            render.color_attachments[1].texture = Some(target(
-+                &device,
-+                PixelFormat::R32Float,
-+                TextureUsage::RENDER_TARGET,
-+            ));
-+            let queue = device.new_command_queue(4).unwrap();
-+            let cmd = queue.command_buffer().unwrap();
-+            let mut enc = cmd.render_command_encoder(&render).unwrap();
-+            enc.set_render_pipeline_state(&state).unwrap();
-+            enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
-+                .unwrap();
-+            enc.end_encoding();
-+            run(name, &cmd);
-+            // src + dst * src, with only blue nonzero in the destination.
-+            let pixel = stored(format, codes([0.5, 0.0, 0.375, 1.0]));
-+            assert_eq!(read(&xr, 4), pixel.repeat((SIDE * SIDE) as usize), "{name}");
++            for (entry, format, clear, expected) in [
++                // src + dst * src, with only blue nonzero in the destination.
++                (
++                    "pair",
++                    PixelFormat::BGR10XR,
++                    [0.0, 0.0, 0.5, 1.0],
++                    [0.5, 0.0, 0.375, 1.0],
++                ),
++                // The opaque fetched source must reproduce the original red and blue.
++                (
++                    "fetch",
++                    PixelFormat::BGRA10XR,
++                    [1.0, 0.0, 0.5, 1.0],
++                    [1.0, 0.0, 0.5, 1.0],
++                ),
++            ] {
++                let mut pd = RenderPipelineDescriptor::new(function(&vertex, "rt6_fill_vertex"));
++                pd.fragment = Some(function(&fragment, entry));
++                let mut color = ColorAttachmentDescriptor::new(format);
++                color.blending_enabled = true;
++                let xr = target(&device, format, TextureUsage::RENDER_TARGET);
++                let mut render = pass(&xr, None);
++                let [r, g, b, a] = clear;
++                render.color_attachments[0].clear_color = ClearColor::new(r, g, b, a);
++                let extra: &[PixelFormat] = if format == PixelFormat::BGRA10XR {
++                    color.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++                    color.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
++                    &[PixelFormat::RGBA16Float, PixelFormat::R32Float]
++                } else {
++                    color.destination_rgb_blend_factor = BlendFactor::SourceColor;
++                    &[PixelFormat::R32Float]
++                };
++                pd.color_attachments[0] = Some(color);
++                for (i, &pf) in extra.iter().enumerate() {
++                    pd.color_attachments[i + 1] = Some(ColorAttachmentDescriptor::new(pf));
++                    render.color_attachments[i + 1].texture =
++                        Some(target(&device, pf, TextureUsage::RENDER_TARGET));
++                }
++                let state = device
++                    .new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers)
++                    .unwrap();
++                state.finish_pipeline().unwrap();
++                let queue = device.new_command_queue(4).unwrap();
++                let cmd = queue.command_buffer().unwrap();
++                let mut enc = cmd.render_command_encoder(&render).unwrap();
++                enc.set_render_pipeline_state(&state).unwrap();
++                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++                enc.end_encoding();
++                run(name, &cmd);
++                let pixel = stored(format, codes(expected));
++                for actual in read(&xr, pixel.len()).chunks_exact(pixel.len()) {
++                    assert_eq!(actual, pixel, "{name} {entry}");
++                }
++            }
 +        });
 +    }
  }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 95e589d2ceb6376868b340d848ea1ede6e849fa8..d7c684c1b8ccda52aca49d2688e18e9968145637 100644
+index 95e589d2ceb6376868b340d848ea1ede6e849fa8..eb186b58d3f102648728052438b9c4479be5d968 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -198,7 +235,7 @@ index 95e589d2ceb6376868b340d848ea1ede6e849fa8..d7c684c1b8ccda52aca49d2688e18e99
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2509;
-+pub const SEMANTICS_VERSION: u32 = 2511;
++pub const SEMANTICS_VERSION: u32 = 2512;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -211,8 +248,93 @@ index 95e589d2ceb6376868b340d848ea1ede6e849fa8..d7c684c1b8ccda52aca49d2688e18e99
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 2c943f332063c98ebb2b680cead9450aa839413c..2ad30d361c0269eee8a55428fe7a0b4faa69438e 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -260,13 +260,8 @@ pub(crate) fn plan_fetch(
+         if !class.arrayed && plane != Some(AlphaPlane::Element) && class.sampled_type == input {
+             let swizzle = if cx.inputs.alpha_in_red_colors.contains(&color) {
+                 super::InPlaceSwizzle::AlphaInRed
+-            } else if cx
+-                .inputs
+-                .extended_unorm_colors
+-                .get(&color)
+-                .is_some_and(|e| e.pixel_format == crate::metal::PixelFormat::BGRA10XR)
+-            {
+-                super::InPlaceSwizzle::SwapRb
++            } else if let Some(e) = cx.inputs.extended_unorm_colors.get(&color) {
++                super::InPlaceSwizzle::extended(e.pixel_format)
+             } else {
+                 super::InPlaceSwizzle::Identity
+             };
+diff --git a/crates/metal2vulkan/src/lower/fragment/input.rs b/crates/metal2vulkan/src/lower/fragment/input.rs
+index 26b6bd0e38b9022a6f88ba9b97d42ba85bf4757a..36c80536d5477472efe8049253e56137deffdbef 100644
+--- a/crates/metal2vulkan/src/lower/fragment/input.rs
++++ b/crates/metal2vulkan/src/lower/fragment/input.rs
+@@ -169,7 +169,7 @@ pub(crate) fn kept_texel<'c>(
+ 
+ /// A `[[color(color)]]` read's texel, in place where `word` (its pushed word) says so: color
+ /// `color`'s input attachment's texel ([`texel`]), remapped to Metal's channel order by `swizzle`
+-/// (`AlphaInRed` for `A8Unorm` in `R8_UNORM`, `SwapRb` for `BGRA10_XR` in `R16G16B16A16_UNORM`),
++/// (`AlphaInRed` for `A8Unorm` in `R8_UNORM`, `SwapRb` for single-plane XR),
+ /// its signed texel's bits as `uint`s where `signed`; else `pushed`'s texel, the element's read as
+ /// without it.
+ pub(crate) fn color_texel<'c>(
+@@ -182,22 +182,8 @@ pub(crate) fn color_texel<'c>(
+     let set = in_place(fb, word)?;
+     let read: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+         let t = texel(cx, fb, color)?;
+-        // An input attachment or tile image is in Vulkan's component order.
+-        // The pushed sampled view already exchanges the two fields.
+-        let xr = cx
+-            .plan
+-            .families
+-            .stage_io
+-            .interface
+-            .extended_unorm_colors
+-            .get(&color);
+-        let t = if xr.is_some_and(|e| {
+-            crate::metal::format::ExtendedRange::of_codes(e.pixel_format).is_some()
+-        }) {
+-            fb.vector_shuffle(t, t, &[2, 1, 0, 3])?
+-        } else {
+-            t
+-        };
++        // Only the in-place read needs the planned swizzle. The pushed
++        // sampled view already returns the channels in Metal order.
+         let t = match signed {
+             true => uint_bits(fb, t)?,
+             false => t,
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index 6f6cb5eaa8463126f4a3001da5618086750920ba..a1fd3f677ab94ebec7e9e0320fadfb28d21e7557 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -153,10 +153,21 @@ pub enum InPlaceSwizzle {
+     Identity,
+     /// `A8Unorm` held in `R8_UNORM`: move image red to alpha `(0, 0, 0, r)`.
+     AlphaInRed,
+-    /// `BGRA10_XR` held in `R16G16B16A16_UNORM`: swap red and blue `[2, 1, 0, 3]`.
++    /// Single-plane XR stores blue in Vulkan's red lane.
+     SwapRb,
+ }
+ 
++impl InPlaceSwizzle {
++    /// An explicit color read and a shader blend can plan the same input.
++    pub(crate) fn extended(format: crate::metal::PixelFormat) -> Self {
++        if crate::metal::format::ExtendedRange::of_codes(format).is_some() {
++            Self::SwapRb
++        } else {
++            Self::Identity
++        }
++    }
++}
++
+ /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct FragmentPlan {
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 010a83bcabd6fdfe126125d02470d1a71f46f9e7..a9b548be04c536c9a0d174dbdfa80fd87eb154b5 100644
+index 010a83bcabd6fdfe126125d02470d1a71f46f9e7..f2dea9b2d72b9e13d97e78e02492d69b2c12ba43 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -52,8 +52,9 @@ use crate::metal::format::{extended_unorm_field, ExtendedRange};
@@ -271,16 +393,19 @@ index 010a83bcabd6fdfe126125d02470d1a71f46f9e7..a9b548be04c536c9a0d174dbdfa80fd8
  /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
  /// `BGR10_XR`) through subpass inputs or coherent tile images.
  ///
-@@ -226,7 +255,7 @@ fn plan_shader_blend(
+@@ -226,10 +255,7 @@ fn plan_shader_blend(
      if let Some(slot) = plane_input {
          cx.families.fragment.inputs.insert(slot, SampledType::Float);
      }
 -    let swizzle = match e.pixel_format == PixelFormat::BGRA10XR {
-+    let swizzle = match e.plane.is_none() {
-         true => crate::lower::fragment::InPlaceSwizzle::SwapRb,
-         false => crate::lower::fragment::InPlaceSwizzle::Identity,
-     };
-@@ -281,9 +310,8 @@ pub(super) fn encode(
+-        true => crate::lower::fragment::InPlaceSwizzle::SwapRb,
+-        false => crate::lower::fragment::InPlaceSwizzle::Identity,
+-    };
++    let swizzle = crate::lower::fragment::InPlaceSwizzle::extended(e.pixel_format);
+     cx.families.fragment.in_place_colors.insert(color, swizzle);
+     cx.facts.insert(RuntimeFact::FramebufferFetch { color });
+     crate::lower::fragment::fetch::plan_sample(cx)?;
+@@ -281,9 +307,8 @@ pub(super) fn encode(
          };
          let raw_dst = crate::lower::fragment::input::texel(cx, fb, color)?;
          let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
@@ -292,7 +417,7 @@ index 010a83bcabd6fdfe126125d02470d1a71f46f9e7..a9b548be04c536c9a0d174dbdfa80fd8
              true => fb.vector_shuffle(dst, dst, &[2, 1, 0, 3])?,
              false => dst,
          };
-@@ -332,11 +360,12 @@ pub(super) fn encode(
+@@ -332,11 +357,12 @@ pub(super) fn encode(
          if four {
              return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
          }
