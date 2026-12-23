@@ -284,6 +284,12 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   standard Android button positions, extra positions as observed, and wheel axes
   reported by the device. The panel never turns mouse input
   into touches; iOS handles the pointer and clicks.
+- **Stylus.** On the iPad an Android stylus is an Apple Pencil: `PanelLink.stylus` samples
+  (pressure, tilt, azimuth, hovering, eraser, barrel) become the panel's stylus digitizer
+  events. The iPhone and the Mac take no Pencil, so `PanelView` makes the pen a mouse there
+  (`penMouse`): hovering puts the pointer where the pen is (an absolute pointer report), the
+  tip is a touch on the iPhone and the left button on the Mac, and a stroke begun with the
+  pen's button held is the right button to its end.
 - **Controllers.** Up to four independent HID services appear and disappear as controllers
   connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
   arrive as extended gamepad events; system buttons are consumer keys on that service.
