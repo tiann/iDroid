@@ -3255,7 +3255,7 @@ int main() {
     device_id::reset_for_test();
   }
 
-  // --device-model override updates platform, device-tree root, and product node properties.
+  // --device-model override updates platform, device-tree root, and product model identifier properties.
   {
     fflush(stdout);
     pid_t child = fork();
@@ -3263,22 +3263,14 @@ int main() {
       int cfails = 0;
       g_test_mac = false;
       g_test_model_overridden = true;
-      snprintf(g_test_identity.machine, sizeof g_test_identity.machine, "iPhone19,2");
-      snprintf(g_test_identity.board, sizeof g_test_identity.board, "V63AP");
-      snprintf(g_test_identity.target_type, sizeof g_test_identity.target_type, "V63");
-      snprintf(g_test_identity.product_name, sizeof g_test_identity.product_name, "iPhone 18 Pro");
-      snprintf(g_test_identity.marketing_name, sizeof g_test_identity.marketing_name, "iPhone 18 Pro");
-      snprintf(g_test_identity.regulatory_model, sizeof g_test_identity.regulatory_model, "A3472");
+      snprintf(g_test_identity.machine, sizeof g_test_identity.machine, "iPhone16,2");
       iokit::set_serial("");
 
       std::string match;
       putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
       const uint64_t prodNode = ask_port(2873, mig::Kobj::kIoMain, 0, match);
-      const std::string wantModel("iPhone19,2\0", 11);
-      const std::string wantCompat("V63AP\0iPhone19,2\0AppleARM\0", 26);
-      const std::string wantTarget("V63\0", 4);
-      const std::string wantReg("A3472\0", 6);
-      const std::string wantName("iPhone 18 Pro\0", 14);
+      const std::string wantModel("iPhone16,2\0", 11);
+      const std::string wantCompat("D27AP\0iPhone16,2\0AppleARM\0", 26);
       auto check_b = [&](const char* label, uint32_t node, const char* key, const std::string& want) {
         if (propBytes(node, key) != want) {
           printf("FAIL device-model %s (%s)\n", label, key);
@@ -3289,17 +3281,12 @@ int main() {
         printf("FAIL device-model find product\n");
         ++cfails;
       } else {
-        check_b("product", static_cast<uint32_t>(prodNode), "product-name", wantName);
-        check_b("product", static_cast<uint32_t>(prodNode), "product-description", wantName);
-        check_b("product", static_cast<uint32_t>(prodNode), "marketing-name", wantName);
         check_b("product", static_cast<uint32_t>(prodNode), "sub-product-type", wantModel);
         check_b("product", static_cast<uint32_t>(prodNode), "fdr-product-type", wantModel);
       }
       for (auto [label, node] : {std::pair<const char*, uint32_t>{"ped", pedNode}, {"arm", armNode}}) {
         check_b(label, node, "model", wantModel);
         check_b(label, node, "compatible", wantCompat);
-        check_b(label, node, "target-type", wantTarget);
-        check_b(label, node, "regulatory-model-number", wantReg);
       }
       fflush(stdout);
       _exit(cfails ? 1 : 0);

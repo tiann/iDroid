@@ -281,10 +281,7 @@ int main(int argc, char** argv) {
                 !strcmp(program, "/sbin/launchd");
     if (g_carplay) bluetooth::wireless_iap = true;
   }
-  if (device_model) {
-    if (!identity::configure_device_model(device_model)) usage();
-    commpage::set_cpu_family(identity::get().cpu_family);
-  }
+  if (device_model && !identity::configure_device_model(device_model)) usage();
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。

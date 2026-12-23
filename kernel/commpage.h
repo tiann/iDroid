@@ -4,8 +4,6 @@
 #include <cstdint>
 
 namespace idroid::commpage {
-// Overrides the CPU family written to offset 0x080 by install() (defaults to A15).
-void set_cpu_family(uint32_t family);
 // Maps and fills both commpages. Call after vm::reserve_all().
 void install();
 // mach_timebase_info: ticks * numer / denom = nanoseconds.

@@ -239,25 +239,6 @@ int main() {
         "both pages are there");
   check(cluster_pages_match(cpu_topo::info()),
         "commpage cluster count and CPU-to-cluster map agree");
-  check(*reinterpret_cast<const uint32_t*>(vm::kCommpage + 0x080) == 0xda33d83du &&
-            *reinterpret_cast<const uint32_t*>(vm::kCommpageRo + 0x080) == 0xda33d83du,
-        "default commpage cpu_family is A15 (0xda33d83d)");
-
-  {
-    pid_t fam_child = fork();
-    if (fam_child == 0) {
-      commpage::set_cpu_family(0x2876f5b5u);
-      commpage::install();
-      const bool ok =
-          *reinterpret_cast<const uint32_t*>(vm::kCommpage + 0x080) == 0x2876f5b5u &&
-          *reinterpret_cast<const uint32_t*>(vm::kCommpageRo + 0x080) == 0x2876f5b5u;
-      _exit(ok ? 0 : 1);
-    }
-    int fam_status = -1;
-    check(fam_child > 0 && waitpid(fam_child, &fam_status, 0) == fam_child &&
-              WIFEXITED(fam_status) && WEXITSTATUS(fam_status) == 0,
-          "set_cpu_family updates both commpages");
-  }
 
   uint64_t token = done_token();
   for (int i = 0; i < 100; ++i) commpage::quiescent_tick();

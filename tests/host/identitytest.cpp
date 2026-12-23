@@ -113,10 +113,10 @@ int main() {
       auto exists = [](const std::string& p) { return access(p.c_str(), F_OK) == 0; };
       path::set_root(proot.c_str());
 
-      // 1. Initial unmodified iPad boot leaves cache untouched and writes no marker.
+      // 1. Initial unmodified iPad boot leaves cache and display_scale() untouched and writes no marker.
       write_cache();
       if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
-          !exists(mgcache) || exists(marker)) {
+          identity::display_scale() != 3 || !exists(mgcache) || exists(marker)) {
         fprintf(stderr, "FAIL initial unmodified iPad boot\n");
         ++cfails;
       }
@@ -212,7 +212,7 @@ int main() {
   expect("1080x2526@3", false);   // longer than 21:9
   expect("1080x02340@3", false);  // not written as PhoneDisplay writes it
 
-  // Device model override validation and mapping table checks.
+  // Device model identifier override validation and minimal field preservation checks.
   auto expect_model_refused = [&](const char* model) {
     if (identity::configure_device_model(model)) {
       fprintf(stderr, "FAIL model %s: accepted, want refused\n", model ? model : "(null)");
@@ -231,66 +231,21 @@ int main() {
   expect_model_refused("iPhone100,1");
   expect_model_refused("iPhone19,2 ");
 
-  struct ModelCase {
-    const char* machine;
-    const char* pname;
-    const char* board;
-    const char* target;
-    const char* reg;
-    uint32_t cpu_family;
-  };
-  const ModelCase kCases[] = {
-      {"iPhone14,7", "iPhone 14", "D27AP", "D27", "A2649", 0xda33d83du},
-      {"iPhone16,2", "iPhone 15 Pro Max", "D84AP", "D84", "A2849", 0x2876f5b5u},
-      {"iPhone17,1", "iPhone 16 Pro", "D93AP", "D93", "A3083", 0x75d4acb9u},
-      {"iPhone17,3", "iPhone 16", "D47AP", "D47", "A3081", 0x204526d0u},
-      {"iPhone18,5", "iPhone 17e", "V159AP", "V159", "A3575", 0x01d7a72bu},
-      {"iPhone19,2", "iPhone 18 Pro", "V63AP", "V63", "A3472", 0xab345f09u},
-      {"iPhone19,3", "iPhone 18 Pro Max", "V64AP", "V64", "A3473", 0xab345f09u},
-      {"iPhone19,4", "iPhone Duo", "V68AP", "V68", "A3447", 0xab345f09u},
-      {"iPhone19,7", "iPhone 18 Pro Max", "V64sAP", "V64s", "A3717", 0xab345f09u},
-      {"iPad15,7", "iPad (A16)", "J481AP", "J481", "", 0x8765edeau},
-      {"iPad16,8", "iPad Air 11-inch (M4)", "J707AP", "J707", "A3459", 0x6f5129acu},
-      {"iPad17,3", "iPad Pro 13-inch (M5)", "J820AP", "J820", "A3360", 0x1d5a87e8u},
-      {"iPad12,1", "iPad 9", "D27AP", "D27", "", 0x462504d2u},
-      {"iPad19,1", "iPad mini (A20 Pro)", "J510AP", "J510", "", 0xab345f09u},
-      {"iPhone7,2", "iPhone7,2", "D27AP", "D27", "", 0xda33d83du},
-      {"iPhone20,1", "iPhone20,1", "D27AP", "D27", "", 0xab345f09u},
-  };
-  for (const auto& c : kCases) {
-    if (!identity::configure_device_model(c.machine)) {
-      fprintf(stderr, "FAIL model %s: refused\n", c.machine);
+  for (const char* model : {"iPhone16,2", "iPhone19,2", "iPad17,3", "iPod9,1", "iPhone20,1"}) {
+    if (!identity::configure_device_model(model)) {
+      fprintf(stderr, "FAIL model %s: refused\n", model);
       ++failures;
       continue;
     }
     const auto& id = identity::get();
-    if (strcmp(id.machine, c.machine) != 0 || strcmp(id.product_name, c.pname) != 0 ||
-        strcmp(id.marketing_name, c.pname) != 0 || strcmp(id.board, c.board) != 0 ||
-        strcmp(id.target_type, c.target) != 0 || strcmp(id.regulatory_model, c.reg) != 0 ||
-        id.cpu_family != c.cpu_family || !identity::model_overridden()) {
-      fprintf(stderr,
-              "FAIL model %s: got pname='%s' board='%s' target='%s' reg='%s' cpu=0x%08x\n",
-              c.machine, id.product_name, id.board, id.target_type, id.regulatory_model,
-              id.cpu_family);
+    if (strcmp(id.machine, model) != 0 || strcmp(id.board, "D27AP") != 0 ||
+        strcmp(id.target_type, "D27") != 0 || strcmp(id.hostname, "iPhone") != 0 ||
+        !identity::model_overridden()) {
+      fprintf(stderr, "FAIL model %s: got machine='%s' board='%s' target='%s' host='%s'\n",
+              model, id.machine, id.board, id.target_type, id.hostname);
       ++failures;
     } else {
-      printf("ok model %s -> %s (%s)\n", c.machine, id.product_name, id.board);
-    }
-  }
-
-  // Switching from an explicit-board model to a model without an explicit board resets
-  // board/target to the root fallback and clears the regulatory model.
-  if (!identity::configure_device_model("iPhone19,2") ||
-      !identity::configure_device_model("iPad12,1")) {
-    fprintf(stderr, "FAIL fallback model switch\n");
-    ++failures;
-  } else {
-    const auto& id = identity::get();
-    if (strcmp(id.product_name, "iPad 9") != 0 || strcmp(id.board, "D27AP") != 0 ||
-        strcmp(id.target_type, "D27") != 0 || strcmp(id.regulatory_model, "") != 0) {
-      fprintf(stderr, "FAIL fallback reset: got pname='%s' board='%s' target='%s' reg='%s'\n",
-              id.product_name, id.board, id.target_type, id.regulatory_model);
-      ++failures;
+      printf("ok model %s\n", model);
     }
   }
 
