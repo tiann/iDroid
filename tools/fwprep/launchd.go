@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v39\n"
+const launchdPruneVersion = "p1-2-v40\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -209,10 +209,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.pipelined",
 
 	// Screen Time / Family Controls / MDM.
-	"com.apple.ScreenTimeSettingsAgent",
-	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
-	"com.apple.ManagedSettingsAgent",
 	"com.apple.familycircled",
 	"com.apple.askpermissiond",
 	"com.apple.appmanagedfeaturesd",
@@ -346,6 +343,9 @@ var accountServiceLabels = []string{
 //	com.apple.financed, com.apple.ScreenTimeAgent: the Wallet and Screen Time widgets
 //	open their Core Data stores over XPC. Without these services they retry until
 //	chronod's watchdog terminates the extensions.
+//	Screen Time (#4524): ScreenTimeSettingsAgent supplies the settings for app monitoring.
+//	UsageTrackingAgent collects usage and listens for changes to the deviceActivity
+//	group published by ManagedSettingsAgent.
 //	com.apple.dmd: ScreenTimeAgent opens a DMFConnection (CATXPCTransport) to com.apple.dmd
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
@@ -418,6 +418,9 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.bookassetd",
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
+	"com.apple.ScreenTimeSettingsAgent",
+	"com.apple.UsageTrackingAgent",
+	"com.apple.ManagedSettingsAgent",
 	"com.apple.dmd",
 	// Keep the system and user configuration providers available to profile clients
 	// through their Mach services. They need no eager startup (#3820).
@@ -729,6 +732,9 @@ var watchOwnLabels = map[string]bool{
 // registry has no motion sensors to serve (registry.go), and it was never run there, nor
 // was passd.
 var watchDisabledLabels = []string{
+	"com.apple.ScreenTimeSettingsAgent",
+	"com.apple.UsageTrackingAgent",
+	"com.apple.ManagedSettingsAgent",
 	"com.apple.deviceconfigurationd",
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.accessoryd",
@@ -809,7 +815,10 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 			delete(job, "KeepAlive")
 			// On iOS, weatherd relies on the firmware's XPC activity and background
 			// URL session events to wake before Weather opens.
-			if watch || label != "com.apple.weatherd" {
+			// ScreenTimeAgent listens for StartAppMonitor from ScreenTimeSettingsAgent.
+			// UsageTrackingAgent registers for app activity and periodic collection.
+			monitor := !tv && (label == "com.apple.ScreenTimeAgent" || label == "com.apple.UsageTrackingAgent")
+			if watch || (label != "com.apple.weatherd" && !monitor) {
 				delete(job, "LaunchEvents")
 			}
 			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data

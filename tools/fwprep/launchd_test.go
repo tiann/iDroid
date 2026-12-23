@@ -170,9 +170,9 @@ func TestDNSJob(t *testing.T) {
 // v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
 // v29 still removed corespeechd and disabled its Mach services. v30 still disabled gamepolicyd.
 // v36 disabled the DeviceConfiguration services. v37 disabled sirittsd (#3461).
-// v38 disabled imagent (#1627).
+// v38 disabled imagent (#1627). v39 disabled Screen Time usage tracking (#4524).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -274,7 +274,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.identityservicesd", "com.apple.imagent", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
-		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
+		"com.apple.financed", "com.apple.ScreenTimeSettingsAgent", "com.apple.ManagedSettingsAgent",
+		"com.apple.dmd", "com.apple.homed",
 		"com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent",
 		"com.apple.rapportd",
 		"com.apple.biomed", "com.apple.searchd", "com.apple.spotlight.IndexAgent",
@@ -300,6 +301,14 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		original[jobKey(label)] = map[string]any{
 			"Label": label, "MachServices": map[string]any{label + ".example": true},
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+		overrides[label] = true
+	}
+	monitors := []string{"com.apple.UsageTrackingAgent", "com.apple.ScreenTimeAgent"}
+	for _, label := range monitors {
+		original[jobKey(label)] = map[string]any{
+			"Label": label, "MachServices": map[string]any{label: true},
+			"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{"example": true}},
+		}
 		overrides[label] = true
 	}
 	const policyKey = "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist"
@@ -436,6 +445,14 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
 		t.Fatal(err)
 	}
+	for _, label := range monitors {
+		if !reflect.DeepEqual(jobs[jobKey(label)], original[jobKey(label)]) {
+			t.Errorf("%s lost its Mach services or launch events", label)
+		}
+		if _, ok := disabled[label]; ok {
+			t.Errorf("%s still in disabled.plist", label)
+		}
+	}
 	if _, ok := disabled["com.apple.chronod"]; ok {
 		t.Error("chronod still in disabled.plist")
 	}
@@ -554,6 +571,17 @@ func TestJobStagingAndMigrationErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWatchKeepsUsageTrackingDisabled(t *testing.T) {
+	jobs := map[string]any{}
+	for _, label := range []string{"com.apple.ScreenTimeSettingsAgent", "com.apple.UsageTrackingAgent", "com.apple.ManagedSettingsAgent"} {
+		jobs[label] = map[string]any{"Label": label}
+	}
+	pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, true)
+	if len(jobs) != 0 {
+		t.Errorf("unexpected watch jobs: %v", jobs)
 	}
 }
 
