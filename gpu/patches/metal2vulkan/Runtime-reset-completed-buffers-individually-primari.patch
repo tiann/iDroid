@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Wed, 23 Dec 2026 08:49:15 +0000
+Subject: [PATCH] Runtime: reset completed buffers individually, primaries
+ first
+
+The driver abort reported in tiann/iDroid#4503 frees an invalid chunk
+inside vkResetCommandPool on the completion thread. Avoid that bulk
+reset. Use resettable command buffers and reset only the used prefixes
+on warm returns, including failed begins. Release buffer storage back to
+the pool on cold returns. Destroy a recorder on any reset failure.
+
+The host reset test covers ordering, retention and error propagation.
+On Android 17 with Adreno 830, 28 device-binary tests passed, including
+bursts, failure injection and completion order, without a validation layer.
+The original Adreno 840 abort has not been reproduced here.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/README.md       |  14 ++-
+ crates/metal2vulkan-runtime/src/complete.rs |   6 +-
+ crates/metal2vulkan-runtime/src/record.rs   | 125 ++++++++++++++++----
+ 3 files changed, 111 insertions(+), 34 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..79f3ea6356dcb3c9c7e1ccec00ef3d716237655e 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -445,10 +445,12 @@ in its memory.
+   hand-overs of memory another API shares (its making's release, each part's acquire and release)
+   record in one recorder for them all, taken at the first and reset once the submission
+   completes, each still a command buffer of its own with its own pair of timestamps. A recorder
+-  whose work completed goes idle for the next. The device keeps at most 64 idle, and destroys one given back
+-  past them. While fewer than 48 idle recorders kept their pools' memory, the reset that idles
+-  one keeps its pool's memory and its table for its next use; past them the reset releases both,
+-  so those recorders hold neither while idle (what memory the driver gets back is not measured).
++  whose work completed goes idle for the next. It resets each used primary command
++  buffer before resetting the secondary buffers those primaries can reference. The device keeps
++  at most 64 idle, and destroys one given back past them. While fewer than 48 idle recorders
++  kept their buffers' memory, the reset that idles
++  one keeps the buffers' memory and the hazard table. Past them the reset releases the buffers'
++  memory back to the pool and drops the table. How much the driver retains is not measured.
+   A take takes one that kept its memory first. The 48 is the most recorders measured idle at once
+   in a steady play, 36, plus a third: 36 on an RTX 5080, 31 on a Radeon RX 7900 XTX and 28 on an
+   Iris Xe, so in those plays no recorder of steady use took the releasing reset. Its CPU cost per
+@@ -4279,11 +4281,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   its own, where those calls run. The submit thread wakes no other thread for a scheduled handler.
+ - The completion thread retires command buffers as the progress semaphore reaches them, a
+   submission's in commit order: each one's status, the blocks it kept and its place in the queue,
+-  then its completed handlers, then what it used goes back: its command pool and timestamp
++  then its completed handlers, then what it used goes back: its command buffers and timestamp
+   queries are reset, and its parameter ring chunks, occlusion query pools and descriptor sets go
+   back. A wait for its completion (`wait_until_completed`) returns after that, before the later
+   ones' handlers begin. The runtime's own uploads and copy-ins of the round reset their command
+-  pools and timestamp queries once the round's last handler and listener returned. Completed
++  buffers and timestamp queries once the round's last handler and listener returned. Completed
+   handlers and listeners run on it, in
+   turn, so a slow completed handler delays the later command buffers' retirement, status and
+   handlers, in that order, and the held work their completions would send (above). A wait in one for what that thread has not yet done is `Refusal::WaitOnOwnThread`, and one
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index a52321f510d92fb282b878a7fd61a906d48a4e1e..d22dbbeba8d4da51d9c6703d27ac66f87914fa2b 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -893,8 +893,8 @@ impl DoneState {
+ }
+ 
+ /// What an upload's or a copy-in's retirement gives back once its round's handlers and listeners
+-/// returned ([`run`](Self::run)), so no handler waits for it: its recorder, whose command pool is
+-/// reset (`vkResetCommandPool`), and its pair of timestamp queries, the queries its submission
++/// returned ([`run`](Self::run)), so no handler waits for it: its recorder, whose command buffers are
++/// reset (`vkResetCommandBuffer`), and its pair of timestamp queries, the queries its submission
+ /// wrote reset first (`vkResetQueryPool`). A command buffer gives back what it used once its own
+ /// handlers returned, before its wait returns (`command::retire`).
+ #[derive(Default)]
+@@ -1368,7 +1368,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             done.enter("dropping the round's fired events".to_owned());
+             drop(fired);
+             // What the round's uploads and copy-ins used goes back once its handlers and listeners
+-            // returned, so none of them waited for it: their command pools and timestamp queries
++            // returned, so none of them waited for it: their command buffers and timestamp queries
+             // reset.
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             done.enter(format!("recycling {} retirees", recycles.len()));
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 305f7e1f1a5d843504e38344e0e4f318b89bd131..e64768dfdb4630bba829c428dc1fc6f8ae62e123 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -37,7 +37,7 @@ pub(crate) struct Recorder {
+ 
+ impl Recorder {
+     /// The next command buffer, begun for one submission. One whose begin fails is spent until a
+-    /// reset of the pool puts every command buffer of it in its initial state: Vulkan 1.4
++    /// reset puts it in its initial state: Vulkan 1.4
+     /// (section 6.4) states no state for a command buffer whose `vkBeginCommandBuffer` failed, so
+     /// it is not begun again before that reset.
+     pub(crate) fn next(&mut self, device: &ash::Device) -> Result<vk::CommandBuffer, Error> {
+@@ -61,6 +61,36 @@ impl Recorder {
+         self.start(device, vk::CommandBufferLevel::SECONDARY, &begin)
+     }
+ 
++    /// Avoid the driver's pool-wide reset on the completion thread (tiann/iDroid#4503).
++    /// A warm reset touches just the buffers begun since the last reset, including
++    /// failed begins. A cold reset also releases any storage kept by earlier uses.
++    fn reset(
++        &self,
++        warm: bool,
++        mut reset: impl FnMut(vk::CommandBuffer, vk::CommandBufferResetFlags) -> Result<(), vk::Result>,
++    ) -> Result<(), vk::Result> {
++        let (primary, secondary, flags) = if warm {
++            (
++                self.used,
++                self.secondary_used,
++                vk::CommandBufferResetFlags::empty(),
++            )
++        } else {
++            (
++                self.buffers.len(),
++                self.secondary.len(),
++                vk::CommandBufferResetFlags::RELEASE_RESOURCES,
++            )
++        };
++        for &buffer in self.buffers[..primary]
++            .iter()
++            .chain(&self.secondary[..secondary])
++        {
++            reset(buffer, flags)?;
++        }
++        Ok(())
++    }
++
+     fn start(
+         &mut self,
+         device: &ash::Device,
+@@ -83,9 +113,9 @@ impl Recorder {
+             buffers.push(buffer);
+         }
+         let buffer = buffers[*used];
+-        // A failed begin must not reuse an invalid buffer before the pool is reset.
++        // A failed begin must not reuse an invalid buffer before it is reset.
+         *used += 1;
+-        // SAFETY: the buffer is in its initial state: allocated now or reset with its pool.
++        // SAFETY: the buffer is in its initial state: allocated now or reset at retirement.
+         unsafe { device.begin_command_buffer(buffer, begin) }
+             .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
+         Ok(buffer)
+@@ -110,7 +140,7 @@ pub(crate) fn next_own(core: &Core, recorder: &mut Recorder) -> Result<vk::Comma
+ 
+ /// Ends `command`, recording, a command buffer of the runtime's own on the submit thread
+ /// ([`next_own`]). A failed end leaves it invalid (Vulkan 1.4, `vkEndCommandBuffer`): only a reset
+-/// of its pool makes it usable again. For the device tests, the end fails out of device memory in
++/// makes it usable again. For the device tests, the end fails out of device memory in
+ /// place of the driver's call while `Core::fail_record_ends` takes one.
+ pub(crate) fn end_own(core: &Core, command: vk::CommandBuffer) -> Result<(), vk::Result> {
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -336,7 +366,7 @@ pub(crate) fn end(
+ pub(crate) struct Recorders {
+     family: u32,
+     idle: Mutex<Idle>,
+-    /// For the device tests: the command pool resets begun ([`resets`](Self::resets)).
++    /// For the device tests: the recorder resets begun ([`resets`](Self::resets)).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     resets: std::sync::atomic::AtomicU64,
+     /// For the device tests: the recorders made ([`made`](Self::made)).
+@@ -380,7 +410,10 @@ impl Recorders {
+             return Ok(recorder);
+         }
+         let info = vk::CommandPoolCreateInfo::default()
+-            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
++            .flags(
++                vk::CommandPoolCreateFlags::TRANSIENT
++                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
++            )
+             .queue_family_index(self.family);
+         // SAFETY: the device is live.
+         let pool = unsafe { device.create_command_pool(&info, None) }
+@@ -397,29 +430,23 @@ impl Recorders {
+         })
+     }
+ 
+-    /// Takes back a recorder whose work has completed, or that never submitted: its pool is reset
+-    /// for the next one, or, past [`IDLE_MAX`], given to the reaper to destroy.
++    /// Retire the recorder after completion or abandonment. Reset primaries before
++    /// their secondaries so no primary still references a secondary being reset.
++    /// Keep the first [`WARM`] recorders' storage and hazard tables for reuse. Past
++    /// that, return memory to the pool even for buffers only used in an earlier
++    /// recording. Destroy the entire pool on any failure or past [`IDLE_MAX`].
+     ///
+-    /// While fewer than [`WARM`] idle recorders kept their memory, the reset keeps the pool's
+-    /// memory for its next command buffer, and the recorder its hazard table: releasing the
+-    /// memory at every reset made the UHD Graphics 630's Windows driver take about 170 us more per
+-    /// command buffer (a burst of 2,000 command buffers 19.6 ms against 360 ms). Past them, which
+-    /// only a burst reaches, the reset releases the pool's memory to the driver
+-    /// (`VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT`) and the recorder drops its hazard table, so
+-    /// the burst's recorders hold neither while idle. The reset runs outside the lock, after a read
+-    /// of the count that another thread's give-back can pass meanwhile: a recorder whose reset kept
+-    /// its memory then goes among the released ones, and holds it until its next use.
++    /// Reset outside the idle lock. If another return fills the warm list in the
++    /// meantime, the recorder keeps its storage on the cold list until reused.
+     pub(crate) fn give_back(&self, core: &Core, mut recorder: Recorder) {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (self.resets).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         let warm = lock(&self.idle).warm.len() < WARM;
+-        let flags = match warm {
+-            true => vk::CommandPoolResetFlags::empty(),
+-            false => vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+-        };
+-        // SAFETY: no command buffer of the pool is pending. A failed reset (a lost device) leaves
+-        // the pool to be destroyed.
+-        let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
++        let reset = recorder.reset(warm, |buffer, flags| {
++            // SAFETY: the recorder exclusively owns the resettable pool, and
++            // every buffer has completed or was never submitted.
++            unsafe { core.device.reset_command_buffer(buffer, flags) }
++        });
+         recorder.used = 0;
+         recorder.secondary_used = 0;
+         match warm {
+@@ -439,7 +466,7 @@ impl Recorders {
+         }
+     }
+ 
+-    /// For the device tests: how many command pool resets ([`give_back`](Self::give_back)) began.
++    /// For the device tests: how many recorder resets ([`give_back`](Self::give_back)) began.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn resets(&self) -> u64 {
+         (self.resets).load(std::sync::atomic::Ordering::SeqCst)
+@@ -482,3 +509,51 @@ impl Recorders {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod reset_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    #[test]
++    fn reset_primaries_before_secondaries_and_stop_on_failure() {
++        let buffer = vk::CommandBuffer::from_raw;
++        let recorder = Recorder {
++            pool: vk::CommandPool::null(),
++            buffers: vec![buffer(1), buffer(2), buffer(3)],
++            used: 2,
++            secondary: vec![buffer(4), buffer(5)],
++            secondary_used: 1,
++            hazards: Hazards::default(),
++        };
++        let mut calls = Vec::new();
++        recorder
++            .reset(true, |cb, flags| {
++                assert!(flags.is_empty());
++                calls.push(cb.as_raw());
++                Ok(())
++            })
++            .unwrap();
++        assert_eq!(calls, [1, 2, 4]);
++        calls.clear();
++        recorder
++            .reset(false, |cb, flags| {
++                assert!(flags == vk::CommandBufferResetFlags::RELEASE_RESOURCES);
++                calls.push(cb.as_raw());
++                Ok(())
++            })
++            .unwrap();
++        assert_eq!(calls, [1, 2, 3, 4, 5]);
++        calls.clear();
++        let failed = recorder.reset(true, |cb, _| {
++            calls.push(cb.as_raw());
++            if cb == buffer(2) {
++                Err(vk::Result::ERROR_DEVICE_LOST)
++            } else {
++                Ok(())
++            }
++        });
++        assert_eq!(failed, Err(vk::Result::ERROR_DEVICE_LOST));
++        assert_eq!(calls, [1, 2]);
++    }
++}
