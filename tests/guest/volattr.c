@@ -71,11 +71,11 @@ static int check_relpath(const char* path, const char* expected) {
 
 static int check_root_parent(const char* path) {
   struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
-                        .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID | ATTR_CMN_PARENTID};
+                        .commonattr = ATTR_CMN_FSID | ATTR_CMN_PAROBJID | ATTR_CMN_FILEID | ATTR_CMN_PARENTID};
   struct __attribute__((packed)) {
     uint32_t len;
     fsid_t fsid;
-    uint64_t object, parent;
+    uint64_t legacy_parent, object, parent;
   } by_path = {0}, by_fd = {0};
   int fd = open(path, O_RDONLY | O_DIRECTORY);
   int fd_error = fd < 0 ? -1 : fgetattrlist(fd, &al, &by_fd, sizeof by_fd, 0);
@@ -84,7 +84,8 @@ static int check_root_parent(const char* path) {
   fsid_t fs = by_path.fsid;
   char resolved[1024];
   int ok = !path_error && !fd_error && by_path.len == sizeof by_path && by_fd.len == sizeof by_fd &&
-           by_path.object != 0 && by_path.object == by_path.parent && memcmp(&by_path, &by_fd, sizeof by_path) == 0 &&
+           by_path.object != 0 && by_path.object == by_path.parent && by_path.legacy_parent == by_path.parent &&
+           memcmp(&by_path, &by_fd, sizeof by_path) == 0 &&
            fsgetpath(resolved, sizeof resolved, &fs, by_path.parent) > 0 && strcmp(resolved, path) == 0;
   printf("  %s root parent: %s (object %llu, parent %llu)\n",
          path, ok ? "ok" : "failed", (unsigned long long)by_path.object, (unsigned long long)by_path.parent);
