@@ -351,6 +351,13 @@ Sys open_camera(int flags, uint8_t stream) {
   return open_bridge(flags, "camera.sock", stream);
 }
 
+Sys open_camera_zoom(int flags) {
+  bool allowed = !strcmp(g_exe_path, "/usr/libexec/cameracaptured") ||
+                 std::string_view(g_exe_path).ends_with("/Camera.app/Camera");
+  if (!allowed || (flags & O_ACCMODE) == O_RDONLY) return Sys::fail(d::EACCES_);
+  return open_bridge(flags, "camera.sock", 10);
+}
+
 // The screen iOS sends to an AirPlay receiver (guest/airplay): the video conference daemon
 // encodes it, and the app's MediaCodec does that for it.
 Sys open_screen_encoder(int flags) {
@@ -997,6 +1004,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
+  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
