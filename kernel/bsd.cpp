@@ -341,8 +341,10 @@ Sys open_screen_encoder(int flags) {
   return open_bridge(flags, "camera.sock", 9);
 }
 
+// The ftvc (H.264) encoder that guest/carplay registers in airplayd: CarPlay's display, and the
+// screen mirrored to an AirPlay receiver that airplayd encodes for itself. Not only with --carplay.
 bool carplay_encoder_allowed() {
-  return g_carplay && identity::phone() && !strcmp(g_exe_path, "/usr/libexec/airplayd");
+  return identity::phone() && !strcmp(g_exe_path, "/usr/libexec/airplayd");
 }
 
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
@@ -427,6 +429,10 @@ template<class F>
 int change_fd(int fd, F change) {
   {
     Hold hold(g_open_lock);
+    if (fd >= 0 && fd == g_collector_fd) {
+      errno = EBADF;
+      return -1;
+    }
     for (int pending : g_pending_opens) {
       if (pending == fd) {
         errno = EBADF;
@@ -962,7 +968,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return host(bluetooth::open_endpoint(commands, lflags));
   }
-  // An opted-in display has its own encoder-only device. Select mode 8
+  // airplayd's display encoder has its own encoder-only device. Select mode 8
   // before returning the socket. Camera capture nodes remain camera-only.
   if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
     if (!carplay_encoder_allowed() || (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
@@ -2511,6 +2517,10 @@ void open_after_fork(bool child) {
   if (child) {
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
+    if (g_collector_fd >= 0) {
+      close(g_collector_fd);
+      g_collector_fd = -1;
+    }
     // A concurrent dup3 may already have installed its pipe while the old
     // socket lingers. Only the child knows which slot it actually inherited.
     for (int fd : g_pending_pipe_dups) note_exec_pipe(fd);
@@ -2596,6 +2606,7 @@ Sys checked_truncate(const char* name, int64_t length) {
 bool is_open_receiver(int fd) {
   if (fd < fileport::kPrivate) return false;
   Hold hold(g_open_lock);
+  if (fd >= 0 && fd == g_collector_fd) return true;
   for (int pending : g_pending_opens)
     if (pending == fd) return true;
   return false;

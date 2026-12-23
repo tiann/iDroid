@@ -4088,6 +4088,32 @@ static void wake_after_kill(int32_t gpid, pid_t hpid) {
   if (victim && victim->host_pid == hpid) wake_parent(*victim);
 }
 
+// Whether this process, sending as `from`, may send Darwin signal `dsig` to `target`, as XNU
+// decides it for a user process (its sandbox/MAC policy and third-party driver exception are
+// not modelled). Logs a refusal. Table lock held.
+static bool may_signal_locked(const Proc& target, const Cred& from, int dsig) {
+  const Proc& me = self();
+  if (target.pid == me.pid) return true;
+  const Cred& to = target.cred;
+  if (target.pid != 1) {  // nobody else signals pid 1, root included
+    if (from.euid == 0) return true;
+    if (darwin_signal_to_linux(dsig) == SIGCONT &&
+        (target.sid ? target.sid : kProcessGroup) == (me.sid ? me.sid : kProcessGroup))
+      return true;
+    if (from.ruid == to.ruid || from.ruid == to.svuid || from.euid == to.ruid || from.euid == to.svuid)
+      return true;
+  }
+  ILOG(kMissing, "kill refused: pid %d (%s, uid %u/%u) to pid %d (%s, uid %u/%u) signal %d", me.pid,
+       me.comm, from.ruid, from.euid, target.pid, target.comm, to.ruid, to.svuid, dsig);
+  return false;
+}
+
+bool may_signal(int32_t pid, int dsig) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p && may_signal_locked(*p, cred(), dsig);
+}
+
 // The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
 // (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
 // return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
@@ -4125,10 +4151,17 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     pid_t targets[kMaxProcs];
     int32_t gpids[kMaxProcs], target_gpids[kMaxProcs];
     int ntargets = 0, nposts = 0;
+    bool exists = false;  // the group has a member, signalled or not
     {
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
-        if (!p.used || p.exited || p.pgid != target_gpgid || p.host_pid <= 0) continue;
+        // An unpublished fork/spawn reservation is not a member yet. An exited process is
+        // one until it is reaped, but is not signalled.
+        if (!p.used || p.pgid != target_gpgid || (!p.exited && p.host_pid <= 0)) continue;
+        exists = true;
+        // XNU leaves pid 1 out of a group signal, even its own, and checks each member against
+        // the sending process's credentials, not an identity the calling thread assumed.
+        if (p.exited || p.pid == 1 || !may_signal_locked(p, self().cred, dsig)) continue;
         if (sig == SIGCONT && p.suspend_count > 0) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
           shm::wake_all(&p.suspend_seq);
@@ -4146,9 +4179,11 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     }
     // Post first, so a group that holds only this process still fires its note even when the
     // signal is not delivered to it below (XNU posts an ignored signal's note). A zero signal
-    // only probes, so it posts nothing and still answers ESRCH for a group that holds nobody.
+    // only probes, so it posts nothing. With nobody to signal, a group that exists answers
+    // EPERM to a POSIX caller (a[2]) and ESRCH otherwise; no such group is ESRCH.
     if (sig != 0) for (int i = 0; i < nposts; ++i) post_signal(gpids[i], dsig);
-    if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
+    if (nposts == 0)
+      return trap::Sys::fail(exists && static_cast<uint32_t>(a[2]) ? d::EPERM_ : d::ESRCH_);
     if (sig == 0) return trap::Sys::ok();
     int sent = 0;
     int last_err = 0;
@@ -4171,6 +4206,10 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
+    // XNU answers success for an unreaped exited process without asking who sends, and sends
+    // nothing. Its host pid may no longer be its own.
+    if (p->exited) return trap::Sys::ok();
+    if (!may_signal_locked(*p, cred(), dsig)) return trap::Sys::fail(d::EPERM_);
     if (sig == 0) return trap::Sys::ok();
     // A fork/spawn reservation has a guest PID before it has a host PID.
     // Passing zero to Linux kill would signal the caller's entire process group.

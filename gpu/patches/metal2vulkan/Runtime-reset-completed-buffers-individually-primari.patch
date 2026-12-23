@@ -24,7 +24,7 @@ Signed-off-by: Lancy <i@lancy.me>
  3 files changed, 111 insertions(+), 34 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..79f3ea6356dcb3c9c7e1ccec00ef3d716237655e 100644
+index d5739c43ef591e2e695e1e4ec22d467d38973d51..7463f222e1816704d79dd62f91f764993d31b976 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -445,10 +445,12 @@ in its memory.
@@ -44,7 +44,7 @@ index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..79f3ea6356dcb3c9c7e1ccec00ef3d71
    A take takes one that kept its memory first. The 48 is the most recorders measured idle at once
    in a steady play, 36, plus a third: 36 on an RTX 5080, 31 on a Radeon RX 7900 XTX and 28 on an
    Iris Xe, so in those plays no recorder of steady use took the releasing reset. Its CPU cost per
-@@ -4279,11 +4281,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+@@ -4275,11 +4277,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
    its own, where those calls run. The submit thread wakes no other thread for a scheduled handler.
  - The completion thread retires command buffers as the progress semaphore reaches them, a
    submission's in commit order: each one's status, the blocks it kept and its place in the queue,
