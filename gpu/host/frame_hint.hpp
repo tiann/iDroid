@@ -106,6 +106,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -292,17 +293,22 @@ class FrameHint {
   // chance to speed up this picture before waiting for it (#3785). Never wait for
   // a thread scan here. Only a full idle gap is certain at swap time. Sparse
   // updates need two completion timestamps to distinguish them from animation.
-  void will_present(int64_t swap_ns) {
+  // Only the present that sent the hint releases it, even if a later copy
+  // finishes first. A slow draw can outlast the idle threshold.
+  bool will_present(int64_t swap_ns) {
     std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
     if (!hold || !seams_.notify_workload_increase || last_report_at_ < 0 ||
-        swap_ns <= last_report_at_ || swap_ns - last_report_at_ <= kIdleGapNs)
-      return;
-    // A refused present has no report. Don't let it suppress the next wake
-    // indefinitely, or notify twice for overlapping presents after one gap.
-    if (notified_at_ >= 0 && swap_ns - notified_at_ <= kIdleGapNs) return;
+        swap_ns <= last_report_at_ || swap_ns - last_report_at_ <= kIdleGapNs ||
+        resume_pending_.load(std::memory_order_relaxed))
+      return false;
     notify_resume();
-    notified_at_ = swap_ns;
+    resume_pending_.store(true, std::memory_order_relaxed);
+    return true;
   }
+
+  // Also called on refusal or a skipped report. Never wait for a thread scan
+  // while the host holds its present lock.
+  void end_resume() { resume_pending_.store(false, std::memory_order_relaxed); }
 
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
@@ -374,8 +380,7 @@ class FrameHint {
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    if (resume && notified_at_ < 0) notify_resume();
-    notified_at_ = -1;
+    if (resume && !resume_pending_.load(std::memory_order_relaxed)) notify_resume();
     int64_t guest_ns = reported_ns;
     if (guest_session_ && seams_.guest_runtime) {
       const int64_t cpu = guest_work_.sample(now, period_ns, seams_.guest_runtime);
@@ -1093,6 +1098,7 @@ class FrameHint {
   }
 
   void (*say_)(const char* fmt, ...);
+  std::atomic<bool> resume_pending_{false};
   std::mutex lock_;  // all below
   Seams seams_;
   bool loaded_ = false, refused_ = false;
@@ -1121,7 +1127,6 @@ class FrameHint {
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
-  int64_t notified_at_ = -1;
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;

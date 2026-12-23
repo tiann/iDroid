@@ -165,7 +165,7 @@ int64_t display_clamp_period_ns(int64_t a,uint64_t){return a;}
 struct RgfxPresentSurfaceWait;
 struct Host{
  struct Copies { bool busy=false; bool empty() const { return !busy; } } copies_;
- struct Hint { void will_present(int64_t ns){assert(ns==1);++hints;} } frame_hint_;
+ struct Hint { bool will_present(int64_t ns){assert(ns==1);++hints;return true;} } frame_hint_;
  Out out;
  Out* display_out_=&out;
  std::mutex present_lock_;
@@ -201,7 +201,8 @@ def host_program(source):
     # Real lifecycle/pacing/publishing prefix, before copy-wait/reporting machinery.
     end = method.index('    const uint64_t seqno = stage.posted(post_present(surface, signal));')
     prefix = method[:end]
-    prefix += ('    stage.posted(post_present(surface));\n    (void)since_ns;\n    (void)render_ms;\n'
+    prefix += ('    assert(notified == (since_ns && !copies_.busy));\n'
+               '    stage.posted(post_present(surface));\n    (void)since_ns;\n    (void)render_ms;\n'
                '    (void)signal;\n    return kIOReturnSuccess;\n  }\n')
     return HOST_SETUP + prefix + HOST_TESTS
 

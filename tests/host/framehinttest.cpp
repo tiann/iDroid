@@ -508,8 +508,8 @@ void test_sparse_resume() {
   check(fake.workload_increases.empty() && fake.reports.back() == 3000000,
         "idle Home Screen updates keep their measured duration");
   for (int i = 0; i < 5; ++i) {
-    hint.will_present(fake.now + 40000000);
-    frame(60, 20);
+    hint.will_present(fake.now + 45000000);
+    frame(60, 15);
   }
   check(fake.workload_increases.empty(), "drawing time cannot turn steady sparse swaps into resumes");
   frame(33);
@@ -948,22 +948,38 @@ void test_guest_resume_and_refusal() {
   hint.will_present(fake.now + 250000000);
   check(fake.workload_increases.size() == 2, "no early notification for stale or threshold swaps");
   fake.now += 1000000000;
-  hint.will_present(fake.now);
-  hint.will_present(fake.now + 10000000);
+  check(hint.will_present(fake.now), "the first present owns the resume hint");
+  check(!hint.will_present(fake.now + 10000000) && !hint.will_present(fake.now + 300000000),
+        "overlapping swaps never take the hint from a slow first draw");
   check(fake.workload_increases.size() == 4 && fake.reports.size() == 4 && fake.scans == 1,
         "both sessions get the increase before the first picture, without a scan or extra report");
   fake.now += 407500000;
   hint.report(407500000, 8000000);
+  hint.end_resume();
   check(fake.workload_increases.size() == 4 && fake.reports.back() == 407500000,
         "a slow first picture reports its full duration without repeating the notification");
   fake.now += 300000000;
-  hint.will_present(fake.now);  // refused, no report
-  fake.now += 300000000;
-  hint.will_present(fake.now);
+  check(hint.will_present(fake.now), "the next idle gap gets a new hint");
+  hint.end_resume();  // refused, no report
+  fake.now += 10000000;
+  check(hint.will_present(fake.now), "a retry can notify immediately after refusal");
   check(fake.workload_increases.size() == 8, "a refused present does not block the next wake");
   hint.report(3000000, 8000000);
+  hint.end_resume();
   check(fake.workload_increases.size() == 8 && fake.reports.back() == 12000000,
         "early notification preserves first-frame headroom");
+
+  fake.now += 300000000;
+  check(hint.will_present(fake.now), "a fresh resume starts after a completed retry");
+  fake.now += 20000000;
+  hint.report(10000000, 8000000);  // an overlapping copy finished first
+  fake.now += 280000000;
+  check(!hint.will_present(fake.now), "an unrelated report cannot release a pending hint");
+  fake.now += 700000000;
+  hint.report(1000000000, 8000000);  // ignored as too long
+  hint.end_resume();
+  check(hint.will_present(fake.now), "an abandoned frame leaves the next wake eligible");
+  hint.end_resume();
 }
 
 // A session the service holds to fewer threads than iOS named still follows them: the thread it
