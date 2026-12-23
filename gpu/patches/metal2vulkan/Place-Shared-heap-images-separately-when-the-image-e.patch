@@ -222,7 +222,7 @@ index 28465f43ca44a7887388c44851e9c12d52aefbd5..3a118d20dd7d1ab478fda07b1dc27f69
                   a texture over a buffer at {over_at} reads its bytes"
              );
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 4276dc1c22dec702becd4bcb43b65fbcf8875577..a06e20a80a2c39df82bfaeefee2912a3b8c1a739 100644
+index 9ac05c04e1ae32e4dac065f17ea1c998ddc2017e..f213503bd3334af9ad8e7990a0e1219eda850f85 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2056,8 +2056,8 @@ impl Device {
@@ -308,7 +308,7 @@ index 4276dc1c22dec702becd4bcb43b65fbcf8875577..a06e20a80a2c39df82bfaeefee2912a3
              // block, as one in it does.
              Source::HeapOwn(block, _) => (Bind::Pooled, Some(Under::Heap { block, at: None })),
              Source::Over(..)
-@@ -6770,8 +6781,8 @@ enum Source<'a> {
+@@ -6782,8 +6793,8 @@ enum Source<'a> {
      Plain,
      /// A block, a heap's range of it, and the texture's offset in the heap.
      Heap(Arc<Block>, HeapRange, u64),
