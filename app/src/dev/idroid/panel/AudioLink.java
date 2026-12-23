@@ -499,8 +499,9 @@ final class AudioLink {
                         }
                         long aheadFrames = written - played;
                         long totalLagBytes = Math.max(0L, aheadFrames) * frame + avail;
-                        if (totalLagBytes > maxLagBytes && avail >= frame) {
-                            joined = catchUp.readJoin(in, avail, totalLagBytes - keepBytes);
+                        long join = catchUp.joinBytes(totalLagBytes, maxLagBytes, keepBytes, written);
+                        if (join > 0 && avail >= frame) {
+                            joined = catchUp.readJoin(in, avail, join);
                         }
                     }
                     int n = joined;
@@ -619,12 +620,13 @@ final class AudioLink {
                         written = 0;
                         played = 0;
                         realEndFrame = 0;
-                        // Prime <= half the track buffer before play() so start never blocks
-                        // and AudioFlinger sees data on its first mixer cycle (zero startup underrun).
+                        // Prime with silence so AudioFlinger has data on its first mixer cycle.
                         int cw = writeFully(track, pcm, cushion, cushion.length);
                         written += cw / frame;
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
+                        long beforePlay = android.os.SystemClock.uptimeMillis();
                         track.play();
+                        catchUp.onStart(android.os.SystemClock.uptimeMillis() - beforePlay, written);
                         trackActive = true;
                         int w = writeFully(track, pcm, buf, usable);
                         written += w / frame;

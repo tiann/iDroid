@@ -8,15 +8,43 @@ import java.nio.ByteOrder;
 
 /** Join the two sides of a PCM backlog drop without a hard step in the waveform. */
 final class AudioCatchUp {
-    private final int sample, frame;
+    private final int sample, frame, rate;
+    private long startupBytes, nextJoinFrame;
+    private boolean firstRead;
     private final ByteBuffer start, end;
 
     AudioCatchUp(int rate, int channels, int bits, byte[] buffer) {
+        this.rate = rate;
         sample = bits / 8;
         frame = channels * sample;
         // Two milliseconds of the old stream, allocated once per connection.
         start = ByteBuffer.allocate(rate / 500 * frame).order(ByteOrder.LITTLE_ENDIAN);
         end = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    // AudioTrack.play() can block for hundreds of milliseconds while the guest
+    // continues sending PCM. Dropping straight to the normal target on return
+    // cuts out the first syllable after the initial read. Allow only the measured
+    // start delay, bounded even if the audio service hangs.
+    void onStart(long delayMs, long writtenFrames) {
+        startupBytes = Math.min(400, Math.max(0, delayMs)) * rate / 1000 * frame;
+        firstRead = true;
+        nextJoinFrame = writtenFrames + rate / 25;
+    }
+
+    /** Bytes to join at this read. The regular lag limit still handles unrelated stalls. */
+    long joinBytes(long lag, int limit, int keep, long writtenFrames) {
+        if (lag <= (firstRead ? limit : limit * 2L / 3) || lag > limit + startupBytes)
+            startupBytes = 0;
+        firstRead = false;
+        if (startupBytes == 0) return lag > limit ? lag - keep : 0;
+        // Let ordinary gaps drain the backlog. In continuous audio overlap two
+        // adjacent 2 ms spans at most once per 40 ms of output. Both spans are
+        // heard, with no intervening samples thrown away. Leave some headroom
+        // for the next guest packet before returning to the normal limit.
+        if (writtenFrames < nextJoinFrame) return 0;
+        nextJoinFrame = writtenFrames + rate / 25;
+        return start.capacity();
     }
 
     /** Called at a frame boundary. Read only already queued frames, returning bytes to play. */
