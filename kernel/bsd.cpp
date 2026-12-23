@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
@@ -3499,6 +3500,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           int avail = 0;
           if (ioctl(static_cast<int>(a[0]), 0x541B, &avail) != 0) return Sys::fail(d::err(errno));
           return copy_out(a[2], &avail, sizeof avail) ? Sys::ok() : Sys::fail(d::EFAULT_);
+        }
+        case 0x4004667au: {  // FIODTYPE, Darwin sys/filio.h and sys/conf.h
+          struct stat st;
+          if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+          if (S_ISSOCK(st.st_mode)) return Sys::fail(d::EOPNOTSUPP_);
+          int32_t type;
+          if (isatty(fd)) type = 3;  // D_TTY
+          else if (S_ISCHR(st.st_mode) && major(st.st_rdev) == 1) {
+            switch (minor(st.st_rdev)) {
+              case 3: case 5: type = 2; break;  // null and zero: D_DISK on XNU
+              case 8: case 9: type = 0; break;  // random and urandom
+              default: return Sys::fail(d::ENOTTY_);
+            }
+          } else if (fd_is_disk(fd, &st)) type = 2;
+          else return Sys::fail(d::ENOTTY_);
+          return copy_out(a[2], &type, sizeof type) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
         case 0x20006601u:  // FIOCLEX
           return host(set_fd_flags(static_cast<int>(a[0]), FD_CLOEXEC));
