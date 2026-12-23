@@ -3,23 +3,20 @@
 package dev.idroid.panel;
 
 /**
- * The optional transition when the iPhone panel comes back in front of the user: the guest
- * picture starts a little enlarged and settles into place, as the Home Screen does when a
- * cover sheet is dismissed. It is drawn by the Android panel over the picture it already
- * has; the guest is not locked or unlocked. The alternative below it in Settings locks
- * iOS for real instead, so returning wakes its own Lock Screen.
+ * The optional Lock Screen: iOS locks itself when the user leaves iDroid or Android's
+ * screen turns off, and wakes to its own Cover Sheet when they return, so dismissing it
+ * plays iOS's own unlock animation. fwprep clears SBDontLockEver at boot prep where
+ * Settings asks for it (Kernel, GuestFiles); PanelView presses the guest side button on
+ * leaving and returning, reconciled by LockGate below. There is no guest passcode, so
+ * this is not protection; Android's lock is.
  *
- * This class is the timing alone, so it can be tested without Android: when an armed
- * transition may start, and how far it has got. PanelView owns the picture.
+ * This class is the timing alone, so it can be tested without Android. PanelView owns
+ * the button and the panel's power reports.
  */
-final class UnlockAnimation {
-    /** Panel preferences: play the transition on entry and on Android unlock. Off by default. */
-    static final String PREF = "unlock_animation";
-
+final class LockScreen {
     /**
      * Panel preferences: lock iOS itself when the user leaves, and wake it to its own
-     * Lock Screen when they come back. Off by default; takes the place of the transition
-     * above while it is on, since dismissing the Cover Sheet is the animation.
+     * Lock Screen when they come back. Off by default.
      */
     static final String LOCK_PREF = "lock_screen";
 
@@ -135,84 +132,5 @@ final class UnlockAnimation {
         return !pending || retiringForMs > LOCK_WANT_TIMEOUT_MS + SIDE_BUTTON_RETRY_MS;
     }
 
-    static final long DURATION_MS = 450;
-    /**
-     * How long an entry may wait for the panel link to reconnect to a running guest. A
-     * fresh boot takes far longer and has its own boot animation, so an arm that is still
-     * waiting after this is dropped rather than played over the Home Screen minutes later.
-     */
-    static final long ARM_TIMEOUT_MS = 2500;
-    /**
-     * Entry and Android's user-present broadcast describe the same unlock and can both
-     * arrive; a second start this soon after the first is that duplicate, not a new entry.
-     */
-    static final long REPEAT_GUARD_MS = 1000;
-
-    private static final float START_SCALE = 1.08f;
-    private static final float START_ALPHA = 0.88f;
-
-    private UnlockAnimation() {}
-
-    /** How far through the transition `now` is, from 0 to 1. */
-    static float progress(long start, long now) {
-        if (now <= start) return 0f;
-        return Math.min(1f, (now - start) / (float) DURATION_MS);
-    }
-
-    /** The picture's scale at `progress`: enlarged at first, exactly its own size at the end. */
-    static float scale(float progress) {
-        return 1f + (START_SCALE - 1f) * (1f - easeOut(progress));
-    }
-
-    /** The picture's opacity at `progress`: nearly whole at first, whole at the end. */
-    static float alpha(float progress) {
-        return START_ALPHA + (1f - START_ALPHA) * easeOut(progress);
-    }
-
-    private static float easeOut(float progress) {
-        float p = Math.max(0f, Math.min(1f, progress));
-        float left = 1f - p;
-        return 1f - left * left * left;
-    }
-
-    /**
-     * One armed transition. Arming is cheap and may happen before the guest picture is
-     * ready to show (the link is still reconnecting); starting waits for readiness, but
-     * only for ARM_TIMEOUT_MS, and only once per entry.
-     */
-    static final class Gate {
-        private long armedAt = -1;
-        private long lastStart = -1;
-
-        void arm(long now) {
-            if (armedAt < 0) armedAt = now;
-        }
-
-        void cancel() {
-            armedAt = -1;
-        }
-
-        boolean armed() {
-            return armedAt >= 0;
-        }
-
-        /** Drops an arm that waited too long. True where there is still one waiting. */
-        boolean expire(long now) {
-            if (armedAt >= 0 && now - armedAt > ARM_TIMEOUT_MS) armedAt = -1;
-            return armedAt >= 0;
-        }
-
-        /**
-         * Starts the transition where one is armed and the picture is ready. An arm that
-         * is not ready yet stays armed; one that starts, times out, or duplicates a start
-         * inside the repeat guard is spent.
-         */
-        boolean tryStart(long now, boolean ready) {
-            if (!expire(now) || !ready) return false;
-            armedAt = -1;
-            if (lastStart >= 0 && now - lastStart < REPEAT_GUARD_MS) return false;
-            lastStart = now;
-            return true;
-        }
-    }
+    private LockScreen() {}
 }
