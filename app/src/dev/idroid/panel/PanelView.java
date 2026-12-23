@@ -107,6 +107,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean penRight;
     /** The pointer id of an iPhone's right-click pen stroke (penRight), or -1. */
     private int penRightId = -1;
+    /** When the pen's button went down (uptime ms), or -1 while it is up; and whether the tip touched since. */
+    private long penButtonDownAt = -1;
+    private boolean penButtonTouched;
+    /** A click of the pen's button no longer than this is the Apple Pencil's double-tap. */
+    private static final long PENCIL_TAP_MS = 600;
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
@@ -2478,6 +2483,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onGenericMotionEvent(MotionEvent e) {
         if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         int action = e.getActionMasked();
+        if (!penMouse && e.getPointerCount() > 0 && isStylus(e, 0)
+                && (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE)) {
+            pencilButton(e, false);  // the pen's button over an iPad, clicked or held (pencilButton)
+            return true;
+        }
         if (action == MotionEvent.ACTION_SCROLL
                 || action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_MOVE
@@ -2537,11 +2547,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             stylusY = y;
         }
         if (e.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) flags |= PanelLink.STYLUS_FLAG_ERASER;
-        int buttons = e.getButtonState();
-        if ((buttons & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
-            flags |= PanelLink.STYLUS_FLAG_BARREL;
-        }
+        // The pen's button is no barrel: a Pencil 2 has none, and its click is the double-tap (pencilButton).
+        pencilButton(e, touching);
         link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
+    }
+
+    /**
+     * The pen's button on an iPad: clicked (down and up within PENCIL_TAP_MS, the tip not
+     * touching meanwhile) it is the Apple Pencil's double-tap; held while writing it is nothing.
+     */
+    private void pencilButton(MotionEvent e, boolean touching) {
+        if (penMouse || link == null) return;
+        boolean down = penButton(e);
+        long now = e.getEventTime();
+        if (down && penButtonDownAt < 0) {
+            penButtonDownAt = now;
+            penButtonTouched = touching;
+        } else if (down) {
+            penButtonTouched |= touching;
+        } else if (penButtonDownAt >= 0) {
+            boolean click = !penButtonTouched && !touching && now - penButtonDownAt <= PENCIL_TAP_MS;
+            penButtonDownAt = -1;
+            if (click) link.stylus(timeOf(e), PanelLink.STYLUS_PENCIL_TAP, 0, stylusX, stylusY, 0f, 0f, 0f);
+        }
     }
 
     @Override

@@ -3528,6 +3528,36 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
 //   computes UITouch.altitudeAngle = (pi/2) - quality.
 // - density (+0x68, 0xb0010): polar azimuth in radians [0, 2*pi); UIKitCore stores it
 //   directly as UITouch._azimuthAngleInWindow.
+// The Apple Pencil's double-tap: a generic gesture event (kIOHIDEventTypeGenericGesture, 39)
+// of gesture type 0 (a tap) from the Pencil's own service. UIKit makes it a _UIPencilEvent
+// for UIPencilInteraction (observed on 24B156: -[_UIPencilEvent _setHIDEvent:] reads the
+// gesture type, field 0x270000; backboardd's BKHIDGenericGestureEventProcessor filters out
+// one with no phase, IOHIDEventGetPhase reading the options' top byte). The event's fields follow IOHIDFamily's
+// HIDEvent(HIDGenericGestureEvent) accessors: the gesture type, then the tap count.
+struct HidGenericGestureEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t gesture_type, tap_count;
+} __attribute__((packed));
+
+void pencil_tap_from_host(HidService& d, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidGenericGestureEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 39;  // kIOHIDEventTypeGenericGesture
+  // A phase, in the options' top byte: backboardd drops a generic gesture without one, and
+  // finds the app it goes to as one begins. A tap begins and ends at once (began 1 | ended 4).
+  q.e.options = (1u | 4u) << 24;
+  q.e.gesture_type = 0;  // a tap
+  q.e.tap_count = 2;
+  hid_enqueue(d, &q, sizeof q);
+}
+
 void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
                       float pressure, float altitude, float azimuth, uint64_t time_ns) {
   const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
@@ -4749,6 +4779,10 @@ void input_from_host(const hostlink::Input& in) {
     HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
     if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
     if (!s || !s->queue || !s->notify_port) return;
+    if (in.a == 7) {  // PENCIL_TAP: the Pencil's double-tap, no contact
+      pencil_tap_from_host(*s, in.time_ns);
+      return;
+    }
     if (in.a == 3) {  // STYLUS_DOWN
       if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
         stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);

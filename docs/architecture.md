@@ -285,8 +285,11 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   reported by the device. The panel never turns mouse input
   into touches; iOS handles the pointer and clicks.
 - **Stylus.** On the iPad an Android stylus is an Apple Pencil: `PanelLink.stylus` samples
-  (pressure, tilt, azimuth, hovering, eraser, barrel) become the panel's stylus digitizer
-  events. The iPhone and the Mac take no Pencil, so `PanelView` makes the pen a mouse there
+  (pressure, tilt, azimuth, hovering, eraser) become the panel's stylus digitizer
+  events. A click of the pen's button (`PanelView.pencilButton`) is the Pencil's double-tap:
+  stylus phase 7, which ikernel sends from the Pencil's service as a generic gesture tap
+  (`pencil_tap_from_host`, began and ended in one event, as backboardd drops one with no
+  phase), for UIKit's `UIPencilInteraction`. The iPhone and the Mac take no Pencil, so `PanelView` makes the pen a mouse there
   (`penMouse`): hovering puts the pointer where the pen is (an absolute pointer report), the
   tip is a touch on the iPhone and the left button on the Mac, and a stroke begun with the
   pen's button held is the right button to its end.

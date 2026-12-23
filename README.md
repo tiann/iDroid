@@ -170,7 +170,8 @@ floating menu button.
 ### Stylus
 
 An Android stylus such as the S Pen is an Apple Pencil on the iPad, with pressure, tilt,
-hovering, the eraser and the pen's button. The iPhone and the Mac take no Apple Pencil,
+hovering and the eraser. A click of the pen's button is the Pencil's double-tap (in Notes,
+for example, it switches to the eraser and back). The iPhone and the Mac take no Apple Pencil,
 so there the pen is a mouse: hovering moves the pointer, the tip taps (the Mac's left
 button), and the tip with the pen's button held is a right click. The iPhone shows its
 pointer only with AssistiveTouch on, as for a mouse.
