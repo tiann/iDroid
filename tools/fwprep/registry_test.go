@@ -230,7 +230,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
-		{name: "version 18 without stylus pressure limit", stamp: "18\n", hasBattery: true},
+		{name: "version 19 without stylus pressure limit", stamp: "19\n", hasBattery: true},
 		{name: "version 7 without gamepad keys", stamp: "7\n", hasBattery: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,7 +253,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 					continue
 				}
 				if service.name == "stylus" {
-					if tc.stamp != "18\n" {
+					if tc.stamp != "19\n" {
 						continue
 					}
 					service.props = slices.DeleteFunc(service.props, func(e kv) bool { return e.k == "AccurateMaxDigitizerPressureValue" })
@@ -1366,13 +1366,13 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 	groupRel := filepath.Join("private", "var", "containers", "Shared", "SystemGroup",
 		"systemgroup.com.apple.mobilegestaltcache", "Library", "Caches", "com.apple.MobileGestalt.plist")
 
-	// Rebuild from retained DeviceTree for phone (18 -> 19) and iPad (pad-9 -> pad-10).
+	// Rebuild from retained DeviceTree for phone (19 -> 20) and iPad (pad-10 -> pad-11).
 	for _, tc := range []struct {
 		name, oldStamp, wantStamp string
 		tree                      []byte
 	}{
-		{"phone", "18\n", registryVersion, tinyTree()},
-		{"ipad", "pad-9\n", padRegistryVersion, padTree()},
+		{"phone", "19\n", registryVersion, tinyTree()},
+		{"ipad", "pad-10\n", padRegistryVersion, padTree()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
