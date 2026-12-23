@@ -14,6 +14,8 @@ final class AudioIdlePolicy {
     static final int BASE_HOLD_MS = 100;
     /** Maximum silence-hold window reached during rapid burst/gap churn. */
     static final int MAX_HOLD_MS = 400;
+    /** Minimum silence-hold window while the panel is in the background. */
+    static final int BG_HOLD_MS = 2000;
     /** If audio resumes within this window after a stop, escalate the next hold duration. */
     static final int CHURN_WINDOW_MS = 2000;
     /** Continuous uninterrupted playback required to decay the hold duration one step down. */
@@ -24,7 +26,9 @@ final class AudioIdlePolicy {
     static final int HOLD_KEEP_MS = 20;
 
     private long holdMs = BASE_HOLD_MS;
+    private boolean background;
     private boolean holding;
+    private long holdStartMs;
     private long holdDeadlineMs;
     private boolean hasStopped;
     private long lastStopMs;
@@ -32,7 +36,23 @@ final class AudioIdlePolicy {
     private long activeSinceMs;
 
     long currentHoldMs() {
-        return holdMs;
+        return effectiveHoldMs();
+    }
+
+    private long effectiveHoldMs() {
+        return background ? Math.max(holdMs, BG_HOLD_MS) : holdMs;
+    }
+
+    void setBackground(boolean background) {
+        this.background = background;
+        if (background) {
+            holdMs = Math.max(holdMs, BG_HOLD_MS);
+        } else {
+            holdMs = Math.min(holdMs, MAX_HOLD_MS);
+        }
+        if (holding) {
+            holdDeadlineMs = holdStartMs + effectiveHoldMs();
+        }
     }
 
     boolean isHolding() {
@@ -46,7 +66,8 @@ final class AudioIdlePolicy {
     long beginHold(long nowMs) {
         if (!holding) {
             holding = true;
-            holdDeadlineMs = nowMs + holdMs;
+            holdStartMs = nowMs;
+            holdDeadlineMs = nowMs + effectiveHoldMs();
             activeTiming = false;
         }
         return holdDeadlineMs;
@@ -67,10 +88,13 @@ final class AudioIdlePolicy {
 
     /** Updates adaptive state when real PCM samples arrive from the guest audio socket. */
     void onRealAudio(long nowMs) {
+        long floor = background ? BG_HOLD_MS : BASE_HOLD_MS;
+        long cap = background ? BG_HOLD_MS : MAX_HOLD_MS;
         if (holding) {
             holding = false;
+            holdStartMs = 0;
             holdDeadlineMs = 0;
-            holdMs = Math.min(MAX_HOLD_MS, holdMs * 2L);
+            holdMs = Math.max(floor, Math.min(cap, holdMs * 2L));
             activeSinceMs = nowMs;
             activeTiming = true;
             return;
@@ -78,9 +102,9 @@ final class AudioIdlePolicy {
         if (hasStopped) {
             long sinceStop = nowMs - lastStopMs;
             if (sinceStop >= 0 && sinceStop <= CHURN_WINDOW_MS) {
-                holdMs = Math.min(MAX_HOLD_MS, holdMs * 2L);
+                holdMs = Math.max(floor, Math.min(cap, holdMs * 2L));
             } else {
-                holdMs = BASE_HOLD_MS;
+                holdMs = floor;
             }
             hasStopped = false;
             activeSinceMs = nowMs;
@@ -93,8 +117,8 @@ final class AudioIdlePolicy {
             return;
         }
         long activeMs = nowMs - activeSinceMs;
-        if (activeMs >= STABLE_PLAY_MS && holdMs > BASE_HOLD_MS) {
-            holdMs = Math.max(BASE_HOLD_MS, holdMs / 2L);
+        if (activeMs >= STABLE_PLAY_MS && holdMs > floor) {
+            holdMs = Math.max(floor, holdMs / 2L);
             activeSinceMs = nowMs;
         }
     }
@@ -102,6 +126,7 @@ final class AudioIdlePolicy {
     /** Records that the AudioTrack was stopped after the hold window expired or on EOF. */
     void onStopped(long nowMs) {
         holding = false;
+        holdStartMs = 0;
         holdDeadlineMs = 0;
         activeTiming = false;
         hasStopped = true;
@@ -110,8 +135,9 @@ final class AudioIdlePolicy {
 
     /** Resets all policy state for a freshly opened AudioTrack connection. */
     void reset() {
-        holdMs = BASE_HOLD_MS;
+        holdMs = background ? BG_HOLD_MS : BASE_HOLD_MS;
         holding = false;
+        holdStartMs = 0;
         holdDeadlineMs = 0;
         hasStopped = false;
         lastStopMs = 0;

@@ -79,6 +79,7 @@ public final class BackgroundService extends Service {
         BackgroundService s = running;
         if (s == null || !audioWanted(s)) return false;
         s.audio = link;
+        link.setBackground(true);
         link.listen(new AudioLink.Listener() {
             @Override public void onPlaying() { s.main.post(s::audioChanged); }
             // iOS does not know of Android's focus and would play on unheard.
@@ -115,7 +116,10 @@ public final class BackgroundService extends Service {
         AudioLink link = audio;
         audio = null;
         main.removeCallbacks(update);
-        if (link != null) link.listen(null);
+        if (link != null) {
+            link.listen(null);
+            link.setBackground(false);
+        }
         if (session != null) {
             session.release();
             session = null;
