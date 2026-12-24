@@ -6348,6 +6348,59 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         memcpy(obytes.data(), &kRoles[idx], 2);
+      } else if (cls == "AppleAPFSContainer" && selector == 44) {
+        // APFS volume-group membership lookup (APFS.framework -> DiskManagement / StorageKit):
+        // 17-byte input is a 16-byte raw VolGroupUUID + u8 max_count (capped at 100);
+        // 108-byte output is u8 count at +0, 7 padding bytes, and up to 100 u8 0-based volume
+        // indices at +8 (matching selector 9's ordering; APFS.framework adds 1 for the slice).
+        if (inband.size() < 17 || inband_out < 108) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        auto parse_uuid = [](const std::string& s, uint8_t out_uuid[16]) -> bool {
+          if (s.size() != 36) return false;
+          auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+          };
+          size_t bi = 0;
+          for (size_t i = 0; i < 36;) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+              if (s[i++] != '-') return false;
+              continue;
+            }
+            const int hi = hex(s[i++]);
+            const int lo = hex(s[i++]);
+            if (hi < 0 || lo < 0) return false;
+            out_uuid[bi++] = static_cast<uint8_t>((hi << 4) | lo);
+          }
+          return bi == 16;
+        };
+        const uint8_t limit = std::min<uint8_t>(static_cast<uint8_t>(inband[16]), 100);
+        uint8_t count = 0;
+        bool matched = false;
+        uint32_t vol_idx = 0;
+        for (int c : g_nodes[cn.node].children) {
+          if (c < 0 || static_cast<size_t>(c) >= g_nodes.size()) continue;
+          const Node& v = g_nodes[c];
+          if (v.cls != "AppleAPFSVolume") continue;
+          uint8_t raw[16];
+          const Value* vg = v.props.get("VolGroupUUID");
+          if (vg && vg->t == Value::kString && parse_uuid(vg->s, raw) &&
+              memcmp(raw, inband.data(), 16) == 0) {
+            matched = true;
+            if (count < limit && vol_idx <= 0xff) obytes[8 + count++] = static_cast<uint8_t>(vol_idx);
+          }
+          ++vol_idx;
+        }
+        if (!matched) {
+          out.ret = kIOReturnNotFound;
+          return true;
+        }
+        obytes[0] = count;
+        inband_out = 108;
       } else if (cn.type == kHidFastPathClientType) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's motion sensor is not reporting within its active window.

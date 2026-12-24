@@ -2557,6 +2557,39 @@ int main() {
           ++failures;
         }
       }
+      // AppleAPFSContainer selector 44 returns 0-based volume indices for a VolGroupUUID.
+      std::string cont_match;
+      putCStr(cont_match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+      const uint64_t cont = ask_port(2873, mig::Kobj::kIoMain, 0, cont_match);
+      const uint64_t cont_conn = cont == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, cont, std::string(4, 0));
+      expect("open AppleAPFSContainer", cont_conn != ~0ull, 1);
+      if (cont_conn != ~0ull) {
+        constexpr int32_t bad_arg = static_cast<int32_t>(0xe00002c2);
+        constexpr int32_t not_found = static_cast<int32_t>(0xe00002f0);
+        const uint8_t req[17] = {
+          0xda, 0xc0, 0x32, 0x25, 0x00, 0x00, 0x40, 0x00,
+          0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xda, 0x74, 100
+        };
+        const auto r = call_method(cont_conn, 44, {}, req, sizeof req, 108);
+        expect("selector 44 VolGroupUUID lookup succeeds", r.ret, 0);
+        const bool ok_body = r.payload.size() >= 4 + 108 &&
+                             u32At(std::string(r.payload.begin(), r.payload.end()), 0) == 108 &&
+                             r.payload[4 + 0] == 2 && r.payload[4 + 8] == 0 && r.payload[4 + 9] == 1;
+        expect("selector 44 returns System(0) and Data(1)", ok_body, 1);
+        uint8_t capped_req[17];
+        memcpy(capped_req, req, sizeof req);
+        capped_req[16] = 1;
+        const auto rc = call_method(cont_conn, 44, {}, capped_req, sizeof capped_req, 108);
+        expect("selector 44 respects max_count=1",
+               rc.ret == 0 && rc.payload.size() >= 4 + 108 && rc.payload[4 + 0] == 1 && rc.payload[4 + 8] == 0, 1);
+        const uint8_t unknown[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 100};
+        expect("selector 44 unknown VolGroupUUID -> NotFound",
+               call_method(cont_conn, 44, {}, unknown, sizeof unknown, 108).ret, not_found);
+        expect("selector 44 short input -> BadArgument",
+               call_method(cont_conn, 44, {}, req, 16, 108).ret, bad_arg);
+        expect("selector 44 short output -> BadArgument",
+               call_method(cont_conn, 44, {}, req, sizeof req, 107).ret, bad_arg);
+      }
       fflush(stdout);
       _exit(failures ? 1 : 0);
     }
