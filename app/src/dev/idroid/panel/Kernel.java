@@ -233,7 +233,11 @@ final class Kernel {
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
         Runnable guestPrep = () -> {
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill);
+            // A safe boot leaves the Lock Screen off, so recovery is never behind a
+            // passcode the user may not be able to type.
+            boolean lockScreen = device == Device.PHONE && !safe
+                    && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
+            GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -665,6 +669,12 @@ final class Kernel {
 
     private static String effectiveMacPanelSpec(Context c, java.util.List<String> extra) {
         return BootStats.resolvePanelSpec(MacDesktop.panelSpec(Device.macPanelGeometry(c)), extra);
+    }
+
+    /** Active panel geometry from a local boot or successful reattach, without probing sockets on the UI thread. */
+    static String cachedMacPanelSpec() {
+        Process p = process;
+        return p != null && !p.isAlive() ? null : activeMacPanelSpec;
     }
 
     /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
