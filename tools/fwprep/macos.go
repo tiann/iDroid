@@ -212,6 +212,9 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	// Each volume its own device number: disk1s1 is 1,4 and the next volumes count on from there.
 	// uuidKey is the name a volume had before the APFS disks were synthesized (disk0s1s1): its
 	// UUID stays the one the Data volume was made with.
+	// System and Data share VolGroupUUID so macOS volume-group lookups (e.g. Install.framework's
+	// IFDiskManager) map firmlinked Data paths (/Applications, /Library) back to "/".
+	bootVolGroupUUID := macVolumeUUID("disk0s1s1")
 	nextMinor := uint64(4)
 	volume := func(bsd, uuidKey, role, name string, writable, sealed bool, snapshot string) *regNode {
 		minor := nextMinor
@@ -231,6 +234,9 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
 			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
+		}
+		if role == "System" || role == "Data" {
+			props = append(props, kv{"VolGroupUUID", vStr(bootVolGroupUUID)})
 		}
 		var kids []*regNode
 		if snapshot != "" {
@@ -257,7 +263,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"UUID", vStr("DAC00000-0000-4000-8000-0000000000C0")},
 		},
 		children: []*regNode{
-			volume("disk1s1", "disk0s1s1", "System", "Macintosh HD", false, true, "com.apple.os.update-0000000000000000"),
+			volume("disk1s1", "disk0s1s1", "System", "Macintosh HD", false, true, ""),
 			volume("disk1s2", "disk0s1s2", "Data", "Data", true, false, ""),
 			volume("disk1s3", "disk0s1s3", "Preboot", "Preboot", true, false, ""),
 			volume("disk1s4", "disk0s1s4", "VM", "VM", true, false, ""),

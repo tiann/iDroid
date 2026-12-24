@@ -2368,7 +2368,7 @@ int main() {
       {"children", Val::arrOf({})},
   });
   // The APFS layers on the partition, as fwprep builds a Mac's: scheme, synthesized disk1,
-  // container, one Data volume.
+  // container, System volume (with legacy unmounted snapshot stub) and Data volume.
   auto apfs_node = [](const char* cls, uint64_t id, Val props, Val kids) {
     return Val::dictOf({{"name", Val(cls)}, {"class", Val(cls)}, {"chain", Val::arrOf({Val(cls), Val("IOService")})},
                         {"id", Val(id)}, {"planes", Val(1)}, {"props", props}, {"children", kids}});
@@ -2376,6 +2376,11 @@ int main() {
   Val apfsScheme = apfs_node("AppleAPFSContainerScheme", 40, Val::dictOf({}), Val::arrOf({
       apfs_node("AppleAPFSMedia", 41, Val::dictOf({{"BSD Name", Val("disk1")}, {"Whole", Val(true)}}), Val::arrOf({
           apfs_node("AppleAPFSContainer", 42, Val::dictOf({}), Val::arrOf({
+              apfs_node("AppleAPFSVolume", 44, Val::dictOf({{"BSD Name", Val("disk1s1")},
+                                                            {"RoleValue", Val(uint64_t{0x1})},
+                                                            {"UUID", Val("DAC03225-0000-4000-8000-00000000DA74")}}),
+                        Val::arrOf({apfs_node("AppleAPFSSnapshot", 45, Val::dictOf({{"BSD Name", Val("disk1s1s1")}}),
+                                              Val::arrOf({}))})),
               apfs_node("AppleAPFSVolume", 43, Val::dictOf({{"BSD Name", Val("disk1s2")}, {"RoleValue", Val(uint64_t{0x40})}}),
                         Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
@@ -2517,6 +2522,46 @@ int main() {
     }
     int status = 0;
     expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // macOS boot APFS volume group: size_disk() backfills matching VolGroupUUID on legacy
+  // registries' System (0x1) and Data (0x40) volumes and drops any unmounted snapshot stub.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_mac = true;
+      auto find_bsd = [](const char* bsd) {
+        std::string m;
+        putCStr(m, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
+        return ask_port(2873, mig::Kobj::kIoMain, 0, m);
+      };
+      const uint64_t sys_vol = find_bsd("disk1s1");
+      const uint64_t data_vol = find_bsd("disk1s2");
+      const uint64_t snap = find_bsd("disk1s1s1");
+      std::string snap_cls_match;
+      putCStr(snap_cls_match, "<dict><key>IOProviderClass</key><string>AppleAPFSSnapshot</string></dict>");
+      const uint64_t snap_by_cls = ask_port(2873, mig::Kobj::kIoMain, 0, snap_cls_match);
+      expect("mac APFS System volume matched", sys_vol != ~0ull, 1);
+      expect("mac APFS Data volume matched", data_vol != ~0ull, 1);
+      expect("mac APFS unmounted snapshot stub removed", snap == ~0ull && snap_by_cls == ~0ull, 1);
+      const std::string want_vg("DAC03225-0000-4000-8000-00000000DA74\0", 37);
+      for (auto [label, vol] : {std::pair<const char*, uint64_t>{"System", sys_vol}, {"Data", data_vol}}) {
+        if (vol == ~0ull) continue;
+        std::string ask_key, reply;
+        putCStr(ask_key, "VolGroupUUID");
+        put32(ask_key, 64);
+        expect(label, ask(2812, static_cast<uint32_t>(vol), ask_key, &reply), 0);
+        if (reply.size() < 4 + want_vg.size() || u32At(reply, 0) != want_vg.size() ||
+            reply.substr(4, want_vg.size()) != want_vg) {
+          printf("FAIL mac VolGroupUUID on %s\n", label);
+          ++failures;
+        }
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("mac APFS volume group", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // SpringBoard can query the firmware shape before any IOKit request.

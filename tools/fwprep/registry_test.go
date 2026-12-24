@@ -560,6 +560,50 @@ func TestMacChosenSysCfgAndHousingColor(t *testing.T) {
 	}
 }
 
+func TestMacAPFSVolumeGroup(t *testing.T) {
+	dt, err := parseDT(tinyMacTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := buildMacRegistry(dt)
+	var sysVol, dataVol *regNode
+	var walk func(*regNode)
+	walk = func(n *regNode) {
+		if n.class == "AppleAPFSVolume" {
+			if bsd, idx := n.props.get("BSD Name"); idx >= 0 {
+				switch bsd {
+				case vStr("disk1s1"):
+					sysVol = n
+				case vStr("disk1s2"):
+					dataVol = n
+				}
+			}
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(reg)
+	if sysVol == nil || dataVol == nil {
+		t.Fatalf("missing boot APFS volumes: sys=%v data=%v", sysVol != nil, dataVol != nil)
+	}
+	sysUUID, idx := sysVol.props.get("UUID")
+	if idx < 0 {
+		t.Fatal("System volume missing UUID")
+	}
+	if vg, idx := sysVol.props.get("VolGroupUUID"); idx < 0 || vg != sysUUID {
+		t.Errorf("System VolGroupUUID = %v, want %v", vg, sysUUID)
+	}
+	if vg, idx := dataVol.props.get("VolGroupUUID"); idx < 0 || vg != sysUUID {
+		t.Errorf("Data VolGroupUUID = %v, want %v", vg, sysUUID)
+	}
+	for _, c := range sysVol.children {
+		if c.class == "AppleAPFSSnapshot" {
+			t.Errorf("unexpected unmounted AppleAPFSSnapshot child %q under System volume", c.name)
+		}
+	}
+}
+
 func TestMacTouchRegistry(t *testing.T) {
 	dt, err := parseDT(tinyMacTree())
 	if err != nil {
