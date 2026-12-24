@@ -1,0 +1,20 @@
+name: Build iDroid CallKit guest responder
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-callservices:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: callkit-redmi-beta
+      - name: Build the arm64e iOS daemon
+        run: ./scripts/build-callservices.sh
+      - name: Upload the daemon
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-callservices-arm64e
+          path: build/guest-callservices/idroid-callservices
+          if-no-files-found: error

@@ -25,3 +25,8 @@ action as fulfilled. The next implementation step is to build this daemon with A
 capture its request descriptions on the Redmi, then add a validated Android call channel.
 
 Official beta asset: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+
+If a Mac is unavailable, `.github/workflows/build-callservices.yml` can build the daemon on a
+GitHub macOS runner. Push this branch to a fork, run the workflow manually, and download the
+`idroid-callservices-arm64e` artifact into `build/guest-callservices/` before running the Linux
+APK build.
