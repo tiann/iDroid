@@ -881,22 +881,29 @@ func callservicesJob() map[string]any {
 		"ProgramArguments": []any{"/usr/libexec/idroid-callservices"},
 		"UserName":         "root",
 		"MachServices": map[string]any{
-			"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager": true,
-			"com.apple.telephonyutilities.callservicesdaemon.callcontroller": true,
-			"com.apple.telephonyutilities.callservicesdaemon.callstatecontroller": true,
-			"com.apple.telephonyutilities.callservicesdaemon.voip": true,
-			"com.apple.callkit.callcontrollerhost": true,
-			"com.apple.callkit.callsourcehost": true,
-			"com.apple.callkit.service": true,
+			"com.apple.telephonyutilities.callservicesdaemon.callcapabilities":            true,
+			"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager":         true,
+			"com.apple.telephonyutilities.callservicesdaemon.callstatecontroller":         true,
+			"com.apple.telephonyutilities.callservicesdaemon.callhistorycontroller":       true,
+			"com.apple.telephonyutilities.callservicesdaemon.callhistorymanager":          true,
+			"com.apple.telephonyutilities.callservicesdaemon.conversationmanager":         true,
+			"com.apple.telephonyutilities.callservicesdaemon.conversationprovidermanager": true,
+			"com.apple.telephonyutilities.callservicesdaemon.voip":                        true,
+			"com.apple.conversation.dialing":                                              true,
+			"com.apple.callkit.callcontrollerhost":                                        true,
+			"com.apple.callkit.callsourcehost":                                            true,
+			"com.apple.callkit.service":                                                   true,
 		},
-		"RunAtLoad":        true,
-		"KeepAlive":        map[string]any{"SuccessfulExit": false},
-		"ProcessType":      "Background",
+		"RunAtLoad":         true,
+		"KeepAlive":         map[string]any{"SuccessfulExit": false},
+		"ProcessType":       "Background",
+		"StandardOutPath":   "/private/var/logs/idroid-callservices.stdout.log",
+		"StandardErrorPath": "/private/var/logs/idroid-callservices.stderr.log",
 	}
 }
 
 // Bump whenever an own job definition changes.
-const ownJobsStampVersion = "own-v3"
+const ownJobsStampVersion = "own-v4"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
