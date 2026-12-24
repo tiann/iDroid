@@ -2,6 +2,9 @@
 
 package dev.idroid.panel;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
 /**
  * Wire protocol and Camera2 AE/flash state helpers for CameraLink still captures.
  *
@@ -13,6 +16,20 @@ final class CameraFlash {
     static final int CMD_STILL_FLASH_OFF = 1;
     static final int CMD_STILL_FLASH_ON = 3;
     static final int CMD_STILL_FLASH_AUTO = 4;
+    /** Opt-in command from guest provider to enable tag-2 scene exposure metadata packets. */
+    static final int CMD_ENABLE_SCENE_META = 5;
+
+    /** Wire frame tag and byte size for host -> guest scene exposure metadata packets. */
+    static final int FRAME_TAG_SCENE_META = 2;
+    static final int SCENE_META_PACKET_BYTES = 1 + 20;
+
+    static final int SCENE_META_AE_STABLE = 1 << 0;
+    static final int SCENE_META_AE_LIMITS_REACHED = 1 << 1;
+    static final int SCENE_META_DARK_SCENE = 1 << 2;
+
+    // Hysteresis around EV100 (~28 lux enter dark, ~56 lux exit dark) prevents auto-flash flicker.
+    private static final double DARK_ENTER_EV100 = 3.5;
+    private static final double DARK_EXIT_EV100 = 4.5;
 
     // Mirror android.hardware.camera2.CameraMetadata constants for host JVM testability.
     static final int AE_MODE_ON = 1;
@@ -89,5 +106,101 @@ final class CameraFlash {
                 || aeState == AE_STATE_FLASH_REQUIRED
                 || aeState == AE_STATE_LOCKED
                 || aeState == AE_STATE_INACTIVE;
+    }
+
+    static final class SceneMeta {
+        final int flags;
+        final int lux;
+        final float normalizedSnr;
+        final float exposureTimeSec;
+        final int agc;
+
+        SceneMeta(int flags, int lux, float normalizedSnr, float exposureTimeSec, int agc) {
+            this.flags = flags;
+            this.lux = lux;
+            this.normalizedSnr = normalizedSnr;
+            this.exposureTimeSec = exposureTimeSec;
+            this.agc = agc;
+        }
+
+        boolean isDark() {
+            return (flags & SCENE_META_DARK_SCENE) != 0;
+        }
+    }
+
+    /**
+     * Derives iOS CMCapture scene exposure statistics from Android Camera2 capture results.
+     * Uses the ISO 2720 exposure equation EV100 = log2(N^2 / t) - log2(ISO / 100) and
+     * Lux ~= 2.5 * 2^EV100, with hysteresis so auto-flash and auto-torch do not flicker.
+     */
+    static SceneMeta computeSceneMeta(long exposureTimeNs, int iso, float aperture,
+                                      int aeState, boolean prevDark) {
+        boolean aeStable = aeState == AE_STATE_CONVERGED
+                || aeState == AE_STATE_LOCKED
+                || aeState == AE_STATE_FLASH_REQUIRED;
+        boolean flashRequired = aeState == AE_STATE_FLASH_REQUIRED;
+        float fnum = (Float.isFinite(aperture) && aperture > 0.5f && aperture < 32.0f) ? aperture : 1.8f;
+
+        double ev100;
+        float expSec;
+        int agc;
+        if (exposureTimeNs > 0 && iso > 0) {
+            expSec = (float) (exposureTimeNs * 1e-9);
+            double ratio = ((double) fnum * (double) fnum) / Math.max(1e-6, (double) expSec);
+            ev100 = (Math.log(ratio) - Math.log(iso / 100.0)) / Math.log(2.0);
+            agc = Math.max(256, Math.min(16384, Math.round(256.0f * iso / 100.0f)));
+        } else {
+            ev100 = flashRequired ? 1.5 : (prevDark ? 2.5 : 7.0);
+            expSec = flashRequired ? (1.0f / 30.0f) : (1.0f / 100.0f);
+            agc = flashRequired ? 2048 : 256;
+        }
+
+        boolean dark;
+        if (flashRequired) {
+            dark = true;
+        } else if (prevDark) {
+            dark = ev100 <= DARK_EXIT_EV100;
+        } else {
+            dark = ev100 < DARK_ENTER_EV100;
+        }
+
+        double rawLux = 2.5 * Math.pow(2.0, Math.max(-4.0, Math.min(16.0, ev100)));
+        int lux = (int) Math.max(1L, Math.min(100000L, Math.round(rawLux)));
+        float snr;
+        if (dark) {
+            lux = Math.min(lux, 25);
+            // Keep below every lens's autoFlashNormalizedSNRThreshold (10 / 16 / 22).
+            double norm = Math.max(0.0, Math.min(1.0, (ev100 + 1.0) / (DARK_EXIT_EV100 + 1.0)));
+            snr = (float) (2.0 + 6.0 * norm);
+        } else {
+            lux = Math.max(lux, 150);
+            // Keep above every lens's autoFlashNormalizedSNRThreshold (10 / 16 / 22).
+            double norm = Math.max(0.0, Math.min(1.0, (ev100 - DARK_ENTER_EV100) / 8.0));
+            snr = (float) (28.0 + 32.0 * norm);
+        }
+
+        int flags = 0;
+        if (aeStable) flags |= SCENE_META_AE_STABLE;
+        if (dark) flags |= SCENE_META_DARK_SCENE | SCENE_META_AE_LIMITS_REACHED;
+        return new SceneMeta(flags, lux, snr, expSec, agc);
+    }
+
+    static boolean shouldSendSceneMeta(SceneMeta previous, SceneMeta current, int framesSinceSend) {
+        if (previous == null) return true;
+        if (previous.flags != current.flags) return true;
+        if (framesSinceSend >= 15) return true;
+        int diff = Math.abs(previous.lux - current.lux);
+        return diff > Math.max(10, previous.lux / 4);
+    }
+
+    static byte[] encodeSceneMeta(SceneMeta meta) {
+        ByteBuffer b = ByteBuffer.allocate(SCENE_META_PACKET_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        b.put((byte) FRAME_TAG_SCENE_META);
+        b.putInt(meta.flags);
+        b.putInt(meta.lux);
+        b.putFloat(meta.normalizedSnr);
+        b.putFloat(meta.exposureTimeSec);
+        b.putInt(meta.agc);
+        return b.array();
     }
 }

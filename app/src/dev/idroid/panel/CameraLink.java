@@ -76,6 +76,8 @@ final class CameraLink implements Closeable {
         final ArrayDeque<Integer> pendingStillShots = new ArrayDeque<>();
         // Camera handler only. Acquired JPEG stills still decoding or awaiting socket delivery.
         int inFlightJpegStills;
+        // Set by camera-peer when the guest opts in to tag-2 scene metadata packets.
+        volatile boolean sceneMetaEnabled;
         boolean asked; // UI thread only, once per guest connection
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
@@ -123,6 +125,7 @@ final class CameraLink implements Closeable {
     private Source activeSource;
     private boolean cameraHasAutoFocus;
     private boolean cameraHasFlash;
+    private float cameraAperture = 1.8f;
     private boolean stillReaderIsJpeg;
     private boolean previewDowngraded;
     private boolean stillDowngradedToYuv;
@@ -136,6 +139,12 @@ final class CameraLink implements Closeable {
     private Float zoomRatio;
     private int lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
     private int lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+    private CameraFlash.SceneMeta lastSceneMeta;
+    private CameraFlash.SceneMeta lastSentSceneMeta;
+    private int framesSinceSceneMeta;
+    private int unstableAeFrames;
+    private boolean lastKnownDarkScene;
+    private boolean lastDarkCameraFront;
     private boolean afTimeoutScheduled;
     private final Runnable afCaptureTimeout = this::firePendingAfCaptures;
     private volatile Float pendingGuestZoom;
@@ -161,6 +170,7 @@ final class CameraLink implements Closeable {
             if (ae != null) {
                 lastAeState = ae;
             }
+            maybeSendSceneMeta(result);
             if (waitingForAePrecapture) {
                 if (precaptureTriggerFrame >= 0 && result.getFrameNumber() >= precaptureTriggerFrame
                         && ae != null && CameraFlash.isAePrecaptureDone(ae)) {
@@ -304,6 +314,11 @@ final class CameraLink implements Closeable {
                 if (CameraFlash.isStillCommand(command)) {
                     final int flashMode = command;
                     handler.post(() -> captureStill(active, flashMode));
+                } else if (command == CameraFlash.CMD_ENABLE_SCENE_META) {
+                    active.sceneMetaEnabled = true;
+                    handler.post(() -> {
+                        if (activeClient == active) lastSentSceneMeta = null;
+                    });
                 } else if (command >= 128) {
                     int width = commands.readUnsignedShort(), height = commands.readUnsignedShort();
                     handler.post(() -> meter(active, command, width, height));
@@ -376,6 +391,10 @@ final class CameraLink implements Closeable {
         handler.removeCallbacks(retry);
         final int opened = generation;
         activeClient = client;
+        if (client.front != lastDarkCameraFront) {
+            lastKnownDarkScene = false;
+            lastDarkCameraFront = client.front;
+        }
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
         try {
@@ -406,6 +425,9 @@ final class CameraLink implements Closeable {
                         Float minFocus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
                         cameraHasAutoFocus = minFocus != null && minFocus > 0f;
                         cameraHasFlash = hasFlash;
+                        float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+                        cameraAperture = (apertures != null && apertures.length > 0 && apertures[0] > 0f)
+                                ? apertures[0] : 1.8f;
                         cameraRotation = rotation;
                         baseZoomRatio = source.zoom;
                         if (!client.front) {
@@ -721,7 +743,7 @@ final class CameraLink implements Closeable {
             if (!clear && (width == 0 || height == 0)) return;
             client.point.update(command, width, height);
         } else client.bias = command;
-        if (activeClient != client || session == null) return;
+        if (activeClient != client || session == null || activeFlashCaptureMode != 0) return;
         if (clear && client.scanning) {
             handler.removeCallbacks(releaseFocus);
             releaseFocus.run();
@@ -869,6 +891,10 @@ final class CameraLink implements Closeable {
         if (target == null) return;
         if (zoomRatio != null && Math.abs(zoomRatio - target) < 0.005f) return;
         zoomRatio = target;
+        if (activeFlashCaptureMode != 0) {
+            client.userGuestZoom = requested;
+            return;
+        }
         try {
             session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()),
                     previewCallback, handler);
@@ -1443,6 +1469,48 @@ final class CameraLink implements Closeable {
         if (!client.pendingStillShots.isEmpty()) drainDeferredStillShots(client);
     }
 
+    private void maybeSendSceneMeta(TotalCaptureResult result) {
+        Client client = activeClient;
+        if (client == null || current != client || closed || !client.sceneMetaEnabled
+                || client.sentPreview == null || activeFlashCaptureMode != 0 || torchOn) return;
+        boolean aeSettled = lastAeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                || lastAeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                || lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED;
+        if (!aeSettled) {
+            // Avoid overwriting persisted dark-scene metadata with un-converged AE frames
+            // right after a Video preview -> record stream reopen. Allow fallback after 10
+            // frames for HALs that always report AE_STATE_INACTIVE.
+            if (++unstableAeFrames < 10) return;
+        } else {
+            unstableAeFrames = 0;
+        }
+        Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+        Float aperture = result.get(CaptureResult.LENS_APERTURE);
+        boolean prevDark = lastSceneMeta != null ? lastSceneMeta.isDark() : lastKnownDarkScene;
+        CameraFlash.SceneMeta meta = CameraFlash.computeSceneMeta(
+                expNs != null ? expNs : 0L,
+                iso != null ? iso : 0,
+                aperture != null ? aperture : cameraAperture,
+                lastAeState,
+                prevDark);
+        lastSceneMeta = meta;
+        lastKnownDarkScene = meta.isDark();
+        framesSinceSceneMeta++;
+        if (!CameraFlash.shouldSendSceneMeta(lastSentSceneMeta, meta, framesSinceSceneMeta)) return;
+        lastSentSceneMeta = meta;
+        framesSinceSceneMeta = 0;
+        byte[] packet = CameraFlash.encodeSceneMeta(meta);
+        sender.post(() -> {
+            if (current != client || closed) return;
+            try {
+                client.socket.getOutputStream().write(packet);
+            } catch (IOException e) {
+                disconnect(client.socket);
+            }
+        });
+    }
+
     private void setTorch(boolean on) {
         handler.post(() -> {
             if (activeClient == null) return;
@@ -1499,6 +1567,10 @@ final class CameraLink implements Closeable {
         waitingForAePrecapture = false;
         precaptureTriggerFrame = -1;
         lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+        lastSceneMeta = null;
+        lastSentSceneMeta = null;
+        framesSinceSceneMeta = 0;
+        unstableAeFrames = 0;
         if (activeClient != null) activeClient.previewFlashTimestamp = 0;
         activeClient = null;
         activeSource = null;

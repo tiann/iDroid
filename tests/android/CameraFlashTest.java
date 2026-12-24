@@ -2,6 +2,9 @@
 
 package dev.idroid.panel;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
 /**
  * Host JVM unit tests for CameraFlash wire commands, AE/flash mode selection,
  * and AE precapture rules.
@@ -22,7 +25,7 @@ public final class CameraFlashTest {
         check(!CameraFlash.isStillCommand(2), "2 is CameraMetering.CLEAR_POINT, not still");
         check(CameraFlash.isStillCommand(CameraFlash.CMD_STILL_FLASH_ON), "3 is flash on");
         check(CameraFlash.isStillCommand(CameraFlash.CMD_STILL_FLASH_AUTO), "4 is flash auto");
-        check(!CameraFlash.isStillCommand(5), "5 is not a still command");
+        check(!CameraFlash.isStillCommand(CameraFlash.CMD_ENABLE_SCENE_META), "5 is scene meta, not still");
     }
 
     private static void testAeAndFlashModes() {
@@ -80,10 +83,62 @@ public final class CameraFlashTest {
         check(CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_INACTIVE), "INACTIVE is done");
     }
 
+    private static void testSceneMetaComputationAndEncoding() {
+        // Bright room (f/1.6, 1/100s, ISO 100 -> EV100 ~= 8.0, Lux ~= 640): not dark, high SNR.
+        CameraFlash.SceneMeta bright = CameraFlash.computeSceneMeta(
+                10_000_000L, 100, 1.6f, CameraFlash.AE_STATE_CONVERGED, false);
+        check(!bright.isDark(), "bright room is not dark");
+        check((bright.flags & CameraFlash.SCENE_META_AE_STABLE) != 0, "converged AE is stable");
+        check((bright.flags & CameraFlash.SCENE_META_AE_LIMITS_REACHED) == 0, "bright room not at AE limits");
+        check(bright.lux >= 400, "bright room lux >= 400");
+        check(bright.normalizedSnr > 22.0f, "bright room SNR exceeds all lens thresholds");
+        check(bright.agc == 256, "ISO 100 -> AGC 256");
+
+        // Dark room (f/1.6, 1/30s, ISO 3200 -> EV100 ~= 1.26, Lux ~= 6): dark, low SNR, AE limits.
+        CameraFlash.SceneMeta dark = CameraFlash.computeSceneMeta(
+                33_333_333L, 3200, 1.6f, CameraFlash.AE_STATE_CONVERGED, false);
+        check(dark.isDark(), "dark room enters dark scene");
+        check((dark.flags & CameraFlash.SCENE_META_AE_LIMITS_REACHED) != 0, "dark scene marks AE limits");
+        check(dark.lux <= 25, "dark room lux <= 25");
+        check(dark.normalizedSnr < 10.0f, "dark room SNR below all lens thresholds");
+        check(dark.agc == 8192, "ISO 3200 -> AGC 8192");
+
+        // Hysteresis zone (f/1.6, 1/30s, ISO 500 -> EV100 ~= 3.94): stays in previous state.
+        CameraFlash.SceneMeta stayBright = CameraFlash.computeSceneMeta(
+                33_333_333L, 500, 1.6f, CameraFlash.AE_STATE_CONVERGED, false);
+        check(!stayBright.isDark(), "hysteresis keeps bright scene bright");
+        CameraFlash.SceneMeta stayDark = CameraFlash.computeSceneMeta(
+                33_333_333L, 500, 1.6f, CameraFlash.AE_STATE_CONVERGED, true);
+        check(stayDark.isDark(), "hysteresis keeps dark scene dark");
+
+        // FLASH_REQUIRED forces dark even without sensor exposure metadata.
+        CameraFlash.SceneMeta flashReq = CameraFlash.computeSceneMeta(
+                0L, 0, 0f, CameraFlash.AE_STATE_FLASH_REQUIRED, false);
+        check(flashReq.isDark() && flashReq.normalizedSnr < 10.0f, "FLASH_REQUIRED forces dark scene");
+
+        // Wire encoding matches provider.m's packed SceneMeta layout (1 + 20 bytes).
+        byte[] pkt = CameraFlash.encodeSceneMeta(dark);
+        check(pkt.length == CameraFlash.SCENE_META_PACKET_BYTES, "packet length is 21 bytes");
+        ByteBuffer bb = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
+        check(bb.get() == CameraFlash.FRAME_TAG_SCENE_META, "tag byte is 2");
+        check(bb.getInt() == dark.flags, "encoded flags");
+        check(bb.getInt() == dark.lux, "encoded lux");
+        check(Math.abs(bb.getFloat() - dark.normalizedSnr) < 1e-6f, "encoded snr");
+        check(Math.abs(bb.getFloat() - dark.exposureTimeSec) < 1e-6f, "encoded exposureTimeSec");
+        check(bb.getInt() == dark.agc, "encoded agc");
+
+        // Throttling: state change always sends; identical state waits 15 frames.
+        check(CameraFlash.shouldSendSceneMeta(null, bright, 0), "first packet always sends");
+        check(!CameraFlash.shouldSendSceneMeta(bright, bright, 5), "unchanged state throttled");
+        check(CameraFlash.shouldSendSceneMeta(bright, bright, 15), "periodic refresh after 15 frames");
+        check(CameraFlash.shouldSendSceneMeta(bright, dark, 1), "dark transition sends immediately");
+    }
+
     public static void main(String[] args) {
         testCommands();
         testAeAndFlashModes();
         testPrecaptureRules();
+        testSceneMetaComputationAndEncoding();
         if (failures != 0) {
             System.err.println(failures + " CameraFlashTest failure(s)");
             System.exit(1);

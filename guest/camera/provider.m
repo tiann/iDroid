@@ -37,6 +37,20 @@ extern bool cameraEncoderStarting(void);
 #define CAMERA_CMD_STILL_FLASH_OFF 1u
 #define CAMERA_CMD_STILL_FLASH_ON 3u
 #define CAMERA_CMD_STILL_FLASH_AUTO 4u
+#define CAMERA_CMD_ENABLE_SCENE_META 5u
+
+#define CAMERA_FRAME_TAG_SCENE_META 2u
+#define SCENE_META_AE_STABLE (1u << 0)
+#define SCENE_META_AE_LIMITS_REACHED (1u << 1)
+#define SCENE_META_DARK_SCENE (1u << 2)
+
+struct __attribute__((packed)) SceneMeta {
+  uint32_t flags;
+  int32_t lux;
+  float normalizedSnr;
+  float exposureTimeSec;
+  int32_t agc;
+};
 
 struct __attribute__((packed)) TorchRequest {
   uint32_t magic;
@@ -82,6 +96,7 @@ struct StreamState {
   bool pumping;
   pthread_t pumpThread;
   bool hasPumpThread;
+  struct SceneMeta sceneMeta;
 };
 
 static uint64_t torch_now_ns(void) {
@@ -775,8 +790,18 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   pthread_mutex_unlock(&state->lock);
 
   struct FrameSize sizes[2];
+  if (active) {
+    const uint8_t enableMeta = CAMERA_CMD_ENABLE_SCENE_META;
+    ssize_t en;
+    do {
+      en = send(fd, &enableMeta, 1, MSG_DONTWAIT);
+    } while (en < 0 && errno == EINTR);
+  }
   if (active && read_all(fd, sizes, sizeof(sizes)) &&
       supported_size(sizes[0]) && supported_size(sizes[1])) {
+    pthread_mutex_lock(&state->lock);
+    struct SceneMeta sceneMeta = state->sceneMeta;
+    pthread_mutex_unlock(&state->lock);
     size_t capacity = MAX((size_t)sizes[0].width * sizes[0].height,
                           (size_t)sizes[1].width * sizes[1].height);
     buf = malloc(8 + capacity * 3 / 2);
@@ -791,7 +816,19 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     int drainFrames = 0;
     while (buf && active) {
       uint8_t tag = 0;
-      if (!read_all(fd, &tag, 1) || tag > 1) break;
+      if (!read_all(fd, &tag, 1)) break;
+      if (tag == CAMERA_FRAME_TAG_SCENE_META) {
+        struct SceneMeta nextMeta;
+        if (!read_all(fd, &nextMeta, sizeof(nextMeta))) break;
+        if (isfinite(nextMeta.normalizedSnr) && isfinite(nextMeta.exposureTimeSec)) {
+          sceneMeta = nextMeta;
+          pthread_mutex_lock(&state->lock);
+          state->sceneMeta = nextMeta;
+          pthread_mutex_unlock(&state->lock);
+        }
+        continue;
+      }
+      if (tag > 1) break;
       int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
       if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
       @autoreleasepool {
@@ -853,8 +890,29 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
                                   kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                                   kCVAttachmentMode_ShouldPropagate);
+          bool aeStable = (sceneMeta.flags & SCENE_META_AE_STABLE) != 0;
+          bool aeLimits = (sceneMeta.flags & SCENE_META_AE_LIMITS_REACHED) != 0;
+          bool darkScene = (sceneMeta.flags & SCENE_META_DARK_SCENE) != 0;
+          CFDictionaryRef ptsDict = CMTimeCopyAsDictionary(pts, kCFAllocatorDefault);
+          NSMutableDictionary *metadata = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"PortType" : (NSString *)port,
+            @"LuxLevel" : @(sceneMeta.lux),
+            @"NormalizedSNR" : @(sceneMeta.normalizedSnr),
+            @"NormalizedSNRQsum" : @(sceneMeta.normalizedSnr),
+            @"SNR" : @(sceneMeta.normalizedSnr),
+            @"ExposureTime" : @((double)sceneMeta.exposureTimeSec),
+            @"AGC" : @(sceneMeta.agc),
+            @"AEStable" : @(aeStable),
+            @"AELimitsReached" : @(aeLimits),
+            @"AEAverage" : @(darkScene ? 40 : 128),
+            @"AETarget" : @128
+          }];
+          if (ptsDict) {
+            metadata[@"OriginalPresentationTimeStamp"] = (id)ptsDict;
+            CFRelease(ptsDict);
+          }
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
-                                (CFTypeRef) @{@"PortType" : (NSString *)port},
+                                (CFTypeRef)metadata,
                                 kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
           if (output == outputs.firstObject)
@@ -1067,6 +1125,8 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
+    state->sceneMeta = (struct SceneMeta){
+        SCENE_META_AE_STABLE, 400, 32.0f, 1.0f / 100.0f, 256};
     [streams addObject:(id)stream];
     CFRelease(stream);
   }
