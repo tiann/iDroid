@@ -116,6 +116,14 @@ bool init_root_cache_gen(std::atomic<uint32_t>* fallback_gen = nullptr);
 void invalidate_sys_cache();
 // Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.
 void maybe_invalidate_sys_cache_host(const char* host_path);
+// Hooks installed by bsd_fs.cpp to map backed runtime volumes (e.g. CoreSimulator images
+// stored once under .idroid-cache/<key>) between guest mount points and their backing host path.
+extern bool (*g_volume_to_host)(const char* guest, char* host);
+extern bool (*g_volume_host_to_guest)(const char* host, char* guest);
+// Maps a resolved guest path to its host path.
+bool to_host(const char* guest, char* host);
+// Converts an absolute host path to its guest path.
+bool host_to_guest(const char* host_path, char* guest_out);
 
 // Strips root() from host_path when host_path is root() itself or a descendant under root()/.
 inline bool strip_root(const char* host_path, char* guest_out) {
