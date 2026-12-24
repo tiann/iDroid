@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
     else if (!strcmp(argv[i], "--av1-decoder")) avc::requested |= avc::kAv1;
+    else if (!strcmp(argv[i], "--call-trace")) setenv("IDROID_CALL_TRACE", "1", 1);
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&

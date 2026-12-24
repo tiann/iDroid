@@ -1149,12 +1149,47 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   if (n) logf("    strings: %s", out);
 }
 
+
+// Only inspect inline requests to launchd. Never print arbitrary guest data.
+static bool g_call_trace = false;
+static void trace_callservices_message(const Msg* m, const Port& dest) {
+  if (!g_call_trace || dest.recv_task < 0 || !m->body || !m->body_len ||
+      g->tasks[dest.recv_task].pid != 1) return;
+  static std::atomic<unsigned> printed{0};
+  if (printed.load(std::memory_order_relaxed) >= 256) return;
+  // Names observed in the original iPhone 27.2.1 launchd cache.
+  static constexpr const char* markers[] = {
+      "com.apple.telephonyutilities.callservicesdaemon.callprovidermanager",
+      "com.apple.telephonyutilities.callservicesdaemon.callstatecontroller",
+      "com.apple.telephonyutilities.callservicesdaemon.voip",
+      "com.apple.callkit.callcontrollerhost",
+      "com.apple.callkit.callsourcehost",
+      "com.apple.callkit.service",
+      "com.apple.conversation.dialing",
+      "com.apple.telephonyutilities.callservicesd",
+      "com.apple.CommCenter"};
+  const size_t n = m->body_len < 8192 ? m->body_len : 8192;
+  for (size_t i = 0; i < n; ++i) {
+    if (m->body[i] != 'c') continue;
+    for (const char* marker : markers) {
+      const size_t len = strlen(marker);
+      if (len > n - i || memcmp(m->body + i, marker, len) != 0) continue;
+      if (i + len == n ? n != m->body_len : m->body[i + len] != 0) continue;
+      if (printed.fetch_add(1, std::memory_order_relaxed) < 256)
+        logf("call-trace marker=%s pid=%d msg=%u", marker, static_cast<int>(m->sender_pid),
+             static_cast<unsigned>(m->id));
+      return;
+    }
+  }
+}
+
 void enqueue(uint32_t id, Msg* m) {
   Port& p = g->ports[id];
   if (!p.alive) {
     destroy_msg(m);
     return;
   }
+  trace_callservices_message(m, p);
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
   if (log_on(Log::kTrap)) log_message_strings(m);
@@ -2455,6 +2490,8 @@ int new_task(int32_t pid) {
 // ---- public -------------------------------------------------------------------------------
 
 void init(int32_t pid) {
+  const char* trace = getenv("IDROID_CALL_TRACE");
+  g_call_trace = trace && !strcmp(trace, "1");
   g = shm::make<Ipc>();
   g_names_all = shm::make<Entry>(static_cast<size_t>(kMaxTasks) * kMaxNames);
   g_rev_all = shm::make<uint32_t>(static_cast<size_t>(kMaxTasks) * kMaxPorts);
