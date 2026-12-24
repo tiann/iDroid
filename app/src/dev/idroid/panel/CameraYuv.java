@@ -7,6 +7,18 @@ import java.nio.ByteBuffer;
 /** Packs Camera2 YUV_420_888 into the guest's NV12 frame. One scratch buffer per reader. */
 final class CameraYuv {
     private static final int ROWS = 16;
+    private static volatile boolean nativeLoaded;
+    static {
+        try {
+            System.loadLibrary("idroidpanel");
+            nativeLoaded = true;
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    static void enableNativeForTest() {
+        nativeLoaded = true;
+    }
+
     private final int width, height, rotation;
     private final byte[] scratch;
 
@@ -19,6 +31,15 @@ final class CameraYuv {
 
     void copy(byte[] dst, int start, ByteBuffer y, int yRow, int yPixel,
               ByteBuffer u, int uRow, int uPixel, ByteBuffer v, int vRow, int vPixel) {
+        if (nativeLoaded && rotation == 0 && yPixel == 1 && uPixel == vPixel && (uPixel == 1 || uPixel == 2)
+                && y.isDirect() && u.isDirect() && v.isDirect()
+                && packNv12(dst, start,
+                            y, y.position(), y.limit(), yRow,
+                            u, u.position(), u.limit(), uRow, uPixel,
+                            v, v.position(), v.limit(), vRow, vPixel,
+                            width, height)) {
+            return;
+        }
         int uv = start + width * height;
         plane(y, yRow, yPixel, dst, start, width, height, 1);
         if ((rotation == 0 || rotation == 180) && uPixel == vPixel && (uPixel == 1 || uPixel == 2)) {
@@ -54,6 +75,11 @@ final class CameraYuv {
     // On ART, DirectByteBuffer.equals can make two JNI calls per chroma byte.
     // Check the same span in one call, including non-aliasing views and padding.
     private static native boolean sameBytes(ByteBuffer a, int first, ByteBuffer b, int second, int length);
+    private static native boolean packNv12(byte[] dst, int start,
+            ByteBuffer y, int yPos, int yLim, int yRow,
+            ByteBuffer u, int uPos, int uLim, int uRow, int uPixel,
+            ByteBuffer v, int vPos, int vLim, int vRow, int vPixel,
+            int width, int height);
 
     // A stride and a few samples cannot distinguish NV12 from separate planes
     // with flat regions. Check every byte used in place of V, without moving

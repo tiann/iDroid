@@ -143,6 +143,7 @@ public final class CameraYuvTest {
         if (args.length == 1) {
             System.load(args[0]);
             nativeAvailable = true;
+            CameraYuv.enableNativeForTest();
         }
         separateChroma();
         argbToNv12AndExif();

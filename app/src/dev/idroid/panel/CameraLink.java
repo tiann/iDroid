@@ -256,6 +256,9 @@ final class CameraLink implements Closeable {
             }
             if (mode != 5 && mode != 6 && mode != 7) return;
             socket.setSoTimeout(0);
+            // A 1920x1440 NV12 frame is ~4.15 MB; enlarge the send buffer where permitted so
+            // high-resolution preview writes require fewer kernel wakeups and copies.
+            try { socket.setSendBufferSize(4 * 1024 * 1024); } catch (IOException ignored) {}
             client = new Client(socket, mode == 7, mode == 6);
             Client previous;
             List<LocalSocket> staleZoomPeers = null;
@@ -1136,17 +1139,26 @@ final class CameraLink implements Closeable {
     private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
         int payload = 1 + Long.BYTES;
-        byte[] frame = new byte[payload + width * height * 3 / 2];
+        int frameBytes = payload + width * height * 3 / 2;
+        // Double-buffer preview frames so YUV packing overlaps with the LocalSocket write.
+        // Still readers remain single-buffered.
+        int slots = tag == 0 ? 2 : 1;
+        byte[][] frames = new byte[slots][frameBytes];
+        ByteBuffer[] headers = new ByteBuffer[slots];
+        for (int i = 0; i < slots; i++) {
+            frames[i][0] = (byte) tag;
+            headers[i] = ByteBuffer.wrap(frames[i]).order(ByteOrder.LITTLE_ENDIAN);
+        }
         CameraYuv yuv = new CameraYuv(width, height, rotation);
-        frame[0] = (byte) tag;
-        ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
         // acquireLatestImage needs two free slots in addition to the waiting preview.
         int maxImages = tag == 1 ? 2 : 3;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
             private boolean sending;
-            private Image pending;
-            private boolean shotAtAcquisition;
+            private int sendSlot;
+            private boolean hasReady;
+            private int readySlot;
+            private boolean readyIsShot;
 
             @Override public void onImageAvailable(ImageReader source) {
                 if (current != client || (source != reader && source != stillReader)) return;
@@ -1154,18 +1166,29 @@ final class CameraLink implements Closeable {
                 Image next = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage();
                 if (next == null) return;
                 // A preview waiting on the socket cannot satisfy a later shutter request.
-                shotAtAcquisition = client.pendingPreviewShots > 0;
+                boolean shot = tag == 0 && client.pendingPreviewShots > 0;
                 if (sending) {
-                    // A short socket stall shouldn't cost the recorder a frame. On
-                    // longer stalls keep draining Camera2 and replace stale previews.
-                    if (pending != null) pending.close();
-                    pending = next;
+                    // Pack the latest preview into the idle ping-pong slot while the socket writes
+                    // the other slot, and release the Camera2 Image immediately.
+                    if (hasReady && readyIsShot) {
+                        next.close();
+                        return;
+                    }
+                    int slot = 1 - sendSlot;
+                    pack(slot, next, shot);
+                    readySlot = slot;
+                    readyIsShot = shot;
+                    hasReady = true;
                     return;
                 }
-                send(source, next);
+                int slot = 0;
+                pack(slot, next, shot);
+                dispatch(source, slot);
             }
 
-            private void send(ImageReader source, Image next) {
+            private void pack(int slot, Image next, boolean shot) {
+                byte[] frame = frames[slot];
+                ByteBuffer header = headers[slot];
                 try (Image image = next) {
                     retries = errors = 0;
                     header.putLong(1, image.getTimestamp());
@@ -1176,25 +1199,32 @@ final class CameraLink implements Closeable {
                             u.getBuffer(), u.getRowStride(), u.getPixelStride(),
                             v.getBuffer(), v.getRowStride(), v.getPixelStride());
                     if (tag == 0) {
-                        frame[0] = 0;
-                        if (shotAtAcquisition) {
-                            frame[0] = 1;
-                            client.pendingPreviewShots--;
-                        }
+                        frame[0] = (byte) (shot ? 1 : 0);
                     }
                 }
+            }
+
+            private void dispatch(ImageReader source, int slot) {
+                byte[] frame = frames[slot];
+                // Decrement only when the tagged preview still is actually dispatched, so a
+                // camera release/pause before completion never loses a queued shutter.
+                if (tag == 0 && frame[0] == 1 && client.pendingPreviewShots > 0) {
+                    client.pendingPreviewShots--;
+                }
+                sendSlot = slot;
                 sending = true;
                 sender.post(() -> {
                     try { out.write(frame); }
                     catch (IOException e) { disconnect(client.socket); }
                     handler.post(() -> {
                         sending = false;
-                        if (tag == 1) onImageAvailable(source);
-                        else if (pending != null) {
-                            Image latest = pending;
-                            pending = null;
-                            if (current == client && source == reader) send(source, latest);
-                            else latest.close();
+                        if (tag == 1) {
+                            onImageAvailable(source);
+                        } else if (hasReady) {
+                            int nextSlot = readySlot;
+                            hasReady = false;
+                            readyIsShot = false;
+                            if (current == client && source == reader) dispatch(source, nextSlot);
                         }
                     });
                 });

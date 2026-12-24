@@ -67,12 +67,13 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
 - (CMSampleBufferRef)copyPreview:(CMSampleBufferRef)sample image:(CVPixelBufferRef)source {
   size_t width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source);
   if (!_pool || width != _width || height != _height) {
+    NSDictionary *poolAttrs = @{(id)kCVPixelBufferPoolMinimumBufferCountKey: @4};
     NSDictionary *attributes = @{(id)kCVPixelBufferWidthKey: @(width),
                                  (id)kCVPixelBufferHeightKey: @(height),
                                  (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
                                  (id)kCVPixelBufferIOSurfacePropertiesKey: [NSDictionary dictionary]};
     CVPixelBufferPoolRef pool = NULL;
-    if (CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)attributes, &pool)) return NULL;
+    if (CVPixelBufferPoolCreate(NULL, (CFDictionaryRef)poolAttrs, (CFDictionaryRef)attributes, &pool)) return NULL;
     if (_pool) CVPixelBufferPoolRelease(_pool);
     _pool = pool;
     _width = width;
