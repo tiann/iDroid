@@ -155,6 +155,27 @@ jobs:
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
 
+      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
+      # alike, and only after `ios` passed. Before all that builds, so that a step that fails
+      # below does not lose them: on main, every pull request would then wait for a Mac to make
+      # them again. Kept parts that went between ios-kept's look and this (GitHub drops old
+      # caches) leave no artifact to take either, and the download fails: run it again.
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: ios
+          path: build/ios
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+
       - name: Toolchains
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -245,25 +266,6 @@ jobs:
       - name: ikernel
         run: scripts/build.sh
 
-      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
-      # alike, and only after `ios` passed. Kept parts that went between ios-kept's look and this
-      # (GitHub drops old caches) leave no artifact to take either, and the download fails: run
-      # it again.
-      - uses: actions/cache/restore@v6
-        id: kept
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          name: ios
-          path: build/ios
-      - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
       - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
           tar -xf build/ios/ios.tar -C build
