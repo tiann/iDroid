@@ -12,7 +12,7 @@ T="$O/idroid-callservices.new"
 rm -f "$T"
 trap 'rm -f "$T"' EXIT
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall -fobjc-arc \
-  -framework Foundation -lxpc guest/callservices/idroid-callservices.m -o "$T"
+  -framework Foundation guest/callservices/idroid-callservices.m -o "$T"
 codesign -f -s - --entitlements guest/callservices/entitlements.plist "$T"
 mv "$T" "$O/idroid-callservices"
 ls -l "$O/idroid-callservices"
