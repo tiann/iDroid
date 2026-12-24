@@ -1550,6 +1550,7 @@ Sys do_fcntl(const uint64_t* a) {
       if (flags < 0) return Sys::fail(d::err(errno));
       if (!copy_in(&range, arg, sizeof range)) return Sys::fail(d::EFAULT_);
       if ((flags & O_ACCMODE) == O_RDONLY || range.flags || is_log_file(fd)) return Sys::fail(d::EPERM_);
+      if (sandbox::fd_denied(fd, true)) return Sys::fail(d::EPERM_);
       if (d::is_read_only_fd(fd)) return Sys::fail(d::EROFS_);
       struct stat st;
       if (fstat(fd, &st)) return Sys::fail(d::err(errno));
@@ -2630,6 +2631,10 @@ int spawn_open(const char* name, int flags, unsigned mode) {
   // /Volumes opened through its pinned folder with nothing held (pin_volume_path).
   bool created = false;
   if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) {
+    if (sandbox::host_path_denied(name, true)) {
+      errno = EPERM;
+      return -1;
+    }
     VolumePin pin(name);
     if (pin.fd == -2) {
       errno = pin.err;
