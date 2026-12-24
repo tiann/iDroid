@@ -1457,9 +1457,13 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
   switch (cmd) {
     case 0x80206910u:  // SIOCSIFFLAGS
     case 0x8040691au:  // SIOCAIFADDR
-    case 0x8080691au:  // SIOCAIFADDR_IN6
+    case 0x8080691au: {  // SIOCAIFADDR_IN6
+      char ifname[16] = {};
+      if (arg && trap::copy_in(ifname, arg, sizeof ifname) && strncmp(ifname, "utun", 4) == 0)
+        return false;
       *out = Sys::ok();
       return true;
+    }
     default:
       return false;
   }

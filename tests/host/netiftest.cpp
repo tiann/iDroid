@@ -18,7 +18,7 @@ bool powered() { return false; }
 bool associated() { return false; }
 }
 namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
-namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
+namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } const char* shm_dir() { return "/tmp"; } }
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }

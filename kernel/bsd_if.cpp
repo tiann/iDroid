@@ -23,6 +23,7 @@
 #include "network_route.h"
 #include "proc.h"
 #include "trap.h"
+#include "utun.h"
 #include "wifi.h"
 
 namespace idroid::trap {
@@ -309,6 +310,29 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
             htonl(0x7f000001u), htonl(0xff000000u), false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+  for (const auto& u : utun::list_interfaces()) {
+    append_if(static_cast<uint16_t>(u.guest_index), u.name.c_str(), 0x01 /* IFT_OTHER */,
+              static_cast<int32_t>(u.flags), static_cast<int32_t>(u.mtu), nullptr, 0,
+              u.has_ipv4, u.ipv4, u.mask, false);
+    if ((af == 0 || af == 30) && (!idx_filter || idx_filter == static_cast<int>(u.guest_index))) {
+      for (const auto& v6 : u.ipv6) {
+        constexpr size_t amsg_len = 20 + 2 * 28;
+        size_t abase = out.size();
+        out.resize(abase + amsg_len, 0);
+        uint8_t* a = out.data() + abase;
+        uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+        memcpy(a + 0, &alen16, 2);
+        a[2] = 5;
+        a[3] = 0x0c;  // RTM_NEWADDR
+        int32_t aaddrs = 0x04 | 0x20;
+        memcpy(a + 4, &aaddrs, 4);
+        uint16_t uidx = static_cast<uint16_t>(u.guest_index);
+        memcpy(a + 12, &uidx, 2);
+        put_sin6(a + 20, v6.mask, 0);
+        put_sin6(a + 48, v6.addr, v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80 ? uidx : 0);
+      }
+    }
+  }
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -366,6 +390,8 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
   if (n == 5 && name[3] == 1 && name[4] == 1) {
     int32_t ifcount = 4;
+    for (const auto& u : utun::list_interfaces())
+      if (static_cast<int32_t>(u.guest_index) > ifcount) ifcount = static_cast<int32_t>(u.guest_index);
     return read_blob(&ifcount, sizeof ifcount, oldp, oldlenp);
   }
   const NetIfInfo info = net_if_info();
@@ -387,16 +413,35 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     memcpy(d + 8, &mtu, 4);
     if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
+  auto append_utun_mib = [&](std::vector<uint8_t>& dst, const utun::IfInfo& u) {
+    constexpr size_t kSize = 180;
+    size_t base = dst.size();
+    dst.resize(base + kSize, 0);
+    uint8_t* p = dst.data() + base;
+    memcpy(p, u.name.c_str(), std::min<size_t>(u.name.size(), 15));
+    memcpy(p + 20, &u.flags, 4);
+    uint8_t* d = p + 52;
+    d[0] = 0x01;  // IFT_OTHER
+    memcpy(d + 8, &u.mtu, 4);
+  };
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
-    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
     std::vector<uint8_t> out;
-    append_mib(out, name[4]);
-    return read_blob(out.data(), out.size(), oldp, oldlenp);
+    if (name[4] == 1 || name[4] == 4) {
+      append_mib(out, name[4]);
+      return read_blob(out.data(), out.size(), oldp, oldlenp);
+    }
+    utun::IfInfo u{};
+    if (utun::lookup_by_guest_index(static_cast<uint32_t>(name[4]), &u)) {
+      append_utun_mib(out, u);
+      return read_blob(out.data(), out.size(), oldp, oldlenp);
+    }
+    return Sys::fail(d::ENOENT_);
   }
   if (n == 6 && name[3] == 3 && name[4] == 0 && name[5] == 1) {  // IFMIB_IFALLDATA, 0, IFDATA_GENERAL
     std::vector<uint8_t> out;
     append_mib(out, 1);
     append_mib(out, 4);
+    for (const auto& u : utun::list_interfaces()) append_utun_mib(out, u);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
   }
   return Sys::fail(d::ENOENT_);
@@ -425,6 +470,9 @@ Sys net_route_write(int fd, uint64_t buf, size_t len) {
   uint16_t size;
   memcpy(&size, packet.data(), 2);
   if (size != len || packet[2] != 5) return Sys::fail(d::EINVAL_);
+  if (int e = utun::apply_route_message(packet.data(), len)) {
+    return Sys::fail(d::err(e));
+  }
   packet[8] |= 0x40;  // RTF_DONE
   int32_t pid = proc::self_pid();
   memcpy(packet.data() + 16, &pid, 4);
@@ -540,6 +588,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     return true;
   }
   if ((cmd & 0xff00u) != ('i' << 8)) return false;
+  if (utun::handle_ioctl(cmd, arg, out)) return true;
   int type;
   socklen_t size = sizeof type;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) {

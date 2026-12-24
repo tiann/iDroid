@@ -178,6 +178,8 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 bool local_dgram(int fd);
+bool net_ctl_fd(int fd);
+Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
                             size_t stage_cap, size_t* out_len);
 int net_lo_closing(int fd);
@@ -2917,6 +2919,128 @@ int main() {
       }
 
       munmap(noacc, 2 * pg);
+    }
+  }
+
+  // netagent control socket (id=4): REGISTER -> GET -> UNREGISTER -> GET empty.
+  {
+    trap::Sys s = call(B_socket, {32 /* PF_SYSTEM */, SOCK_DGRAM, 2 /* SYSPROTO_CONTROL */});
+    check("PF_SYSTEM netagent socket opens", !s.err);
+    if (!s.err) {
+      int nfd = static_cast<int>(s.v0);
+      uint8_t sctl[32] = {};
+      sctl[0] = 32;
+      sctl[1] = 32;  // AF_SYSTEM
+      uint32_t ctl_id = 4;  // com.apple.net.netagent
+      memcpy(sctl + 4, &ctl_id, 4);
+      memcpy(gmem + kAddr, sctl, sizeof sctl);
+      trap::Sys cr = call(B_connect, {uint64_t(nfd), G(kAddr), sizeof sctl});
+      check("netagent control socket connects and activates net_ctl_fd",
+            !cr.err && trap::net_ctl_fd(nfd));
+
+      struct NetagentHdr {
+        uint8_t type;
+        uint8_t flags;
+        uint16_t pad;
+        uint32_t id;
+        uint32_t error;
+        uint32_t payload_len;
+      };
+      const char payload[] = "vpn-agent";
+      uint8_t msg[sizeof(NetagentHdr) + sizeof(payload)] = {};
+      NetagentHdr req{1 /* REGISTER */, 0, 0, 42, 0, sizeof(payload)};
+      memcpy(msg, &req, sizeof req);
+      memcpy(msg + sizeof req, payload, sizeof payload);
+      trap::Sys wr = trap::net_ctl_write(nfd, msg, sizeof msg);
+      uint8_t rbuf[64] = {};
+      ssize_t rn = recv(nfd, rbuf, sizeof rbuf, MSG_DONTWAIT);
+      NetagentHdr rh{};
+      if (rn >= static_cast<ssize_t>(sizeof rh)) memcpy(&rh, rbuf, sizeof rh);
+      check("netagent REGISTER returns response header",
+            !wr.err && rn == static_cast<ssize_t>(sizeof rh) &&
+                rh.type == 1 && rh.flags == 1 && rh.id == 42 && rh.error == 0);
+
+      NetagentHdr get_req{4 /* GET */, 0, 0, 43, 0, 0};
+      wr = trap::net_ctl_write(nfd, &get_req, sizeof get_req);
+      rn = recv(nfd, rbuf, sizeof rbuf, MSG_DONTWAIT);
+      if (rn >= static_cast<ssize_t>(sizeof rh)) memcpy(&rh, rbuf, sizeof rh);
+      check("netagent GET returns registered payload",
+            !wr.err && rn == static_cast<ssize_t>(sizeof rh + sizeof payload) &&
+                rh.type == 4 && rh.flags == 1 && rh.id == 43 &&
+                rh.payload_len == sizeof(payload) &&
+                memcmp(rbuf + sizeof rh, payload, sizeof payload) == 0);
+
+      NetagentHdr unreg{2 /* UNREGISTER */, 0, 0, 44, 0, 0};
+      wr = trap::net_ctl_write(nfd, &unreg, sizeof unreg);
+      rn = recv(nfd, rbuf, sizeof rbuf, MSG_DONTWAIT);
+      check("netagent UNREGISTER succeeds", !wr.err && rn == static_cast<ssize_t>(sizeof rh));
+
+      wr = trap::net_ctl_write(nfd, &get_req, sizeof get_req);
+      rn = recv(nfd, rbuf, sizeof rbuf, MSG_DONTWAIT);
+      if (rn >= static_cast<ssize_t>(sizeof rh)) memcpy(&rh, rbuf, sizeof rh);
+      check("netagent GET after UNREGISTER returns empty payload",
+            !wr.err && rn == static_cast<ssize_t>(sizeof rh) && rh.payload_len == 0);
+
+      trap::net_fd_closed(nfd);
+      close(nfd);
+    }
+  }
+
+  // necp_session_open + necp_session_action(POLICY_ADD / POLICY_LIST_ALL).
+  {
+    trap::Sys so = call(B_necp_session_open, {});
+    check("necp_session_open returns valid descriptor", !so.err);
+    if (!so.err) {
+      int sfd = static_cast<int>(so.v0);
+      *P<uint32_t>(kData) = 0;
+      trap::Sys a1 = call(B_necp_session_action, {uint64_t(sfd), 1 /* POLICY_ADD */, 0, 0, G(kData), 4});
+      uint32_t id1 = *P<uint32_t>(kData);
+      trap::Sys a2 = call(B_necp_session_action, {uint64_t(sfd), 1 /* POLICY_ADD */, 0, 0, G(kData), 4});
+      uint32_t id2 = *P<uint32_t>(kData);
+      check("necp_session_action POLICY_ADD assigns increasing policy IDs",
+            !a1.err && !a2.err && id1 >= 1 && id2 == id1 + 1);
+      trap::Sys al = call(B_necp_session_action, {uint64_t(sfd), 5 /* POLICY_LIST_ALL */, 0, 0, G(kData), 4});
+      check("necp_session_action POLICY_LIST_ALL returns 0", !al.err && *P<uint32_t>(kData) == 0);
+      close(sfd);
+    }
+  }
+
+  // IP_BOUND_IF (25) and IPV6_BOUND_IF (125) set/get round-trip without error.
+  {
+    trap::Sys s4 = call(B_socket, {2 /* AF_INET */, SOCK_DGRAM, 0});
+    if (!s4.err) {
+      int fd4 = static_cast<int>(s4.v0);
+      *P<uint32_t>(kData) = 0;
+      trap::Sys set0 = call(B_setsockopt, {uint64_t(fd4), IPPROTO_IP, 25, G(kData), 4});
+      *P<uint32_t>(kLen) = 4;
+      *P<uint32_t>(kData) = 99;
+      trap::Sys get0 = call(B_getsockopt, {uint64_t(fd4), IPPROTO_IP, 25, G(kData), G(kLen)});
+      check("IP_BOUND_IF clear + get returns 0",
+            !set0.err && !get0.err && *P<uint32_t>(kLen) == 4 && *P<uint32_t>(kData) == 0);
+      trap::net_fd_closed(fd4);
+      close(fd4);
+    }
+    trap::Sys s6 = call(B_socket, {30 /* Darwin AF_INET6 */, SOCK_DGRAM, 0});
+    if (!s6.err) {
+      int fd6 = static_cast<int>(s6.v0);
+      *P<uint32_t>(kData) = 0;
+      trap::Sys set0 = call(B_setsockopt, {uint64_t(fd6), IPPROTO_IPV6, 125, G(kData), 4});
+      *P<uint32_t>(kLen) = 4;
+      *P<uint32_t>(kData) = 99;
+      trap::Sys get0 = call(B_getsockopt, {uint64_t(fd6), IPPROTO_IPV6, 125, G(kData), G(kLen)});
+      check("IPV6_BOUND_IF clear + get returns 0",
+            !set0.err && !get0.err && *P<uint32_t>(kLen) == 4 && *P<uint32_t>(kData) == 0);
+      *P<uint32_t>(kData) = 1;
+      trap::Sys min_mtu = call(B_setsockopt, {uint64_t(fd6), IPPROTO_IPV6, 42, G(kData), 4});
+      trap::Sys dontfrag = call(B_setsockopt, {uint64_t(fd6), IPPROTO_IPV6, 62, G(kData), 4});
+      *P<uint32_t>(kLen) = 4;
+      *P<uint32_t>(kData) = 99;
+      trap::Sys get_after = call(B_getsockopt, {uint64_t(fd6), IPPROTO_IPV6, 125, G(kData), G(kLen)});
+      check("IPV6_USE_MIN_MTU and IPV6_DONTFRAG do not alter IPV6_BOUND_IF",
+            !min_mtu.err && !dontfrag.err && !get_after.err &&
+                *P<uint32_t>(kLen) == 4 && *P<uint32_t>(kData) == 0);
+      trap::net_fd_closed(fd6);
+      close(fd6);
     }
   }
 

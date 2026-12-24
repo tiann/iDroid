@@ -59,6 +59,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "torch.h"
+#include "utun.h"
 #include "wifi.h"
 #include "darwin.h"
 #include "download.h"
@@ -1344,6 +1345,7 @@ Sys duplicated(int from, int to, bool clofork = false) {
     necp_duplicated(from, to, clofork);
     fsevents::fd_duplicated(from, to);
     dev_synth_duplicated(from, to);
+    utun::on_fd_duplicated(from, to);
   }
   return host(to);
 }
@@ -3173,6 +3175,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
+      if (utun::is_utun_fd(static_cast<int>(a[0]))) return utun::read_packet(static_cast<int>(a[0]), a[1], a[2]);
       const int fd = static_cast<int>(a[0]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       ssize_t r = read(fd, gp<void>(a[1]), a[2]);
@@ -3188,6 +3191,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const uint64_t* args = a + (guarded ? 2 : 1);  // skip guard*
       void* buf = gp<void>(args[0]);
       size_t len = args[1];
+      if (utun::is_utun_fd(fd)) return utun::write_packet(fd, args[0], len);
       bool dgram = local_dgram(fd);
       if (dgram && net_route_fd(fd)) return net_route_write(fd, args[0], len);
       if (dgram && net_ctl_fd(fd)) {
@@ -3252,9 +3256,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
       const int fd = static_cast<int>(a[0]);
+      int cnt = static_cast<int>(a[2]);
+      if (utun::is_utun_fd(fd)) {
+        if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
+        std::vector<iovec> staged(static_cast<size_t>(cnt));
+        if (!copy_in(staged.data(), a[1], staged.size() * sizeof(iovec))) return Sys::fail(d::EFAULT_);
+        return utun::readv_packet(fd, staged.data(), cnt);
+      }
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       auto* iov = gp<iovec>(a[1]);
-      int cnt = static_cast<int>(a[2]);
       ssize_t r = readv(fd, iov, cnt);
       if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
         std::vector<iovec> staged(static_cast<size_t>(cnt));
@@ -3275,6 +3285,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const uint64_t* args = a + (guarded ? 2 : 1);
       auto* v = gp<iovec>(args[0]);
       int count = static_cast<int>(args[1]);
+      if (utun::is_utun_fd(fd)) {
+        if (count <= 0 || count > 1024) return Sys::fail(d::EINVAL_);
+        std::vector<iovec> staged(static_cast<size_t>(count));
+        if (!copy_in(staged.data(), args[0], staged.size() * sizeof(iovec))) return Sys::fail(d::EFAULT_);
+        return utun::writev_packet(fd, staged.data(), count);
+      }
       bool dgram = local_dgram(fd);
       if (dgram && net_ctl_fd(fd)) {
         if (count < 0 || count > 64) return Sys::fail(d::EINVAL_);
@@ -3332,6 +3348,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      const bool was_utun = fd >= 0 && utun::is_utun_fd(fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -3341,6 +3358,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
       Sys r = host(close_guest_slot(fd));
       net_lo_closed(lo);
+      if (was_utun) utun::reap_closed();
       return r;
     }
     case B_lseek: {
@@ -3764,7 +3782,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           char name[96];
           if (!a[2] || a[2] > UINT64_MAX - 100 || !copy_in(name, a[2] + 4, sizeof name))
             return Sys::fail(d::EFAULT_);
-          uint32_t id = !strncmp(name, "com.apple.network.statistics", sizeof name) ? 2u : 1u;
+          uint32_t id = !strncmp(name, "com.apple.network.statistics", sizeof name) ? 2u
+                        : !strncmp(name, "com.apple.net.utun_control", sizeof name) ? utun::kCtlId
+                        : !strncmp(name, "com.apple.net.netagent", sizeof name) ? 4u : 1u;
           return copy_out(a[2], &id, sizeof id) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
         case 0x80187301u: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }

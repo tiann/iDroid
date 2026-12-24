@@ -29,6 +29,7 @@ EXPECTED_HOST_ORDER = [
     "rlimittest",
     "socktest",
     "netiftest",
+    "utuntest",
     "stattest",
     "xattrtest",
     "pkgspawntest",

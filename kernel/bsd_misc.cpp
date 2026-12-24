@@ -31,6 +31,7 @@
 #include "system_event.h"
 #include "torch.h"
 #include "trap.h"
+#include "utun.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
 
@@ -235,6 +236,7 @@ Sys fileport_makefd(uint32_t name) {
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
+  utun::probe_inherited_fd(fd);
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
