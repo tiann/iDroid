@@ -12,7 +12,7 @@ Match the complete driverInfo in the existing driver-bug table so that
 other r56p0 builds keep their current compression policy. Test the
 version bounds, different builds and NUL termination.
 
-Advance RUNTIME_VERSION to 2711 for the changed image creation policy.
+Advance RUNTIME_VERSION to 2713 for the changed image creation policy.
 
 Upstream-Status: Pending
 Signed-off-by: TeslaZY <TeslaZY@outlook.com>
@@ -25,7 +25,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  create mode 100644 docs/MALI-R56P0-COMPRESSION.md
 
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 573879e064d886b8f417e06be81030044ec96aea..ef737d17cdbc39758f7d8982ac9950d5ec93d2d8 100644
+index a95988813347770ee3deb8118086972726afdb07..a479be21f23bb2fd3e977bd8a262b41bc1ef6142 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -12,17 +12,19 @@ use crate::floor::DriverBug;
@@ -78,7 +78,7 @@ index 573879e064d886b8f417e06be81030044ec96aea..ef737d17cdbc39758f7d8982ac9950d5
              driver_info_exclude: rows!(@exclude $([$($exclude),*])?),
          },)*]
      };
-@@ -296,6 +306,17 @@ const ROWS: &[Row] = rows! {
+@@ -299,6 +309,17 @@ const ROWS: &[Row] = rows! {
          repro: "https://github.com/tiann/iDroid/pull/2258",
          dies: "mali_optimal_color_afbc_bug_range",
      },
@@ -96,7 +96,7 @@ index 573879e064d886b8f417e06be81030044ec96aea..ef737d17cdbc39758f7d8982ac9950d5
      // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
      // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
      // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
-@@ -323,6 +344,10 @@ pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Ve
+@@ -326,6 +347,10 @@ pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Ve
      (ROWS.iter())
          .filter(|row| row.driver == driver && row.first <= version)
          .filter(|row| row.fixed.is_none_or(|fixed| version < fixed))
@@ -108,7 +108,7 @@ index 573879e064d886b8f417e06be81030044ec96aea..ef737d17cdbc39758f7d8982ac9950d5
              !row.driver_info_exclude
                  .iter()
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index d28dd744ab2862c3041ba44e01e9eb0be2ef9369..657264ffa52264a25519b96be23a06dea5b089fc 100644
+index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..c47f866f58f7c754ab3eea0af15228b5e7a7700a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -248,6 +248,27 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
@@ -139,7 +139,7 @@ index d28dd744ab2862c3041ba44e01e9eb0be2ef9369..657264ffa52264a25519b96be23a06de
  /// The ARM Mali AFBC row applies to ARM's proprietary driver at `0x0c40_1000` except on the
  /// exact verified-clean `v1.r49p1-03bet0` `driverInfo` builds, dies at `0x0c40_1001`, and leaves
  /// other Mali versions and other drivers untouched.
-@@ -364,7 +385,20 @@ fn applying_reads_vulkan12_driver_info_exact() {
+@@ -367,7 +388,20 @@ fn applying_reads_vulkan12_driver_info_exact() {
      assert_eq!(check(b"\xff\xfe"), mali_r49p1_bugs);
      assert_eq!(check(b"v1.r49p1-03bet0.\xff"), mali_r49p1_bugs);
  
@@ -161,7 +161,7 @@ index d28dd744ab2862c3041ba44e01e9eb0be2ef9369..657264ffa52264a25519b96be23a06de
      let mut raw = [0u8; 256];
      let sample = MALI_R49P1_03BET0_VERIFIED[0];
      raw[..sample.len()].copy_from_slice(sample);
-@@ -413,7 +447,12 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+@@ -416,7 +450,12 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
          let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
              && version == 0x0c40_1000
              && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
@@ -176,15 +176,15 @@ index d28dd744ab2862c3041ba44e01e9eb0be2ef9369..657264ffa52264a25519b96be23a06de
                  DriverBug::OptimalColorAfbc,
                  DriverBug::DeclaredSharedHeapCoherence,
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 42efc452248884dc0862630851df2f26e591aba3..47c6c56f452b9f2a063fbb79a29d7c3e06557ab0 100644
+index b6d4a6ea81ac222f4d0e4bc7b668cbdb583e16cb..2d190608585d18f66f56aff633f9fc2f244cd827 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2710;
-+pub const RUNTIME_VERSION: u32 = 2711;
+-pub const RUNTIME_VERSION: u32 = 2712;
++pub const RUNTIME_VERSION: u32 = 2713;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
