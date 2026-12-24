@@ -115,6 +115,7 @@ jobs:
           scripts/build-dns.sh
           scripts/build-location.sh
           scripts/build-cellular.sh
+          scripts/build-callservices.sh
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
