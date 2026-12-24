@@ -55,6 +55,40 @@ public final class TorchLinkTest {
         check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0, "Android's torch is back");
     }
 
+    // Opening a camera while the guest already owns the torch ON must preserve availability across
+    // Android's onTorchModeUnavailable callback and carry ON into the opening camera session.
+    private static void testCameraTakeoverPreservesAvailabilityAndOnState() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(4);
+        s.onTorchModeChanged(true, 4);
+        s.onOwnershipBarrier(e1);
+        check(s.isOwnedOn(), "torch starts owned ON");
+
+        boolean carryOn = s.beginCameraTakeover();
+        check(carryOn, "camera takeover carries iDroid-owned ON state");
+        check(!s.isOwnedOn(), "standalone ownership clears once camera takes over");
+        check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
+                && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
+                "takeover keeps torch available and ON before openCamera completes");
+
+        // Android reports standalone torch unavailable once openCamera() acquires the sensor.
+        s.onTorchModeUnavailable();
+        check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
+                && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
+                "onTorchModeUnavailable during open must not drop availability or carried ON");
+
+        // Opening a dark camera also keeps availability up across onTorchModeUnavailable.
+        TorchLinkState dark = newFlashState(5);
+        check(!dark.beginCameraTakeover(), "dark takeover starts OFF");
+        dark.onTorchModeUnavailable();
+        check((statusFlags(dark) & TorchLinkState.FLAG_AVAILABLE) != 0
+                && (statusFlags(dark) & TorchLinkState.FLAG_ON) == 0,
+                "dark opening camera stays available while waiting for guest TorchLevel");
+        dark.setCameraOn(true);
+        check((statusFlags(dark) & TorchLinkState.FLAG_ON) != 0 && statusLevel(dark) == 1.0f,
+                "camera session confirms torch ON once repeating request starts");
+    }
+
     // Delayed OFF from an earlier local OFF arrives BEFORE the new ON's barrier,
     // and the new ON's callback arrives AFTER the barrier: ownership and published ON status
     // must both survive without emitting a stale OFF.
@@ -329,6 +363,7 @@ public final class TorchLinkTest {
 
     public static void main(String[] args) {
         testOpenCameraTakesTheTorchsPlace();
+        testCameraTakeoverPreservesAvailabilityAndOnState();
         testDelayedOffBeforeBarrierAndOnAfter();
         testDelayedOffAfterBarrierAndOnAfter();
         testRapidSuccessiveToggles();

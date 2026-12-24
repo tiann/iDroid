@@ -71,6 +71,24 @@ final class TorchLinkState {
         cameraOn = false;
     }
 
+    /**
+     * Claims the LED for an opening camera session before openCamera() triggers
+     * onTorchModeUnavailable(), preserving availability across open/reconfigure and carrying
+     * over an iDroid-owned ON torch into the new session.
+     */
+    boolean beginCameraTakeover() {
+        boolean carryOn = ownedOn || (cameraReady && cameraOn);
+        cameraReady = true;
+        cameraOn = carryOn;
+        ownedOn = false;
+        plannedOn = false;
+        pendingOff = false;
+        on = false;
+        strength = 0;
+        ownershipEpoch++;
+        return carryOn;
+    }
+
     void setCameraOn(boolean on) {
         cameraOn = cameraReady && on;
     }
