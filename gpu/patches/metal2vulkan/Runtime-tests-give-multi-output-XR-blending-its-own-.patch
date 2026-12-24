@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 24 Dec 2026 16:18:23 +0800
+Subject: [PATCH] Runtime tests: give multi-output XR blending its own matrix
+ label
+
+The XR blend test and the existing target storage test reused the same matrix key. Keep both results independently visible to the matrix reader.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/tests/extended_range.rs | 2 +-
+ crates/metal2vulkan-runtime/src/tests/labels.rs         | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range.rs b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+index e4d6f40f13f1a62bf3d643be0bfdabce82451a1d..fb2d75dea52a45bfb553e8eadad38628376351ed 100644
+--- a/crates/metal2vulkan-runtime/src/tests/extended_range.rs
++++ b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+@@ -2680,7 +2680,7 @@ define <{ <4 x float>, <4 x float>, float }> @fetch(<4 x float> %dst) {
+         let function = |lib: &Library, name| {
+             StageSource::Function(FunctionDescriptor::new(lib.function(name).unwrap()))
+         };
+-        each_device(Label::ExtendedRangeTargets, |name, _, device| {
++        each_device(Label::ExtendedRangeTargetsMrt, |name, _, device| {
+             let core = device.core();
+             if (!core.use_inputs(1) && !core.tile_reads(1))
+                 || core
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 8108968095a21aecf63a74e19ebff3107021399c..c84b8ad8a58d924776a0cadffa808d2a5ab3a8d5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -564,6 +564,7 @@ labels! {
+     ExtendedRangeSrgbMany = "extended_range_srgb_many",
+     ExtendedRangeSrgbVariants = "extended_range_srgb_variants",
+     ExtendedRangeTargets = "extended_range_targets",
++    ExtendedRangeTargetsMrt = "extended_range_targets_mrt",
+     ExtendedRangeViews = "extended_range_views",
+     FailedDeviceIdleWait = "failed_device_idle_wait",
+     FailedIdleWait = "failed_idle_wait",
