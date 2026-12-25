@@ -26,6 +26,8 @@ public final class CameraFlashTest {
         check(CameraFlash.isStillCommand(CameraFlash.CMD_STILL_FLASH_ON), "3 is flash on");
         check(CameraFlash.isStillCommand(CameraFlash.CMD_STILL_FLASH_AUTO), "4 is flash auto");
         check(!CameraFlash.isStillCommand(CameraFlash.CMD_ENABLE_SCENE_META), "5 is scene meta, not still");
+        check(CameraFlash.CMD_TARGET_FPS == 6, "6 is target FPS, distinct from flash on");
+        check(!CameraFlash.isStillCommand(CameraFlash.CMD_TARGET_FPS), "target FPS cannot trigger a still");
     }
 
     private static void testAeAndFlashModes() {

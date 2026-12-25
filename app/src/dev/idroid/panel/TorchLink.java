@@ -138,6 +138,17 @@ final class TorchLink {
         }
     }
 
+    static boolean isCurrentCameraRequest(CameraTorch torch, boolean on) {
+        TorchLink t;
+        synchronized (TorchLink.class) {
+            t = instance;
+        }
+        if (t == null) return false;
+        synchronized (t.lock) {
+            return t.cameraTorch == torch && t.state.isCurrentCameraRequest(on);
+        }
+    }
+
     /** What the camera's repeating request does with the LED, once Android took a change. */
     static void cameraTorchSet(CameraTorch torch, boolean on) {
         TorchLink t;

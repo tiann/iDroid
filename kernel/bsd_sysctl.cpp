@@ -39,6 +39,7 @@ namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
+Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -77,6 +78,12 @@ Value i64(int64_t v) { return {T::kI64, nullptr, v}; }
 struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
+
+// kern.clockrate (struct clockinfo, <sys/time.h>). XNU's clock interrupt is not what its
+// timers run by, and the answer there is fixed: 100 a second for each rate, a tick of
+// 10000 microseconds, and no adjustment.
+struct ClockInfo { int32_t hz, tick, tickadj, stathz, profhz; };
+const ClockInfo kClockInfo{100, 10000, 0, 100, 100};
 
 char g_boot_session_uuid[37];
 
@@ -154,6 +161,7 @@ const Entry kEntries[] = {
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
     {"kern.hostid", {1, 11}, [] { return i32(0); }},
+    {"kern.clockrate", {1, 12}, [] { return Value{T::kOpaque, nullptr, 0, &kClockInfo, sizeof kClockInfo}; }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
@@ -655,6 +663,7 @@ Sys oid_meta(int which, const int* oid, unsigned n, uint64_t oldp, uint64_t oldl
       case T::kI64: type = 4; format = "Q"; break;  // CTLTYPE_QUAD
       case T::kOpaque:
         if (!strcmp(e->name, "kern.boottime")) format = "S,timeval";
+        else if (!strcmp(e->name, "kern.clockrate")) format = "S,clockinfo";
         break;
     }
     kind = 0x80000000u | type;  // CTLFLAG_RD
@@ -863,6 +872,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return kern_procargs2(name[2], a[2], a[3], a[4]);
     if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
       return net_mib(name, n, a[2], a[3]);
+    if (n >= 3 && name[0] == 3)  // CTL_VFS
+      return vfs_mib(name, n, a[2], a[3], a[4]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 3 && name[0] == 1 && name[1] == 14)  // KERN_PROC: the list of a selection

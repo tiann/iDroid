@@ -38,6 +38,7 @@ extern bool cameraEncoderStarting(void);
 #define CAMERA_CMD_STILL_FLASH_ON 3u
 #define CAMERA_CMD_STILL_FLASH_AUTO 4u
 #define CAMERA_CMD_ENABLE_SCENE_META 5u
+#define CAMERA_CMD_TARGET_FPS 6u
 
 #define CAMERA_FRAME_TAG_SCENE_META 2u
 #define SCENE_META_AE_STABLE (1u << 0)
@@ -76,6 +77,9 @@ struct StreamState {
   bool hasStillOutput;
   bool outputsChanged;
   int width, height;
+  int maxFrameRate;
+  int requestedMinFps;
+  int requestedMaxFps;
   bool front;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
      the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
@@ -369,7 +373,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   (void)a;
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
-  enum { minFrameRate = 15, maxFrameRate = 30 };
+  const int minFrameRate = 15;
+  const int defaultMaxFrameRate = 30;
+  const int supportedMaxFrameRate = state->maxFrameRate >= 60 ? 60 : 30;
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -384,7 +390,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"VideoOutputHandlers" : [NSDictionary dictionary],
     @"VideoOutputsEnabled" : [NSDictionary dictionary],
     @"MinimumFrameRate" : @(minFrameRate),
-    @"MaximumFrameRate" : @(maxFrameRate),
+    @"MaximumFrameRate" : @(defaultMaxFrameRate),
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
@@ -460,7 +466,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
         @"FormatDescription" : (id)fmt,
-        @"VideoMaxFrameRate" : @(maxFrameRate),
+        @"VideoMaxFrameRate" : @(supportedMaxFrameRate),
         @"VideoMinFrameRate" : @(minFrameRate),
         // Without this, AVCaptureDeviceFormat.maxExposureDuration is zero.
         // Round up to whole microseconds; Fig caps it at exactly 1/minFrameRate.
@@ -487,6 +493,41 @@ static void send_command(struct StreamState *state, uint8_t command) {
   } while (n < 0 && errno == EINTR);
   // A later shutter must never be consumed as part of a truncated point.
   if (n > 0 && (size_t)n < length) shutdown(fd, SHUT_WR);
+}
+
+static void send_target_fps_locked(struct StreamState *state) {
+  if (!state->control) return;
+  int cap = state->maxFrameRate >= 60 ? 60 : 30;
+  int maxFps = state->requestedMaxFps > 0 ? state->requestedMaxFps : 30;
+  if (maxFps > cap) maxFps = cap;
+  int minFps = state->requestedMinFps > 0 ? state->requestedMinFps : 15;
+  if (minFps > maxFps) minFps = maxFps;
+  int fd = state->control - 1;
+  // Keep the FPS packet distinct from still flash (1/3/4), scene metadata (5), and metering.
+  uint8_t cmd[3] = {CAMERA_CMD_TARGET_FPS, (uint8_t)minFps, (uint8_t)maxFps};
+  size_t sent = 0;
+  int waits = 0;
+  while (sent < sizeof(cmd)) {
+    ssize_t n;
+    do {
+      n = send(fd, cmd + sent, sizeof(cmd) - sent, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0) {
+      sent += (size_t)n;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if (sent == 0 && waits >= 1) return;
+      if (waits >= 3) break;
+      waits++;
+      struct pollfd pfd = {fd, POLLOUT, 0};
+      if (poll(&pfd, 1, sent == 0 ? 20 : 50) <= 0 || !(pfd.revents & POLLOUT)) break;
+      continue;
+    }
+    break;
+  }
+  // A later command must never be consumed as part of a truncated frame-rate packet.
+  if (sent > 0 && sent < sizeof(cmd)) shutdown(fd, SHUT_WR);
 }
 
 static void start_controls(struct StreamState *state, int fd) {
@@ -598,6 +639,21 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
+  if (CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"))) {
+    int cap = state->maxFrameRate >= 60 ? 60 : 30;
+    int val = 0;
+    if (v && [(id)v respondsToSelector:@selector(doubleValue)]) {
+      double d = [(id)v doubleValue];
+      if (!isnan(d) && !isinf(d) && d > 0.0) val = (int)lround(d);
+    }
+    if (val < 0) val = 0;
+    if (val > cap) val = cap;
+    if (CFEqual(k, CFSTR("MinimumFrameRate")))
+      state->requestedMinFps = val;
+    else
+      state->requestedMaxFps = val;
+    send_target_fps_locked(state);
+  }
   pthread_mutex_unlock(&state->lock);
   [old release];
   return 0;
@@ -813,8 +869,9 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     // Bound the backlog without limiting individual still requests.
     NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
     // VT holds source buffers while MediaCodec starts and returns its parameter sets.
-    // Allow up to 400 ms more at 30 fps, including the first replies after setup.
-    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    // Keep 18 buffers for 30 fps (~400 ms headroom) and allow 32 only for 60 fps (~500 ms).
+    NSDictionary *startupLimits30 = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    NSDictionary *startupLimits60 = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @32};
     int drainFrames = 0;
     while (buf && active) {
       uint8_t tag = 0;
@@ -835,8 +892,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
       @autoreleasepool {
         NSArray *previous = nil;
+        bool highFps = false;
         pthread_mutex_lock(&state->lock);
         active = (state->session == session && state->control != 0);
+        highFps = (state->maxFrameRate >= 60 && state->requestedMaxFps == 60);
         if (active && (!outputs || state->outputsChanged)) {
           previous = outputs;
           outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];
@@ -854,6 +913,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
         NSDictionary *limits = captureLimits;
         if (tag == 0) {
+          NSDictionary *startupLimits = highFps ? startupLimits60 : startupLimits30;
           if (cameraEncoderStarting()) {
             drainFrames = 3;
             limits = startupLimits;
@@ -1018,6 +1078,8 @@ static int start_stream(CFTypeRef stream) {
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
   }
+  if (state->requestedMaxFps > 0 || state->requestedMinFps > 0)
+    send_target_fps_locked(state);
   CFRetain(stream);
   pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
@@ -1122,6 +1184,8 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->lockInit = true;
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
+    int maxFps = [format[@"MaxFrameRate"] intValue];
+    state->maxFrameRate = maxFps >= 60 ? 60 : 30;
     state->front = front;
     state->device = path;
     state->port = CFRetain((CFStringRef)port);

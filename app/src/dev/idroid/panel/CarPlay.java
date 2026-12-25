@@ -49,6 +49,7 @@ final class CarPlay {
     private final Object joinLock = new Object();
     private volatile Request request; // written only on the main handler
     private volatile Link link;
+    private WifiManager.MulticastLock multicastLock;
     private boolean failureListenerRegistered;
     private final WifiManager.LocalOnlyConnectionFailureListener failureListener = this::onLocalOnlyFailure;
     private String lastReadySsid;
@@ -89,6 +90,27 @@ final class CarPlay {
         }
     }
 
+    private synchronized void acquireMulticastLock() {
+        if (current != this || wm == null) return;
+        try {
+            if (multicastLock == null) {
+                multicastLock = wm.createMulticastLock("idroid-carplay-mdns");
+                multicastLock.setReferenceCounted(false);
+            }
+            if (!multicastLock.isHeld()) multicastLock.acquire();
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "Unable to acquire CarPlay multicast lock");
+        }
+    }
+
+    private synchronized void releaseMulticastLock() {
+        if (multicastLock != null) {
+            try {
+                if (multicastLock.isHeld()) multicastLock.release();
+            } catch (RuntimeException ignored) { }
+        }
+    }
+
     static synchronized void configure(Context c, boolean enable) {
         stop();
         if (enable && Build.VERSION.SDK_INT >= 36 && BluetoothLink.supported(c)) {
@@ -106,8 +128,10 @@ final class CarPlay {
         if (old == null) return;
         current = null;
         old.link = null;
+        old.releaseMulticastLock();
         old.closeServer();
         old.unregisterFailureListener();
+        LocationLink.onCarPlayRouteChanged();
         old.main.post(() -> old.release(old.request));
     }
 
@@ -159,6 +183,7 @@ final class CarPlay {
         private boolean cancelled;
         private Runnable deferredFactoryJoin;
         private Request joined;
+        private volatile boolean requested;
 
         @Override public void handoff(String ssid, String passphrase, String host, int port) {
             handoff(ssid, passphrase, host, port, 2);
@@ -170,17 +195,21 @@ final class CarPlay {
 
         @Override public void handoff(String ssid, String passphrase, String host, int port, int security,
                 boolean immediateFactory) {
+            handoff(ssid, passphrase, host, port, security, immediateFactory, 0);
+        }
+
+        @Override public void handoff(String ssid, String passphrase, String host, int port, int security,
+                boolean immediateFactory, int channel) {
             main.post(() -> {
                 if (cancelled || used || current != CarPlay.this) return;
                 if (host != null && port >= 1 && port <= 65535) {
                     byte[] peer = CarPlayRoute.ipv4(host);
                     if (peer == null) return;
-                    used = true; // a retry after guest power-off requires another selection
                     if (deferredFactoryJoin != null) {
                         main.removeCallbacks(deferredFactoryJoin);
                         deferredFactoryJoin = null;
                     }
-                    join(this, ssid, passphrase, peer, false, security, 0);
+                    joinOnce(ssid, passphrase, peer, security, channel);
                     return;
                 }
                 if (host == null && port == 0) {
@@ -189,23 +218,30 @@ final class CarPlay {
                         deferredFactoryJoin = null;
                     }
                     if (immediateFactory) {
-                        used = true;
-                        boolean initialHidden = ssid.equals(lastReadySsid) && lastReadyHidden;
-                        join(this, ssid, passphrase, null, initialHidden, security, 0);
+                        joinOnce(ssid, passphrase, null, security, channel);
                         return;
                     }
                     Runnable job = () -> {
                         if (cancelled || used || current != CarPlay.this) return;
-                        used = true;
                         deferredFactoryJoin = null;
-                        boolean initialHidden = ssid.equals(lastReadySsid) && lastReadyHidden;
-                        join(this, ssid, passphrase, null, initialHidden, security, 0);
+                        joinOnce(ssid, passphrase, null, security, channel);
                     };
                     deferredFactoryJoin = job;
                     main.postDelayed(job, 800L);
                 }
             });
         }
+
+        private void joinOnce(String ssid, String passphrase, byte[] peer, int security, int channel) {
+            used = true; // a retry after guest power-off requires another selection
+            boolean hidden = peer == null && ssid.equals(lastReadySsid) && lastReadyHidden;
+            join(this, ssid, passphrase, peer, hidden, security, channel, 0);
+            // Other threads read this together with requestSession(), so it
+            // must not become true before join() has stored the request.
+            requested = true;
+        }
+
+        @Override public boolean requested() { return requested; }
 
         @Override public boolean joining() {
             synchronized (joinLock) {
@@ -308,7 +344,7 @@ final class CarPlay {
     }
 
     private void join(Handoff handoff, String ssid, String passphrase, byte[] peer, boolean hidden,
-            int security, int retryStep) {
+            int security, int channel, int retryStep) {
         if (current != this || vpnActive() || ssid == null || ssid.isEmpty()
                 || ssid.getBytes(StandardCharsets.UTF_8).length > 32
                 || passphrase == null || passphrase.length() < 8 || passphrase.length() > 63) {
@@ -337,6 +373,11 @@ final class CarPlay {
             if (effectiveSec == 3) specBuilder.setWpa3Passphrase(passphrase);
             else specBuilder.setWpa2Passphrase(passphrase);
             if (hidden) specBuilder.setIsHiddenSsid(true);
+            // Android scans this channel first and every band right after it.
+            // Otherwise a missed first scan costs ten seconds or more, and a
+            // receiver may not wait for the next one.
+            int frequency = CarPlayRoute.frequency(channel);
+            if (frequency != 0) specBuilder.setPreferredChannelsFrequenciesMhz(new int[]{frequency});
             WifiNetworkSpecifier spec = specBuilder.build();
             NetworkRequest req = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -350,7 +391,7 @@ final class CarPlay {
             // Retain passphrase only in memory for in-flight retryable AP failures;
             // cleared on link ready or release(). Never persisted to disk.
             Request next = new Request(handoff, ssid, peer == null ? passphrase : null, peer, hidden,
-                    effectiveSec, retryStep, spec, req);
+                    effectiveSec, channel, retryStep, spec, req);
             synchronized (joinLock) {
                 if (old != null && old.handoff != null && old.handoff != handoff) {
                     old.handoff.joined = null;
@@ -379,10 +420,12 @@ final class CarPlay {
             link = null;
         }
         cleanupRequest(expected);
+        LocationLink.onCarPlayRouteChanged();
         if (current == this) WifiLink.refresh();
     }
 
     private void cleanupRequest(Request expected) {
+        releaseMulticastLock();
         main.removeCallbacks(expected.expiry);
         if (expected.pendingRetry != null) {
             main.removeCallbacks(expected.pendingRetry);
@@ -434,6 +477,7 @@ final class CarPlay {
         final byte[] peer;
         final boolean hidden;
         final int security;
+        final int channel;
         final int retryStep;
         WifiNetworkSpecifier spec;
         Network network;
@@ -459,7 +503,7 @@ final class CarPlay {
         }
 
         Request(Handoff handoff, String ssid, String passphrase, byte[] peer, boolean hidden,
-                int security, int retryStep, WifiNetworkSpecifier spec, NetworkRequest pending) {
+                int security, int channel, int retryStep, WifiNetworkSpecifier spec, NetworkRequest pending) {
             super(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO);
             if (++sequence == 0) ++sequence;
             session = sequence;
@@ -471,6 +515,7 @@ final class CarPlay {
             this.peer = peer;
             this.hidden = hidden;
             this.security = security;
+            this.channel = channel;
             this.retryStep = retryStep;
         }
 
@@ -529,12 +574,15 @@ final class CarPlay {
                 spec = null;
                 lastReadySsid = ssid;
                 lastReadyHidden = hidden;
+                acquireMulticastLock();
                 if (link == null) Log.i(TAG, "Head unit network ready");
                 link = new Link(network, caps, props, ssid, resolvedPeer, session);
             } else {
                 link = null;
+                releaseMulticastLock();
                 waitForAddress();
             }
+            LocationLink.onCarPlayRouteChanged();
             WifiLink.refresh();
         }
 
@@ -553,7 +601,7 @@ final class CarPlay {
                 // Retry once with the same hidden flag after a short backoff before flipping it.
                 Runnable job = () -> {
                     if (!active() || passphrase == null || userRejected) return;
-                    join(handoff, ssid, passphrase, null, hidden, security, 1);
+                    join(handoff, ssid, passphrase, null, hidden, security, channel, 1);
                 };
                 pendingRetry = job;
                 main.postDelayed(job, 1500L);
@@ -562,7 +610,7 @@ final class CarPlay {
             if (retryStep == 1) {
                 Runnable job = () -> {
                     if (!active() || passphrase == null || userRejected) return;
-                    join(handoff, ssid, passphrase, null, !hidden, security, 2);
+                    join(handoff, ssid, passphrase, null, !hidden, security, channel, 2);
                 };
                 pendingRetry = job;
                 main.post(job);
@@ -571,7 +619,7 @@ final class CarPlay {
             if (retryStep == 2 && security == 3) {
                 Runnable job = () -> {
                     if (!active() || passphrase == null || userRejected) return;
-                    join(handoff, ssid, passphrase, null, false, 2, 3);
+                    join(handoff, ssid, passphrase, null, false, 2, channel, 3);
                 };
                 pendingRetry = job;
                 main.post(job);

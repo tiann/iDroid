@@ -78,6 +78,12 @@ public final class BluetoothHandoffTest {
         check(CarPlayRoute.onLink(CarPlayRoute.ipv4("192.0.2.255"), 23, CarPlayRoute.ipv4("192.0.3.0")));
     }
 
+    private static void channels() {
+        int[][] known = {{1, 2412}, {6, 2437}, {13, 2472}, {14, 2484}, {32, 5160}, {36, 5180}, {149, 5745},
+                {177, 5885}, {-1, 0}, {0, 0}, {15, 0}, {31, 0}, {178, 0}, {255, 0}};
+        for (int[] pair : known) check(CarPlayRoute.frequency(pair[0]) == pair[1]);
+    }
+
     private static byte[] session(String host, int port) {
         byte[] address = host == null ? new byte[0] : param(3, text(host));
         byte[] endpoint = port < 0 ? new byte[0] : param(2, ByteBuffer.allocate(4).putInt(port).array());
@@ -117,6 +123,7 @@ public final class BluetoothHandoffTest {
 
     public static void main(String[] args) {
         routeBoundaries();
+        channels();
         sessionBoundaries();
         byte[] name = text("Test radio");
         byte[] synthetic = text("test-only");
@@ -258,6 +265,29 @@ public final class BluetoothHandoffTest {
         // A later usable IPv4 0x4301 still succeeds on the same parser.
         ipv6Drop.accept(session("192.0.2.10", 53217));
         check(cancelDeferredCalls[0] == 4 && directCalls[0] == 1);
+
+        // The Wi-Fi channel is optional: 0x4301 and 0x5703 can name one, and
+        // anything but a single byte counts as none.
+        int[] lastChannel = {-1};
+        BluetoothHandoff channel = new BluetoothHandoff(new BluetoothHandoff.Target() {
+            @Override public void handoff(String ssid, String password, String host, int port) {
+                throw new AssertionError("expected 7-arg handoff");
+            }
+            @Override public void handoff(String ssid, String password, String host, int port, int security,
+                    boolean immediateFactory, int named) {
+                lastChannel[0] = named;
+            }
+        });
+        channel.accept(start);
+        check(lastChannel[0] == 36);
+        channel.accept(session("192.0.2.10", 443));
+        check(lastChannel[0] == 0);
+        channel.accept(packet(message(0x5703, join(param(1, name), param(2, synthetic), param(3, mode),
+                param(4, new byte[]{(byte) 149})))));
+        check(lastChannel[0] == 149);
+        channel.accept(packet(message(0x5703, join(param(1, name), param(2, synthetic), param(3, mode),
+                param(4, new byte[]{0, 36})))));
+        check(lastChannel[0] == 0);
 
         System.out.println("BluetoothHandoffTest: ok");
     }

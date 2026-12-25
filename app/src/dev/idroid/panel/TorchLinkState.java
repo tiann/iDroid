@@ -123,6 +123,10 @@ final class TorchLinkState {
         if (cameraProvisional) cameraProvisionalOff = !wantOn;
     }
 
+    boolean isCurrentCameraRequest(boolean wantOn) {
+        return cameraReady && cameraDesiredOn == wantOn;
+    }
+
     private void revokeInheritedCameraTorch() {
         if (!cameraProvisional || !cameraDesiredFromStandalone) return;
         cameraDesiredOn = false;

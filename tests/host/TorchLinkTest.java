@@ -4,6 +4,10 @@ package dev.idroid.panel;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Host JVM unit tests for TorchLinkState ownership and TorchCallback ordering.
@@ -185,6 +189,62 @@ public final class TorchLinkTest {
         guestOff.onCameraTorchRequested(false);
         guestOff.onTorchModeUnavailable();
         startPreview(guestOff, false);
+    }
+
+    private static void testQueuedRequestsAfterConfiguration() {
+        // onConfigured is already queued when the socket reader receives two commands.
+        // It must start from the latest intent, and older posted setters must not reverse it.
+        for (boolean inheritedOn : new boolean[]{false, true}) {
+            for (int[] commands : new int[][]{{1, 0}, {1, 2}, {0, 1}}) {
+                TorchLinkState state = newFlashState(5);
+                if (inheritedOn) state.onOwnershipBarrier(state.onLocalOnSucceeded(4));
+                state.beginCameraTakeover();
+                ArrayDeque<Runnable> handler = new ArrayDeque<>();
+                List<Boolean> requests = new ArrayList<>();
+                boolean[] torchOn = {false};
+                handler.add(() -> {
+                    torchOn[0] = state.cameraConfigured();
+                    requests.add(torchOn[0]);
+                    state.setCameraOn(torchOn[0]);
+                });
+                for (int command : commands) {
+                    boolean on = command == 1;
+                    // Camera-owned RELEASE follows the same request path as OFF.
+                    state.onCameraTorchRequested(on);
+                    handler.add(() -> {
+                        if (!state.isCurrentCameraRequest(on)) return;
+                        if (torchOn[0] != on) {
+                            torchOn[0] = on;
+                            requests.add(on);
+                        }
+                        state.setCameraOn(on);
+                    });
+                }
+                while (!handler.isEmpty()) handler.removeFirst().run();
+                boolean expectedOn = commands[commands.length - 1] == 1;
+                check(requests.equals(Collections.singletonList(expectedOn)),
+                        "configuration and posted setters apply only latest intent: " + requests);
+                state.endCamera();
+                check(!state.isCurrentCameraRequest(expectedOn), "closed camera rejects old setters");
+            }
+        }
+
+        TorchLinkState configured = newFlashState(5);
+        configured.beginCameraTakeover();
+        startPreview(configured, false);
+        List<Boolean> liveRequests = new ArrayList<>();
+        liveRequests.add(false);
+        for (boolean on : new boolean[]{true, false}) {
+            configured.onCameraTorchRequested(on);
+            check(configured.isCurrentCameraRequest(on), "new live request passes the guard");
+            check(!configured.isCurrentCameraRequest(!on), "opposite live request is stale");
+            if (configured.isCurrentCameraRequest(on)) {
+                liveRequests.add(on);
+                configured.setCameraOn(on);
+            }
+        }
+        check(liveRequests.size() == 3 && liveRequests.get(1) && !liveRequests.get(2),
+                "legitimate live ON and OFF both reach the repeating request");
     }
 
     // A restart ON arriving while the previous CameraDevice is closing must be carried into the
@@ -506,6 +566,7 @@ public final class TorchLinkTest {
         testCameraTakeoverPreservesAvailabilityAndOnState();
         testFailedCameraOpenPreservesStandaloneOwnership();
         testExternalOffBeforeFirstPreview();
+        testQueuedRequestsAfterConfiguration();
         testTorchOnDuringCameraCloseCarriesIntoReplacement();
         testDelayedOffBeforeBarrierAndOnAfter();
         testDelayedOffAfterBarrierAndOnAfter();

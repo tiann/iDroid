@@ -18,6 +18,8 @@ final class CameraFlash {
     static final int CMD_STILL_FLASH_AUTO = 4;
     /** Opt-in command from guest provider to enable tag-2 scene exposure metadata packets. */
     static final int CMD_ENABLE_SCENE_META = 5;
+    /** Target FPS packet opcode, followed by minimum and maximum FPS bytes. */
+    static final int CMD_TARGET_FPS = 6;
 
     /** Wire frame tag and byte size for host -> guest scene exposure metadata packets. */
     static final int FRAME_TAG_SCENE_META = 2;
