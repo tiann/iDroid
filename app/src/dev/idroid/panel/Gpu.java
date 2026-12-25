@@ -372,17 +372,20 @@ final class Gpu {
         DriverPolicy policy = DriverPolicy.current(c, home);
         List<Attempt> order = attempts(c, home, policy);
         boolean allRefused = !order.isEmpty();
+        Process p = null;
         try {
             boolean timedOut = false;
             for (Attempt a : order) {
+                if (Thread.currentThread().isInterrupted()) return Probe.FAILED;
                 List<String> cmd = a.command(libs, host, policy.turnip);
                 String socket = newSocket(true);
                 Collections.addAll(cmd, "-v", socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, socket);
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
+                if (ended) p = null;
                 if (up) {
                     remember(c, home, a, policy.driver, !timedOut);
                     return a.effectiveProbe(policy.device, policy.appsOnly, log, from);
@@ -392,8 +395,13 @@ final class Gpu {
             }
             Log.w(TAG, "GPU check failed (see " + log + ")");
         } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Log.w(TAG, "the GPU's host did not start", e);
             return Probe.FAILED;
+        } finally {
+            // A cancelled check (SetupActivity timeout or step/device change) must not leave
+            // its host running or hold the probe's lock for the next one.
+            if (p != null) p.destroyForcibly();
         }
         return allRefused ? Probe.REFUSED : Probe.FAILED;
     }

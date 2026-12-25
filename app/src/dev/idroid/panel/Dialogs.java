@@ -130,6 +130,7 @@ final class Dialogs {
     static final class Modal extends Dialog {
         private final Context context;
         private final int accent, textPrimary, textSecondary, line;
+        private final boolean styledButtons;
         private final TextView titleView;
         private final TextView messageView;
         private final Button positive, negative, neutral;
@@ -146,6 +147,10 @@ final class Dialogs {
             textPrimary = ThemePrefs.textPrimary(context);
             textSecondary = ThemePrefs.textSecondary(context);
             line = ThemePrefs.line(context);
+            Activity owner = activityOf(context);
+            // Keep the restyled modal buttons scoped to onboarding; other screens keep their
+            // existing dialogs unchanged.
+            styledButtons = owner instanceof SetupActivity;
             requestWindowFeature(Window.FEATURE_NO_TITLE);
             setCancelable(b.cancelable);
             if (b.cancelListener != null) setOnCancelListener(b.cancelListener);
@@ -293,7 +298,6 @@ final class Dialogs {
                 lp.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
                 w.setAttributes(lp);
             }
-            Activity owner = activityOf(context);
             if (owner != null) setOwnerActivity(owner);
             backdrop = null;
         }
@@ -322,8 +326,11 @@ final class Dialogs {
             button.setPadding(dp(16), dp(8), dp(16), dp(8));
             button.setGravity(Gravity.CENTER);
             button.setStateListAnimator(null);
-            button.setBackground(buttonBackground(accent));
-            button.setTextColor(accent);
+            if (styledButtons) AppButtonStyle.dialogButton(button, context, primary);
+            else {
+                button.setBackground(buttonBackground(accent));
+                button.setTextColor(accent);
+            }
             button.setOnClickListener(v -> {
                 if (isShowing()) dismiss();
                 if (spec.listener != null) spec.listener.onClick(Modal.this, which);
@@ -390,8 +397,12 @@ final class Dialogs {
         void tintButton(int whichButton, int color) {
             Button button = getButton(whichButton);
             if (button == null) return;
-            button.setTextColor(color);
-            button.setBackground(buttonBackground(color));
+            if (styledButtons) AppButtonStyle.tintDialogButton(button, context, color,
+                    whichButton == DialogInterface.BUTTON_POSITIVE);
+            else {
+                button.setTextColor(color);
+                button.setBackground(buttonBackground(color));
+            }
         }
 
         public void setTitle(CharSequence value) {
