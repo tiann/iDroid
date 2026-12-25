@@ -636,8 +636,18 @@ The panel passes the byte stream through unchanged. A bounded socket
 reader hands data and EOF to the sink thread. Closing the channel,
 losing focus or ending the boot retires the stream. While Android asks
 about the accessory's Wi-Fi, a request that the guest approved keeps the
-stream open without the focus until that request ends. `BluetoothSinkTest`
-exercises the protocol and reader with in-memory packets.
+stream open without the focus until that request ends. For a selected
+CarPlay session, the virtual ACL also stays alive across a bounded RFCOMM
+reconnect window (and while the approved CarPlay Wi-Fi request or route
+remains active), with a peer-restricted listener so a head unit can open a
+replacement RFCOMM socket without another inquiry, keeping the session's
+one-shot Wi-Fi handoff target and falling back to 250 ms polling once
+RFCOMM disconnects. Once a Wi-Fi handoff has been spent and no Wi-Fi
+request or route remains active (including pre-approved networks that show
+no dialog), the session retires on EOF or on a fresh foreground inquiry so
+normal guest selection can create a new handoff target. `BluetoothSinkTest`
+exercises the protocol, restart state machine and reader with in-memory
+packets.
 
 #### Wireless CarPlay display
 

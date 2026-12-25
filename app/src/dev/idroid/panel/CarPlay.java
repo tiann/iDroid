@@ -159,6 +159,7 @@ final class CarPlay {
         private boolean cancelled;
         private Runnable deferredFactoryJoin;
         private Request joined;
+        private volatile boolean requested;
 
         @Override public void handoff(String ssid, String passphrase, String host, int port) {
             handoff(ssid, passphrase, host, port, 2);
@@ -180,12 +181,11 @@ final class CarPlay {
                 if (host != null && port >= 1 && port <= 65535) {
                     byte[] peer = CarPlayRoute.ipv4(host);
                     if (peer == null) return;
-                    used = true; // a retry after guest power-off requires another selection
                     if (deferredFactoryJoin != null) {
                         main.removeCallbacks(deferredFactoryJoin);
                         deferredFactoryJoin = null;
                     }
-                    join(this, ssid, passphrase, peer, false, security, channel, 0);
+                    joinOnce(ssid, passphrase, peer, security, channel);
                     return;
                 }
                 if (host == null && port == 0) {
@@ -194,23 +194,30 @@ final class CarPlay {
                         deferredFactoryJoin = null;
                     }
                     if (immediateFactory) {
-                        used = true;
-                        boolean initialHidden = ssid.equals(lastReadySsid) && lastReadyHidden;
-                        join(this, ssid, passphrase, null, initialHidden, security, channel, 0);
+                        joinOnce(ssid, passphrase, null, security, channel);
                         return;
                     }
                     Runnable job = () -> {
                         if (cancelled || used || current != CarPlay.this) return;
-                        used = true;
                         deferredFactoryJoin = null;
-                        boolean initialHidden = ssid.equals(lastReadySsid) && lastReadyHidden;
-                        join(this, ssid, passphrase, null, initialHidden, security, channel, 0);
+                        joinOnce(ssid, passphrase, null, security, channel);
                     };
                     deferredFactoryJoin = job;
                     main.postDelayed(job, 800L);
                 }
             });
         }
+
+        private void joinOnce(String ssid, String passphrase, byte[] peer, int security, int channel) {
+            used = true; // a retry after guest power-off requires another selection
+            boolean hidden = peer == null && ssid.equals(lastReadySsid) && lastReadyHidden;
+            join(this, ssid, passphrase, peer, hidden, security, channel, 0);
+            // Other threads read this together with requestSession(), so it
+            // must not become true before join() has stored the request.
+            requested = true;
+        }
+
+        @Override public boolean requested() { return requested; }
 
         @Override public boolean joining() {
             synchronized (joinLock) {

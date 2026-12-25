@@ -205,9 +205,11 @@ public class RequestReplay {
         CarPlay.configure(app, true);
         BluetoothHandoff.Target firstBoot = CarPlay.handoffTarget();
         firstBoot.handoff("test", "test-only", null, 0);
-        check(CarPlay.requestSession() == 0 && cm.requests == 0 && !firstBoot.joining());
+        check(CarPlay.requestSession() == 0 && cm.requests == 0 && !firstBoot.joining() && !firstBoot.requested());
         BluetoothHandoff.Target first = CarPlay.handoffTarget();
+        check(!first.requested());
         int cancelled = select(first);
+        check(first.requested());
         CarPlay.leave(cancelled);
         CarPlay.approve(cancelled);
         first.handoff("test", "test-only", "192.0.2.1", 7000); // retransmission after cancellation
@@ -407,6 +409,19 @@ public class RequestReplay {
         android.os.Handler.runLastDelayed();
         check(CarPlay.requestSession() == 0 && cm.registered.isEmpty() && !unexplained.joining());
 
+        // The target counts as used only once the deferred factory join has made its request.
+        android.os.Handler.delayed.clear();
+        android.os.Handler.delays.clear();
+        BluetoothHandoff.Target deferred = CarPlay.handoffTarget();
+        deferred.handoff("DIRECT-OEM", "pass1234", null, 0, 3, false);
+        check(CarPlay.requestSession() == 0 && !deferred.requested());
+        android.os.Handler.runLastDelayed();
+        int deferredSession = CarPlay.requestSession();
+        check(deferredSession != 0 && deferred.requested()
+                && android.net.wifi.WifiNetworkSpecifier.lastWpa3);
+        CarPlay.leave(deferredSession);
+        check(CarPlay.requestSession() == 0 && deferred.requested());
+
         // Deferred 800 ms factory join is superseded by a direct 0x4301 announcement.
         android.os.Handler.delayed.clear();
         android.os.Handler.delays.clear();
@@ -428,7 +443,7 @@ public class RequestReplay {
         cancelledFactory.cancel();
         check(android.os.Handler.delayed.isEmpty() && CarPlay.requestSession() == 0 && !cancelledFactory.joining());
         cancelledFactory.handoff("DIRECT-OEM", "pass1234", null, 0, 2, true);
-        check(CarPlay.requestSession() == 0 && !cancelledFactory.joining());
+        check(CarPlay.requestSession() == 0 && !cancelledFactory.joining() && !cancelledFactory.requested());
 
         // Reconnecting the same SSID after visible WPA2 fallback starts visible.
         int visibleReconnect = 0;

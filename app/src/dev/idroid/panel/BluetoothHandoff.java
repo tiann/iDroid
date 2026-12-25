@@ -38,6 +38,9 @@ final class BluetoothHandoff {
         /** Whether the network this accessory announced was approved and is still wanted. */
         default boolean joining() { return false; }
 
+        /** Whether the only network request this target can make was made, even if it failed. */
+        default boolean requested() { return false; }
+
         /** Cancel a deferred credential-only join without closing the target. */
         default void cancelDeferred() {}
 
