@@ -4266,9 +4266,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         } else {
           char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
+          // "file-test-existence" is a known sandbox operation (like file-read* and
+          // file-write*) that resolves a path against the subject's policy. Callers that
+          // invoke the raw __mac_syscall("Sandbox", 2, ...) directly, such as Microsoft
+          // Authenticator's +[AZFaceAnalyzerCreateOptions load] probing
+          // /Applications/Cydia.app/Cydia, expect a denied probe to surface as an error
+          // from the mac syscall rather than result=1; an allowed probe succeeds normally.
           const bool is_read = strncmp(op, "file-read", 9) == 0;
           const bool is_write = strncmp(op, "file-write", 10) == 0;
-          if (is_read || is_write) {
+          const bool is_test_existence = strcmp(op, "file-test-existence") == 0;
+          if (is_read || is_write || is_test_existence) {
             uint64_t extra[2] = {};
             if (copy_in(extra, a[2] + sizeof args, sizeof extra) &&
                 (extra[0] & 0xffu) == 1 /*SANDBOX_FILTER_PATH*/ && extra[1]) {
@@ -4282,6 +4289,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                     result = 0;
                     break;
                   case sandbox::CheckResult::kDeny:
+                    if (is_test_existence) return Sys::fail(d::EPERM_);
                     result = 1;
                     break;
                   case sandbox::CheckResult::kNoSuchProcess:
