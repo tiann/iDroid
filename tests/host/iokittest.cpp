@@ -142,7 +142,7 @@ uint64_t absolute_time() {
 }  // namespace commpage
 
 static constexpr uint32_t kSwapSurfBase = 100;
-static constexpr size_t kSwapSurfCount = 32;
+static constexpr size_t kSwapSurfCount = 64;
 static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
 static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
 static std::mutex g_swap_test_lock;
@@ -3107,6 +3107,50 @@ int main() {
       {
         std::lock_guard<std::mutex> lock(g_swap_test_lock);
         check_child("presented exact non-superseded sequence", g_swap_presented == want);
+      }
+
+      // G: Burst of evented swaps queued behind a blocked swap fast-retires superseded
+      // frames: releases their signals immediately without presenting them, then presents
+      // only the latest evented frame.
+      {
+        arm_block(128);
+        check_child("enqueue blocker swap 128", sendFrame(128, 128) == 0);
+        check_child("show_swaps blocked on surface 128", wait_blocked());
+        size_t presented_before = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          presented_before = g_swap_presented.size();
+        }
+        for (uint32_t i = 0; i < 5; ++i) {
+          check_child("enqueue evented burst swap",
+                      sendFrame(129 + i, 129 + i, 0x3003, 101 + i) == 0);
+        }
+        unblock();
+        check_child("latest evented swap 133 presented after burst", wait_front(133));
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool got_all_superseded = g_swap_test_cv.wait_for(
+              lock, std::chrono::seconds(2), [] {
+                for (uint64_t v = 101; v <= 104; ++v) {
+                  bool found = false;
+                  for (const auto& s : g_swap_signaled)
+                    if (s.first == 3 && s.second == v) { found = true; break; }
+                  if (!found) return false;
+                }
+                return true;
+              });
+          check_child("superseded evented swaps 129..132 released signals immediately",
+                      got_all_superseded);
+          const std::vector<uint32_t> after(g_swap_presented.begin() + presented_before,
+                                            g_swap_presented.end());
+          const std::vector<uint32_t> want_after = {133};
+          check_child("superseded evented swaps 129..132 skipped present()",
+                      after == want_after);
+        }
+        bool holds_ok = holds_of(133) == 1;
+        for (uint32_t s = 129; s <= 132; ++s)
+          if (holds_of(s) != 0) holds_ok = false;
+        check_child("superseded evented swaps hold 0 and latest swap 133 holds 1", holds_ok);
       }
       sendPower(1);  // restore shared g_panel_on state
       _exit(child_fail ? 1 : 0);

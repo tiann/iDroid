@@ -3069,6 +3069,10 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
   since = now, shown = queued = waited = longest = 0;
 }
 
+bool is_eventless_swap(const Swap& swap) {
+  return !swap.blank && swap.waits.empty() && swap.signals.empty();
+}
+
 void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
@@ -3078,6 +3082,7 @@ void* show_swaps(void*) {
   bool settle = false;
   for (;;) {
     Swap swap;
+    bool superseded_evented = false;
     {
       std::unique_lock<std::mutex> hold(g_swaps_lock);
       while (g_swaps.empty()) {
@@ -3095,6 +3100,10 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      superseded_evented =
+          !swap.blank && !is_eventless_swap(swap) &&
+          !g_swaps.empty() && !g_swaps.front().blank && !is_eventless_swap(g_swaps.front()) &&
+          (g_swaps.front().surface != 0 || Composer::composes(g_swaps.front()));
     }
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
@@ -3102,6 +3111,19 @@ void* show_swaps(void*) {
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
+      continue;
+    }
+    if (superseded_evented) {
+      // A newer evented swap is already queued behind this one (e.g. while hidden-display
+      // pacing slowed show_swaps below backboardd's submission rate). Wait for the GPU
+      // render into this surface to finish, release its own signals immediately so the
+      // compositor reuses its swapchain IOSurfaces without exhausting surface RAM or
+      // kMaxSurfaces, keep `shown` for the frame still on the glass, and skip present().
+      for (const SwapEvent& e : swap.waits)
+        if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
+      for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+      if (swap.held) iosurface::unhold(swap.surface);
+      frame_info_tell(swap.id, 0, 0);
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
@@ -3170,10 +3192,6 @@ void* show_swaps(void*) {
     settle = true;
   }
   return nullptr;
-}
-
-bool is_eventless_swap(const Swap& swap) {
-  return !swap.blank && swap.waits.empty() && swap.signals.empty();
 }
 
 void release_swaps(std::vector<Swap>& swaps) {
