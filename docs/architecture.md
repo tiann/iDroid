@@ -489,9 +489,12 @@ the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
 limit and the guest's deadline all close the inquiry socket.
 
 Android Classic discovery is system-wide. The panel skips it during another
-discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
-checks bonded devices for active links. It stops its own request when Android
-reports a connection. With one active A2DP output on Android 17 or later,
+discovery, a Classic profile transition, active Bluetooth media playback (A2DP
+or LE Audio) or an active Bluetooth voice/SCO session, logging the skip category
+without device identifiers. Standby links (such as a smartwatch on GATT/HFP or
+an idle headset) no longer block foreground discovery and cap the radio inquiry
+window to 6 seconds for coexistence. It stops its own request when Android
+reports a non-LE connection. With one usable A2DP output on Android 17 or later,
 the panel can instead report just that encrypted output to the guest, with
 a local RSSI placeholder of zero. It waits one inquiry interval so Settings
 can subscribe on its first visit. Closing the socket cancels the wait.

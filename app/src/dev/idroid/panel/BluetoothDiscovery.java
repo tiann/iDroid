@@ -12,6 +12,9 @@ import java.util.function.BooleanSupplier;
 /** Timing and wire formats for foreground Bluetooth discovery. */
 final class BluetoothDiscovery {
     static final int SCAN_MS = 10_000;
+    // Cap Classic radio inquiry when host standby links (watch, GATT, idle headset)
+    // are present; still covers iOS 24B156's 5.12 s Settings inquiry window.
+    static final int COEXIST_SCAN_MS = 6_000;
 
     // Poll alongside discovery, never before it. The guest closes the
     // socket at its own inquiry deadline (four intervals on 24B156).
