@@ -2792,8 +2792,9 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
-  bool blank = false;      // no swap: the panel is turned off, and shows no surface
-  bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
+  bool blank = false;        // no swap: the panel is turned off, and shows no surface
+  bool held = false;         // extra queue reference if no layer holds the eventless swap's surface
+  bool presentable = false;  // valid_picture_layout() held when enqueued
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -3073,6 +3074,10 @@ bool is_eventless_swap(const Swap& swap) {
   return !swap.blank && swap.waits.empty() && swap.signals.empty();
 }
 
+bool swap_replaces_frame(const Swap& swap) {
+  return swap.presentable || Composer::composes(swap);
+}
+
 void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
@@ -3101,9 +3106,10 @@ void* show_swaps(void*) {
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
       superseded_evented =
+          !g_front_on_host.load() &&
           !swap.blank && !is_eventless_swap(swap) &&
           !g_swaps.empty() && !g_swaps.front().blank && !is_eventless_swap(g_swaps.front()) &&
-          (g_swaps.front().surface != 0 || Composer::composes(g_swaps.front()));
+          swap_replaces_frame(g_swaps.front());
     }
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
@@ -3114,11 +3120,15 @@ void* show_swaps(void*) {
       continue;
     }
     if (superseded_evented) {
-      // A newer evented swap is already queued behind this one (e.g. while hidden-display
-      // pacing slowed show_swaps below backboardd's submission rate). Wait for the GPU
-      // render into this surface to finish, release its own signals immediately so the
-      // compositor reuses its swapchain IOSurfaces without exhausting surface RAM or
-      // kMaxSurfaces, keep `shown` for the frame still on the glass, and skip present().
+      // A newer valid evented swap is already queued behind this one while presentation
+      // is off the host display. Release any pending signals from the previous uncopied
+      // front BEFORE waiting on this swap's producer events so a two-surface compositor
+      // reusing that buffer cannot deadlock against its own release, then retire this
+      // swap's signals immediately without calling present().
+      if (!shown.empty()) {
+        for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+        shown.clear();
+      }
       for (const SwapEvent& e : swap.waits)
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
       for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
@@ -3258,20 +3268,28 @@ void swap_end(Swap swap) {
     g_swaps_pid = getpid();
   }
   bool presentable_surface = false;
-  if (swap.surface && is_eventless_swap(swap)) {
+  if (swap.surface) {
     const auto held_layer = std::find_if(swap.layers.begin(), swap.layers.end(),
                                          [&](const SwapLayer& l) { return l.surface == swap.surface && l.held; });
     if (held_layer != swap.layers.end()) {
       // A layer's reference moves with the swap and outlives presentation. Only pin the
       // surface again for a short state without layers or if its layer hold failed.
       presentable_surface = held_layer->presentable;
-    } else {
+    } else if (is_eventless_swap(swap)) {
       iosurface::Props lay;
       void* base = nullptr;
       swap.held = iosurface::hold(swap.surface, &lay, &base);
       presentable_surface = swap.held && valid_picture_layout(lay);
+    } else {
+      iosurface::Props lay;
+      void* base = nullptr;
+      if (iosurface::hold(swap.surface, &lay, &base)) {
+        presentable_surface = valid_picture_layout(lay);
+        iosurface::unhold(swap.surface);
+      }
     }
   }
+  swap.presentable = presentable_surface;
   swap.queued_ns = frames_now_ns();
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
   // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
@@ -3280,7 +3298,7 @@ void swap_end(Swap swap) {
   // and only displace a queued frame with a valid presentable replacement.
   std::vector<Swap> dropped;
   if (is_eventless_swap(swap)) {
-    const bool replaces_frame = presentable_surface || Composer::composes(swap);
+    const bool replaces_frame = swap_replaces_frame(swap);
     while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
            (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
       dropped.push_back(std::move(g_swaps.back()));
