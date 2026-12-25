@@ -142,7 +142,7 @@ uint64_t absolute_time() {
 }  // namespace commpage
 
 static constexpr uint32_t kSwapSurfBase = 100;
-static constexpr size_t kSwapSurfCount = 64;
+static constexpr size_t kSwapSurfCount = 128;
 static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
 static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
 static std::mutex g_swap_test_lock;
@@ -3199,6 +3199,23 @@ int main() {
           }
           return true;
         };
+        static std::atomic<int> g_case_i_changed_before_c{0};
+        static std::atomic<int> g_case_i_changed_at_c{0};
+        static std::atomic<bool> g_case_i_c_readable{false};
+        g_case_i_changed_at_c.store(0);
+        g_case_i_c_readable.store(false);
+        g_present_surface_hook = [](uint32_t surface, bool*) -> bool {
+          if (surface == 136) {
+            g_case_i_changed_at_c.store(g_changed_calls);
+            if (hostlink::g_front_lock) {
+              hostlink::Picture pic{};
+              const bool ok = hostlink::g_front_lock(&pic);
+              if (ok && hostlink::g_front_unlock) hostlink::g_front_unlock();
+              g_case_i_c_readable.store(ok);
+            }
+          }
+          return false;
+        };
         // Present A (134) so its signal (5, 200) sits in `shown` (present returns copied=false).
         arm_block(134);
         check_child("enqueue evented frame A (134)", sendFrame(134, 134, 0x3005, 200) == 0);
@@ -3208,6 +3225,7 @@ int main() {
                     sendFrame(135, 135, 0x3005, 201, 0x3006, 201) == 0);
         check_child("enqueue valid successor evented swap C (136)",
                     sendFrame(136, 136, 0x3005, 202) == 0);
+        g_case_i_changed_before_c.store(g_changed_calls);
         const auto t0 = std::chrono::steady_clock::now();
         unblock();
         check_child("successor swap C (136) presented after releasing A", wait_front(136));
@@ -3218,7 +3236,12 @@ int main() {
                     g_case_i_hook_saw_release.load());
         check_child("panel reader cannot acquire released front A while B waits",
                     g_case_i_front_retired.load());
+        check_child("missed scan re-notified panel link before C's hidden present wait",
+                    g_case_i_changed_at_c.load() > g_case_i_changed_before_c.load());
+        check_child("replacement front C is readable when missed-scan notification fires",
+                    g_case_i_c_readable.load());
         g_swap_wait_hook = nullptr;
+        g_present_surface_hook = nullptr;
       }
 
       // J1: Missing-surface evented successor directly after a valid evented frame
@@ -3281,15 +3304,63 @@ int main() {
         check_child("valid evented swap V2 (141) signal released", v_signaled);
       }
 
-      // K: Bounded consecutive skips — under continuous evented traffic while g_front_on_host
-      // is false, show_swaps MUST still call present() periodically so host display resumes
-      // before the queue drains.
+      // K1: Sustained hidden burst throughput — within kHiddenRetryIntervalMs (100 ms),
+      // ALL superseded evented swaps drain without calling present() (not capped at 4 skips /
+      // 50 FPS), keeping queue depth bounded at 60/120+ FPS.
       {
-        static std::vector<uint32_t> g_case_k_host_presents;
-        g_case_k_host_presents.clear();
         arm_block(143);
         check_child("enqueue blocker swap 143", sendFrame(143, 143) == 0);
         check_child("show_swaps blocked on surface 143", wait_blocked());
+        size_t presented_before = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          presented_before = g_swap_presented.size();
+        }
+        for (uint32_t i = 0; i < 20; ++i) {
+          check_child("enqueue hidden burst swap",
+                      sendFrame(144 + i, 144 + i, 0x3008, 400 + i) == 0);
+        }
+        unblock();
+        check_child("latest hidden burst swap 163 presented", wait_front(163));
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool got_all = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+            for (uint64_t v = 400; v <= 418; ++v) {
+              bool found = false;
+              for (const auto& s : g_swap_signaled)
+                if (s.first == 8 && s.second == v) { found = true; break; }
+              if (!found) return false;
+            }
+            return true;
+          });
+          check_child("all 19 superseded hidden burst swaps released signals", got_all);
+          const std::vector<uint32_t> after(g_swap_presented.begin() + presented_before,
+                                            g_swap_presented.end());
+          const std::vector<uint32_t> want_after = {163};
+          check_child("hidden burst skipped all 19 superseded swaps in one pass",
+                      after == want_after);
+        }
+        bool holds_ok = holds_of(163) == 1;
+        for (uint32_t s = 144; s <= 162; ++s)
+          if (holds_of(s) != 0) holds_ok = false;
+        check_child("hidden burst released holds for 144..162 and kept 163", holds_ok);
+      }
+
+      // K2: Time-based host retry — under continuous slow evented traffic where producer
+      // waits keep the queue non-empty past kHiddenRetryIntervalMs (100 ms), show_swaps
+      // MUST call present() again before the queue drains and stay on the host once resumed.
+      {
+        static std::vector<uint32_t> g_case_k_host_presents;
+        g_case_k_host_presents.clear();
+        arm_block(164);
+        check_child("enqueue blocker swap 164", sendFrame(164, 164) == 0);
+        check_child("show_swaps blocked on surface 164", wait_blocked());
+        g_swap_wait_hook = [](uint64_t name, uint64_t, uint32_t) -> bool {
+          if (name == 9) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+          }
+          return true;
+        };
         g_present_surface_hook = [](uint32_t surface, bool* copied) -> bool {
           if (surface == 0) return false;
           {
@@ -3300,26 +3371,28 @@ int main() {
           g_swap_test_cv.notify_all();
           return true;
         };
-        // Enqueue 7 valid evented swaps (kMaxConsecutiveEventedSkips + 3):
-        // 144..147 skip (4 skips), 148 forces present() and flips g_front_on_host=true,
-        // 149..150 then also present directly on the host.
-        for (uint32_t i = 0; i < 7; ++i) {
-          check_child("enqueue continuous evented swap",
-                      sendFrame(144 + i, 144 + i, 0x3008, 400 + i) == 0);
+        // Each swap waits 30 ms on port 9; after >= 100 ms elapsed, the next swap forces
+        // present() while successors remain queued, flips g_front_on_host=true, and the
+        // remaining swaps stay on the host.
+        for (uint32_t i = 0; i < 8; ++i) {
+          check_child("enqueue slow continuous evented swap",
+                      sendFrame(165 + i, 165 + i, 0x3008, 500 + i, 0x3009, 1 + i) == 0);
         }
         unblock();
         {
           std::unique_lock<std::mutex> lock(g_swap_test_lock);
-          const bool got_150 = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+          const bool got_172 = g_swap_test_cv.wait_for(lock, std::chrono::seconds(4), [] {
             for (uint32_t s : g_case_k_host_presents)
-              if (s == 150) return true;
+              if (s == 172) return true;
             return false;
           });
-          check_child("continuous traffic resumed host presentation through swap 150", got_150);
-          const std::vector<uint32_t> want_host = {148, 149, 150};
-          check_child("host resumed at 5th swap (4 skips bound) and stayed on host",
-                      g_case_k_host_presents == want_host);
+          check_child("slow continuous traffic resumed host presentation through swap 172", got_172);
+          check_child("host resumed before the last swap drained",
+                      g_case_k_host_presents.size() >= 2 &&
+                          g_case_k_host_presents.front() < 172 &&
+                          g_case_k_host_presents.back() == 172);
         }
+        g_swap_wait_hook = nullptr;
         g_present_surface_hook = nullptr;
       }
       sendPower(1);  // restore shared g_panel_on state
