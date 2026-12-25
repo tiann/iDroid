@@ -27,7 +27,7 @@ extern XPC_RETURNS_RETAINED xpc_connection_t mach_listener(const char*, dispatch
     __asm__("_xpc_connection_create_mach_service");
 
 enum {
-  kMaxLoggedMessages = 512,
+  kMaxLoggedMessages = 1024,
 };
 
 static const char kLogPath[] = "/private/var/logs/idroid-callservices.log";
@@ -170,6 +170,34 @@ static void dump_matching_class_methods(const char* cls_name, const char* needle
   free(methods);
 }
 
+static void dump_matching_instance_methods(const char* cls_name, const char* needle) {
+  Class cls = NSClassFromString([NSString stringWithUTF8String:cls_name]);
+  if (!cls) {
+    audit_log("introspect class %s: <missing>", cls_name);
+    return;
+  }
+  unsigned int count = 0;
+  Method* methods = class_copyMethodList(cls, &count);
+  audit_log("introspect instance -%s (%u methods matching '%s')", cls_name, count, needle);
+  for (unsigned int i = 0; i < count; ++i) {
+    const char* name = sel_getName(method_getName(methods[i]));
+    if (!needle[0] || strcasestr(name, needle))
+      audit_log("  -%s | %s", name, method_getTypeEncoding(methods[i]) ?: "");
+  }
+  free(methods);
+}
+
+static void dump_class_protocols(const char* cls_name) {
+  Class cls = NSClassFromString([NSString stringWithUTF8String:cls_name]);
+  if (!cls) return;
+  unsigned int count = 0;
+  Protocol* __unsafe_unretained* protos = class_copyProtocolList(cls, &count);
+  audit_log("introspect protocols of %s: %u", cls_name, count);
+  for (unsigned int i = 0; i < count; ++i)
+    audit_log("  <protocol> %s", protocol_getName(protos[i]));
+  free(protos);
+}
+
 static void introspect_telephony_utilities(void) {
   void* handle = dlopen(kTelephonyUtilitiesPath, RTLD_NOW);
   audit_log("dlopen TelephonyUtilities: %s%s", handle ? "ok" : "failed: ",
@@ -177,6 +205,9 @@ static void introspect_telephony_utilities(void) {
   const char* classes[] = {
     "TUCallProvider",
     "TUCallServicesClientCapabilities",
+    "TUCallCapabilities",
+    "TUCallCapabilitiesState",
+    "TUCallCapabilitiesXPCClient",
     "TUHandle",
     "TUDialRequest",
     "TUCallServicesInterface",
@@ -188,10 +219,14 @@ static void introspect_telephony_utilities(void) {
     Class c = NSClassFromString([NSString stringWithUTF8String:classes[i]]);
     audit_log("class %s: %s", classes[i], c ? "present" : "missing");
   }
+  dump_class_protocols("TUCallServicesInterface");
   dump_matching_class_methods("TUCallServicesInterface", "interface");
-  dump_matching_class_methods("TUCallServicesXPCClient", "interface");
+  dump_matching_class_methods("TUCallCapabilities", "interface");
+  dump_matching_class_methods("TUCallCapabilitiesXPCClient", "interface");
   dump_matching_class_methods("TUCallProviderManager", "interface");
   dump_matching_class_methods("TUCallProviderManagerXPCClient", "interface");
+  dump_matching_instance_methods("TUCallCapabilitiesState", "set");
+  dump_protocol_methods("TUCallCapabilitiesXPCServer");
   dump_protocol_methods("TUCallServicesXPCServer");
   dump_protocol_methods("TUCallProviderManagerXPCServer");
   dump_protocol_methods("TUCallServicesProxyCallActions");
@@ -390,6 +425,7 @@ static id build_telephony_provider(void) {
     call_void_1(provider, "setLocalizedName:", @"Phone");
     call_void_1(provider, "setBundleIdentifier:", @"com.apple.mobilephone");
     call_void_bool(provider, "setSupportsAudioOnly:", YES);
+    call_void_bool(provider, "setSupportsRecents:", YES);
     call_void_bool(provider, "setSupportsEmergency:", NO);
     call_void_bool(provider, "setSupportsVoicemail:", NO);
     // TUHandleTypePhoneNumber == 2
@@ -412,6 +448,87 @@ static id build_telephony_provider(void) {
     return nil;
   }
 }
+
+@protocol IDroidCallCapabilitiesFallback
+- (void)callCapabilitiesState:(void (^)(id state))reply;
+@end
+
+static id build_call_capabilities_state(void) {
+  Class cls = NSClassFromString(@"TUCallCapabilitiesState");
+  if (!cls) {
+    audit_log("build_call_capabilities_state: TUCallCapabilitiesState class missing");
+    return nil;
+  }
+  @try {
+    id state = [cls new];
+    if (!state) {
+      audit_log("build_call_capabilities_state: new returned nil");
+      return nil;
+    }
+    call_void_bool(state, "setSupportsTelephonyCalls:", YES);
+    call_void_bool(state, "setSupportsDisplayingTelephonyCalls:", YES);
+    call_void_bool(state, "setSupportsPrimaryCalling:", YES);
+    call_void_bool(state, "setSupportsBasebandCalling:", YES);
+    call_void_bool(state, "setSupportsCellularData:", YES);
+    call_void_bool(state, "setCanAttemptTelephonyCallsWithoutCellularConnection:", YES);
+    call_void_bool(state, "setSupportsRelayCalling:", NO);
+    call_void_bool(state, "setRelayCallingEnabled:", NO);
+    call_void_bool(state, "setSupportsFaceTimeAudioCalls:", NO);
+    call_void_bool(state, "setSupportsFaceTimeVideoCalls:", NO);
+    call_void_bool(state, "setSupportsDisplayingFaceTimeAudioCalls:", NO);
+    call_void_bool(state, "setSupportsDisplayingFaceTimeVideoCalls:", NO);
+    call_void_bool(state, "setAccountsMatchForSecondaryCalling:", NO);
+    call_void_bool(state, "setAccountsSupportSecondaryCalling:", NO);
+    call_void_bool(state, "setSupportsEmergencyCalling:", NO);
+    NSError* err = nil;
+    NSData* archived = [NSKeyedArchiver archivedDataWithRootObject:state
+                                             requiringSecureCoding:YES
+                                                             error:&err];
+    if (!archived) {
+      audit_log("build_call_capabilities_state: NSSecureCoding failed: %s",
+                safe_desc(err).UTF8String);
+      return nil;
+    }
+    audit_log("build_call_capabilities_state: ready (%lu bytes): %.1024s",
+              (unsigned long)archived.length, safe_desc(state).UTF8String);
+    return state;
+  } @catch (NSException* ex) {
+    audit_log("build_call_capabilities_state: threw %s: %s",
+              ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+    return nil;
+  }
+}
+
+@interface IDroidCallCapabilitiesServer : NSObject <IDroidCallCapabilitiesFallback>
+@property(nonatomic, assign) Protocol* serverProtocol;
+@property(nonatomic, strong) id capabilitiesState;
+@end
+
+@implementation IDroidCallCapabilitiesServer
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  if ([super respondsToSelector:aSelector]) return YES;
+  return protocol_has_selector(self.serverProtocol, aSelector);
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)aSelector {
+  NSMethodSignature* sig = [super methodSignatureForSelector:aSelector];
+  if (sig) return sig;
+  return protocol_signature_for_selector(self.serverProtocol, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation*)anInvocation {
+  log_invocation("callcapabilities", anInvocation);
+}
+
+- (void)callCapabilitiesState:(void (^)(id state))reply {
+  if (take_log_slot())
+    audit_log("callcapabilities callCapabilitiesState: returning %s",
+              self.capabilitiesState ? "TUCallCapabilitiesState" : "nil");
+  if (reply) reply(self.capabilitiesState);
+}
+
+@end
 
 @interface IDroidCallProviderServer : NSObject <IDroidCallProviderFallback>
 @property(nonatomic, assign) Protocol* serverProtocol;
@@ -542,7 +659,6 @@ static void start_passive_xpc_service(NSString* name) {
 
 static NSArray<NSString*>* passive_service_names(void) {
   return @[
-    @"com.apple.telephonyutilities.callservicesdaemon.callcapabilities",
     @"com.apple.telephonyutilities.callservicesdaemon.callhistorycontroller",
     @"com.apple.telephonyutilities.callservicesdaemon.callhistorymanager",
     @"com.apple.telephonyutilities.callservicesdaemon.conversationmanager",
@@ -618,6 +734,24 @@ int main(void) {
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager",
                         provider_iface, provider_server);
+
+    IDroidCallCapabilitiesServer* caps_server = [IDroidCallCapabilitiesServer new];
+    Protocol* caps_proto = NSProtocolFromString(@"TUCallCapabilitiesXPCServer");
+    caps_server.serverProtocol = caps_proto ?: @protocol(IDroidCallCapabilitiesFallback);
+    caps_server.capabilitiesState = build_call_capabilities_state();
+
+    static const char* const kCapsIfaceCandidates[] = {
+      "TUCallCapabilitiesXPCClient", "callCapabilitiesServerXPCInterface",
+      "TUCallCapabilities", "callCapabilitiesServerXPCInterface",
+      "TUCallCapabilitiesXPCClient", "serverXPCInterface",
+      "TUCallCapabilities", "serverXPCInterface",
+    };
+    id caps_iface = find_server_interface(
+        caps_server.serverProtocol, kCapsIfaceCandidates,
+        sizeof(kCapsIfaceCandidates) / sizeof(kCapsIfaceCandidates[0]));
+
+    start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callcapabilities",
+                        caps_iface, caps_server);
 
     for (NSString* name in passive_service_names()) start_passive_xpc_service(name);
     dispatch_main();
