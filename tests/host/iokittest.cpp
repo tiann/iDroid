@@ -3387,10 +3387,16 @@ int main() {
             return false;
           });
           check_child("slow continuous traffic resumed host presentation through swap 172", got_172);
-          check_child("host resumed before the last swap drained",
-                      g_case_k_host_presents.size() >= 2 &&
-                          g_case_k_host_presents.front() < 172 &&
-                          g_case_k_host_presents.back() == 172);
+          bool consecutive_to_172 = g_case_k_host_presents.size() >= 2 &&
+                                    g_case_k_host_presents.front() >= 165 &&
+                                    g_case_k_host_presents.front() < 172 &&
+                                    g_case_k_host_presents.back() == 172;
+          for (size_t i = 1; consecutive_to_172 && i < g_case_k_host_presents.size(); ++i) {
+            if (g_case_k_host_presents[i] != g_case_k_host_presents[i - 1] + 1)
+              consecutive_to_172 = false;
+          }
+          check_child("host resumed before queue drained and presented every subsequent swap consecutively",
+                      consecutive_to_172);
         }
         g_swap_wait_hook = nullptr;
         g_present_surface_hook = nullptr;
