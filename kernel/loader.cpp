@@ -765,11 +765,10 @@ void patch_tsd_reads(int dir, const std::vector<vm::Range>& legacy) {
   }
 }
 
-// Has each `mrs xN, tpidr_el0` load the thread's cpu_register instead (TPIDR_EL0 holds
-// ThreadHost* in guest mode), or 0 where a stub for that cannot be made, and redirects
-// `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to userspace trampolines,
-// bypassing seccomp/SIGSYS on >99% of guest traps.
-void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
+// Redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to userspace trampolines,
+// bypassing seccomp/SIGSYS on >99% of guest traps. On the same pass it finds what is patched
+// after it: the code to search for TSD reads, and the reads of TPIDR_EL0, by image.
+void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text, std::vector<TSDSites>& cpu_reads) {
   const uint64_t base = g_cache.base;
   if (!base) return;
   uint32_t images[2];  // imagesOffset, imagesCount
@@ -777,7 +776,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
   if (images[1] > 20000) return;
 
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
-  size_t total_svc = 0, total_cpu = 0, total_zero = 0;
+  size_t total_svc = 0;
 
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
@@ -800,7 +799,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
     const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
 
     std::vector<uint64_t> svc_sites;
-    TSDSites cpu_reads;
+    TSDSites tpidr_sites;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
       uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
       if (len < 8 || len > mh[5] - at) break;
@@ -834,7 +833,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
             for (uint64_t i = 0; i < nw; ++i) {
               uint32_t insn = w[i];
               if (do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0) {
-                cpu_reads.emplace_back(saddr + i * 4, insn & 31u);
+                tpidr_sites.emplace_back(saddr + i * 4, insn & 31u);
               } else if (do_svc && insn == kSvcInsn && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
                 // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
                 // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
@@ -850,12 +849,9 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
       at += len;
     }
 
-    // The images are too far apart for one region of stubs.
-    if (!cpu_reads.empty()) {
-      std::sort(cpu_reads.begin(), cpu_reads.end());
-      const bool stubs = emit_host_reads(cpu_reads, kOffCpuRegister);
-      (stubs ? total_cpu : total_zero) += cpu_reads.size();
-      for (auto& [pc, word] : cpu_reads) word_patches.emplace_back(pc, stubs ? word : kMovFromXzr | word);
+    if (!tpidr_sites.empty()) {
+      std::sort(tpidr_sites.begin(), tpidr_sites.end());
+      cpu_reads.push_back(std::move(tpidr_sites));
     }
 
     if (!svc_sites.empty()) {
@@ -879,8 +875,24 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
   }
 
   patch_pages_words(word_patches);
-  ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites (%zu more to 0) in shared cache",
-       total_svc, total_cpu, total_zero);
+  ILOG(kLoad, "fast-svc: patched %zu svc sites in shared cache", total_svc);
+}
+
+// Has each `mrs xN, tpidr_el0` load the thread's cpu_register instead (TPIDR_EL0 holds
+// ThreadHost* in guest mode), or 0 where a stub for that cannot be made. The images are too
+// far apart for one region of stubs: each has its own. Only after reserve_pacga_regions: these
+// stubs go where they find room within reach, those regions have to begin where the code ends.
+void patch_cpu_reads(std::vector<TSDSites>& images) {
+  std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  size_t total = 0, zero = 0;
+  for (TSDSites& sites : images) {
+    const bool stubs = emit_host_reads(sites, kOffCpuRegister);
+    total += sites.size();
+    if (!stubs) zero += sites.size();
+    for (auto& [pc, word] : sites) word_patches.emplace_back(pc, stubs ? word : kMovFromXzr | word);
+  }
+  patch_pages_words(word_patches);
+  ILOG(kLoad, "patched %zu tpidr_el0 reads in shared cache, %zu of them to 0", total, zero);
 }
 
 
@@ -1059,7 +1071,8 @@ void map_shared_cache(const char* guest_dir) {
   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
   std::vector<vm::Range> tsd_text;
-  patch_shared_cache_fast_svc(tsd_text);
+  std::vector<TSDSites> cpu_reads;
+  patch_shared_cache_fast_svc(tsd_text, cpu_reads);
   make_dynamic_region(guest_dir);
   {
     char soft_stamp[path::kMax];
@@ -1080,6 +1093,7 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_overflow = true;
     }
   }
+  patch_cpu_reads(cpu_reads);
   patch_tsd_reads(dirfd(d), tsd_text);
   closedir(d);
   if (!g_cache_overflow && g_nro_ranges > 0) {

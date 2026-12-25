@@ -44,6 +44,7 @@ int main(void) {
   // A thread's number is its own as long as it runs: many reads agree.
   size_t first = 0, again = 0;
   ask(&first);
+  if (first >= (size_t)ncpu) bad = 1;
   for (int i = 0; i < 100000; ++i) {
     ask(&again);
     if (again != first) bad = 1;
