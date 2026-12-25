@@ -651,7 +651,10 @@ start-session message (`0x4301`) with a usable IPv4 peer and port triggers
 ignored. Factory head units that send credential-only iAP2 messages (`0x5701`
 or `0x5703`, supporting WPA2 and WPA3) without advertising `0x4301` in `0x1d01`
 also trigger a local-only request and discover the single on-link IPv4 peer
-from DHCP or the interface gateway once associated. Android retains control of
+from DHCP or the interface gateway once associated. If the accessory names its
+Wi-Fi channel, the request passes it on so that Android scans it first; without
+that, a network missed by the first scan takes ten seconds or more to appear in
+Android's dialog. Android retains control of
 network consent, automatic retries stop on user rejection, and `Target.joining()`
 stays true across those retries until the user declines, retries run out, or
 the network ends.

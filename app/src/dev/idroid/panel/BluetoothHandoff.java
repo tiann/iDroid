@@ -29,6 +29,12 @@ final class BluetoothHandoff {
             handoff(ssid, passphrase, host, port, security);
         }
 
+        /** The channel is only a hint: 0 if the accessory did not name one. */
+        default void handoff(String ssid, String passphrase, String host, int port, int security,
+                boolean immediateFactory, int channel) {
+            handoff(ssid, passphrase, host, port, security, immediateFactory);
+        }
+
         /** Whether the network this accessory announced was approved and is still wanted. */
         default boolean joining() { return false; }
 
@@ -172,7 +178,7 @@ final class BluetoothHandoff {
             end = groupEnd;
         }
         String ssid = null, passphrase = null, host = null;
-        int security = -1;
+        int security = -1, channel = 0;
         int statusCount = 0;
         for (int p = start; p < end; ) {
             if (end - p < 4) return;
@@ -192,6 +198,8 @@ final class BluetoothHandoff {
             } else if (type == (session ? 4 : 3)) {
                 if (security != -1 || size != 5) return;
                 security = message[p + 4] & 255;
+            } else if (!wifiInfo && type == (session ? 2 : 4) && size == 5) {
+                channel = message[p + 4] & 255;
             }
             p += size;
         }
@@ -203,6 +211,6 @@ final class BluetoothHandoff {
         boolean validSec = security == 2 || (!session && security == 3);
         if (!validSec || ssid == null || ssid.isEmpty() || passphrase == null || passphrase.length() < 8) return;
         target.handoff(ssid, passphrase, session ? host : null, session ? port : 0, security,
-                !session && sawIdentification && !advertisesDirectSession);
+                !session && sawIdentification && !advertisesDirectSession, channel);
     }
 }

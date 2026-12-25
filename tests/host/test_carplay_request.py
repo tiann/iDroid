@@ -52,6 +52,7 @@ STUBS.update({
         public static String lastSsid;
         public static boolean lastHidden;
         public static boolean lastWpa3;
+        public static int[] lastChannels;
         public static WifiNetworkSpecifier lastBuilt;
         public final String ssid;
         public final boolean hidden;
@@ -65,6 +66,8 @@ STUBS.update({
             private String ssid;
             private boolean hidden;
             private boolean wpa3;
+            private int[] channels;
+            public Builder setPreferredChannelsFrequenciesMhz(int[] mhz) { channels = mhz; return this; }
             public Builder setSsid(String s) { ssid = s; return this; }
             public Builder setWpa2Passphrase(String s) { wpa3 = false; return this; }
             public Builder setWpa3Passphrase(String s) { wpa3 = true; return this; }
@@ -73,6 +76,7 @@ STUBS.update({
                 lastSsid = ssid;
                 lastHidden = hidden;
                 lastWpa3 = wpa3;
+                lastChannels = channels;
                 lastBuilt = new WifiNetworkSpecifier(ssid, hidden, wpa3);
                 return lastBuilt;
             }
@@ -173,6 +177,7 @@ DRIVER = """package dev.idroid.panel;
 import android.content.Context;
 import android.net.*;
 import android.net.ConnectivityManager.NetworkCallback;
+import java.util.Arrays;
 
 public class RequestReplay {
     static Context app = new Context();
@@ -263,6 +268,15 @@ public class RequestReplay {
         cm.callback.onLost(wifi);
         check(!lost.joining());
 
+        // The accessory's channel is where Android looks first; none or an unknown one adds no hint.
+        int[] named = {6, 0, 200};
+        for (int channel : named) {
+            CarPlay.handoffTarget().handoff("test", "test-only", "192.0.2.1", 7000, 2, false, channel);
+            check(Arrays.equals(android.net.wifi.WifiNetworkSpecifier.lastChannels,
+                    channel == 6 ? new int[]{2437} : null));
+            CarPlay.leave(CarPlay.requestSession());
+        }
+
         // Factory mode: immediateFactory (0x1d01 without 0x4301) queues immediately with
         // hidden=false; retryable AP failure backs off 1500 ms, then flips hidden=true, then
         // WPA3->WPA2 fallback, auto-discovers peer via DHCP server, and remembers lastReadyHidden.
@@ -271,7 +285,7 @@ public class RequestReplay {
         android.os.Handler.delayed.clear();
         android.os.Handler.delays.clear();
         BluetoothHandoff.Target factory = CarPlay.handoffTarget();
-        factory.handoff("DIRECT-OEM", "pass1234", null, 0, 3, true);
+        factory.handoff("DIRECT-OEM", "pass1234", null, 0, 3, true, 36);
         int fs1 = CarPlay.requestSession();
         check(fs1 != 0 && !factory.joining()
                 && !android.net.wifi.WifiNetworkSpecifier.lastHidden
@@ -309,6 +323,7 @@ public class RequestReplay {
         cb3.onUnavailable();
         int fs4 = CarPlay.requestSession();
         check(fs4 != fs3 && factory.joining()
+                && Arrays.equals(android.net.wifi.WifiNetworkSpecifier.lastChannels, new int[]{5180})
                 && !android.net.wifi.WifiNetworkSpecifier.lastHidden
                 && !android.net.wifi.WifiNetworkSpecifier.lastWpa3);
         CarPlay.approve(fs4);
