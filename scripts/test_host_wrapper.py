@@ -44,6 +44,7 @@ EXPECTED_HOST_ORDER = [
     "sensorstest",
     "batterytest",
     "cellulartest",
+    "callbridgetest",
     "msgtest",
     "psettest",
     "memobjtest",

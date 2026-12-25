@@ -197,6 +197,11 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        boolean callBridge = device == Device.PHONE && !safe && CallLink.optedIn(c) && CallLink.granted(c);
+        if (callBridge) {
+            cmd.add("--call-socket");
+            cmd.add(CallLink.socketPath(c).getPath());
+        }
         // Let iOS own its Bluetooth switch even before Android grants radio access.
         boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
         boolean regularPhone = bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
@@ -252,7 +257,7 @@ final class Kernel {
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen);
+            GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen, callBridge);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -418,6 +423,12 @@ final class Kernel {
             Log.i(TAG, "booted: " + ikernel);
             BatteryLink.poke();
             TorchLink.poke();
+            if (callBridge) {
+                CallLink.start(c);
+                CallLink.poke();
+            } else {
+                CallLink.stop();
+            }
             if (device.wifiBridge()) {
                 WifiLink.start(c);
                 WifiLink.poke();
@@ -606,6 +617,7 @@ final class Kernel {
         synchronized (bootLock) { ++generation; }  // retire even a watcher without a Process
         BackgroundService.stop();
         WifiLink.stop();
+        CallLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -1030,6 +1042,7 @@ final class Kernel {
     static synchronized void shutdown(Context c) {
         BackgroundService.stop();
         WifiLink.stop();
+        CallLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         stopForBoot(c);

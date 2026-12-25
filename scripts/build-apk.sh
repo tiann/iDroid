@@ -245,6 +245,13 @@ if [ -f build/guest-cellular/idroid-cellular ]; then
 else
   echo "build-apk.sh: no build/guest-cellular/idroid-cellular"
 fi
+if [ -f build/guest-callservices/idroid-callservices ]; then
+  mkdir -p "$O/assets/callservices"
+  cp build/guest-callservices/idroid-callservices "$O/assets/callservices/"
+  (cd "$O" && zip -q -r base.apk assets/callservices)
+else
+  echo "build-apk.sh: no build/guest-callservices/idroid-callservices"
+fi
 clock=build/guest-stopwatch
 if [ -s "$clock/native-clock-phone/idroid-stopwatch.dylib" ] &&
    [ -s "$clock/native-clock-watch/idroid-stopwatch.dylib" ]; then

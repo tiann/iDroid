@@ -47,7 +47,7 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
-            boolean islandFill, boolean lockScreen) {
+            boolean islandFill, boolean lockScreen, boolean enableCallBridge) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -81,7 +81,10 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
-        if (device == Device.PHONE) cellular(c, root);
+        if (device == Device.PHONE) {
+            cellular(c, root);
+            callservices(c, root, enableCallBridge);
+        }
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
@@ -574,6 +577,13 @@ final class GuestFiles {
         if (on || daemon.exists())
             new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
         if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
+        else daemon.delete();
+    }
+
+    /** The outgoing Phone call bridge adapter, installed only when opted in, granted, and not in safe boot (CallLink). */
+    private static void callservices(Context c, File root, boolean on) {
+        File daemon = new File(root, "usr/libexec/idroid-callservices");
+        if (on) copyCached(c, "assets/callservices/", daemon.getParentFile());
         else daemon.delete();
     }
 
