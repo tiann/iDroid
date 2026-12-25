@@ -35,8 +35,10 @@ final class TorchLinkState {
     private long ownershipEpoch;       // bumped on every ownership transition by iDroid
     private boolean cameraReady;       // an open camera session with a flash takes the torch's place
     private boolean cameraOn;
+    private boolean cameraDesiredOn;   // guest's latest requested torch state while camera holds LED
     private boolean cameraProvisional; // true between cameraOpening and Android confirming takeover
     private boolean cameraProvisionalOff; // guest turned torch off during provisional takeover
+    private boolean pendingRestartOn;  // carry uncancelled cameraDesiredOn across device close/reopen
     private long settledEpoch;         // advanced by a barrier on callbackHandler after ON succeeds
 
     static int levelToStrength(float level, int maxStrength) {
@@ -71,8 +73,10 @@ final class TorchLinkState {
     void setCamera(boolean ready) {
         cameraReady = ready;
         cameraOn = false;
+        cameraDesiredOn = false;
         cameraProvisional = false;
         cameraProvisionalOff = false;
+        pendingRestartOn = false;
     }
 
     /**
@@ -82,11 +86,13 @@ final class TorchLinkState {
      * provisionally until Android confirms acquisition via onTorchModeUnavailable or streaming.
      */
     boolean beginCameraTakeover() {
-        boolean carryOn = ownedOn || (cameraReady && cameraOn);
+        boolean carryOn = ownedOn || (cameraReady && cameraOn) || pendingRestartOn;
         cameraReady = true;
         cameraOn = carryOn;
+        cameraDesiredOn = carryOn;
         cameraProvisional = true;
         cameraProvisionalOff = false;
+        pendingRestartOn = false;
         return carryOn;
     }
 
@@ -107,6 +113,7 @@ final class TorchLinkState {
     }
 
     void onCameraTorchRequested(boolean wantOn) {
+        cameraDesiredOn = wantOn;
         if (cameraProvisional) cameraProvisionalOff = !wantOn;
     }
 
@@ -117,8 +124,13 @@ final class TorchLinkState {
      */
     boolean endCamera() {
         boolean releaseStandalone = cameraProvisional && cameraProvisionalOff && ownedOn;
+        // Preserve an uncancelled guest ON request across a device close -> reopen gap (whether
+        // it arrived before or during CameraDevice.close()), unless standalone ownedOn still holds
+        // live ownership after a provisional open failed.
+        pendingRestartOn = !(cameraProvisional && ownedOn) && cameraDesiredOn;
         cameraReady = false;
         cameraOn = false;
+        cameraDesiredOn = false;
         cameraProvisional = false;
         cameraProvisionalOff = false;
         return releaseStandalone;
@@ -145,6 +157,7 @@ final class TorchLinkState {
     }
 
     long onLocalOnSucceeded(int targetStrength) {
+        pendingRestartOn = false;
         available = true;
         on = true;
         strength = targetStrength;
@@ -155,6 +168,8 @@ final class TorchLinkState {
     }
 
     boolean beginLocalOff(boolean hasCallbackHandler) {
+        pendingRestartOn = false;
+        cameraDesiredOn = false;
         ownedOn = false;
         pendingOff = false;
         // When a prior local OFF callback is still in flight (pendingLocalOffs > 0) and
@@ -174,6 +189,8 @@ final class TorchLinkState {
     }
 
     int beginReleaseIfOwned(boolean hasCallbackHandler, boolean hasHardware) {
+        pendingRestartOn = false;
+        cameraDesiredOn = false;
         boolean shouldTurnOff = ownedOn && hasHardware;
         ownedOn = false;
         pendingOff = false;
@@ -224,6 +241,11 @@ final class TorchLinkState {
     }
 
     boolean onTorchModeChanged(boolean enabled, int curStrength) {
+        if (!cameraReady && (enabled || on)) {
+            // Standalone torch activity outside camera handover cancels a pending restart ON,
+            // while Android's immediate post-close availability callback (false while off) keeps it.
+            pendingRestartOn = false;
+        }
         if (!enabled && pendingLocalOffs > 0 && plannedOn && on) {
             // Delayed OFF callback from an earlier local setTorchMode(false) that has already
             // been superseded by a successful ON must neither revoke ownership nor publish a
@@ -258,6 +280,9 @@ final class TorchLinkState {
 
     void onTorchStrengthLevelChanged(int newStrengthLevel) {
         int clamped = Math.max(0, Math.min(maxStrength, newStrengthLevel));
+        if (!cameraReady && (clamped > 0 || on)) {
+            pendingRestartOn = false;
+        }
         available = true;
         strength = clamped;
         on = clamped > 0;

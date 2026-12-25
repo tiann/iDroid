@@ -115,9 +115,15 @@ final class CameraFlash {
         private long flashTimestamp;
         private int plainShots;
         private boolean pendingReservedStill;
+        private boolean pendingIsPlainStill;
 
         boolean awaitingFlash() {
             return flashTimestamp != 0;
+        }
+
+        /** True while a preview-only flashed still is either in-flight or reserved awaiting send. */
+        boolean isBusyForNextFlash() {
+            return flashTimestamp != 0 || pendingReservedStill;
         }
 
         void expectFlashShot() {
@@ -138,11 +144,21 @@ final class CameraFlash {
 
         void clearPending() {
             pendingReservedStill = false;
+            pendingIsPlainStill = false;
         }
 
-        void reset() {
+        /**
+         * Resets reader-local state when the preview ImageReader closes. If a plain shutter was
+         * reserved while the sender was busy and the guest client survives, restore that shutter
+         * so it is satisfied after reopen.
+         */
+        void onReaderClosed(boolean clientSurvives) {
+            if (clientSurvives && pendingIsPlainStill) {
+                plainShots++;
+            }
             flashTimestamp = 0;
             pendingReservedStill = false;
+            pendingIsPlainStill = false;
         }
 
         int onFrameAcquired(long timestamp, boolean sending) {
@@ -156,16 +172,18 @@ final class CameraFlash {
                 }
             }
             if (sending) {
-                if (isFlashShot) {
-                    pendingReservedStill = true;
-                    return ACTION_STORE_STILL;
-                }
                 if (pendingReservedStill) {
                     return ACTION_DROP;
+                }
+                if (isFlashShot) {
+                    pendingReservedStill = true;
+                    pendingIsPlainStill = false;
+                    return ACTION_STORE_STILL;
                 }
                 if (plainShots > 0) {
                     plainShots--;
                     pendingReservedStill = true;
+                    pendingIsPlainStill = true;
                     return ACTION_STORE_STILL;
                 }
                 return ACTION_STORE_PREVIEW;
@@ -193,17 +211,29 @@ final class CameraFlash {
         final float normalizedSnr;
         final float exposureTimeSec;
         final int agc;
+        final boolean measured;
 
         SceneMeta(int flags, int lux, float normalizedSnr, float exposureTimeSec, int agc) {
+            this(flags, lux, normalizedSnr, exposureTimeSec, agc, true);
+        }
+
+        SceneMeta(int flags, int lux, float normalizedSnr, float exposureTimeSec, int agc,
+                  boolean measured) {
             this.flags = flags;
             this.lux = lux;
             this.normalizedSnr = normalizedSnr;
             this.exposureTimeSec = exposureTimeSec;
             this.agc = agc;
+            this.measured = measured;
         }
 
         boolean isDark() {
             return (flags & SCENE_META_DARK_SCENE) != 0;
+        }
+
+        /** True only when live sensor exposure and ISO measurements confirmed a bright scene. */
+        boolean isConfirmedBright() {
+            return measured && !isDark();
         }
     }
 
@@ -223,7 +253,8 @@ final class CameraFlash {
         double ev100;
         float expSec;
         int agc;
-        if (exposureTimeNs > 0 && iso > 0) {
+        boolean measured = exposureTimeNs > 0 && iso > 0;
+        if (measured) {
             expSec = (float) (exposureTimeNs * 1e-9);
             double ratio = ((double) fnum * (double) fnum) / Math.max(1e-6, (double) expSec);
             ev100 = (Math.log(ratio) - Math.log(iso / 100.0)) / Math.log(2.0);
@@ -261,7 +292,7 @@ final class CameraFlash {
         int flags = 0;
         if (aeStable) flags |= SCENE_META_AE_STABLE;
         if (dark) flags |= SCENE_META_DARK_SCENE | SCENE_META_AE_LIMITS_REACHED;
-        return new SceneMeta(flags, lux, snr, expSec, agc);
+        return new SceneMeta(flags, lux, snr, expSec, agc, measured);
     }
 
     static boolean shouldSendSceneMeta(SceneMeta previous, SceneMeta current, int framesSinceSend) {

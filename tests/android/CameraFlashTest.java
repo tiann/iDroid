@@ -111,6 +111,34 @@ public final class CameraFlashTest {
                 "queued plain shot delivered on next frame");
         check(tracker.onFrameAcquired(6000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_PREVIEW,
                 "subsequent frame returns to ordinary preview");
+
+        // Second flashed still must be serialized while the first reserved flash is undelivered,
+        // and both stills must arrive in order once delivery clears.
+        tracker.expectFlashShot();
+        tracker.setFlashTimestamp(7000L);
+        check(tracker.onFrameAcquired(7000L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
+                "first flash reserved while busy");
+        check(tracker.isBusyForNextFlash(), "second flash waits while first reserved still is undelivered");
+        // Even if another frame arrives while reserved, it cannot overwrite the reserved still.
+        check(tracker.onFrameAcquired(7500L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
+                "undelivered reserved still is never overwritten");
+        tracker.clearPending();
+        check(!tracker.isBusyForNextFlash(), "delivery of first still unblocks second flash");
+        tracker.expectFlashShot();
+        tracker.setFlashTimestamp(8000L);
+        check(tracker.onFrameAcquired(8000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
+                "second flash delivered after first");
+
+        // Plain still reserved while sending must be restored if the reader closes on pause/reopen.
+        CameraFlash.PreviewShotTracker reopen = new CameraFlash.PreviewShotTracker();
+        reopen.requestPlainShot();
+        check(reopen.onFrameAcquired(100L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
+                "plain still reserved while sender busy");
+        reopen.onReaderClosed(true); // camera paused/reopened before sender finished
+        check(reopen.onFrameAcquired(200L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
+                "restored plain still delivered after reopen");
+        check(reopen.onFrameAcquired(300L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_PREVIEW,
+                "exactly one still delivered after reopen");
     }
 
     private static void testSceneMetaComputationAndEncoding() {
@@ -145,6 +173,16 @@ public final class CameraFlashTest {
         CameraFlash.SceneMeta flashReq = CameraFlash.computeSceneMeta(
                 0L, 0, 0f, CameraFlash.AE_STATE_FLASH_REQUIRED, false);
         check(flashReq.isDark() && flashReq.normalizedSnr < 10.0f, "FLASH_REQUIRED forces dark scene");
+        check(!flashReq.measured && !flashReq.isConfirmedBright(), "fallback without sensor stats is not measured");
+
+        // Missing exposure/ISO under converged AE_MODE_ON must NOT count as confirmed bright.
+        CameraFlash.SceneMeta missingStats = CameraFlash.computeSceneMeta(
+                0L, 0, 0f, CameraFlash.AE_STATE_CONVERGED, false);
+        check(!missingStats.measured && !missingStats.isConfirmedBright(),
+                "missing sensor stats cannot confirm bright scene");
+        check(CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_AUTO, false, true, true, true,
+                CameraFlash.AE_STATE_CONVERGED, !missingStats.isConfirmedBright()),
+                "Auto still still runs precapture when exposure/ISO metadata is absent");
 
         // Wire encoding matches provider.m's packed SceneMeta layout (1 + 20 bytes).
         byte[] pkt = CameraFlash.encodeSceneMeta(dark);
