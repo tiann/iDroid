@@ -2503,6 +2503,17 @@ void front_unlock() {
   t_front_read = 0;
 }
 
+void retire_front() {
+  uint32_t old = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_front.lock);
+    old = g_front.id;
+    g_front.id = 0;
+    g_front.picture = {};
+  }
+  if (old) iosurface::unhold(old);
+}
+
 // Whether the last swap went to the screen as the GPU's own picture (the host's display link),
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
@@ -3083,8 +3094,10 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
+  constexpr uint32_t kMaxConsecutiveEventedSkips = 4;
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
+  uint32_t consecutive_skips = 0;
   for (;;) {
     Swap swap;
     bool superseded_evented = false;
@@ -3107,6 +3120,7 @@ void* show_swaps(void*) {
       g_swaps.pop_front();
       superseded_evented =
           !g_front_on_host.load() &&
+          consecutive_skips < kMaxConsecutiveEventedSkips &&
           !swap.blank && !is_eventless_swap(swap) &&
           !g_swaps.empty() && !g_swaps.front().blank && !is_eventless_swap(g_swaps.front()) &&
           swap_replaces_frame(g_swaps.front());
@@ -3114,6 +3128,7 @@ void* show_swaps(void*) {
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
       // and any pending release signals from the previous swap can fire immediately.
+      consecutive_skips = 0;
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
@@ -3126,6 +3141,7 @@ void* show_swaps(void*) {
       // reusing that buffer cannot deadlock against its own release, then retire this
       // swap's signals immediately without calling present().
       if (!shown.empty()) {
+        retire_front();
         for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
         shown.clear();
       }
@@ -3134,8 +3150,10 @@ void* show_swaps(void*) {
       for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
       if (swap.held) iosurface::unhold(swap.surface);
       frame_info_tell(swap.id, 0, 0);
+      ++consecutive_skips;
       continue;
     }
+    consecutive_skips = 0;
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
