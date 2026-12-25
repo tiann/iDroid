@@ -8,6 +8,17 @@
     <string name="gpu_required_android">Hardware rendering needs Android 11 or later: this device is not supported.</string>
     <string name="gpu_required_build">This build of the app has no GPU support.</string>
     <string name="gpu_required_report">To report this device\'s GPU, copy the details below.</string>
+    <!-- Why the GPU check refused the device: what the runtime's floor asks for and this
+         device's driver does not report (DeviceCheck, from gpu-probe.log). -->
+    <string name="gpu_reason_shader_int64">The GPU driver cannot do 64-bit integer arithmetic in shaders, which iOS\'s graphics use to compute a buffer\'s address. iDroid cannot work around this.</string>
+    <string name="gpu_reason_output_layer">The GPU driver cannot draw to a chosen layer of a layered image.</string>
+    <string name="gpu_reason_viewport_index">The GPU driver cannot draw to a chosen viewport.</string>
+    <string name="gpu_reason_point_size">The GPU driver cannot set a point\'s size from a tessellation or geometry shader.</string>
+    <string name="gpu_reason_storage_8bit">The GPU driver cannot read 8-bit values from a storage buffer in a shader.</string>
+    <string name="gpu_reason_null_descriptor">The GPU driver cannot read a descriptor the shader never binds as an empty one.</string>
+    <string name="gpu_reason_other">The GPU driver does not report %1$s, which the graphics runtime requires.</string>
+    <string name="gpu_reason_more">Missing too: %1$s.</string>
+    <string name="gpu_copy_check">Copy the check</string>
     <string name="gpu_cpu_anyway">Use CPU rendering anyway</string>
     <string name="gpu_cpu_title">Use CPU rendering?</string>
     <string name="gpu_cpu_detail">Drawn on the processor instead of the GPU, iOS stutters and its frame rate is low, and some screens and apps do not draw correctly.\n\nThat is expected, not a bug: problems of speed or drawing on this device will not be looked into.</string>

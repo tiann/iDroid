@@ -593,15 +593,27 @@ public final class SetupActivity extends Activity {
         boolean unsupported = blocked && gpu != Gpu.Probe.FAILED;
         if (unsupported) sayWhatChanged();
         if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED || gpu == Gpu.Probe.FAILED) {
+            // Why, in words, before the log it came from: the runtime's own refusal names what
+            // this device's driver does not report (DeviceCheck).
+            DeviceCheck.Missing missing = gpu == Gpu.Probe.REFUSED
+                    ? DeviceCheck.missing(Gpu.probeLines(this)) : null;
+            String reason = missing == null ? null : reason(missing);
+            if (reason != null) text(body, reason, 15, WHITE);
             if (unsupported) text(body, getString(R.string.gpu_required_report), 14, GREY);
             else if (allowed && Device.current(this) == Device.PHONE)
                 text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
-            Button copy = button(body, getString(R.string.gpu_copy), null);
+            // What is copied is the check itself: device.txt's facts, the verdict, the reason
+            // and the names, so that a user's report says what the device is and what it lacks.
+            // Its words are the screen's, in the terms of the system this guide is for, and a
+            // check with no reason to give carries the detail instead, as Copy gave before.
+            String report = DeviceCheck.report(Setup.device(this), words(verdict(gpu)).toString(),
+                    reason == null ? null : words(reason).toString(), missing, detail);
+            Button copy = button(body, getString(missing == null ? R.string.gpu_copy : R.string.gpu_copy_check), null);
             copy.setOnClickListener(v -> {
                 getSystemService(ClipboardManager.class).setPrimaryClip(
-                        ClipData.newPlainText(getString(R.string.gpu_title), detail));
+                        ClipData.newPlainText(getString(R.string.gpu_title), report));
                 copy.setText(R.string.phantom_copied);
             });
         }
@@ -628,6 +640,56 @@ public final class SetupActivity extends Activity {
             });
             // The check runs without a display. Keep a way out if full boots keep failing.
             if (!allowed) offerCpu();
+        }
+    }
+
+    /**
+     * Why the GPU check refused this device, in words: what its driver does not report first,
+     * then the rest of the runtime's names, so that nothing it found goes unsaid.
+     */
+    private String reason(DeviceCheck.Missing missing) {
+        int at = 0;
+        for (int i = 0; i < missing.names.size(); i++)
+            if (DeviceCheck.is(missing.primary, missing.names.get(i))) {
+                at = i;
+                break;
+            }
+        String said = missing.primary == DeviceCheck.Need.OTHER
+                ? getString(R.string.gpu_reason_other, missing.names.get(at))
+                : getString(reasonText(missing.primary));
+        StringBuilder rest = new StringBuilder();
+        for (int i = 0; i < missing.names.size(); i++) {
+            if (i == at) continue;
+            if (rest.length() > 0) rest.append(", ");
+            rest.append(missing.names.get(i));
+        }
+        if (rest.length() > 0) said += "\n" + getString(R.string.gpu_reason_more, rest.toString());
+        return said;
+    }
+
+    private static int reasonText(DeviceCheck.Need need) {
+        switch (need) {
+            case SHADER_INT64: return R.string.gpu_reason_shader_int64;
+            case OUTPUT_LAYER: return R.string.gpu_reason_output_layer;
+            case VIEWPORT_INDEX: return R.string.gpu_reason_viewport_index;
+            case GEOMETRY_POINT_SIZE: return R.string.gpu_reason_point_size;
+            case STORAGE_BUFFER_8BIT: return R.string.gpu_reason_storage_8bit;
+            case NULL_DESCRIPTOR: return R.string.gpu_reason_null_descriptor;
+            default: return R.string.gpu_reason_other;
+        }
+    }
+
+    /** The GPU's verdict as the copied report writes it, in English as device.txt is, for this system. */
+    private String verdict(Gpu.Probe probe) {
+        String system = Device.current(this).system;
+        switch (probe) {
+            case YES: return "can draw for " + system;
+            case EXPERIMENTAL: return "can draw for " + system + " through PanVK (experimental)";
+            case APPS: return "can draw apps; the screen is put together on the processor";
+            case SERVICES: return "can accelerate built-in wallpapers only";
+            case NO_HOST: return "this build of the app has no GPU support";
+            case REFUSED: return "cannot draw for " + system;
+            default: return "the check did not finish";
         }
     }
 

@@ -3655,35 +3655,6 @@ public final class SettingsActivity extends Activity {
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
-    /** This device and app, as a Markdown list: the logs' device.txt. */
-    static String device(android.content.Context c) {
-        StringBuilder s = new StringBuilder();
-        s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
-        try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getAssets().open("revision.txt"), "UTF-8"))) {
-            String revision = in.readLine();
-            if (!TextUtils.isEmpty(revision)) s.append("- APK source revision: ").append(revision).append('\n');
-        } catch (IOException ignored) {
-            // Source archives can be built without Git history.
-        }
-        s.append("- Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-                .append(" (").append(Build.DEVICE).append(")\n");
-        if (Build.VERSION.SDK_INT >= 31) s.append("- SoC: ").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');
-        else s.append("- Hardware: ").append(Build.HARDWARE).append('\n');
-        s.append("- Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
-        s.append("- ROM: ").append(Build.DISPLAY).append('\n');
-        s.append("- Kernel: ").append(Setup.kernelRelease()).append('\n');
-        s.append("- Memory: ").append(Setup.bytes(Setup.totalMemory(c))).append('\n');
-        Setup.CpuCheck cpu = Setup.checkCpu();
-        String missing = cpu.missingRequired;
-        s.append("- CPU: ").append(missing == null ? "ok" : missing.isEmpty() ? "not arm64" : "missing " + missing)
-                .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');
-        s.append("- Setup: ").append(Setup.needed(c) ? "not done" : "done")
-                .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed").append('\n');
-        if (Build.VERSION.SDK_INT >= 31)
-            s.append("- Child process limit: ").append(Setup.phantomSummary(c)).append('\n');
-        return s.toString();
-    }
-
     private String version() {
         return UpdateCheck.currentVersion(this);
     }

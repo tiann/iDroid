@@ -374,10 +374,15 @@ final class Gpu {
         boolean allRefused = !order.isEmpty();
         try {
             boolean timedOut = false;
+            int attempt = 0;
             for (Attempt a : order) {
                 List<String> cmd = a.command(libs, host, policy.turnip);
                 String socket = newSocket(true);
                 Collections.addAll(cmd, "-v", socket);
+                // Announce the attempt: an attempt that prints nothing must not be read as the
+                // one before it (DeviceCheck.summary).
+                append(log, "gpu-probe: attempt " + ++attempt + " of " + order.size()
+                        + ": " + a.name() + "\n");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, socket);
@@ -721,6 +726,15 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
+    /** Add a line to a log the hosts append to, without disturbing their output. */
+    private static void append(File log, String line) {
+        try (FileOutputStream out = new FileOutputStream(log, true)) {
+            out.write(line.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "cannot note the attempt in " + log, e);
+        }
+    }
+
     private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
@@ -768,29 +782,43 @@ final class Gpu {
         return w > 0 && h > 0 ? new int[]{w, h} : null;
     }
 
+    /**
+     * The probe log's first 64 KB, where the host's start and any refusal are: what the GPU step
+     * reads, both for the detail it shows and for the reason DeviceCheck says.
+     */
+    static String probeHead(Context c) {
+        File log = new File(Kernel.home(c), "gpu-probe.log");
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            byte[] b = new byte[(int) Math.min(r.length(), 65536)];
+            r.readFully(b);
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // A missing or unreadable log is a finding too, not another probe.
+            return "";
+        }
+    }
+
+    /** {@link #probeHead}'s lines. */
+    static List<String> probeLines(Context c) {
+        return java.util.Arrays.asList(probeHead(c).split("\n"));
+    }
+
     /** The probe's own log, kept short enough to read and paste from the setup screen. */
     static String probeDetail(Context c, Probe outcome) {
         StringBuilder detail = new StringBuilder();
         // NO_HOST did not run the host or replace a log left by an earlier probe.
         if (outcome != Probe.NO_HOST) {
-            File log = new File(Kernel.home(c), "gpu-probe.log");
-            try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-                byte[] b = new byte[(int) Math.min(r.length(), 65536)];
-                r.readFully(b);
-                for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
-                    line = line.trim();
-                    if (!line.contains(FLOOR) && !line.contains(FLOOR_ALT)
-                            && !line.startsWith("gpu-host:")
-                            && !line.startsWith("vulkan_adapt:")
-                            && !line.startsWith("libidroid_vulkan:")) continue;
-                    int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
-                    if (limit < 2) break;
-                    if (detail.length() > 0) detail.append('\n');
-                    detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
-                    if (detail.length() >= 4096) break;
-                }
-            } catch (IOException e) {
-                // A missing or unreadable log is a finding too, not another probe.
+            for (String line : probeLines(c)) {
+                line = line.trim();
+                if (!line.contains(FLOOR) && !line.contains(FLOOR_ALT)
+                        && !line.startsWith("gpu-host:")
+                        && !line.startsWith("vulkan_adapt:")
+                        && !line.startsWith("libidroid_vulkan:")) continue;
+                int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
+                if (limit < 2) break;
+                if (detail.length() > 0) detail.append('\n');
+                detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
+                if (detail.length() >= 4096) break;
             }
         }
         return outcome.name() + "\n" + (detail.length() == 0
