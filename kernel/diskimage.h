@@ -50,6 +50,9 @@ inline constexpr size_t kSourceMax = 128;
 // its folder, with what a descriptor kept into the volume reaches, until the next boot.
 inline constexpr char kAttachPrefix[] = ".idroid-attach-";
 inline constexpr char kDetachPrefix[] = ".idroid-detach-";
+// A link of /Volumes to an attached volume, named after its attachment's token: what a mount
+// point outside /Volumes leads through (diskimage.cpp: place_link).
+inline constexpr char kLinkPrefix[] = ".idroid-link-";
 
 // An attached volume's folder carries its attachment's token (random, hex) in this xattr, and
 // the list of attached volumes has it beside the folder's path: a boot removes a listed folder
@@ -59,11 +62,14 @@ inline constexpr char kDetachPrefix[] = ".idroid-detach-";
 // moving its folder into place left a volume, which is mounted, not freed.
 inline constexpr char kMarkAttr[] = "user.idroid.volume";
 inline constexpr size_t kTokenBytes = 16;
+// The guest path of that link, for an attachment that has one.
+inline constexpr char kLinkAttr[] = "user.idroid.volume-link";
 
-// Whether a guest path is one of those folders or in one.
+// Whether a guest path is one of those folders or links, or in one.
 inline bool in_hidden_folder(const char* guest) {
   if (strncmp(guest, "/Volumes/", 9) != 0) return false;
   return strncmp(guest + 9, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
+         strncmp(guest + 9, kLinkPrefix, sizeof kLinkPrefix - 1) == 0 ||
          strncmp(guest + 9, kDetachPrefix, sizeof kDetachPrefix - 1) == 0;
 }
 
@@ -121,7 +127,8 @@ inline void mount_source(const char* name, char* out, size_t cap) {
 extern const char* g_fwprep;
 
 // Attaches the image at guest path `image`. `mount_point`: where (a guest path), or null for
-// /Volumes/NAME. 0 and the mount point in `on` (an image attached already gives its
+// /Volumes/NAME; outside /Volumes the volume is at /Volumes/NAME, and the place asked for (an
+// empty folder, or nothing there) a link to it. 0 and the volume's mount point in `on` (an image attached already gives its
 // volume's), or a Darwin errno and a message in `error`.
 int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
            size_t error_cap);

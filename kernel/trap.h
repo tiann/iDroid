@@ -226,6 +226,7 @@ Sys quarantine_file(uint32_t call, uint64_t arg);
 Sys unlink_file(const char* name);
 Sys rename_files(const char* from, const char* to, unsigned flags);
 bool volume_root(const char* guest);
+int access_guest(const char* host_path, int mode, bool use_effective);
 // Prefix for the physical spelling of a Mac firmlink, or nullptr.
 const char* firmlink_mount(const char* guest);
 

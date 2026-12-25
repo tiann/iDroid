@@ -364,6 +364,23 @@ extern "C" DIR* __wrap_opendir(const char* name) {
   return __real_opendir(name);
 }
 
+// The attach's link at this host path, once the folder there is set aside: fails with
+// g_link_errno, or finds a file written into the folder meanwhile.
+static std::string g_link_place;
+static int g_link_errno;
+extern "C" int __real_symlink(const char*, const char*);
+extern "C" int __wrap_symlink(const char* to, const char* at) {
+  struct stat st;
+  if (!g_link_place.empty() && g_link_place == at && lstat(at, &st) != 0) {
+    if (g_link_errno) {
+      errno = g_link_errno;
+      return -1;
+    }
+    put_file(std::string(path::root()) + to + "-old/late-file", 10);
+  }
+  return __real_symlink(to, at);
+}
+
 // A file opened from another process while a non-forced eject waits for the list's lock keeps
 // the volume attached: the busy check is made under the lock. The eject runs in a child (in_use
 // looks at the guest's processes); this process, in the process table, opens the file.
@@ -1167,6 +1184,211 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+// A mount point outside /Volumes: the volume is in /Volumes and the place asked for a link to
+// it, made with the attach or not at all, and gone with the volume however that goes: by any
+// path or device, or at a boot after an attach or an eject cut short. Nothing else that is at
+// the place is touched.
+static void test_external_mount_point(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes", tmp = root + "/private/tmp";
+  std::string place = tmp + "/Install Here", vol = volumes + "/Fake", list = top + "/attached-volumes";
+  std::string fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  for (const char* d : {"/private", "/private/tmp", "/Users", "/Users/u"}) mkdir((root + d).c_str(), 0755);
+  symlink("private/tmp", (root + "/tmp").c_str());
+  put_file(root + "/Users/u/Ext.dmg", 4096);
+  put_file(root + "/Users/u/Ext2.dmg", 4096);
+  const char* asked = "/tmp/Install Here";
+  char on[1024], msg[1024];
+  auto attach = [&](const char* at, const char* image = "/Users/u/Ext.dmg") {
+    return diskimage::attach(image, at, false, on, sizeof on, msg, sizeof msg);
+  };
+  auto hdiutil = [](const char* const* args) {
+    diskimage::ExecRequest request;
+    if (!diskimage::plan_exec("/usr/bin/hdiutil", args, request)) fatal("plan hdiutil");
+    char** reply = diskimage::run_exec(request);
+    bool ok = !strcmp(reply[6], "0");
+    for (int i = 0; reply[i]; ++i) free(reply[i]);
+    free(reply);
+    return ok;
+  };
+  auto eject = [&](const char* target) {
+    const char* args[] = {"hdiutil", "detach", target, nullptr};
+    return hdiutil(args);
+  };
+  auto is_link = [](const std::string& p) {
+    struct stat st;
+    return lstat(p.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
+  };
+  auto leads = [&](const char* at, const char* to) {
+    char host[path::kMax], guest[path::kMax];
+    return path::resolve(at, true, host, guest) == 0 && !strcmp(guest, to);
+  };
+  auto clean = [&] {
+    return !trap::volumes_attached() && !exists(vol) && !count_prefixed(volumes, ".idroid-");
+  };
+
+  // Failures leave the folder that was there, itself.
+  mkdir(place.c_str(), 0700);
+  ino_t was = inode(place);
+  mkdir((list + ".new").c_str(), 0755);
+  check(attach(asked) == darwin::EIO_ && inode(place) == was && clean(), "a failed list write leaves the place alone");
+  rmdir((list + ".new").c_str());
+  put_file(place + "/user-file", 10);
+  check(attach(asked) == darwin::EBUSY_ && exists(place + "/user-file") && clean(), "a folder in use is refused");
+  unlink((place + "/user-file").c_str());
+
+  check(attach(asked) == 0 && !strcmp(on, "/Volumes/Fake") && trap::is_volume(on) && is_link(place) &&
+            leads(asked, on) && exists(vol + "/App.app/file"),
+        "the volume is in /Volumes and the empty folder a link to it");
+  check(attach(asked) == 0 && attach(nullptr) == 0 && attach("/tmp/y") == darwin::EBUSY_ && !exists(tmp + "/y"),
+        "attached already: a second place is refused, not silently missing");
+  symlink("/Volumes/Fake", (tmp + "/shortcut").c_str());
+  check(eject(asked) && !is_link(place) && clean(), "eject by the place asked for");
+  check(is_link(tmp + "/shortcut"), "the user's own link to the volume stays");
+  check(attach(asked) == 0 && eject("/Volumes/Fake") && !is_link(place) && clean(), "eject by the volume's path");
+  check(attach(asked) == 0 && eject("/dev/disk4s1") && !is_link(place) && clean(), "eject by device");
+
+  // Replaced meanwhile, also by a link to the same volume: not the attach's any more.
+  check(attach(asked) == 0, "attach");
+  unlink(place.c_str());
+  symlink("/Volumes/Fake", place.c_str());
+  check(eject("/Volumes/Fake") && is_link(place) && clean(), "a link that replaced it stays");
+  check(attach(asked) == darwin::EBUSY_ && clean(), "and is not replaced by an attach");
+  unlink(place.c_str());
+
+  // Places a guest could make no link at.
+  check(attach("/tmp/none/x") == darwin::ENOENT_ && clean(), "a missing folder is refused");
+  if (geteuid() != 0) {
+    mkdir((tmp + "/ro").c_str(), 0755);
+    darwin::set_guest_mode((tmp + "/ro").c_str(), -1, 0555);
+    proc::Cred& cr = const_cast<proc::Cred&>(proc::cred());
+    proc::Cred before = cr;
+    cr.euid = 501;
+    check(attach("/tmp/ro/x") == darwin::EACCES_ && clean(), "a folder the guest may not write is refused");
+    cr = before;
+    remove((tmp + "/ro").c_str());
+  }
+  check(attach("/Volumes/Holder") == 0 && attach("/Volumes/Holder/App.app/x", "/Users/u/Ext2.dmg") == darwin::EROFS_ &&
+            eject("/Volumes/Holder") && clean(),
+        "a place in another volume is refused");
+  mkdir(vol.c_str(), 0755);
+  check(attach("/Volumes/Fake/x") == 0 && !strcmp(on, "/Volumes/Fake 1") && is_link(vol + "/x") &&
+            eject("/Volumes/Fake/x") && !is_link(vol + "/x"),
+        "the volume does not take the folder its link is in");
+  rmdir(vol.c_str());
+  for (const char* d : {"/System", "/System/Volumes", "/System/Volumes/Hardware"}) mkdir((root + d).c_str(), 0755);
+  was = inode(root + "/System/Volumes/Hardware");
+  check(attach("/System/Volumes/Hardware") == darwin::EBUSY_ && inode(root + "/System/Volumes/Hardware") == was && clean(),
+        "an empty folder that is a mount point is refused");
+
+  // The link cannot be made once the folder is out of its way, or the folder was written to.
+  mkdir(place.c_str(), 0750);
+  was = inode(place);
+  g_link_place = place;
+  g_link_errno = ENOSPC;
+  check(attach(asked) == darwin::ENOSPC_ && inode(place) == was && clean(), "no space for the link: the folder itself comes back");
+  g_link_errno = 0;
+  check(attach(asked) == darwin::EBUSY_ && inode(place) == was && exists(place + "/late-file") && clean(),
+        "written to meanwhile: it comes back with the file");
+  g_link_place.clear();
+  unlink((place + "/late-file").c_str());
+  rmdir(place.c_str());
+
+  // The place's folder becomes read-only while the image is unpacked.
+  mkdir(vol.c_str(), 0755);
+  int lock = hold_list_lock(top), late = 0;
+  std::thread waiting([&] { late = attach("/Volumes/Fake/x"); });
+  for (int i = 0; i < 500 && !count_prefixed(volumes, ".idroid-attach-"); ++i) usleep(10000);
+  trap::add_volume("/Volumes/Fake", "idroid-dmg:F", "Fake", 1, "/Users/u/Other.dmg", 7, 90, 1024, 0);
+  close(lock);
+  waiting.join();
+  trap::remove_volume("/Volumes/Fake");
+  check(late == darwin::EROFS_ && !is_link(vol + "/x"), "the place is checked again when it is taken");
+  rmdir(vol.c_str());
+  check(clean(), "and nothing is left of the volume");
+
+  // A link on the way to the place leads elsewhere once the image is unpacked. An empty folder
+  // with the volume's name is not used up by the failure.
+  mkdir((tmp + "/one").c_str(), 0755);
+  mkdir((tmp + "/two").c_str(), 0755);
+  symlink("one", (tmp + "/way").c_str());
+  mkdir(vol.c_str(), 0755);
+  was = inode(vol);
+  lock = hold_list_lock(top);
+  std::thread redirected([&] { late = attach("/tmp/way/x"); });
+  for (int i = 0; i < 500 && !count_prefixed(volumes, ".idroid-attach-"); ++i) usleep(10000);
+  unlink((tmp + "/way").c_str());
+  symlink("two", (tmp + "/way").c_str());
+  close(lock);
+  redirected.join();
+  check(late == darwin::EBUSY_ && !is_link(tmp + "/one/x") && !is_link(tmp + "/two/x"),
+        "a place that has moved is refused");
+  check(inode(vol) == was && !exists(volumes + "/Fake 1"), "the user's empty folder in /Volumes stays");
+  rmdir(vol.c_str());
+  check(clean(), "and nothing is left of the volume");
+
+  // The guest powered off: with it attached, and in the middle of an eject or an attach.
+  check(attach(asked) == 0 && trap::remove_volume("/Volumes/Fake"), "attached at power off");
+  diskimage::boot();
+  check(!is_link(place) && is_link(tmp + "/shortcut") && clean(), "a boot removes the volume and its link");
+  for (const char* hidden : {"/.idroid-detach-123-0", "/.idroid-attach-123"}) {
+    check(attach(asked) == 0 && trap::remove_volume("/Volumes/Fake") &&
+              !rename(vol.c_str(), (volumes + hidden).c_str()),
+          "cut short");
+    diskimage::boot();
+    check(!is_link(place) && clean(), "a boot removes the link of a hidden folder too");
+  }
+  check(attach(asked) == 0 && trap::remove_volume("/Volumes/Fake"), "attached at power off");
+  unlink(place.c_str());
+  put_file(place, 10);
+  diskimage::boot();
+  check(exists(place) && clean(), "a boot leaves a file that replaced the link");
+  unlink(place.c_str());
+
+  // Powered off while an attach has the folder set aside, the link not made yet, or just made.
+  for (bool made : {false, true}) {
+    check(attach(asked) == 0 && trap::remove_volume("/Volumes/Fake"), "attached at power off");
+    std::string aside(1024, 0);
+    aside.resize(static_cast<size_t>(readlink(place.c_str(), aside.data(), aside.size())));
+    aside = root + aside + "-old";
+    mkdir(aside.c_str(), 0750);
+    was = inode(aside);
+    if (!made) unlink(place.c_str());
+    diskimage::boot();
+    check(inode(place) == was && clean(), "a boot puts the folder back");
+    rmdir(place.c_str());
+  }
+  // The user's own, by a name like a link's.
+  std::string notes = volumes + "/.idroid-link-notes", own_link = volumes + "/.idroid-link-" + std::string(32, 'a');
+  put_file(notes, 10);
+  symlink("/Users/u", own_link.c_str());
+  diskimage::boot();
+  check(exists(notes) && is_link(own_link), "a boot leaves the user's own names alone");
+  unlink(notes.c_str());
+  unlink(own_link.c_str());
+
+  // Powered off while an eject looks at what was at the place: the link goes, the user's comes back.
+  for (bool own : {true, false}) {
+    check(attach(asked) == 0 && trap::remove_volume("/Volumes/Fake"), "attached at power off");
+    std::string aside(1024, 0);
+    aside.resize(static_cast<size_t>(readlink(place.c_str(), aside.data(), aside.size())));
+    aside = root + aside + "-old";
+    check(!rename(place.c_str(), aside.c_str()), "set aside");
+    if (!own) {
+      unlink(aside.c_str());
+      mkdir(aside.c_str(), 0755);
+      put_file(aside + "/user-file", 10);
+    }
+    diskimage::boot();
+    check(own ? !is_link(place) : exists(place + "/user-file"), "a boot settles what was set aside");
+    check(clean(), "and leaves nothing hidden");
+  }
+  darwin::g_macos_ssv = was_mac;
+  diskimage::g_fwprep = nullptr;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1196,6 +1418,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_external_mount_point(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

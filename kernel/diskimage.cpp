@@ -30,6 +30,7 @@
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "sandbox.h"
 #include "trap.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -385,6 +386,109 @@ bool volumes_child(const char* guest) {
   return strncmp(guest, "/Volumes/", 9) == 0 && guest[9] && guest[9] != '.' && !strchr(guest + 9, '/');
 }
 
+// A mount point asked for outside /Volumes (an installer's own temporary folder) becomes a
+// symbolic link to the volume, which is in /Volumes as every other. Only attaches and ejects
+// deal with it: to every other call it is a link. It leads there through a link named after the
+// attachment's token, /Volumes/.idroid-link-TOKEN: what a link reads says whether it is this
+// attachment's, whatever was put at that place since. The volume's folder carries the place
+// (kLinkAttr) from before the link is made until after it is gone, so an eject by any path and
+// a boot both find it, also after an attach or an eject cut short.
+std::string link_name(const char* token) { return std::string("/Volumes/") + kLinkPrefix + token; }
+
+// What was at a link's place, while an attach or an eject works on it: link_name with this after
+// it. It may be the guest's, so it is never deleted unseen: settle.
+constexpr char kAsideSuffix[] = "-old";
+
+std::string host_of(const std::string& guest) { return std::string(path::root()) + guest; }
+
+std::string read_attr(const char* host, const char* attr) {
+  std::string v(path::kMax, '\0');
+  ssize_t n = lgetxattr(host, attr, v.data(), v.size());
+  v.resize(n > 0 ? static_cast<size_t>(n) : 0);
+  return v;
+}
+
+bool leads_to(const char* host, const std::string& to) {
+  std::string v(path::kMax, '\0');
+  ssize_t n = readlink(host, v.data(), v.size());
+  return n > 0 && to.compare(0, std::string::npos, v.data(), static_cast<size_t>(n)) == 0;
+}
+
+// Whether a link to a volume can be made at a place outside /Volumes, as a guest's symlink(2)
+// there: its folder is there and it may be written, and the place is free or an empty folder.
+int check_link_place(const char* guest, const char* host) {
+  if (!strcmp(guest, "/") || !strcmp(guest, "/Volumes") || trap::volume_root(guest)) return d::EBUSY_;
+  if (sandbox::host_path_denied(host, true)) return d::EPERM_;
+  if (d::is_read_only_host_path(host)) return d::EROFS_;
+  std::string parent(host, strrchr(host, '/'));
+  struct stat st;
+  if (stat(parent.c_str(), &st) != 0) return d::err(errno);
+  if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
+  if (int e = trap::access_guest(parent.c_str(), W_OK | X_OK, true)) return e;
+  return place_kind(host) < 0 ? d::EBUSY_ : 0;
+}
+
+// Settles what is set aside of the place at host path `place`: the attachment's own link goes,
+// anything else goes back, in exchange for that link if it is there already.
+void settle(const char* place, const std::string& to) {
+  std::string aside = host_of(to) + kAsideSuffix;
+  if (!leads_to(aside.c_str(), to) &&
+      renameat2(AT_FDCWD, aside.c_str(), AT_FDCWD, place, leads_to(place, to) ? RENAME_EXCHANGE : RENAME_NOREPLACE) != 0 &&
+      errno != ENOENT)
+    logf("ikernel: %s: cannot go back to %s: left", aside.c_str(), place);
+  if (leads_to(aside.c_str(), to)) unlink(aside.c_str());
+}
+
+// Makes the link at host path `place`: over nothing, or instead of the empty folder there. The
+// folder is set aside and only deleted once the link is there; it comes back, itself, if the
+// link cannot be made or something is in it by now, also at a boot after this was cut short.
+int place_link(const char* place, const std::string& to) {
+  if (symlink(to.c_str(), place) == 0) return 0;
+  if (errno != EEXIST) return d::err(errno);
+  std::string aside = host_of(to) + kAsideSuffix;
+  if (renameat2(AT_FDCWD, place, AT_FDCWD, aside.c_str(), RENAME_NOREPLACE) != 0) return d::err(errno);
+  int e = symlink(to.c_str(), place) != 0 ? errno : rmdir(aside.c_str()) != 0 ? EBUSY : 0;
+  if (e) settle(place, to);
+  return e ? d::err(e) : 0;
+}
+
+// Whether the place asked for is still where it was found to be: a link on the way to it may
+// have been changed since.
+[[gnu::noinline]] int same_place(const char* asked, const char* guest) {
+  char host[path::kMax], now[path::kMax];
+  if (int e = path::resolve(asked, false, host, now)) return e;
+  return strcmp(now, guest) ? d::EBUSY_ : 0;
+}
+
+// Takes away the link of the attachment whose folder is at `folder` (mounted, or hidden: on its
+// way in or out), if it has one. What is at the place is set aside first and looked at there,
+// where no guest can change it: anything but this link goes back.
+void drop_link(const char* folder) {
+  std::string place = read_attr(folder, kLinkAttr), token = read_attr(folder, kMarkAttr);
+  if (place.empty() || token.empty()) return;
+  std::string to = link_name(token.c_str()), aside = host_of(to) + kAsideSuffix;
+  char host[path::kMax];
+  if (path::resolve(place.c_str(), false, host) == 0) {
+    settle(host, to);  // left by an attach or an eject cut short
+    if (leads_to(host, to) && renameat2(AT_FDCWD, host, AT_FDCWD, aside.c_str(), RENAME_NOREPLACE) == 0) settle(host, to);
+  }
+  unlink(host_of(to).c_str());
+}
+
+// Whether `name` in /Volumes, at host path `p`, is an attachment's link: link_name of a token,
+// leading to a volume. The guest may have something of its own by such a name.
+bool is_volume_link(const char* name, const char* p) {
+  constexpr size_t kPrefix = sizeof kLinkPrefix - 1;
+  if (strncmp(name, kLinkPrefix, kPrefix) != 0 || strlen(name) != kPrefix + 2 * kTokenBytes ||
+      strspn(name + kPrefix, "0123456789abcdef") != 2 * kTokenBytes)
+    return false;
+  char to[path::kMax];
+  ssize_t n = readlink(p, to, sizeof to - 1);
+  if (n <= 0) return false;
+  to[n] = 0;
+  return volumes_child(to);
+}
+
 }  // namespace
 
 const char* g_fwprep = nullptr;
@@ -392,14 +496,16 @@ const char* g_fwprep = nullptr;
 [[gnu::noinline]] int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
            size_t error_cap) {
   char img_host[path::kMax], img_guest[path::kMax];
+  const char* asked = mount_point;
   error[0] = 0;
-  if (int e = path::resolve(image, true, img_host, img_guest)) {
+  int e = path::resolve(image, true, img_host, img_guest);
+  if (e) {
     snprintf(error, error_cap, "%s: %s", image, strerror(e == d::ENOENT_ ? ENOENT : EINVAL));
     return e;
   }
   struct stat st;
   if (stat(img_host, &st) != 0) {
-    int e = errno;
+    e = errno;
     snprintf(error, error_cap, "%s: %s", image, strerror(e));
     return d::err(e);
   }
@@ -407,14 +513,26 @@ const char* g_fwprep = nullptr;
     snprintf(error, error_cap, "%s: not a disk image", image);
     return d::EINVAL_;
   }
-  if (trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) return 0;
+  // The mount point asked for. Outside /Volumes the volume goes to /Volumes/NAME, and the place
+  // asked for leads there (place_link). A bad one is refused before unpacking, and looked at
+  // again when it is taken.
+  char link_guest[path::kMax] = "", link_host[path::kMax];
   if (mount_point) {
-    // Only in /Volumes (a reboot's cleanup knows no other place): refused before unpacking.
-    char mp_host[path::kMax], mp_guest[path::kMax];
-    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !volumes_child(mp_guest)) {
-      snprintf(error, error_cap, "%s: disk images attach in /Volumes only", mount_point);
-      return d::EINVAL_;
-    }
+    e = path::resolve(mount_point, false, link_host, link_guest);
+    if (!e && volumes_child(link_guest)) link_guest[0] = 0;
+    else mount_point = nullptr;
+  }
+  if (!e && trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) {
+    if (!link_guest[0]) return 0;
+    // Attached already: at the place asked for too if its link is there.
+    char at[path::kMax];
+    if (path::resolve(link_guest, true, link_host, at) == 0 && !strcmp(at, on)) return 0;
+    e = d::EBUSY_;
+  }
+  if (!e && link_guest[0]) e = check_link_place(link_guest, link_host);
+  if (e) {
+    snprintf(error, error_cap, "%s: mount point not available", asked);
+    return e;
   }
 
   char volumes[path::kMax];
@@ -433,7 +551,7 @@ const char* g_fwprep = nullptr;
   std::string name, msg;
   uint64_t size = 0, free = 0;
   logf("ikernel: disk image %s: unpacking", img_guest);
-  int e = unpack(img_host, staging, &name, &size, &free, &msg);
+  e = unpack(img_host, staging, &name, &size, &free, &msg);
   if (e) {
     remove_tree(staging);
     logf("ikernel: disk image %s: %s", img_guest, msg.c_str());
@@ -444,7 +562,8 @@ const char* g_fwprep = nullptr;
     if (c == '/') c = ':';
   // The volume's folder marked as this attachment's (kMarkAttr), for a boot to know it.
   char token[2 * kTokenBytes + 1];
-  if (!make_token(token, sizeof token) || lsetxattr(staging, kMarkAttr, token, strlen(token), 0) != 0) {
+  if (!make_token(token, sizeof token) || lsetxattr(staging, kMarkAttr, token, strlen(token), 0) != 0 ||
+      (link_guest[0] && lsetxattr(staging, kLinkAttr, link_guest, strlen(link_guest), 0) != 0)) {
     remove_tree(staging);
     snprintf(error, error_cap, "the volume cannot be marked for its removal at the next boot");
     return d::EIO_;
@@ -487,12 +606,18 @@ const char* g_fwprep = nullptr;
     // Only in /Volumes: what is mounted elsewhere would be left behind by a reboot's cleanup.
     if (!volumes_child(canonical)) break;
     if (trap::is_volume(canonical)) continue;
+    // Not over the folder the link is to be in.
+    size_t len = strlen(canonical);
+    if (!strncmp(link_guest, canonical, len) && link_guest[len] == '/') continue;
     if (strlen(canonical) >= kMountPointMax) {
       failure = "the volume's name is too long";
       failure_code = d::ENAMETOOLONG_;
       break;
     }
-    if (place_kind(target_host) < 0) continue;  // something else is there (an eject leaving, a folder)
+    // Something else is there (an eject leaving, a folder). An empty folder will do, except with
+    // a link still to be made: were that to fail, the folder would be gone.
+    int kind = place_kind(target_host);
+    if (kind < 0 || (kind && link_guest[0])) continue;
     // Not attached unless a boot would remove it.
     if (!update_list(list, token, target_host, false)) {
       failure = "the volume cannot be listed for its removal at the next boot";
@@ -524,7 +649,24 @@ const char* g_fwprep = nullptr;
       failure_code = d::EBUSY_;
       break;
     }
-    if (rename(staging, target_host) == 0) {
+    if (renameat2(AT_FDCWD, staging, AT_FDCWD, target_host, link_guest[0] ? RENAME_NOREPLACE : 0) == 0) {
+      // The link last: nothing fails after it. Without it the volume goes back, never seen.
+      if (link_guest[0]) {
+        std::string to = link_name(token);
+        e = same_place(asked, link_guest);
+        if (!e) e = check_link_place(link_guest, link_host);
+        if (!e && symlink(canonical, host_of(to).c_str()) != 0) e = d::err(errno);
+        if (!e) e = place_link(link_host, to);
+        if (e) {
+          unlink(host_of(to).c_str());
+          rename(target_host, staging);
+          trap::cancel_volume(fsid);
+          update_list(list, nullptr, target_host, true);
+          failure = "the mount point asked for is not available";
+          failure_code = e;
+          break;
+        }
+      }
       trap::publish_volume(fsid);
       snprintf(target_guest, sizeof target_guest, "%s", canonical);
       placed = true;
@@ -541,7 +683,7 @@ const char* g_fwprep = nullptr;
       return failure_code;
     }
     snprintf(error, error_cap, "%s: mount point not available (disk images attach in /Volumes)",
-             mount_point ? mount_point : name.c_str());
+             asked ? asked : name.c_str());
     return d::EBUSY_;
   }
   unlock_list(list);
@@ -619,6 +761,7 @@ const char* g_fwprep = nullptr;
     return d::EIO_;
   }
   trap::remove_volume(on);
+  drop_link(gone);
   // A record left (the list could not be written) is harmless: a boot removes only a folder
   // that still carries the record's token (kMarkAttr), and this one is gone.
   update_list(list, nullptr, host, true);
@@ -810,8 +953,8 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
         for (int i = 0; i < count; ++i)
           if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
       }
-    } else if (path::resolve(target, false, host, canonical) != 0) {
-      canonical[0] = 0;
+    } else if (path::resolve(target, true, host, canonical) != 0) {
+      canonical[0] = 0;  // followed, as unmount(2) does: maybe an attach's link (place_link)
     }
     if (!canonical[0] || !trap::is_volume(canonical))
       return answer("", std::string("hdiutil: ") + verb + " failed - No such volume\n", 1, nullptr);
@@ -885,9 +1028,10 @@ void boot() {
       if (strncmp(p, path::root(), rl) != 0 || !volumes_child(p + rl) || strstr(p, "/../")) continue;
       char mark[2 * kTokenBytes + 1];
       ssize_t n = lgetxattr(p, kMarkAttr, mark, sizeof mark - 1);
-      if (n > 0 && static_cast<size_t>(n) == strlen(token) && memcmp(mark, token, static_cast<size_t>(n)) == 0)
+      if (n > 0 && static_cast<size_t>(n) == strlen(token) && memcmp(mark, token, static_cast<size_t>(n)) == 0) {
+        drop_link(p);
         remove_tree(p);
-      else if (n >= 0 || errno != ENOENT)
+      } else if (n >= 0 || errno != ENOENT)
         logf("ikernel: %s: not the disk image volume attached there: left", p);
     }
     free(line);
@@ -899,11 +1043,13 @@ void boot() {
   if (path::resolve("/Volumes", true, volumes) == 0) {
     if (DIR* dir = opendir(volumes)) {
       while (dirent* e = readdir(dir)) {
+        char p[path::kMax + 256];
+        snprintf(p, sizeof p, "%s/%s", volumes, e->d_name);
+        if (is_volume_link(e->d_name, p)) unlink(p);
         if (strncmp(e->d_name, kAttachPrefix, strlen(kAttachPrefix)) != 0 &&
             strncmp(e->d_name, kDetachPrefix, strlen(kDetachPrefix)) != 0)
           continue;
-        char p[path::kMax + 256];
-        snprintf(p, sizeof p, "%s/%s", volumes, e->d_name);
+        drop_link(p);
         remove_tree(p);
       }
       closedir(dir);
