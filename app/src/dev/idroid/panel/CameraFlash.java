@@ -113,21 +113,32 @@ final class CameraFlash {
         static final int ACTION_DROP = 4;
 
         private long flashTimestamp;
+        private int awaitingFlashMode;
         private int plainShots;
         private boolean pendingReservedStill;
         private boolean pendingIsPlainStill;
+        private int pendingFlashMode;
+        private int readerGen;
+
+        int readerGeneration() {
+            return readerGen;
+        }
 
         boolean awaitingFlash() {
             return flashTimestamp != 0;
         }
 
-        /** True while a preview-only flashed still is either in-flight or reserved awaiting send. */
+        /**
+         * True while any earlier preview-only shutter (plain, in-flight flashed, or reserved
+         * awaiting send) has not yet entered delivery, so a subsequent flash capture waits in FIFO.
+         */
         boolean isBusyForNextFlash() {
-            return flashTimestamp != 0 || pendingReservedStill;
+            return flashTimestamp != 0 || pendingReservedStill || plainShots > 0;
         }
 
-        void expectFlashShot() {
+        void expectFlashShot(int flashMode) {
             flashTimestamp = Long.MAX_VALUE;
+            awaitingFlashMode = flashMode;
         }
 
         void setFlashTimestamp(long timestamp) {
@@ -136,39 +147,61 @@ final class CameraFlash {
 
         void cancelFlashShot() {
             flashTimestamp = 0;
+            awaitingFlashMode = 0;
         }
 
         void requestPlainShot() {
             plainShots++;
         }
 
-        void clearPending() {
+        void clearPending(int expectedReaderGen) {
+            if (expectedReaderGen != readerGen) return;
             pendingReservedStill = false;
             pendingIsPlainStill = false;
+            pendingFlashMode = 0;
         }
 
         /**
-         * Resets reader-local state when the preview ImageReader closes. If a plain shutter was
-         * reserved while the sender was busy and the guest client survives, restore that shutter
-         * so it is satisfied after reopen.
+         * Resets reader-local state when the preview ImageReader closes and advances the reader
+         * generation so stale sender callbacks cannot clear a replacement reader's reservation.
+         * If an undelivered plain shutter was reserved for a surviving client, restores plainShots;
+         * if an undelivered flashed shutter was reserved or awaiting its frame, returns its flash
+         * mode so the caller can re-queue it at the front of pendingStillShots.
          */
-        void onReaderClosed(boolean clientSurvives) {
-            if (clientSurvives && pendingIsPlainStill) {
-                plainShots++;
+        int onReaderClosed(boolean clientSurvives) {
+            int restoredFlashMode = 0;
+            if (clientSurvives) {
+                if (pendingReservedStill) {
+                    if (pendingIsPlainStill) {
+                        plainShots++;
+                    } else if (pendingFlashMode != 0) {
+                        restoredFlashMode = pendingFlashMode;
+                    }
+                } else if (flashTimestamp != 0 && awaitingFlashMode != 0) {
+                    restoredFlashMode = awaitingFlashMode;
+                }
             }
             flashTimestamp = 0;
+            awaitingFlashMode = 0;
             pendingReservedStill = false;
             pendingIsPlainStill = false;
+            pendingFlashMode = 0;
+            readerGen++;
+            return restoredFlashMode;
         }
 
         int onFrameAcquired(long timestamp, boolean sending) {
             boolean isFlashShot = false;
+            int matchedFlashMode = 0;
             if (flashTimestamp != 0 && flashTimestamp != Long.MAX_VALUE) {
                 if (timestamp == flashTimestamp) {
                     flashTimestamp = 0;
+                    matchedFlashMode = awaitingFlashMode;
+                    awaitingFlashMode = 0;
                     isFlashShot = true;
                 } else if (timestamp > flashTimestamp) {
                     flashTimestamp = 0;
+                    awaitingFlashMode = 0;
                 }
             }
             if (sending) {
@@ -178,12 +211,14 @@ final class CameraFlash {
                 if (isFlashShot) {
                     pendingReservedStill = true;
                     pendingIsPlainStill = false;
+                    pendingFlashMode = matchedFlashMode;
                     return ACTION_STORE_STILL;
                 }
                 if (plainShots > 0) {
                     plainShots--;
                     pendingReservedStill = true;
                     pendingIsPlainStill = true;
+                    pendingFlashMode = 0;
                     return ACTION_STORE_STILL;
                 }
                 return ACTION_STORE_PREVIEW;

@@ -1208,6 +1208,7 @@ final class CameraLink implements Closeable {
             return;
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
         if (activeFlashCaptureMode != 0) return;
+        if (afTimeoutScheduled) return;
         firePendingAfCaptures();
     }
 
@@ -1218,6 +1219,7 @@ final class CameraLink implements Closeable {
         CameraYuv yuv = new CameraYuv(width, height, rotation);
         frame[0] = (byte) tag;
         ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        final int readerGen = tag == 0 ? client.previewShots.readerGeneration() : 0;
         // acquireLatestImage needs two free slots in addition to the waiting preview.
         int maxImages = tag == 1 ? 2 : 3;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
@@ -1301,11 +1303,12 @@ final class CameraLink implements Closeable {
                             boolean latestShot = pendingIsShot;
                             pending = null;
                             pendingIsShot = false;
-                            client.previewShots.clearPending();
                             if (current == client && source == reader) {
+                                client.previewShots.clearPending(readerGen);
                                 shotAtAcquisition = latestShot;
                                 send(source, latest);
-                                if (latestShot && !client.pendingStillShots.isEmpty())
+                                if (latestShot && !client.pendingStillShots.isEmpty()
+                                        && !client.previewShots.isBusyForNextFlash())
                                     drainDeferredStillShots(client);
                             } else latest.close();
                         } else if (current == client && source == reader && client.previewShots.awaitingFlash()) {
@@ -1336,23 +1339,27 @@ final class CameraLink implements Closeable {
             return;
         }
         boolean flashNeeded = flashMode != CameraFlash.CMD_STILL_FLASH_OFF && !torchOn && cameraHasFlash;
-        if (stillReader == null && flashNeeded && client.previewShots.isBusyForNextFlash()) {
+        if (stillReader == null && client.previewShots.isBusyForNextFlash()) {
             client.pendingStillShots.addLast(flashMode);
             return;
         }
-        if (!client.pendingStillShots.isEmpty()) {
-            client.pendingStillShots.addLast(flashMode);
-            firePendingAfCaptures();
+        if (stillReader == null && !flashNeeded && client.pendingStillShots.isEmpty() && !afTimeoutScheduled) {
+            client.previewShots.requestPlainShot();
             return;
         }
-        if (stillReader == null && !flashNeeded) { client.previewShots.requestPlainShot(); return; }
-        if (cameraHasAutoFocus && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
-                || lastAfState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN)) {
+        boolean afScanning = cameraHasAutoFocus && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+                || lastAfState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN);
+        if (afTimeoutScheduled || afScanning) {
             client.pendingStillShots.addLast(flashMode);
             if (!afTimeoutScheduled) {
                 afTimeoutScheduled = true;
                 handler.postDelayed(afCaptureTimeout, 350);
             }
+            return;
+        }
+        if (!client.pendingStillShots.isEmpty()) {
+            client.pendingStillShots.addLast(flashMode);
+            firePendingAfCaptures();
             return;
         }
         startStillCapture(client, flashMode);
@@ -1365,9 +1372,7 @@ final class CameraLink implements Closeable {
         if (client == null || current != client || session == null || client.pendingStillShots.isEmpty()) return;
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
         while (!client.pendingStillShots.isEmpty() && activeFlashCaptureMode == 0) {
-            int nextMode = client.pendingStillShots.peekFirst();
-            boolean nextFlash = nextMode != CameraFlash.CMD_STILL_FLASH_OFF && !torchOn && cameraHasFlash;
-            if (stillReader == null && nextFlash && client.previewShots.isBusyForNextFlash()) break;
+            if (stillReader == null && client.previewShots.isBusyForNextFlash()) break;
             int flashMode = client.pendingStillShots.removeFirst();
             startStillCapture(client, flashMode);
         }
@@ -1457,7 +1462,7 @@ final class CameraLink implements Closeable {
         final boolean finishFlash = activeFlashCaptureMode != 0;
         final boolean previewFlashShot = stillReader == null;
         final CameraCaptureSession activeSession = session;
-        if (previewFlashShot) client.previewShots.expectFlashShot();
+        if (previewFlashShot) client.previewShots.expectFlashShot(flashMode);
         try {
             if (flashMode != CameraFlash.CMD_STILL_FLASH_OFF)
                 Log.i("iDroidCamera", "capturing still with flash=" + flashMode + " ae=" + lastAeState);
@@ -1619,7 +1624,10 @@ final class CameraLink implements Closeable {
         lastSentSceneMeta = null;
         framesSinceSceneMeta = 0;
         unstableAeFrames = 0;
-        if (activeClient != null) activeClient.previewShots.onReaderClosed(activeClient == current && !closed);
+        if (activeClient != null) {
+            int restoredFlash = activeClient.previewShots.onReaderClosed(activeClient == current && !closed);
+            if (restoredFlash != 0) activeClient.pendingStillShots.addFirst(restoredFlash);
+        }
         activeClient = null;
         activeSource = null;
         baseZoomRatio = null;

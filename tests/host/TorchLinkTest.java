@@ -126,6 +126,7 @@ public final class TorchLinkTest {
         s3.onTorchModeChanged(false, 0);
         check(!s3.endCamera(), "external OFF already turned off standalone torch");
         check(!s3.isOwnedOn(), "external OFF during provisional open revokes ownership");
+        check(!s3.beginCameraTakeover(), "revoked standalone torch is not replayed on next open");
     }
 
     // A restart ON arriving while the previous CameraDevice is closing must be carried into the

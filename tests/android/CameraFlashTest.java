@@ -87,7 +87,8 @@ public final class CameraFlashTest {
 
     private static void testPreviewShotTrackerUnderBackpressure() {
         CameraFlash.PreviewShotTracker tracker = new CameraFlash.PreviewShotTracker();
-        tracker.expectFlashShot();
+        int gen = tracker.readerGeneration();
+        tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
         check(tracker.awaitingFlash(), "expectFlashShot switches reader to ordered drain");
         tracker.setFlashTimestamp(2000L);
 
@@ -106,7 +107,7 @@ public final class CameraFlashTest {
         check(tracker.onFrameAcquired(4000L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
                 "queued plain shot cannot overwrite reserved flashed still");
         // Once reserved flashed still starts sending, the next frame satisfies the queued plain shot.
-        tracker.clearPending();
+        tracker.clearPending(gen);
         check(tracker.onFrameAcquired(5000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
                 "queued plain shot delivered on next frame");
         check(tracker.onFrameAcquired(6000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_PREVIEW,
@@ -114,7 +115,7 @@ public final class CameraFlashTest {
 
         // Second flashed still must be serialized while the first reserved flash is undelivered,
         // and both stills must arrive in order once delivery clears.
-        tracker.expectFlashShot();
+        tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
         tracker.setFlashTimestamp(7000L);
         check(tracker.onFrameAcquired(7000L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
                 "first flash reserved while busy");
@@ -122,23 +123,61 @@ public final class CameraFlashTest {
         // Even if another frame arrives while reserved, it cannot overwrite the reserved still.
         check(tracker.onFrameAcquired(7500L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
                 "undelivered reserved still is never overwritten");
-        tracker.clearPending();
+        tracker.clearPending(gen);
         check(!tracker.isBusyForNextFlash(), "delivery of first still unblocks second flash");
-        tracker.expectFlashShot();
+        tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_AUTO);
         tracker.setFlashTimestamp(8000L);
         check(tracker.onFrameAcquired(8000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
                 "second flash delivered after first");
+
+        // Pending plain shutter must also serialize a subsequent flash shutter until delivered.
+        CameraFlash.PreviewShotTracker mixed = new CameraFlash.PreviewShotTracker();
+        int mixedGen = mixed.readerGeneration();
+        mixed.requestPlainShot();
+        check(mixed.isBusyForNextFlash(), "pending plain shutter blocks next flash until sent");
+        check(mixed.onFrameAcquired(100L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
+                "plain shutter reserved while sender busy");
+        check(mixed.isBusyForNextFlash(), "reserved plain shutter keeps flash serialized");
+        mixed.clearPending(mixedGen);
+        check(!mixed.isBusyForNextFlash(), "plain shutter delivery unblocks queued flash shutter");
+        mixed.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
+        mixed.setFlashTimestamp(200L);
+        check(mixed.onFrameAcquired(200L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
+                "flash shutter delivered after plain shutter");
 
         // Plain still reserved while sending must be restored if the reader closes on pause/reopen.
         CameraFlash.PreviewShotTracker reopen = new CameraFlash.PreviewShotTracker();
         reopen.requestPlainShot();
         check(reopen.onFrameAcquired(100L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
                 "plain still reserved while sender busy");
-        reopen.onReaderClosed(true); // camera paused/reopened before sender finished
+        check(reopen.onReaderClosed(true) == 0, "plain still restores via plainShots, not flash mode");
         check(reopen.onFrameAcquired(200L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
                 "restored plain still delivered after reopen");
         check(reopen.onFrameAcquired(300L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_PREVIEW,
                 "exactly one still delivered after reopen");
+
+        // Flashed still reserved while sending must be returned for re-queue on pause/reopen,
+        // and a stale sender callback from the old reader must not clear the replacement's reservation.
+        CameraFlash.PreviewShotTracker flashReopen = new CameraFlash.PreviewShotTracker();
+        int oldGen = flashReopen.readerGeneration();
+        flashReopen.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
+        flashReopen.setFlashTimestamp(500L);
+        check(flashReopen.onFrameAcquired(500L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
+                "flashed still reserved while sender busy");
+        check(flashReopen.onReaderClosed(true) == CameraFlash.CMD_STILL_FLASH_ON,
+                "reserved flashed still mode returned on reopen for surviving client");
+        int newGen = flashReopen.readerGeneration();
+        check(newGen != oldGen, "reopen advances reader generation");
+        flashReopen.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
+        flashReopen.setFlashTimestamp(900L);
+        check(flashReopen.onFrameAcquired(900L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
+                "replacement reader reserves new flashed still");
+        // Stale completion from oldGen must NOT clear newGen's reservation.
+        flashReopen.clearPending(oldGen);
+        check(flashReopen.onFrameAcquired(950L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
+                "stale reader clearPending cannot allow preview to overwrite new reservation");
+        flashReopen.clearPending(newGen);
+        check(!flashReopen.isBusyForNextFlash(), "current reader clearPending releases reservation");
     }
 
     private static void testSceneMetaComputationAndEncoding() {

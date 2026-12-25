@@ -36,6 +36,7 @@ final class TorchLinkState {
     private boolean cameraReady;       // an open camera session with a flash takes the torch's place
     private boolean cameraOn;
     private boolean cameraDesiredOn;   // guest's latest requested torch state while camera holds LED
+    private boolean cameraDesiredFromStandalone; // cameraDesiredOn was inherited from standalone ownedOn
     private boolean cameraProvisional; // true between cameraOpening and Android confirming takeover
     private boolean cameraProvisionalOff; // guest turned torch off during provisional takeover
     private boolean pendingRestartOn;  // carry uncancelled cameraDesiredOn across device close/reopen
@@ -74,6 +75,7 @@ final class TorchLinkState {
         cameraReady = ready;
         cameraOn = false;
         cameraDesiredOn = false;
+        cameraDesiredFromStandalone = false;
         cameraProvisional = false;
         cameraProvisionalOff = false;
         pendingRestartOn = false;
@@ -87,9 +89,11 @@ final class TorchLinkState {
      */
     boolean beginCameraTakeover() {
         boolean carryOn = ownedOn || (cameraReady && cameraOn) || pendingRestartOn;
+        boolean fromStandalone = ownedOn && !(cameraReady && cameraOn) && !pendingRestartOn;
         cameraReady = true;
         cameraOn = carryOn;
         cameraDesiredOn = carryOn;
+        cameraDesiredFromStandalone = fromStandalone;
         cameraProvisional = true;
         cameraProvisionalOff = false;
         pendingRestartOn = false;
@@ -103,6 +107,7 @@ final class TorchLinkState {
         if (cameraProvisional) {
             cameraProvisional = false;
             cameraProvisionalOff = false;
+            cameraDesiredFromStandalone = false;
             ownedOn = false;
             plannedOn = false;
             pendingOff = false;
@@ -114,6 +119,7 @@ final class TorchLinkState {
 
     void onCameraTorchRequested(boolean wantOn) {
         cameraDesiredOn = wantOn;
+        cameraDesiredFromStandalone = false;
         if (cameraProvisional) cameraProvisionalOff = !wantOn;
     }
 
@@ -131,6 +137,7 @@ final class TorchLinkState {
         cameraReady = false;
         cameraOn = false;
         cameraDesiredOn = false;
+        cameraDesiredFromStandalone = false;
         cameraProvisional = false;
         cameraProvisionalOff = false;
         return releaseStandalone;
@@ -170,6 +177,7 @@ final class TorchLinkState {
     boolean beginLocalOff(boolean hasCallbackHandler) {
         pendingRestartOn = false;
         cameraDesiredOn = false;
+        cameraDesiredFromStandalone = false;
         ownedOn = false;
         pendingOff = false;
         // When a prior local OFF callback is still in flight (pendingLocalOffs > 0) and
@@ -191,6 +199,7 @@ final class TorchLinkState {
     int beginReleaseIfOwned(boolean hasCallbackHandler, boolean hasHardware) {
         pendingRestartOn = false;
         cameraDesiredOn = false;
+        cameraDesiredFromStandalone = false;
         boolean shouldTurnOff = ownedOn && hasHardware;
         ownedOn = false;
         pendingOff = false;
@@ -225,6 +234,7 @@ final class TorchLinkState {
     void onTorchModeUnavailable() {
         cameraProvisional = false;
         cameraProvisionalOff = false;
+        cameraDesiredFromStandalone = false;
         available = false;
         on = false;
         strength = 0;
@@ -266,6 +276,10 @@ final class TorchLinkState {
                 if (settledEpoch == ownershipEpoch) {
                     ownedOn = false;
                     plannedOn = false;
+                    if (cameraProvisional && cameraDesiredFromStandalone) {
+                        cameraDesiredOn = false;
+                        cameraDesiredFromStandalone = false;
+                    }
                 } else {
                     pendingOff = true;
                 }
@@ -292,6 +306,10 @@ final class TorchLinkState {
             } else if (settledEpoch == ownershipEpoch) {
                 ownedOn = false;
                 plannedOn = false;
+                if (cameraProvisional && cameraDesiredFromStandalone) {
+                    cameraDesiredOn = false;
+                    cameraDesiredFromStandalone = false;
+                }
             } else {
                 pendingOff = true;
             }
@@ -306,6 +324,10 @@ final class TorchLinkState {
             ownedOn = false;
             plannedOn = false;
             pendingOff = false;
+            if (cameraProvisional && cameraDesiredFromStandalone) {
+                cameraDesiredOn = false;
+                cameraDesiredFromStandalone = false;
+            }
         }
     }
 
