@@ -419,11 +419,14 @@ final class Gpu {
         }
 
         // A phone's adapter that bridges ordered attachment access gives the iOS
-        // compositor its blends: backboardd draws with the GPU too.
+        // compositor its blends: backboardd draws with the GPU too. Maleoon 910's
+        // verified Vulkan 1.2 adapter path also supports GPU compositing on iPad.
         Probe effectiveProbe(Device device, boolean appsOnly, File log, long from) {
-            boolean full = probe == Probe.APPS && adapt && device == Device.PHONE
-                    && !appsOnly
+            boolean bridged = device == Device.PHONE
                     && says(log, from, "ordered attachment access bridged");
+            boolean maleoon910 = (device == Device.PHONE || device == Device.PAD)
+                    && says(log, from, "Maleoon 910 Vulkan 1.2 workarounds active");
+            boolean full = probe == Probe.APPS && adapt && !appsOnly && (bridged || maleoon910);
             return full ? Probe.YES : probe;
         }
 

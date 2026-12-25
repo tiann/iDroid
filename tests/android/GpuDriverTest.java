@@ -173,6 +173,17 @@ public class GpuDriverTest {
         if (adapter.effectiveProbe(Device.PAD, policy.appsOnly, log, 0) != Gpu.Probe.APPS
                 || adapter.effectiveProbe(Device.WATCH, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("adapter promotion is for phones");
+        // Maleoon 910's verified Vulkan 1.2 adapter path enables GPU compositing on phone and pad.
+        long m910From = log.length();
+        Files.write(log.toPath(), Arrays.asList("Maleoon 910 Vulkan 1.2 workarounds active"),
+                java.nio.file.StandardOpenOption.APPEND);
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, m910From) != Gpu.Probe.YES
+                || adapter.effectiveProbe(Device.PAD, policy.appsOnly, log, m910From) != Gpu.Probe.YES)
+            throw new AssertionError("Maleoon 910 adapter must enable phone and pad compositing");
+        if (adapter.effectiveProbe(Device.WATCH, policy.appsOnly, log, m910From) != Gpu.Probe.APPS)
+            throw new AssertionError("Maleoon 910 adapter must keep watch apps-only");
+        if (adapter.effectiveProbe(Device.PAD, true, log, m910From) != Gpu.Probe.APPS)
+            throw new AssertionError("apps-only override must be respected for Maleoon 910 pad");
         Gpu.Attempt unadapted = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         if (unadapted.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("unadapted attempt must keep apps only");

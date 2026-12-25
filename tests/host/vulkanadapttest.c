@@ -406,6 +406,54 @@ static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* l
     return VK_SUCCESS;
 }
 
+static _Atomic int uds_conc_entered, uds_conc_release, uds_conc_finished, uds_conc_submits;
+
+static void VKAPI_CALL mock_blocking_uds(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
+                                         uint32_t nc, const VkCopyDescriptorSet* c) {
+    (void)dev; (void)nw; (void)w; (void)nc; (void)c;
+    atomic_store_explicit(&uds_conc_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&uds_conc_release, memory_order_acquire))
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    atomic_store_explicit(&uds_conc_finished, 1, memory_order_release);
+}
+
+static VkResult VKAPI_CALL mock_conc_submit(VkQueue q, uint32_t n, const VkSubmitInfo* s,
+                                            VkFence fence) {
+    (void)q; (void)n; (void)s; (void)fence;
+    assert(atomic_load_explicit(&uds_conc_finished, memory_order_acquire) == 1);
+    atomic_fetch_add_explicit(&uds_conc_submits, 1, memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+static unsigned mock_compute_pipe_calls, mock_gfx_pipe_calls;
+
+static VkResult VKAPI_CALL mock_create_compute_pipes(VkDevice dev, VkPipelineCache cache,
+                                                     uint32_t n,
+                                                     const VkComputePipelineCreateInfo* infos,
+                                                     const VkAllocationCallbacks* alloc,
+                                                     VkPipeline* out) {
+    (void)dev; (void)cache; (void)infos; (void)alloc;
+    mock_compute_pipe_calls += n;
+    for (uint32_t i = 0; i < n; i++) out[i] = (VkPipeline)(uintptr_t)(0x7000 + mock_compute_pipe_calls + i);
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL mock_create_gfx_pipes(VkDevice dev, VkPipelineCache cache, uint32_t n,
+                                                 const VkGraphicsPipelineCreateInfo* infos,
+                                                 const VkAllocationCallbacks* alloc,
+                                                 VkPipeline* out) {
+    (void)dev; (void)cache; (void)infos; (void)alloc;
+    mock_gfx_pipe_calls += n;
+    for (uint32_t i = 0; i < n; i++) out[i] = (VkPipeline)(uintptr_t)(0x7100 + mock_gfx_pipe_calls + i);
+    return VK_SUCCESS;
+}
+
+static void* conc_submit_worker(void* arg) {
+    VkQueue q = (VkQueue)arg;
+    assert(QueueSubmit2(q, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
+    return NULL;
+}
+
 int main(void) {
     repeated_draws();
     submissions();
@@ -504,6 +552,66 @@ int main(void) {
     VkPhysicalDeviceProperties other_m_vendor = ok_maleoon;
     other_m_vendor.vendorID = 0x13B5;
     assert(verified_maleoon_driver(&other_m_vendor) == 0);
+
+    VkPhysicalDeviceProperties ok_m910 = {.vendorID = 0x19e5, .driverVersion = 0x761b408fu};
+    strcpy(ok_m910.deviceName, "Maleoon 910");
+    assert(verified_maleoon_910_driver(&ok_m910) == 1);
+    assert(verified_maleoon_910_driver(&ok_maleoon) == 0);
+    VkPhysicalDeviceProperties other_m910_drv = ok_m910;
+    other_m910_drv.driverVersion = 0x761b4090u;
+    assert(verified_maleoon_910_driver(&other_m910_drv) == 0);
+
+    // Maleoon 910 BDA uvec2<->ptr and uvec2<->u64 OpBitcast lowering
+    {
+        const uint32_t bda_spv[] = {
+            0x07230203u, 0x00010400u, 0, 20, 0,
+            (2u << 16) | 17u, 1u,     // Shader
+            (2u << 16) | 17u, 11u,    // Int64
+            (2u << 16) | 17u, 5347u,  // PhysicalStorageBufferAddresses
+            (3u << 16) | 14u, 5348u, 1u,
+            (4u << 16) | 21u, 1u, 32u, 0u,  // %1 = u32
+            (4u << 16) | 23u, 2u, 1u, 2u,   // %2 = uvec2
+            (4u << 16) | 21u, 3u, 64u, 0u,  // %3 = u64
+            (4u << 16) | 32u, 4u, 5349u, 1u,// %4 = ptr PSB u32
+            (2u << 16) | 19u, 5u,           // %5 = void
+            (3u << 16) | 33u, 6u, 5u,       // %6 = fn()
+            (4u << 16) | 43u, 1u, 7u, 1u,   // %7 = u32 1
+            (5u << 16) | 54u, 5u, 8u, 0u, 6u, // OpFunction
+            (2u << 16) | 248u, 9u,          // OpLabel
+            (5u << 16) | 80u, 2u, 10u, 7u, 7u, // %10 = uvec2(1,1)
+            (4u << 16) | 124u, 3u, 11u, 10u,   // %11 = OpBitcast u64 %10
+            (4u << 16) | 120u, 4u, 12u, 11u,   // %12 = OpConvertUToPtr %4 %11
+            (4u << 16) | 117u, 3u, 13u, 12u,   // %13 = OpConvertPtrToU %3 %12
+            (1u << 16) | 253u,
+            (1u << 16) | 56u,
+        };
+        size_t nw = 0;
+        uint32_t* bda = lower_bda_uvec2_ptr(bda_spv, sizeof bda_spv / 4, &nw);
+        assert(bda != NULL);
+        int saw_utoptr = 0, saw_ptrtou = 0, saw_bitcast_ptr = 0;
+        for (size_t i = 5; i < nw;) {
+            uint32_t n = bda[i] >> 16, op = bda[i] & 0xffff;
+            if (op == 120) saw_utoptr = 1;
+            if (op == 117) saw_ptrtou = 1;
+            if (op == 124 && bda[i + 1] == 4u && bda[i + 2] == 12u && bda[i + 3] == 10u)
+                saw_bitcast_ptr = 1;
+            i += n;
+        }
+        assert(!saw_utoptr && !saw_ptrtou && saw_bitcast_ptr);
+        size_t nw2 = 0;
+        uint32_t* bc = lower_bitcast_64_v2x32(bda, nw, &nw2);
+        assert(bc != NULL);
+        int saw_u64_bitcast = 0;
+        for (size_t i = 5; i < nw2;) {
+            uint32_t n = bc[i] >> 16, op = bc[i] & 0xffff;
+            if (op == 124 && bc[i + 1] == 3u && bc[i + 2] == 11u) saw_u64_bitcast = 1;
+            i += n;
+        }
+        assert(!saw_u64_bitcast);
+        free(bc);
+        free(bda);
+    }
+    puts("Vulkan adapter: Maleoon 910 filter, BDA uvec2<->ptr and u64 bitcast lowering passed");
 
     // Maleoon SPIR-V *ArrayDynamicIndexing capability strip: removes caps 28..31 only in the
     // capability section, preserves other caps and module body, and returns NULL when unneeded.
@@ -841,5 +949,158 @@ int main(void) {
         free(adapted_in);
         next_gipa = saved_gipa;
         puts("Vulkan adapter: GetInstanceProcAddr device wrapper gating passed");
+    }
+
+    // Coalescing deferred image/sampler descriptor updates: dedup latest seq, merge contiguous runs,
+    // split across gaps and different (set, binding, type).
+    {
+        VkDescriptorSet s1 = (VkDescriptorSet)(uintptr_t)0x1001;
+        VkDescriptorSet s2 = (VkDescriptorSet)(uintptr_t)0x1002;
+        VkImageView v10_old = (VkImageView)(uintptr_t)0x2001;
+        VkImageView v10_new = (VkImageView)(uintptr_t)0x2002;
+        VkImageView v11 = (VkImageView)(uintptr_t)0x2003;
+        VkImageView v12 = (VkImageView)(uintptr_t)0x2004;
+        VkImageView v20 = (VkImageView)(uintptr_t)0x2005;
+        VkImageView v_b1 = (VkImageView)(uintptr_t)0x2006;
+        VkImageView v_s2 = (VkImageView)(uintptr_t)0x2007;
+
+        PendingUds entries[7] = {
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 12, 1, {VK_NULL_HANDLE, v12, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 2, {VK_NULL_HANDLE, v10_old, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 11, 3, {VK_NULL_HANDLE, v11, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 4, {VK_NULL_HANDLE, v10_new, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 20, 5, {VK_NULL_HANDLE, v20, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 6, {VK_NULL_HANDLE, v_b1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s2, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 7, {VK_NULL_HANDLE, v_s2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+        };
+        VkDescriptorImageInfo infos[7];
+        VkWriteDescriptorSet writes[7];
+        uint32_t nw = coalesce_pending_uds(entries, 7, infos, writes);
+        assert(nw == 4);
+        assert(writes[0].dstSet == s1 && writes[0].dstBinding == 0 &&
+               writes[0].dstArrayElement == 10 && writes[0].descriptorCount == 3);
+        assert(writes[0].pImageInfo[0].imageView == v10_new);
+        assert(writes[0].pImageInfo[1].imageView == v11);
+        assert(writes[0].pImageInfo[2].imageView == v12);
+        assert(writes[1].dstSet == s1 && writes[1].dstBinding == 0 &&
+               writes[1].dstArrayElement == 20 && writes[1].descriptorCount == 1 &&
+               writes[1].pImageInfo[0].imageView == v20);
+        assert(writes[2].dstSet == s1 && writes[2].dstBinding == 1 &&
+               writes[2].dstArrayElement == 10 && writes[2].descriptorCount == 1 &&
+               writes[2].pImageInfo[0].imageView == v_b1);
+        assert(writes[3].dstSet == s2 && writes[3].dstBinding == 0 &&
+               writes[3].dstArrayElement == 10 && writes[3].descriptorCount == 1 &&
+               writes[3].pImageInfo[0].imageView == v_s2);
+        puts("Vulkan adapter: descriptor update coalescing passed");
+    }
+
+    // Concurrent flush synchronization: a second thread calling QueueSubmit2 while another
+    // thread is inside the driver's UpdateDescriptorSets must wait until the flush completes.
+    {
+        Device conc_dev = {0};
+        conc_dev.handle = (VkDevice)(uintptr_t)0x5001;
+        conc_dev.coalesce_uds = 1;
+        pthread_mutex_init(&conc_dev.uds_lock, NULL);
+        atomic_init(&conc_dev.uds_pending, 0);
+        conc_dev.UpdateDescriptorSets = mock_blocking_uds;
+        conc_dev.QueueSubmit = mock_conc_submit;
+        VkQueue conc_q = (VkQueue)(uintptr_t)0x5002;
+        map_put(&devices, H(conc_dev.handle), &conc_dev);
+        map_put(&queues, H(conc_q), &conc_dev);
+
+        atomic_store(&uds_conc_entered, 0);
+        atomic_store(&uds_conc_release, 0);
+        atomic_store(&uds_conc_finished, 0);
+        atomic_store(&uds_conc_submits, 0);
+
+        VkDescriptorImageInfo ii = {VK_NULL_HANDLE, (VkImageView)(uintptr_t)0x5003,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                  NULL,
+                                  (VkDescriptorSet)(uintptr_t)0x5004,
+                                  0,
+                                  0,
+                                  1,
+                                  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                  &ii,
+                                  NULL,
+                                  NULL};
+        UpdateDescriptorSets(conc_dev.handle, 1, &w, 0, NULL);
+        assert(atomic_load(&conc_dev.uds_pending) == 1);
+
+        pthread_t t1, t2;
+        assert(pthread_create(&t1, NULL, conc_submit_worker, conc_q) == 0);
+        while (!atomic_load_explicit(&uds_conc_entered, memory_order_acquire))
+            nanosleep(&(struct timespec){0, 1000000}, NULL);
+        assert(pthread_create(&t2, NULL, conc_submit_worker, conc_q) == 0);
+        nanosleep(&(struct timespec){0, 20000000}, NULL);
+        assert(atomic_load_explicit(&uds_conc_submits, memory_order_acquire) == 0);
+        atomic_store_explicit(&uds_conc_release, 1, memory_order_release);
+        assert(pthread_join(t1, NULL) == 0);
+        assert(pthread_join(t2, NULL) == 0);
+        assert(atomic_load_explicit(&uds_conc_finished, memory_order_acquire) == 1);
+        assert(atomic_load_explicit(&uds_conc_submits, memory_order_acquire) == 2);
+        assert(atomic_load_explicit(&conc_dev.uds_pending, memory_order_acquire) == 0);
+
+        map_take(&queues, H(conc_q));
+        map_take(&devices, H(conc_dev.handle));
+        free(conc_dev.uds_entries);
+        free(conc_dev.uds_infos);
+        free(conc_dev.uds_writes);
+        pthread_mutex_destroy(&conc_dev.uds_lock);
+        puts("Vulkan adapter: concurrent descriptor flush synchronization passed");
+    }
+
+    // Emulated pipelineCreationCacheControl: guarded requests (FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+    // must conservatively return VK_PIPELINE_COMPILE_REQUIRED with VK_NULL_HANDLE and never invoke
+    // the driver compiler, while unguarded requests still compile normally.
+    {
+        Physical guard_phys = {.adapted = 1, .emulate_cache_ctrl = 1};
+        Device guard_dev = {0};
+        guard_dev.handle = (VkDevice)(uintptr_t)0x6001;
+        guard_dev.physical = &guard_phys;
+        guard_dev.CreateComputePipelines = mock_create_compute_pipes;
+        guard_dev.CreateGraphicsPipelines = mock_create_gfx_pipes;
+        map_put(&devices, H(guard_dev.handle), &guard_dev);
+
+        mock_compute_pipe_calls = 0;
+        VkComputePipelineCreateInfo c_guarded = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+            .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"},
+        };
+        VkPipeline cp = (VkPipeline)(uintptr_t)0xdead;
+        assert(CreateComputePipelines(guard_dev.handle, VK_NULL_HANDLE, 1, &c_guarded, NULL, &cp) ==
+               VK_PIPELINE_COMPILE_REQUIRED);
+        assert(cp == VK_NULL_HANDLE);
+        assert(mock_compute_pipe_calls == 0);
+
+        // Mixed batch: guarded entry returns null, unguarded entry compiles once.
+        VkComputePipelineCreateInfo c_batch[2] = {
+            c_guarded,
+            {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+             .flags = 0,
+             .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"}},
+        };
+        VkPipeline cp2[2] = {(VkPipeline)(uintptr_t)0xdead, (VkPipeline)(uintptr_t)0xbeef};
+        assert(CreateComputePipelines(guard_dev.handle, VK_NULL_HANDLE, 2, c_batch, NULL, cp2) ==
+               VK_PIPELINE_COMPILE_REQUIRED);
+        assert(cp2[0] == VK_NULL_HANDLE && cp2[1] != VK_NULL_HANDLE);
+        assert(mock_compute_pipe_calls == 1);
+
+        // Guarded graphics pipeline request also returns VK_PIPELINE_COMPILE_REQUIRED without compiling.
+        mock_gfx_pipe_calls = 0;
+        VkGraphicsPipelineCreateInfo g_guarded = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+        };
+        VkPipeline gp = (VkPipeline)(uintptr_t)0xdead;
+        assert(CreateGraphicsPipelines(guard_dev.handle, VK_NULL_HANDLE, 1, &g_guarded, NULL, &gp) ==
+               VK_PIPELINE_COMPILE_REQUIRED);
+        assert(gp == VK_NULL_HANDLE);
+        assert(mock_gfx_pipe_calls == 0);
+
+        map_take(&devices, H(guard_dev.handle));
+        puts("Vulkan adapter: compile-required pipeline guard passed");
     }
 }

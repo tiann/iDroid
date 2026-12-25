@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MartianJ666 <249519984+MartianJ666@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:26:41 +0800
+Subject: [PATCH] Make shaderDemoteToHelperInvocation optional on the runtime
+ floor
+
+Move shaderDemoteToHelperInvocation from the required runtime floor to
+optional features, matching logicOp. The metal2vulkan translator already
+supports non-demote discard lowering when demote_to_helper is false, so
+devices lacking VK_EXT_shader_demote_to_helper_invocation (such as
+Huawei Maleoon 910) remain above the floor without rewriting
+OpDemoteToHelperInvocation in the Vulkan adapter.
+
+Upstream-Status: Pending
+Signed-off-by: MartianJ666 <249519984+MartianJ666@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         | 10 +++++-
+ crates/metal2vulkan-runtime/src/floor.rs      | 10 +++++-
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 33 ++++++++++++++-----
+ .../profiles/runtime-floor.json               |  1 -
+ .../regen_device_profiles.py                  |  2 +-
+ 5 files changed, 43 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 281d0c569370618b37568079606be3e1a5006ab0..bf9d8b4f5f9695caf607970a645b2c3274b65200 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -10212,7 +10212,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+ | `shaderDrawParameters` | `VkPhysicalDeviceVulkan11Features` | a vertex function's `[[base_vertex]]` and `[[base_instance]]` as the draw's own `BaseVertex` and `BaseInstance`, and a post-tessellation vertex function's `[[base_instance]]` as the synthesized vertex stage's `BaseInstance`, which the control stage hands on, so no draw pushes its bases; Vulkan 1.1 requires it where the device lists `VK_KHR_shader_draw_parameters`, Roadmap 2024 of every device |
+ | `shaderSubgroupExtendedTypes` | `VkPhysicalDeviceVulkan12Features` | SIMD-group operations on 8-, 16- and 64-bit values; Vulkan 1.2 requires it |
+-| `shaderDemoteToHelperInvocation` | `VkPhysicalDeviceVulkan13Features` | a discarded fragment demoted to a helper, so its quad's derivatives stay defined; Vulkan 1.3 requires it |
+ | `shaderTerminateInvocation` | `VkPhysicalDeviceVulkan13Features` | a fragment's termination; Vulkan 1.3 requires it |
+ | `shaderZeroInitializeWorkgroupMemory` | `VkPhysicalDeviceVulkan13Features` | threadgroup memory zeroed at its declaration where the translator zeroes it; Vulkan 1.3 requires it |
+ | `timelineSemaphore` | `VkPhysicalDeviceVulkan12Features` | submission and completion |
+@@ -10382,6 +10381,15 @@ the device's default rule, as they already do under alpha to coverage or alpha t
+ |---|---|---|
+ | `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | a line drawn by Metal's rule, the pixels whose diamond it exits |
+ 
++### Demote to helper invocation
++
++A discarded fragment demotes to a helper invocation (`OpDemoteToHelperInvocation`) where the
++device reports the feature below. Elsewhere the translator uses its non-demote discard lowering.
++
++| Demote-to-helper feature | Structure | Used for |
++|---|---|---|
++| `shaderDemoteToHelperInvocation` | `VkPhysicalDeviceVulkan13Features` | a discarded fragment demoted to a helper, so its quad's derivatives stay defined |
++
+ ### Quad control
+ 
+ A fragment function whose group operations read, combine or count other lanes has one form: its
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 2cb51a8ab7c2d8bd1d69154c1a8608511b2042fe..fe4a4230639db388c446be148d3f6a377e850beb 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -908,7 +908,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // device that lists `VK_KHR_shader_draw_parameters`, and Roadmap 2024 of every device.
+     feature!(vulkan11.shader_draw_parameters => ShaderDrawParameters),
+     feature!(vulkan12.shader_subgroup_extended_types => ShaderSubgroupExtendedTypes),
+-    feature!(vulkan13.shader_demote_to_helper_invocation => ShaderDemoteToHelperInvocation),
+     feature!(vulkan13.shader_terminate_invocation => ShaderTerminateInvocation),
+     feature!(vulkan13.shader_zero_initialize_workgroup_memory => ShaderZeroInitializeWorkgroupMemory),
+     // Submission, barriers and render passes.
+@@ -998,6 +997,13 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+ ];
+ 
++/// The feature device creation enables where the device reports it, so a discarded fragment
++/// demotes to a helper invocation (`OpDemoteToHelperInvocation`). On a device without it the
++/// translator uses its non-demote discard lowering (`device::Fragment::demote_to_helper`).
++pub(crate) const DEMOTE_TO_HELPER: &[Feature] = &[feature!(
++    vulkan13.shader_demote_to_helper_invocation => ShaderDemoteToHelperInvocation
++)];
++
+ /// The feature device creation enables where the device lists `VK_EXT_line_rasterization` and
+ /// reports it, so lines draw by Bresenham's rule, Metal's. On a device without it lines draw by
+ /// the device's default rule (`render::lines_by_device_rule`). No answer chooses a second form.
+@@ -1260,6 +1266,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     PORTABILITY_STATED,
+     OPTIONAL,
+     LOGIC_OPS,
++    DEMOTE_TO_HELPER,
+     LINE_RASTERIZATION,
+     ATTACHMENT_READS,
+     RASTER_ORDER,
+@@ -2217,6 +2224,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     }
+     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+         .chain(LOGIC_OPS)
++        .chain(DEMOTE_TO_HELPER)
+         .chain(STEP_RATES)
+         .chain(MIN_LOD_CLAMPS)
+         .chain(FILL_MODES)
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 446b75efd14884ae31fe653a4d29f8be1b8b3f8b..a47fdb2c8a1b4a46bb2416a09e696dc69772ef7d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -9,7 +9,7 @@ use crate::floor::{
+     IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing, Queried, ALPHA_TO_ONE,
+     ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS,
+     BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, CLIP_DISTANCES,
+-    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
++    DEMOTE_TO_HELPER, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+     INDIRECT_DRAWS, INSTANCE_EXTENSIONS, LINE_RASTERIZATION, LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES,
+     MIN_LOD_CLAMPS, MULTI_VIEWPORTS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
+     PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
+@@ -110,7 +110,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.vulkan11.multiview = vk::TRUE;
+     features.vulkan11.shader_draw_parameters = vk::TRUE;
+     features.vulkan12.shader_subgroup_extended_types = vk::TRUE;
+-    features.vulkan13.shader_demote_to_helper_invocation = vk::TRUE;
+     features.vulkan13.shader_terminate_invocation = vk::TRUE;
+     features.vulkan13.shader_zero_initialize_workgroup_memory = vk::TRUE;
+     features.vulkan12.timeline_semaphore = vk::TRUE;
+@@ -457,7 +456,7 @@ fn the_translator_sees_only_what_device_creation_enables() {
+     assert!(enables
+         .features
+         .contains(&VkFeature::ShaderSubgroupExtendedTypes));
+-    assert!(enables
++    assert!(!enables
+         .features
+         .contains(&VkFeature::ShaderDemoteToHelperInvocation));
+     assert!(enables
+@@ -540,7 +539,7 @@ fn a_device_at_the_floor_is_above_it() {
+     assert_eq!(enabled.vulkan12.shader_subgroup_extended_types, vk::TRUE);
+     assert_eq!(
+         enabled.vulkan13.shader_demote_to_helper_invocation,
+-        vk::TRUE
++        vk::FALSE
+     );
+     assert_eq!(enabled.vulkan13.shader_terminate_invocation, vk::TRUE);
+     assert_eq!(
+@@ -600,7 +599,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 55] = [
++    let cases: [(Clear, Missing); 54] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -773,10 +772,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan12.shader_subgroup_extended_types = vk::FALSE,
+             feature(V12, "shaderSubgroupExtendedTypes"),
+         ),
+-        (
+-            |f| f.vulkan13.shader_demote_to_helper_invocation = vk::FALSE,
+-            feature(V13, "shaderDemoteToHelperInvocation"),
+-        ),
+         (
+             |f| f.vulkan13.shader_terminate_invocation = vk::FALSE,
+             feature(V13, "shaderTerminateInvocation"),
+@@ -932,6 +927,22 @@ fn a_device_without_bresenham_lines_is_above_the_floor() {
+     assert!(crate::floor::shader_enables(&capabilities).features.contains(&VkFeature::BresenhamLines));
+ }
+ 
++/// A device without `shaderDemoteToHelperInvocation` (e.g. Maleoon 910) is above the floor and
++/// leaves demote off; when reported, it is enabled and stated to the translator.
++#[test]
++fn a_device_without_demote_to_helper_is_above_the_floor() {
++    use metal2vulkan::device::VkFeature;
++    let mut device = at_the_floor();
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.vulkan13.shader_demote_to_helper_invocation, vk::FALSE);
++    assert!(!crate::floor::shader_enables(&capabilities).features.contains(&VkFeature::ShaderDemoteToHelperInvocation));
++
++    device.features.vulkan13.shader_demote_to_helper_invocation = vk::TRUE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.vulkan13.shader_demote_to_helper_invocation, vk::TRUE);
++    assert!(crate::floor::shader_enables(&capabilities).features.contains(&VkFeature::ShaderDemoteToHelperInvocation));
++}
++
+ #[test]
+ fn native_nulls_need_no_occupancy_descriptor() {
+     let mut device = at_the_floor();
+@@ -2668,6 +2679,10 @@ fn the_readme_states_the_floor() {
+             ["Line-rasterization feature", "Structure", "Used for"],
+             LINE_RASTERIZATION,
+         ),
++        (
++            ["Demote-to-helper feature", "Structure", "Used for"],
++            DEMOTE_TO_HELPER,
++        ),
+         (
+             ["Mesh-stage feature", "Structure", "Used for"],
+             crate::floor::MESH_STAGES,
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index b7ec70d91eadcfd3acc8f2eeb8a15e084763f3b7..a0bf4db9cfb951fb108cdf67298413898aca29a3 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1175,7 +1175,6 @@
+           "subgroupSizeControl": true,
+           "computeFullSubgroups": true,
+           "robustImageAccess": true,
+-          "shaderDemoteToHelperInvocation": true,
+           "shaderTerminateInvocation": true,
+           "shaderZeroInitializeWorkgroupMemory": true,
+           "synchronization2": true,
+diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
+index fc6d48da0c3396e090a13bac7698f301949b3cf8..5363df9474d2dd65b74b60dcab1d5f15e65a3099 100755
+--- a/scripts/regen-device-profiles/regen_device_profiles.py
++++ b/scripts/regen-device-profiles/regen_device_profiles.py
+@@ -136,7 +136,7 @@ RUNTIME_FLOOR = {
+             "shaderOutputLayer")},
+         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
+             "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
+-            "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
++            "shaderTerminateInvocation",
+             "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering",
+             "pipelineCreationCacheControl", "maintenance4")},
+     },
