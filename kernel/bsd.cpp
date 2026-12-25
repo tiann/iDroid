@@ -4257,6 +4257,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         } else {
           char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
+          // Apps probe paths their sandbox profile does not allow (e.g.
+          // /Applications/Cydia.app/Cydia) with the raw __mac_syscall("Sandbox", 2, ...)
+          // operation "file-test-existence". On XNU those checks are denied and the denial is
+          // surfaced as an error from the mac syscall; ikernel has no per-app profiles and
+          // answers unmodelled operations with success, which sends callers that probe the
+          // syscall directly (Microsoft Authenticator's +[AZFaceAnalyzerCreateOptions load])
+          // down their tampered-environment branch. Keep the probe denied.
+          if (strcmp(op, "file-test-existence") == 0) return Sys::fail(d::EPERM_);
           const bool is_read = strncmp(op, "file-read", 9) == 0;
           const bool is_write = strncmp(op, "file-write", 10) == 0;
           if (is_read || is_write) {
