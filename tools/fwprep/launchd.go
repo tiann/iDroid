@@ -1202,9 +1202,13 @@ func jobCmd(args []string) (result error) {
 	if len(restored) > 0 {
 		if err := syncRestoredJobs(*root, restored); err != nil {
 			if phone {
-				return fmt.Errorf("restore optional firmware jobs: %w", err)
+				// CarPlay is on by default: without its jobs the rest of a boot's
+				// preparation still runs, and the app leaves CarPlay out of this one.
+				restoreErr := fmt.Errorf("restore optional firmware jobs: %w", err)
+				defer func() { result = errors.Join(restoreErr, result) }()
+			} else {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
 			}
-			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
 		}
 	}
 	// After the cache is whole: a package's job must not keep the system's from being made.

@@ -166,8 +166,7 @@ final class Kernel {
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         // Before the options below are taken out: any kernel option makes this a custom boot.
         boolean customArgs = !extra.isEmpty();
-        boolean carPlay = BootStats.takeCarPlay(extra);
-        boolean wirelessIap = BootStats.takeCarPlayBluetooth(extra);
+        BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
@@ -201,7 +200,7 @@ final class Kernel {
         // Let iOS own its Bluetooth switch even before Android grants radio access.
         boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
         boolean regularPhone = bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
-        CarPlay.configure(c, regularPhone && carPlay);
+        CarPlay.configure(c, regularPhone && carPlay == BootStats.CarPlayMode.DISPLAY);
         if (bluetooth) {
             cmd.add("--bluetooth-socket");
             cmd.add(BluetoothLink.path(c).getPath());
@@ -273,7 +272,7 @@ final class Kernel {
         }
         // The worker can disable the display if the APK lacks the encoder.
         boolean displayReady = CarPlay.enabled(c);
-        boolean enableIap = regularPhone && (wirelessIap || displayReady);
+        boolean enableIap = regularPhone && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
         boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);

@@ -602,11 +602,12 @@ There is no call audio, microphone, AVRCP or LE Audio support.
 
 #### Wireless iAP2 over Bluetooth
 
-On Android 16 or later, add `--carplay-bluetooth` to the phone's
-`ikernel.args` and restart the guest. The option requires the existing
+This transport is on by default on Android 16 or later, as part of
+[wireless CarPlay](#wireless-carplay-display). It requires the existing
 Nearby devices permission, a regular iPhone boot and a head unit already
-paired with Android. It enables the Bluetooth transport only. Display
-output and the switch to a wireless network require separate support.
+paired with Android. `--carplay-bluetooth` in the phone's `ikernel.args`
+keeps the transport and leaves out display output and the switch to a
+wireless network. `--no-carplay` turns off both.
 
 1. Open **Settings → Bluetooth** in the guest. A foreground Classic inquiry
    following panel input opens a secure Wireless iAP service for up to
@@ -653,7 +654,7 @@ packets.
 
 #### Wireless CarPlay display
 
-The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
+The [display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
 handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
 the serial-only sink can also query the guest's advertised iAP service and
 initiate the channel. The original packets reach the guest unchanged.
@@ -684,8 +685,8 @@ selected Android network. The sender checks the reply before using it.
 The normal default network remains under Android's control. The mDNS
 responder chooses its source per datagram.
 
-The option also restores the phone's CarPlay launch jobs through
-`fwprep job -carplay`. The display's encoder does not depend on it: on any
+The app also restores the phone's CarPlay launch jobs through
+`fwprep job -carplay`. If that fails, CarPlay stays off for that boot. The display's encoder does not depend on it: on any
 iPhone boot the kernel exposes `/dev/idroid-carplay-encoder` to `airplayd`
 and the `H264H7.videoencoder` plug-in registers `ftvc` there, which screen
 mirroring uses too when `airplayd` encodes H.264 itself. The phone's separate
