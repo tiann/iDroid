@@ -17,7 +17,7 @@ The Phase 2 **outgoing-only** cellular call bridge uses no root, no Linux kernel
 
 2. **Guest daemon (`guest/callservices/idroid-callservices.m`)**
    - Exits `0` immediately before registering any Mach service if `sysctl("net.idroid.call")` returns `ENOENT` (bridge disabled in kernel).
-   - Maps captured iOS 27.2.1 (`24B156`) outgoing Phone selectors (`dialWithRequest:displayContext:`, `setUplinkMuted:forCallWithUniqueProxyIdentifier:`, `disconnectCurrentCallAndActivateHeld`, `disconnectCurrentCall`, `disconnectCallWithUniqueProxyIdentifier:`, `disconnectAllCalls`, and `TURouteControllerActions` speaker selection) to fixed 96-byte `'ICLL'` frames written to `sysctl("net.idroid.call")`.
+   - Maps captured iOS 27.2.1 (`24B156`) outgoing Phone selectors (`dialWithRequest:displayContext:`, `setUplinkMuted:forCallWithUniqueProxyIdentifier:`, `disconnectCurrentCallAndActivateHeld`, `disconnectCurrentCall`, `disconnectCallWithUniqueProxyIdentifier:`, `disconnectAllCalls`, and `pickLocalRouteWithUniqueIdentifier:shouldWaitUntilAvailable:routeSelectionProvenance:`) to fixed 96-byte `'ICLL'` frames written to `sysctl("net.idroid.call")`.
    - Enforces single-call ownership by `uniqueProxyIdentifier`: mute, hang-up, and speaker route commands for missing or mismatched UUIDs are dropped, and incoming call controls (`answerCallWithRequest:`) are omitted.
    - Reads Android call-state transitions from `sysctl("net.idroid.call.state")` on a background thread (ignoring unrelated `kStateRinging`) and notifies registered `TUCallServicesXPCClient` endpoints on terminal states to clear Call Ending when supported by the runtime protocol.
    - Advertises `receiver` and `speaker` `TURoute` entries only if `NSSecureCoding` succeeds on the target build (otherwise falls back to `@{}`).
@@ -36,6 +36,9 @@ The Phase 2 **outgoing-only** cellular call bridge uses no root, no Linux kernel
      - Ignores `CALL_STATE_RINGING` and ignores `CALL_STATE_OFFHOOK` / `CALL_STATE_IDLE` when `!ownedOutgoing`, so unrelated Android calls are never reported or touched.
      - Accepts `kHangup`, `kMute`, and `kSpeaker` only when `ownedOutgoing` is true, `session == activeCallSession`, and any non-empty number matches `activeNumber`.
      - Restores mute/speaker when an owned call returns to idle.
+   - **Optional default Phone app mode (`ROLE_DIALER` / `IdroidInCallService.java`, `DialerActivity.java`, `InCallActivity.java`)**
+     - Accessible via Settings → Hardware → **Default Phone app**. When set as Android's default dialer, outgoing calls placed by iOS Phone are matched in `IdroidInCallService.onCallAdded()` by direction, handle, and timestamp so Android's dialer UI does **not** pop up and controls (`disconnect`, `setMuted`, `requestCallEndpointChange`/`setAudioRoute`) bind to that exact `android.telecom.Call` object.
+     - Incoming, waiting, and non-iOS calls stay strictly separate and are surfaced via a call notification and `InCallActivity`.
 
 ## Testing
 

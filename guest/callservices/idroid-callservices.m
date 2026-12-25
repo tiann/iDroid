@@ -683,6 +683,9 @@ static NSDictionary* build_local_routes(void) {
 - (void)pickRouteWithUniqueIdentifier:(NSString*)uniqueIdentifier
              shouldWaitUntilAvailable:(BOOL)wait
     forCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier;
+- (void)pickLocalRouteWithUniqueIdentifier:(NSString*)uniqueIdentifier
+                  shouldWaitUntilAvailable:(BOOL)wait
+                  routeSelectionProvenance:(long long)provenance;
 - (void)pickRouteWithUniqueIdentifier:(NSString*)uniqueIdentifier;
 @end
 
@@ -891,6 +894,14 @@ static NSDictionary* build_local_routes(void) {
     forCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier {
   (void)wait;
   [self pickRouteID:uniqueIdentifier uuid:uniqueProxyIdentifier requireUUID:YES];
+}
+
+- (void)pickLocalRouteWithUniqueIdentifier:(NSString*)uniqueIdentifier
+                  shouldWaitUntilAvailable:(BOOL)wait
+                  routeSelectionProvenance:(long long)provenance {
+  (void)wait;
+  (void)provenance;
+  [self pickRouteID:uniqueIdentifier uuid:nil requireUUID:NO];
 }
 
 - (void)pickRouteWithUniqueIdentifier:(NSString*)uniqueIdentifier {

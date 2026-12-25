@@ -5,7 +5,9 @@ package dev.idroid.panel;
 import android.Manifest;
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.app.role.RoleManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -16,6 +18,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.telecom.Call;
 import android.telecom.TelecomManager;
 import android.telephony.PhoneStateListener;
 import android.telephony.TelephonyCallback;
@@ -47,6 +52,8 @@ final class CallLink {
     private static final String TAG = "iDroid";
     private static final String KEY = "call-bridge";
     static final int REQUEST = 43;
+    static final int REQUEST_DEFAULT_DIALER = 44;
+    private static final long PENDING_DIAL_WINDOW_MS = 10_000L;
 
     private static final int MAGIC = 0x4C4C4349;  // 'ICLL'
     private static final short VERSION = 1;
@@ -60,10 +67,12 @@ final class CallLink {
     private static final int KIND_SPEAKER = 6;
     private static final int KIND_STATE = 100;
 
-    private static final int STATE_DIALING = 2;
-    private static final int STATE_ACTIVE = 4;
-    private static final int STATE_DISCONNECTED = 6;
-    private static final int STATE_FAILED = 7;
+    static final int STATE_CONNECTING = 1;
+    static final int STATE_DIALING = 2;
+    static final int STATE_ACTIVE = 4;
+    static final int STATE_HOLDING = 5;
+    static final int STATE_DISCONNECTED = 6;
+    static final int STATE_FAILED = 7;
 
     private static final String[] PERMISSIONS = {
         Manifest.permission.READ_PHONE_STATE,
@@ -95,6 +104,9 @@ final class CallLink {
     private boolean ownershipAmbiguous;
     private boolean touchedMute;
     private boolean touchedSpeaker;
+    private Call boundOwnedCall;
+    private String pendingDialNumber;
+    private long pendingDialTimeMs;
 
     private Object api31Callback;
     private PhoneStateListener legacyListener;
@@ -124,6 +136,92 @@ final class CallLink {
             if (c.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) return false;
         }
         return true;
+    }
+
+    static boolean isDefaultDialer(Context c) {
+        TelecomManager tm = c.getSystemService(TelecomManager.class);
+        return tm != null && c.getPackageName().equals(tm.getDefaultDialerPackage());
+    }
+
+    static void requestDefaultDialer(Activity a) {
+        if (isDefaultDialer(a)) {
+            try {
+                a.startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+            } catch (RuntimeException ignored) {
+            }
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                Intent intent = Api29Role.dialerIntent(a);
+                if (intent != null) {
+                    a.startActivityForResult(intent, REQUEST_DEFAULT_DIALER);
+                    return;
+                }
+            }
+            Intent fallback = new Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+                    .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, a.getPackageName());
+            a.startActivityForResult(fallback, REQUEST_DEFAULT_DIALER);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "call link: cannot request default dialer role", e);
+        }
+    }
+
+    static boolean tryBindOwnedCall(Call call, String handleNumber) {
+        CallLink link;
+        synchronized (CallLink.class) {
+            link = instance;
+        }
+        if (link == null || call == null) return false;
+        synchronized (link.lock) {
+            if (!link.ownedOutgoing || link.boundOwnedCall != null || link.pendingDialNumber == null) return false;
+            if (SystemClock.elapsedRealtime() - link.pendingDialTimeMs > PENDING_DIAL_WINDOW_MS) return false;
+            String want = normalizeDigits(link.pendingDialNumber);
+            String got = normalizeDigits(handleNumber);
+            if (!got.isEmpty() && !want.isEmpty() && !got.equals(want) && !got.endsWith(want) && !want.endsWith(got))
+                return false;
+            link.boundOwnedCall = call;
+            link.ownershipAmbiguous = false;
+            link.pendingDialNumber = null;
+            return true;
+        }
+    }
+
+    static void onOwnedCallState(Call call, int state) {
+        if (state == 0) return;
+        CallLink link;
+        synchronized (CallLink.class) {
+            link = instance;
+        }
+        if (link == null || call == null) return;
+        long session;
+        String number;
+        synchronized (link.lock) {
+            if (call != link.boundOwnedCall) return;
+            session = link.activeCallSession;
+            number = link.activeNumber;
+            if (state == STATE_DISCONNECTED) {
+                link.boundOwnedCall = null;
+                link.ownedOutgoing = false;
+                link.ownershipAmbiguous = false;
+                link.pendingDialNumber = null;
+                link.activeCallSession = 0;
+                link.activeNumber = "";
+                link.touchedMute = false;
+                link.touchedSpeaker = false;
+            }
+        }
+        link.enqueueState(session, number, state);
+    }
+
+    private static String normalizeDigits(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#') sb.append(c);
+        }
+        return sb.toString();
     }
 
     static String[] missingPermissions(Context c) {
@@ -242,7 +340,7 @@ final class CallLink {
     }
 
     private void onCallStateChanged(int state) {
-        if (stopped) return;
+        if (stopped || IdroidInCallService.isBound()) return;  // InCallService tracks exact Call objects
         int emitState = 0;
         boolean resetAudio = false;
         synchronized (lock) {
@@ -464,6 +562,9 @@ final class CallLink {
             activeCallSession = session;
             activeNumber = number;
             ownedOutgoing = true;
+            pendingDialNumber = number;
+            pendingDialTimeMs = SystemClock.elapsedRealtime();
+            boundOwnedCall = null;
         }
         enqueueState(session, number, STATE_DIALING);
         try {
@@ -475,6 +576,8 @@ final class CallLink {
             Log.w(TAG, "call link: placeCall failed", e);
             synchronized (lock) {
                 ownedOutgoing = false;
+                pendingDialNumber = null;
+                boundOwnedCall = null;
                 activeCallSession = 0;
                 activeNumber = "";
             }
@@ -483,11 +586,26 @@ final class CallLink {
     }
 
     private void endCall(long session, long sequence, String number) {
+        Call exact;
         synchronized (lock) {
             if (!isOwnedCommandLocked(session, sequence, number)) {
                 Log.w(TAG, "call link: ignoring hangup for non-owned call");
                 return;
             }
+            exact = boundOwnedCall;
+        }
+        if (IdroidInCallService.isBound()) {
+            if (exact != null && IdroidInCallService.hangupOwned(exact)) return;
+            synchronized (lock) {
+                if (!ownedOutgoing || session != activeCallSession) return;
+                ownedOutgoing = false;
+                pendingDialNumber = null;
+                boundOwnedCall = null;
+                activeCallSession = 0;
+                activeNumber = "";
+            }
+            enqueueState(session, number, STATE_DISCONNECTED);
+            return;
         }
         boolean ended = false;
         if (telecom != null && Build.VERSION.SDK_INT >= 28
@@ -515,13 +633,19 @@ final class CallLink {
     }
 
     private void setMute(long session, long sequence, String number, boolean muted) {
-        if (audio == null) return;
+        Call exact;
         synchronized (lock) {
             if (!isOwnedCommandLocked(session, sequence, number)) {
                 Log.w(TAG, "call link: ignoring mute for non-owned call");
                 return;
             }
+            exact = boundOwnedCall;
         }
+        if (IdroidInCallService.isBound()) {
+            if (exact != null) IdroidInCallService.setMutedOwned(exact, muted);
+            return;
+        }
+        if (audio == null) return;
         try {
             audio.setMicrophoneMute(muted);
             synchronized (lock) {
@@ -533,13 +657,19 @@ final class CallLink {
     }
 
     private void setSpeaker(long session, long sequence, String number, boolean speaker) {
-        if (audio == null) return;
+        Call exact;
         synchronized (lock) {
             if (!isOwnedCommandLocked(session, sequence, number)) {
                 Log.w(TAG, "call link: ignoring speaker route for non-owned call");
                 return;
             }
+            exact = boundOwnedCall;
         }
+        if (IdroidInCallService.isBound()) {
+            if (exact != null) IdroidInCallService.setSpeakerOwned(exact, speaker);
+            return;
+        }
+        if (audio == null) return;
         try {
             if (Build.VERSION.SDK_INT >= 31) {
                 Api31.setSpeaker(audio, speaker);
@@ -642,6 +772,15 @@ final class CallLink {
     private static final class Api28 {
         static boolean endCall(TelecomManager tm) {
             return tm.endCall();
+        }
+    }
+
+    @TargetApi(29)
+    private static final class Api29Role {
+        static Intent dialerIntent(Context c) {
+            RoleManager rm = c.getSystemService(RoleManager.class);
+            if (rm == null || !rm.isRoleAvailable(RoleManager.ROLE_DIALER)) return null;
+            return rm.createRequestRoleIntent(RoleManager.ROLE_DIALER);
         }
     }
 

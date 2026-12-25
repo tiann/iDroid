@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted, callBridgeGranted;
+    private boolean micEnabled, cellularGranted, callBridgeGranted, defaultDialerActive;
     private boolean restartingMac;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -175,7 +175,8 @@ public final class SettingsActivity extends Activity {
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this)
-                || callBridgeGranted != CallLink.granted(this))) render();
+                || callBridgeGranted != CallLink.granted(this)
+                || defaultDialerActive != CallLink.isDefaultDialer(this))) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -302,6 +303,7 @@ public final class SettingsActivity extends Activity {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
+        if (request == CallLink.REQUEST_DEFAULT_DIALER) render();
     }
 
     @Override
@@ -1939,6 +1941,7 @@ public final class SettingsActivity extends Activity {
                     });
         }
         callBridgeGranted = CallLink.granted(this);
+        defaultDialerActive = CallLink.isDefaultDialer(this);
         if (CallLink.supported(this)) {
             boolean optedIn = CallLink.optedIn(this);
             ui.switchRow(g, getString(R.string.call_bridge),
@@ -1948,6 +1951,10 @@ public final class SettingsActivity extends Activity {
                         CallLink.toggle(this, checked);
                         button.post(this::render);
                     });
+            row(g, getString(R.string.call_default_dialer),
+                    getString(defaultDialerActive ? R.string.call_default_dialer_on
+                            : R.string.call_default_dialer_off),
+                    v -> CallLink.requestDefaultDialer(this));
         }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
