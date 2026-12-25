@@ -608,11 +608,13 @@ static int stop_stream_internal(CFTypeRef stream, bool releaseTorch) {
   if (!state->lockInit) return 0;
   pthread_mutex_lock(&state->lock);
   state->session++;
+  // Always advance torchGen so any in-flight torch_set_level() open/wait started before
+  // stop_stream() cannot finish and light the standalone LED after the stream stops.
+  state->torchGen++;
   int fd = state->control ? state->control - 1 : -1;
   state->control = 0;
   int tfd = -1;
   if (releaseTorch) {
-    state->torchGen++;
     // Close the torch descriptor without sending an explicit OFF so ikernel emits
     // ownership-aware RELEASE (preserving a flashlight turned back on from Android).
     tfd = state->torchFd ? state->torchFd - 1 : -1;

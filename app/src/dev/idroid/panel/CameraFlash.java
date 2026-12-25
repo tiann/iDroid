@@ -88,16 +88,95 @@ final class CameraFlash {
     /**
      * Whether a still capture needs a Camera2 AE precapture sequence before firing.
      * Forced flash always meters via precapture when ON_ALWAYS_FLASH is supported; auto flash
-     * skips precapture when AE is already converged (bright scene) to avoid shutter lag.
+     * skips precapture only when AE is converged and the scene is known to be bright (normal
+     * CONTROL_AE_MODE_ON preview can report CONVERGED in dark scenes too).
      */
     static boolean needsAePrecapture(int flashMode, boolean torchOn, boolean hasFlash,
                                      boolean supportsAeAutoFlash, boolean supportsAeAlwaysFlash,
-                                     int lastAeState) {
+                                     int lastAeState, boolean isDarkScene) {
         if (torchOn || !hasFlash) return false;
         if (flashMode == CMD_STILL_FLASH_ON) return supportsAeAlwaysFlash;
         if (flashMode == CMD_STILL_FLASH_AUTO)
-            return supportsAeAutoFlash && lastAeState != AE_STATE_CONVERGED;
+            return supportsAeAutoFlash && (isDarkScene || lastAeState != AE_STATE_CONVERGED);
         return false;
+    }
+
+    /**
+     * Tracks preview-only still reservations independently of flashed still captures so a
+     * subsequent ordinary preview cannot overwrite a reserved flashed frame under backpressure.
+     */
+    static final class PreviewShotTracker {
+        static final int ACTION_SEND_PREVIEW = 0;
+        static final int ACTION_SEND_STILL = 1;
+        static final int ACTION_STORE_PREVIEW = 2;
+        static final int ACTION_STORE_STILL = 3;
+        static final int ACTION_DROP = 4;
+
+        private long flashTimestamp;
+        private int plainShots;
+        private boolean pendingReservedStill;
+
+        boolean awaitingFlash() {
+            return flashTimestamp != 0;
+        }
+
+        void expectFlashShot() {
+            flashTimestamp = Long.MAX_VALUE;
+        }
+
+        void setFlashTimestamp(long timestamp) {
+            if (flashTimestamp == Long.MAX_VALUE && timestamp > 0) flashTimestamp = timestamp;
+        }
+
+        void cancelFlashShot() {
+            flashTimestamp = 0;
+        }
+
+        void requestPlainShot() {
+            plainShots++;
+        }
+
+        void clearPending() {
+            pendingReservedStill = false;
+        }
+
+        void reset() {
+            flashTimestamp = 0;
+            pendingReservedStill = false;
+        }
+
+        int onFrameAcquired(long timestamp, boolean sending) {
+            boolean isFlashShot = false;
+            if (flashTimestamp != 0 && flashTimestamp != Long.MAX_VALUE) {
+                if (timestamp == flashTimestamp) {
+                    flashTimestamp = 0;
+                    isFlashShot = true;
+                } else if (timestamp > flashTimestamp) {
+                    flashTimestamp = 0;
+                }
+            }
+            if (sending) {
+                if (isFlashShot) {
+                    pendingReservedStill = true;
+                    return ACTION_STORE_STILL;
+                }
+                if (pendingReservedStill) {
+                    return ACTION_DROP;
+                }
+                if (plainShots > 0) {
+                    plainShots--;
+                    pendingReservedStill = true;
+                    return ACTION_STORE_STILL;
+                }
+                return ACTION_STORE_PREVIEW;
+            }
+            if (isFlashShot) return ACTION_SEND_STILL;
+            if (plainShots > 0) {
+                plainShots--;
+                return ACTION_SEND_STILL;
+            }
+            return ACTION_SEND_PREVIEW;
+        }
     }
 
     /** True once Camera2 AE precapture metering has settled and the still shot can fire. */

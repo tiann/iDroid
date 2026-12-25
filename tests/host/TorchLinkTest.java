@@ -66,16 +66,19 @@ public final class TorchLinkTest {
 
         boolean carryOn = s.beginCameraTakeover();
         check(carryOn, "camera takeover carries iDroid-owned ON state");
-        check(!s.isOwnedOn(), "standalone ownership clears once camera takes over");
+        check(s.isOwnedOn(), "standalone ownership stays provisional until Android confirms takeover");
         check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
                 && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
                 "takeover keeps torch available and ON before openCamera completes");
 
         // Android reports standalone torch unavailable once openCamera() acquires the sensor.
         s.onTorchModeUnavailable();
+        check(!s.isOwnedOn(), "onTorchModeUnavailable clears standalone ownership");
         check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
                 && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
                 "onTorchModeUnavailable during open must not drop availability or carried ON");
+        s.confirmCameraStreaming(true);
+        check(!s.endCamera(), "confirmed camera close needs no standalone release");
 
         // Opening a dark camera also keeps availability up across onTorchModeUnavailable.
         TorchLinkState dark = newFlashState(5);
@@ -87,6 +90,42 @@ public final class TorchLinkTest {
         dark.setCameraOn(true);
         check((statusFlags(dark) & TorchLinkState.FLAG_ON) != 0 && statusLevel(dark) == 1.0f,
                 "camera session confirms torch ON once repeating request starts");
+    }
+
+    // If openCamera() fails before Android takes the standalone LED away, standalone ownership
+    // must survive so a subsequent RELEASE or shutdown turns off the still-lit flashlight.
+    private static void testFailedCameraOpenPreservesStandaloneOwnership() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(3);
+        s.onTorchModeChanged(true, 3);
+        s.onOwnershipBarrier(e1);
+        check(s.beginCameraTakeover(), "takeover carries ON");
+
+        // Camera open fails before onTorchModeUnavailable or confirmCameraStreaming.
+        check(!s.endCamera(), "failed open without guest OFF leaves standalone torch owned");
+        check(s.isOwnedOn() && s.isOn(), "standalone flashlight remains owned and ON");
+        check(s.beginReleaseIfOwned(true, true) == TorchLinkState.RELEASE_OFF_EXPECT_CB,
+                "RELEASE after failed camera open still turns off standalone flashlight");
+
+        // If the guest asked for OFF during the provisional open before it failed, endCamera()
+        // tells TorchLink to turn off the still-lit standalone LED immediately.
+        TorchLinkState s2 = newFlashState(5);
+        long e2 = s2.onLocalOnSucceeded(4);
+        s2.onTorchModeChanged(true, 4);
+        s2.onOwnershipBarrier(e2);
+        check(s2.beginCameraTakeover(), "takeover carries ON");
+        s2.onCameraTorchRequested(false);
+        check(s2.endCamera(), "guest OFF during failed provisional open triggers standalone OFF");
+
+        // An intervening external OFF during a provisional open must still revoke ownership.
+        TorchLinkState s3 = newFlashState(5);
+        long e3 = s3.onLocalOnSucceeded(4);
+        s3.onTorchModeChanged(true, 4);
+        s3.onOwnershipBarrier(e3);
+        check(s3.beginCameraTakeover(), "takeover carries ON");
+        s3.onTorchModeChanged(false, 0);
+        check(!s3.endCamera(), "external OFF already turned off standalone torch");
+        check(!s3.isOwnedOn(), "external OFF during provisional open revokes ownership");
     }
 
     // Delayed OFF from an earlier local OFF arrives BEFORE the new ON's barrier,
@@ -364,6 +403,7 @@ public final class TorchLinkTest {
     public static void main(String[] args) {
         testOpenCameraTakesTheTorchsPlace();
         testCameraTakeoverPreservesAvailabilityAndOnState();
+        testFailedCameraOpenPreservesStandaloneOwnership();
         testDelayedOffBeforeBarrierAndOnAfter();
         testDelayedOffAfterBarrierAndOnAfter();
         testRapidSuccessiveToggles();

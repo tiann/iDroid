@@ -35,6 +35,8 @@ final class TorchLinkState {
     private long ownershipEpoch;       // bumped on every ownership transition by iDroid
     private boolean cameraReady;       // an open camera session with a flash takes the torch's place
     private boolean cameraOn;
+    private boolean cameraProvisional; // true between cameraOpening and Android confirming takeover
+    private boolean cameraProvisionalOff; // guest turned torch off during provisional takeover
     private long settledEpoch;         // advanced by a barrier on callbackHandler after ON succeeds
 
     static int levelToStrength(float level, int maxStrength) {
@@ -69,24 +71,57 @@ final class TorchLinkState {
     void setCamera(boolean ready) {
         cameraReady = ready;
         cameraOn = false;
+        cameraProvisional = false;
+        cameraProvisionalOff = false;
     }
 
     /**
      * Claims the LED for an opening camera session before openCamera() triggers
      * onTorchModeUnavailable(), preserving availability across open/reconfigure and carrying
-     * over an iDroid-owned ON torch into the new session.
+     * over an iDroid-owned ON torch into the new session. Standalone ownership stays intact
+     * provisionally until Android confirms acquisition via onTorchModeUnavailable or streaming.
      */
     boolean beginCameraTakeover() {
         boolean carryOn = ownedOn || (cameraReady && cameraOn);
         cameraReady = true;
         cameraOn = carryOn;
-        ownedOn = false;
-        plannedOn = false;
-        pendingOff = false;
-        on = false;
-        strength = 0;
-        ownershipEpoch++;
+        cameraProvisional = true;
+        cameraProvisionalOff = false;
         return carryOn;
+    }
+
+    /** Called once Camera2's repeating request is active and confirmed to own the LED. */
+    void confirmCameraStreaming(boolean on) {
+        cameraReady = true;
+        cameraOn = on;
+        if (cameraProvisional) {
+            cameraProvisional = false;
+            cameraProvisionalOff = false;
+            ownedOn = false;
+            plannedOn = false;
+            pendingOff = false;
+            this.on = false;
+            strength = 0;
+            ownershipEpoch++;
+        }
+    }
+
+    void onCameraTorchRequested(boolean wantOn) {
+        if (cameraProvisional) cameraProvisionalOff = !wantOn;
+    }
+
+    /**
+     * Ends camera ownership. Returns true if takeover was still provisional (open failed before
+     * Android took the standalone LED) and the guest asked to turn the torch off meanwhile, so
+     * TorchLink should turn off the still-owned standalone LED.
+     */
+    boolean endCamera() {
+        boolean releaseStandalone = cameraProvisional && cameraProvisionalOff && ownedOn;
+        cameraReady = false;
+        cameraOn = false;
+        cameraProvisional = false;
+        cameraProvisionalOff = false;
+        return releaseStandalone;
     }
 
     void setCameraOn(boolean on) {
@@ -171,6 +206,8 @@ final class TorchLinkState {
     }
 
     void onTorchModeUnavailable() {
+        cameraProvisional = false;
+        cameraProvisionalOff = false;
         available = false;
         on = false;
         strength = 0;

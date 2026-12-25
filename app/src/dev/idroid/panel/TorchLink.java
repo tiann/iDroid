@@ -115,9 +115,11 @@ final class TorchLink {
         }
         if (t == null || !t.initialized || !t.matchesFlashCamera(id, hasFlash)) return false;
         boolean carryOn;
-        synchronized (t.lock) {
-            t.cameraTorch = torch;
-            carryOn = t.state.beginCameraTakeover();
+        synchronized (t.hwLock) {
+            synchronized (t.lock) {
+                t.cameraTorch = torch;
+                carryOn = t.state.beginCameraTakeover();
+            }
         }
         t.publishStatus();
         return carryOn;
@@ -130,10 +132,11 @@ final class TorchLink {
             t = instance;
         }
         if (t == null || !t.initialized || !t.matchesFlashCamera(id, hasFlash)) return;
-        synchronized (t.lock) {
-            t.cameraTorch = torch;
-            t.state.setCamera(true);
-            t.state.setCameraOn(on);
+        synchronized (t.hwLock) {
+            synchronized (t.lock) {
+                t.cameraTorch = torch;
+                t.state.confirmCameraStreaming(on);
+            }
         }
         t.publishStatus();
     }
@@ -158,10 +161,14 @@ final class TorchLink {
             t = instance;
         }
         if (t == null) return;
-        synchronized (t.lock) {
-            if (t.cameraTorch != torch) return;
-            t.cameraTorch = null;
-            t.state.setCamera(false);
+        boolean releaseStandalone;
+        synchronized (t.hwLock) {
+            synchronized (t.lock) {
+                if (t.cameraTorch != torch) return;
+                t.cameraTorch = null;
+                releaseStandalone = t.state.endCamera();
+            }
+            if (releaseStandalone) t.turnOffIfOwnedLocked();
         }
         t.publishStatus();
     }
@@ -326,6 +333,7 @@ final class TorchLink {
             synchronized (lock) {
                 if (socket != s) return;
                 torch = cameraTorch;
+                if (torch != null) state.onCameraTorchRequested(op == REQUEST_ON);
             }
             if (torch != null) {
                 torch.set(op == REQUEST_ON);

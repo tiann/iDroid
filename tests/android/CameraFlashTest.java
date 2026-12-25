@@ -61,19 +61,21 @@ public final class CameraFlashTest {
 
     private static void testPrecaptureRules() {
         check(!CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_OFF, false, true, true, true,
-                CameraFlash.AE_STATE_FLASH_REQUIRED), "flash off never precaptures");
+                CameraFlash.AE_STATE_FLASH_REQUIRED, true), "flash off never precaptures");
         check(CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_ON, false, true, true, true,
-                CameraFlash.AE_STATE_CONVERGED), "flash on always precaptures when AE always-flash exists");
+                CameraFlash.AE_STATE_CONVERGED, false), "flash on always precaptures when AE always-flash exists");
         check(!CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_ON, false, true, true, false,
-                CameraFlash.AE_STATE_FLASH_REQUIRED), "flash on skips precapture without AE always-flash");
+                CameraFlash.AE_STATE_FLASH_REQUIRED, true), "flash on skips precapture without AE always-flash");
         check(!CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_ON, true, true, true, true,
-                CameraFlash.AE_STATE_FLASH_REQUIRED), "active torch skips precapture");
+                CameraFlash.AE_STATE_FLASH_REQUIRED, true), "active torch skips precapture");
         check(!CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_AUTO, false, true, true, true,
-                CameraFlash.AE_STATE_CONVERGED), "auto flash skips precapture in bright converged scene");
+                CameraFlash.AE_STATE_CONVERGED, false), "auto flash skips precapture in bright converged scene");
         check(CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_AUTO, false, true, true, true,
-                CameraFlash.AE_STATE_FLASH_REQUIRED), "auto flash precaptures when flash required");
+                CameraFlash.AE_STATE_CONVERGED, true), "auto flash precaptures in dark scene even when AE_MODE_ON converged");
         check(CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_AUTO, false, true, true, true,
-                CameraFlash.AE_STATE_SEARCHING), "auto flash precaptures while AE is searching");
+                CameraFlash.AE_STATE_FLASH_REQUIRED, false), "auto flash precaptures when flash required");
+        check(CameraFlash.needsAePrecapture(CameraFlash.CMD_STILL_FLASH_AUTO, false, true, true, true,
+                CameraFlash.AE_STATE_SEARCHING, false), "auto flash precaptures while AE is searching");
 
         check(!CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_PRECAPTURE), "PRECAPTURE not done");
         check(!CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_SEARCHING), "SEARCHING not done");
@@ -81,6 +83,34 @@ public final class CameraFlashTest {
         check(CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_FLASH_REQUIRED), "FLASH_REQUIRED is done");
         check(CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_LOCKED), "LOCKED is done");
         check(CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_INACTIVE), "INACTIVE is done");
+    }
+
+    private static void testPreviewShotTrackerUnderBackpressure() {
+        CameraFlash.PreviewShotTracker tracker = new CameraFlash.PreviewShotTracker();
+        tracker.expectFlashShot();
+        check(tracker.awaitingFlash(), "expectFlashShot switches reader to ordered drain");
+        tracker.setFlashTimestamp(2000L);
+
+        // Pre-flash preview while sender is busy is stored as ordinary preview.
+        check(tracker.onFrameAcquired(1000L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_PREVIEW,
+                "earlier preview stored while busy");
+        // Flashed frame arrives while sender is still busy -> replaces preview and reserves still.
+        check(tracker.onFrameAcquired(2000L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL,
+                "exact timestamp match reserves flashed still");
+        check(!tracker.awaitingFlash(), "matched flash clears target timestamp");
+        // Next ordinary preview arriving before sender finishes must be dropped, not replace flashed still.
+        check(tracker.onFrameAcquired(3000L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
+                "later preview cannot replace reserved flashed still");
+        // Even if a plain shot is queued while flashed still is reserved, ordinary preview stays dropped.
+        tracker.requestPlainShot();
+        check(tracker.onFrameAcquired(4000L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
+                "queued plain shot cannot overwrite reserved flashed still");
+        // Once reserved flashed still starts sending, the next frame satisfies the queued plain shot.
+        tracker.clearPending();
+        check(tracker.onFrameAcquired(5000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL,
+                "queued plain shot delivered on next frame");
+        check(tracker.onFrameAcquired(6000L, false) == CameraFlash.PreviewShotTracker.ACTION_SEND_PREVIEW,
+                "subsequent frame returns to ordinary preview");
     }
 
     private static void testSceneMetaComputationAndEncoding() {
@@ -138,6 +168,7 @@ public final class CameraFlashTest {
         testCommands();
         testAeAndFlashModes();
         testPrecaptureRules();
+        testPreviewShotTrackerUnderBackpressure();
         testSceneMetaComputationAndEncoding();
         if (failures != 0) {
             System.err.println(failures + " CameraFlashTest failure(s)");
