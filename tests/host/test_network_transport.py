@@ -37,6 +37,7 @@ STUBS.update({
         public boolean deny;
         public int capabilityQueries;
         public NetworkCallback primary, vpn;
+        public Runnable onRegisterDefault;
         public java.util.Map<Network,LinkProperties> links = new java.util.HashMap<>();
         public java.util.Map<Network,NetworkCapabilities> caps = new java.util.HashMap<>();
         public Network getActiveNetwork() { return active; }
@@ -47,7 +48,14 @@ STUBS.update({
             if (deny) throw new SecurityException();
             return caps.get(n);
         }
-        public void registerDefaultNetworkCallback(NetworkCallback c) { primary=c; }
+        public void registerDefaultNetworkCallback(NetworkCallback c) {
+            primary=c;
+            if (onRegisterDefault != null) {
+                Runnable r = onRegisterDefault;
+                onRegisterDefault = null;
+                r.run();
+            }
+        }
         public void registerNetworkCallback(NetworkRequest r, NetworkCallback c) { vpn=c; }
         public void unregisterNetworkCallback(NetworkCallback c) {}
     """,
@@ -218,6 +226,31 @@ public class TransportReplay {
         cm.primary.onCapabilitiesChanged(a, wifi);
         cm.primary.onLinkPropertiesChanged(a, p);
         expectLink(0x0727, "192.0.2.1", "192.0.2.53");
+        // When a full-tunnel VPN is also the default network, the VPN loop must
+        // publish defaultProperties rather than a stale synchronous lookup.
+        Network defaultVpn = new Network();
+        LinkProperties staleVpn = link("12", "198.51.100.1", "198.51.100.53");
+        LinkProperties freshVpn = link("12", "198.51.100.9", "198.51.100.54");
+        cm.links.put(defaultVpn, staleVpn);
+        cm.caps.put(defaultVpn, vpn);
+        cm.vpn.onAvailable(defaultVpn);
+        cm.active = defaultVpn;
+        cm.primary.onAvailable(defaultVpn);
+        expectNoLink();
+        cm.primary.onLinkPropertiesChanged(defaultVpn, freshVpn);
+        expectLink(0x0c65, "198.51.100.9", "198.51.100.54");
+        cm.vpn.onLost(defaultVpn);
+        cm.primary.onLost(defaultVpn);
+        expectNoLink();
+        // If the active network disappears during callback registration, start()
+        // must not seed and publish its disconnected properties.
+        Path startupHome = Files.createDirectory(home.resolve("startup"));
+        home = startupHome;
+        cm.active = a;
+        cm.links.put(a, p);
+        cm.onRegisterDefault = () -> { cm.active = null; cm.links.remove(a); };
+        NetworkLink.start(c, startupHome.toFile());
+        expectNoLink();
         System.out.println("transport replay: "+count+" file-backed cases ok");
     }
 }
