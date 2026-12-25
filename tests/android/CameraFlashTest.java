@@ -85,6 +85,58 @@ public final class CameraFlashTest {
         check(CameraFlash.isAePrecaptureDone(CameraFlash.AE_STATE_INACTIVE), "INACTIVE is done");
     }
 
+    private static void testImageAvailableBeforeCaptureStarted() {
+        for (boolean busy : new boolean[]{false, true}) {
+            CameraFlash.PreviewShotTracker tracker = new CameraFlash.PreviewShotTracker();
+            tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
+            int[] drains = {0};
+            Runnable drain = () -> {
+                drains[0]++;
+                check(tracker.onFrameAcquired(100L, busy) == (busy
+                        ? CameraFlash.PreviewShotTracker.ACTION_STORE_PREVIEW
+                        : CameraFlash.PreviewShotTracker.ACTION_SEND_PREVIEW), "earlier preview stays a preview");
+                check(tracker.onFrameAcquired(200L, busy) == (busy
+                        ? CameraFlash.PreviewShotTracker.ACTION_STORE_STILL
+                        : CameraFlash.PreviewShotTracker.ACTION_SEND_STILL), "matching flash frame becomes a still");
+            };
+            check(tracker.deferUntilFlashTimestamp(drain), "early image callback leaves queued frames intact");
+            check(tracker.deferUntilFlashTimestamp(drain), "a second callback also waits");
+            tracker.setFlashTimestamp(0);
+            check(drains[0] == 0 && tracker.isBusyForNextFlash(), "invalid timestamp cannot release shutter");
+            tracker.setFlashTimestamp(200L);
+            tracker.setFlashTimestamp(200L);
+            check(drains[0] == 1 && !tracker.awaitingFlash(), "timestamp wakes exactly one drain");
+            check(!tracker.deferUntilFlashTimestamp(drain), "regular preview continues after match");
+            if (busy) {
+                check(tracker.onFrameAcquired(300L, true) == CameraFlash.PreviewShotTracker.ACTION_DROP,
+                        "later preview cannot replace early flash under backpressure");
+                tracker.clearPending(tracker.readerGeneration());
+            }
+            check(!tracker.isBusyForNextFlash(), "next shutter can proceed after delivery");
+        }
+
+        CameraFlash.PreviewShotTracker tracker = new CameraFlash.PreviewShotTracker();
+        tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_AUTO);
+        Runnable stale = () -> { throw new AssertionError("drained obsolete reader"); };
+        check(tracker.deferUntilFlashTimestamp(stale), "old reader deferred");
+        check(tracker.onReaderClosed(true) == CameraFlash.CMD_STILL_FLASH_AUTO,
+                "reopening before capture start recovers Auto");
+        tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_AUTO);
+        tracker.setFlashTimestamp(400L);
+        check(!tracker.deferUntilFlashTimestamp(stale), "timestamp before image needs no deferral");
+        check(tracker.onFrameAcquired(500L, true) == CameraFlash.PreviewShotTracker.ACTION_STORE_PREVIEW,
+                "a newer preview is not the still");
+        check(tracker.isBusyForNextFlash(), "missed timestamp keeps the first shutter ahead of later ones");
+        check(tracker.onReaderClosed(true) == CameraFlash.CMD_STILL_FLASH_AUTO,
+                "missed timestamp survives reader restart");
+        check(tracker.onReaderClosed(true) == 0, "recover a shutter at most once per reader");
+        tracker.expectFlashShot(CameraFlash.CMD_STILL_FLASH_ON);
+        tracker.deferUntilFlashTimestamp(stale);
+        tracker.cancelFlashShot();
+        tracker.setFlashTimestamp(600L);
+        check(!tracker.isBusyForNextFlash(), "cancel releases a deferred reader");
+    }
+
     private static void testPreviewShotTrackerUnderBackpressure() {
         CameraFlash.PreviewShotTracker tracker = new CameraFlash.PreviewShotTracker();
         int gen = tracker.readerGeneration();
@@ -245,6 +297,7 @@ public final class CameraFlashTest {
         testCommands();
         testAeAndFlashModes();
         testPrecaptureRules();
+        testImageAvailableBeforeCaptureStarted();
         testPreviewShotTrackerUnderBackpressure();
         testSceneMetaComputationAndEncoding();
         if (failures != 0) {

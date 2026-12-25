@@ -258,9 +258,9 @@ jobs:
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
                      VolumeKeysTest RimTouchTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \
-                     CameraSelectionTest CameraLensGeometryTest \
+                     CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \
-                     BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest CameraFlashTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
+                     BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
                      UpdateSiteTest UpdateFeedTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest LockScreenTest CellularMappingTest PinTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done

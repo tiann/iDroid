@@ -114,6 +114,7 @@ final class CameraFlash {
 
         private long flashTimestamp;
         private int awaitingFlashMode;
+        private Runnable deferredDrain;
         private int plainShots;
         private boolean pendingReservedStill;
         private boolean pendingIsPlainStill;
@@ -125,7 +126,15 @@ final class CameraFlash {
         }
 
         boolean awaitingFlash() {
-            return flashTimestamp != 0;
+            return awaitingFlashMode != 0;
+        }
+
+        // Leave images in the reader until onCaptureStarted identifies the still. Several
+        // notifications can arrive first, but one ordered drain handles the whole queue.
+        boolean deferUntilFlashTimestamp(Runnable drain) {
+            if (!awaitingFlash() || flashTimestamp != 0) return false;
+            deferredDrain = drain;
+            return true;
         }
 
         /**
@@ -133,21 +142,25 @@ final class CameraFlash {
          * awaiting send) has not yet entered delivery, so a subsequent flash capture waits in FIFO.
          */
         boolean isBusyForNextFlash() {
-            return flashTimestamp != 0 || pendingReservedStill || plainShots > 0;
+            return awaitingFlash() || pendingReservedStill || plainShots > 0;
         }
 
         void expectFlashShot(int flashMode) {
-            flashTimestamp = Long.MAX_VALUE;
             awaitingFlashMode = flashMode;
         }
 
         void setFlashTimestamp(long timestamp) {
-            if (flashTimestamp == Long.MAX_VALUE && timestamp > 0) flashTimestamp = timestamp;
+            if (!awaitingFlash() || flashTimestamp != 0 || timestamp <= 0) return;
+            flashTimestamp = timestamp;
+            Runnable drain = deferredDrain;
+            deferredDrain = null;
+            if (drain != null) drain.run();
         }
 
         void cancelFlashShot() {
             flashTimestamp = 0;
             awaitingFlashMode = 0;
+            deferredDrain = null;
         }
 
         void requestPlainShot() {
@@ -177,12 +190,11 @@ final class CameraFlash {
                     } else if (pendingFlashMode != 0) {
                         restoredFlashMode = pendingFlashMode;
                     }
-                } else if (flashTimestamp != 0 && awaitingFlashMode != 0) {
+                } else if (awaitingFlash()) {
                     restoredFlashMode = awaitingFlashMode;
                 }
             }
-            flashTimestamp = 0;
-            awaitingFlashMode = 0;
+            cancelFlashShot();
             pendingReservedStill = false;
             pendingIsPlainStill = false;
             pendingFlashMode = 0;
@@ -191,19 +203,9 @@ final class CameraFlash {
         }
 
         int onFrameAcquired(long timestamp, boolean sending) {
-            boolean isFlashShot = false;
-            int matchedFlashMode = 0;
-            if (flashTimestamp != 0 && flashTimestamp != Long.MAX_VALUE) {
-                if (timestamp == flashTimestamp) {
-                    flashTimestamp = 0;
-                    matchedFlashMode = awaitingFlashMode;
-                    awaitingFlashMode = 0;
-                    isFlashShot = true;
-                } else if (timestamp > flashTimestamp) {
-                    flashTimestamp = 0;
-                    awaitingFlashMode = 0;
-                }
-            }
+            boolean isFlashShot = flashTimestamp != 0 && timestamp == flashTimestamp;
+            int matchedFlashMode = awaitingFlashMode;
+            if (isFlashShot) cancelFlashShot();
             if (sending) {
                 if (pendingReservedStill) {
                     return ACTION_DROP;

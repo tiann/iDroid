@@ -32,6 +32,14 @@ public final class TorchLinkTest {
         return ByteBuffer.wrap(s.encodeStatus()).order(ByteOrder.LITTLE_ENDIAN).getFloat(12);
     }
 
+    private static void startPreview(TorchLinkState state, boolean expectedOn) {
+        boolean torchOn = state.cameraConfigured();
+        check(torchOn == expectedOn, "initial repeating request torch should be " + expectedOn);
+        state.setCameraOn(torchOn);
+        check(((statusFlags(state) & TorchLinkState.FLAG_ON) != 0) == expectedOn,
+                "reported status matches first request");
+    }
+
     // An open camera makes Android report the torch unavailable, but its session can light the LED.
     private static void testOpenCameraTakesTheTorchsPlace() {
         TorchLinkState s = newFlashState(5);
@@ -77,7 +85,7 @@ public final class TorchLinkTest {
         check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
                 && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
                 "onTorchModeUnavailable during open must not drop availability or carried ON");
-        s.confirmCameraStreaming(true);
+        startPreview(s, true);
         check(!s.endCamera(), "confirmed camera close needs no standalone release");
 
         // Opening a dark camera also keeps availability up across onTorchModeUnavailable.
@@ -101,7 +109,7 @@ public final class TorchLinkTest {
         s.onOwnershipBarrier(e1);
         check(s.beginCameraTakeover(), "takeover carries ON");
 
-        // Camera open fails before onTorchModeUnavailable or confirmCameraStreaming.
+        // Camera open fails before onTorchModeUnavailable or cameraConfigured.
         check(!s.endCamera(), "failed open without guest OFF leaves standalone torch owned");
         check(s.isOwnedOn() && s.isOn(), "standalone flashlight remains owned and ON");
         check(s.beginReleaseIfOwned(true, true) == TorchLinkState.RELEASE_OFF_EXPECT_CB,
@@ -129,13 +137,63 @@ public final class TorchLinkTest {
         check(!s3.beginCameraTakeover(), "revoked standalone torch is not replayed on next open");
     }
 
+    private static void testExternalOffBeforeFirstPreview() {
+        for (boolean settled : new boolean[]{true, false}) {
+            for (boolean unavailable : new boolean[]{true, false}) {
+                TorchLinkState state = newFlashState(5);
+                long epoch = state.onLocalOnSucceeded(4);
+                state.onTorchModeChanged(true, 4);
+                if (settled) state.onOwnershipBarrier(epoch);
+                check(state.beginCameraTakeover(), "takeover starts with inherited ON");
+                state.onTorchModeChanged(false, 0);
+                if (settled) check(statusLevel(state) == 0, "external OFF clears carried status");
+                if (unavailable) state.onTorchModeUnavailable();
+                startPreview(state, false);
+                if (!settled) state.onOwnershipBarrier(epoch);
+                state.endCamera();
+                check(!state.beginCameraTakeover(), "revoked torch stays off after restart");
+            }
+        }
+
+        TorchLinkState fresh = newFlashState(5);
+        fresh.onOwnershipBarrier(fresh.onLocalOnSucceeded(4));
+        fresh.beginCameraTakeover();
+        fresh.onCameraTorchRequested(true);
+        fresh.onTorchModeChanged(false, 0);
+        startPreview(fresh, true);
+
+        TorchLinkState pending = newFlashState(5);
+        long epoch = pending.onLocalOnSucceeded(4);
+        pending.beginCameraTakeover();
+        pending.onTorchModeChanged(false, 0);
+        pending.onOwnershipBarrier(epoch);
+        check(statusLevel(pending) == 0, "barrier revokes the inherited level");
+        pending.onCameraTorchRequested(true);
+        pending.onTorchModeUnavailable();
+        startPreview(pending, true);
+
+        TorchLinkState strength = newFlashState(5);
+        strength.onOwnershipBarrier(strength.onLocalOnSucceeded(4));
+        strength.beginCameraTakeover();
+        strength.onTorchStrengthLevelChanged(0);
+        check(statusLevel(strength) == 0, "zero strength clears the inherited level");
+        startPreview(strength, false);
+
+        TorchLinkState guestOff = newFlashState(5);
+        guestOff.onOwnershipBarrier(guestOff.onLocalOnSucceeded(4));
+        guestOff.beginCameraTakeover();
+        guestOff.onCameraTorchRequested(false);
+        guestOff.onTorchModeUnavailable();
+        startPreview(guestOff, false);
+    }
+
     // A restart ON arriving while the previous CameraDevice is closing must be carried into the
     // replacement camera session on cameraOpening(), unless superseded by OFF/RELEASE.
     private static void testTorchOnDuringCameraCloseCarriesIntoReplacement() {
         TorchLinkState s = newFlashState(5);
         check(!s.beginCameraTakeover(), "initial session starts dark");
         s.onTorchModeUnavailable();
-        s.confirmCameraStreaming(false);
+        startPreview(s, false);
 
         // Guest sends restart ON right before or during previous CameraDevice.close() —
         // even if the old camera never applied it before releaseCamera() calls endCamera().
@@ -144,7 +202,7 @@ public final class TorchLinkTest {
         // Post-close availability callback (false while standalone LED is off) preserves carry-over.
         s.onTorchModeChanged(false, 0);
         check(s.beginCameraTakeover(), "ON during previous close carries into replacement camera");
-        s.confirmCameraStreaming(true);
+        startPreview(s, true);
         check((statusFlags(s) & TorchLinkState.FLAG_ON) != 0, "replacement session is lit");
 
         // If OFF or RELEASE arrives during or after close, replacement starts dark.
@@ -155,7 +213,7 @@ public final class TorchLinkTest {
 
         // Explicit OFF while closing clears desired ON before endCamera().
         s.onTorchModeUnavailable();
-        s.confirmCameraStreaming(false);
+        startPreview(s, false);
         s.onCameraTorchRequested(true);
         s.onCameraTorchRequested(false);
         check(!s.endCamera(), "close after OFF");
@@ -163,7 +221,7 @@ public final class TorchLinkTest {
 
         // External Android standalone torch activity after close clears pending restart ON.
         s.onTorchModeUnavailable();
-        s.confirmCameraStreaming(false);
+        startPreview(s, false);
         s.onCameraTorchRequested(true);
         check(!s.endCamera(), "close with pending restart ON");
         s.onTorchModeChanged(true, 3);
@@ -447,6 +505,7 @@ public final class TorchLinkTest {
         testOpenCameraTakesTheTorchsPlace();
         testCameraTakeoverPreservesAvailabilityAndOnState();
         testFailedCameraOpenPreservesStandaloneOwnership();
+        testExternalOffBeforeFirstPreview();
         testTorchOnDuringCameraCloseCarriesIntoReplacement();
         testDelayedOffBeforeBarrierAndOnAfter();
         testDelayedOffAfterBarrierAndOnAfter();

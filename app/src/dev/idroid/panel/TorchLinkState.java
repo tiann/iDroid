@@ -100,27 +100,34 @@ final class TorchLinkState {
         return carryOn;
     }
 
-    /** Called once Camera2's repeating request is active and confirmed to own the LED. */
-    void confirmCameraStreaming(boolean on) {
-        cameraReady = true;
-        cameraOn = on;
+    /** Resolve the first preview's torch after any OFF callbacks or guest requests during open. */
+    boolean cameraConfigured() {
         if (cameraProvisional) {
+            if (pendingOff) revokeInheritedCameraTorch();
             cameraProvisional = false;
             cameraProvisionalOff = false;
             cameraDesiredFromStandalone = false;
             ownedOn = false;
             plannedOn = false;
             pendingOff = false;
-            this.on = false;
+            on = false;
             strength = 0;
             ownershipEpoch++;
         }
+        return cameraReady && cameraDesiredOn;
     }
 
     void onCameraTorchRequested(boolean wantOn) {
         cameraDesiredOn = wantOn;
         cameraDesiredFromStandalone = false;
         if (cameraProvisional) cameraProvisionalOff = !wantOn;
+    }
+
+    private void revokeInheritedCameraTorch() {
+        if (!cameraProvisional || !cameraDesiredFromStandalone) return;
+        cameraDesiredOn = false;
+        cameraDesiredFromStandalone = false;
+        cameraOn = false;
     }
 
     /**
@@ -232,6 +239,7 @@ final class TorchLinkState {
     }
 
     void onTorchModeUnavailable() {
+        if (pendingOff) revokeInheritedCameraTorch();
         cameraProvisional = false;
         cameraProvisionalOff = false;
         cameraDesiredFromStandalone = false;
@@ -276,10 +284,7 @@ final class TorchLinkState {
                 if (settledEpoch == ownershipEpoch) {
                     ownedOn = false;
                     plannedOn = false;
-                    if (cameraProvisional && cameraDesiredFromStandalone) {
-                        cameraDesiredOn = false;
-                        cameraDesiredFromStandalone = false;
-                    }
+                    revokeInheritedCameraTorch();
                 } else {
                     pendingOff = true;
                 }
@@ -306,10 +311,7 @@ final class TorchLinkState {
             } else if (settledEpoch == ownershipEpoch) {
                 ownedOn = false;
                 plannedOn = false;
-                if (cameraProvisional && cameraDesiredFromStandalone) {
-                    cameraDesiredOn = false;
-                    cameraDesiredFromStandalone = false;
-                }
+                revokeInheritedCameraTorch();
             } else {
                 pendingOff = true;
             }
@@ -324,10 +326,7 @@ final class TorchLinkState {
             ownedOn = false;
             plannedOn = false;
             pendingOff = false;
-            if (cameraProvisional && cameraDesiredFromStandalone) {
-                cameraDesiredOn = false;
-                cameraDesiredFromStandalone = false;
-            }
+            revokeInheritedCameraTorch();
         }
     }
 

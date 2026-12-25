@@ -106,27 +106,9 @@ final class TorchLink {
     /**
      * A camera is opening. Claim the torch slot before openCamera() triggers
      * onTorchModeUnavailable() so guest torch requests during open/configure go to the camera
-     * session instead of failing with CAMERA_IN_USE. Returns whether the session should start lit.
+     * session instead of failing with CAMERA_IN_USE.
      */
-    static boolean cameraOpening(String id, boolean hasFlash, CameraTorch torch) {
-        TorchLink t;
-        synchronized (TorchLink.class) {
-            t = instance;
-        }
-        if (t == null || !t.initialized || !t.matchesFlashCamera(id, hasFlash)) return false;
-        boolean carryOn;
-        synchronized (t.hwLock) {
-            synchronized (t.lock) {
-                t.cameraTorch = torch;
-                carryOn = t.state.beginCameraTakeover();
-            }
-        }
-        t.publishStatus();
-        return carryOn;
-    }
-
-    /** A camera is streaming. Confirm its current LED state once the repeating request is active. */
-    static void cameraStreaming(String id, boolean hasFlash, CameraTorch torch, boolean on) {
+    static void cameraOpening(String id, boolean hasFlash, CameraTorch torch) {
         TorchLink t;
         synchronized (TorchLink.class) {
             t = instance;
@@ -135,10 +117,25 @@ final class TorchLink {
         synchronized (t.hwLock) {
             synchronized (t.lock) {
                 t.cameraTorch = torch;
-                t.state.confirmCameraStreaming(on);
+                t.state.beginCameraTakeover();
             }
         }
         t.publishStatus();
+    }
+
+    static boolean cameraConfigured(String id, boolean hasFlash, CameraTorch torch) {
+        TorchLink t;
+        synchronized (TorchLink.class) {
+            t = instance;
+        }
+        if (t == null || !t.initialized || !t.matchesFlashCamera(id, hasFlash)) return false;
+        synchronized (t.hwLock) {
+            synchronized (t.lock) {
+                if (t.cameraTorch == null) t.state.beginCameraTakeover();
+                t.cameraTorch = torch;
+                return t.state.cameraConfigured();
+            }
+        }
     }
 
     /** What the camera's repeating request does with the LED, once Android took a change. */
