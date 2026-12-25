@@ -26,13 +26,17 @@ present, and `scripts/build-apk.sh` packages it under `assets/daemons`.
 Initial OnePlus Nord CE5 (`24B156`) audit findings from dialing `5550100`:
 
 - `MobilePhone` failed lookup for `com.apple.telephonyutilities.callservicesdaemon.callcapabilities` (`err 3: No such process`), which was missing from the initial 7-service list; `com.apple.telephonyutilities.callservicesdaemon.callcontroller` is absent from `24B156`'s `callservicesd.plist` and has been replaced with the real service names (`callcapabilities`, `callhistorycontroller`, `callhistorymanager`, `conversationmanager`, `conversationprovidermanager`, and `com.apple.conversation.dialing`).
-- `callstatecontroller` reported `NSCocoaErrorDomain Code=4099`.
+- Capturing `/private/var/logs/idroid-callservices.log` on the device recorded 43 `NSXPC` (`bplist17`) requests:
+  - `com.apple.telephonyutilities.callservicesdaemon.callprovidermanager`: 9× `has_reply=1` (`root` 67 B, prefix `prov…`, `replysig = v32@?0@"NSDictionary"8@"NSDictionary"16@"NSDictionary"24`).
+  - `com.apple.telephonyutilities.callservicesdaemon.callstatecontroller`: 14× one-way `setC…` (337 B), 12× `fetc…` (71 B, `v24@?0@"NSXPCListenerEndpoint"8@"NSError"16`), 1× one-way `regi…` (120 B, `ool: [<endpoint>]`), 1× `loca…` (75 B, `v16@?0@"NSDictionary"8`), 1× `requ…` (65 B, `v16@?0@"NSArray"8`), 2× `cont…` (322 B, `v12@?0B8`), and 3× one-way `shou…` (74 B).
+- `xpc_copy_description` truncated the `bplist17` `root` payloads to ~24 bytes, so `idroid-callservices.m` now also dumps the full `root` payload (up to 4096 bytes) as `root_hex`.
 - `MobilePhone` also attempted `com.apple.commcenter.coretelephony.xpc` (`NSCocoaErrorDomain Code=4101`), owned by `com.apple.CommCenter`, which remains disabled by `fwprep` and is intentionally not claimed by `idroid-callservices`.
 
 This milestone is a protocol-audit build. It does not yet place a carrier call or report an
-action as fulfilled. The next implementation step is to inspect `/private/var/logs/idroid-callservices.log`
-from the OnePlus Nord CE5 after dialing `5550100`, decode the exact `NSXPC` request schema,
-and then add a validated Android call channel.
+action as fulfilled. The next implementation step is to capture the full `root_hex` `bplist17`
+payloads on the OnePlus Nord CE5 after dialing `5550100`, decode every exact selector and
+argument type, and then build an `NSXPCListener` server linked to an authenticated Android
+Telecom call channel.
 
 Official beta asset: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
 

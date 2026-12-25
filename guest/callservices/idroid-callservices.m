@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -19,8 +20,12 @@
 extern XPC_RETURNS_RETAINED xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
 
+enum {
+  kMaxLoggedMessages = 512,
+  kMaxRootDumpBytes = 4096,
+};
+
 static const char kLogPath[] = "/private/var/logs/idroid-callservices.log";
-static const unsigned kMaxLoggedMessages = 512;
 
 static FILE* g_log;
 static unsigned g_logged_messages;
@@ -70,11 +75,37 @@ static const char* xpc_type_name(xpc_type_t type) {
   return "other";
 }
 
+// xpc_copy_description truncates NSXPC "root" bplist17 data; dump the full payload as hex
+// (bounded by kMaxRootDumpBytes) so selector names and arguments can be decoded offline.
+static void dump_root_bytes(const char* service, xpc_connection_t peer, xpc_object_t message,
+                            int has_reply) {
+  size_t root_len = 0;
+  const unsigned char* root = xpc_dictionary_get_data(message, "root", &root_len);
+  if (!root || root_len == 0) return;
+  uint64_t f_val = xpc_dictionary_get_uint64(message, "f");
+  uint64_t proxynum = xpc_dictionary_get_uint64(message, "proxynum");
+  uint64_t seq = xpc_dictionary_get_uint64(message, "sequence");
+  const char* replysig = xpc_dictionary_get_string(message, "replysig") ?: "";
+  size_t n = root_len < kMaxRootDumpBytes ? root_len : kMaxRootDumpBytes;
+  static char hex[kMaxRootDumpBytes * 2 + 1];
+  static const char kDigits[] = "0123456789abcdef";
+  for (size_t i = 0; i < n; ++i) {
+    hex[i * 2] = kDigits[root[i] >> 4];
+    hex[i * 2 + 1] = kDigits[root[i] & 0x0f];
+  }
+  hex[n * 2] = '\0';
+  audit_log("%s peer=%p has_reply=%d f=%llu proxynum=%llu seq=%llu replysig=%s root_len=%zu root_hex=%s%s",
+            service, (__bridge void*)peer, has_reply,
+            (unsigned long long)f_val, (unsigned long long)proxynum, (unsigned long long)seq,
+            replysig, root_len, hex, n < root_len ? "..." : "");
+}
+
 static void log_message(const char* service, xpc_connection_t peer, xpc_object_t message,
                         int has_reply) {
   if (g_logged_messages >= kMaxLoggedMessages) return;
   ++g_logged_messages;
-  const char* kind = xpc_type_name(xpc_get_type(message));
+  xpc_type_t type = xpc_get_type(message);
+  const char* kind = xpc_type_name(type);
   char* text = xpc_copy_description(message);
   if (text) {
     audit_log("%s peer=%p type=%s has_reply=%d request=%.4096s",
@@ -84,8 +115,9 @@ static void log_message(const char* service, xpc_connection_t peer, xpc_object_t
     audit_log("%s peer=%p type=%s has_reply=%d request=<unavailable>",
               service, (__bridge void*)peer, kind, has_reply);
   }
+  if (type == XPC_TYPE_DICTIONARY) dump_root_bytes(service, peer, message, has_reply);
   if (g_logged_messages == kMaxLoggedMessages)
-    audit_log("message log cap reached (%u)", kMaxLoggedMessages);
+    audit_log("message log cap reached (%u)", (unsigned)kMaxLoggedMessages);
 }
 
 static void handle_message(const char* service, xpc_connection_t peer, xpc_object_t message) {
