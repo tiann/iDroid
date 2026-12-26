@@ -1289,7 +1289,16 @@ final class CameraLink implements Closeable {
                         });
                         return;
                     }
-                    byte[] frame = CameraJpeg.decodeToNv12Frame(jpeg, wireW, wireH, rotation, ts);
+                    // The decoded picture, or null: assigned once so the delivery below can capture it.
+                    byte[] decoded = null;
+                    try {
+                        decoded = CameraJpeg.decodeToNv12Frame(jpeg, wireW, wireH, rotation, ts);
+                    } catch (OutOfMemoryError | RuntimeException e) {
+                        // transform() and bitmapToNv12Frame() allocate the whole picture. A throw here
+                        // would end the jpeg decoder thread, and every later still would be lost silently.
+                        Log.w("iDroidCamera", "Cannot decode Camera2 JPEG still (" + jpeg.length + " B)", e);
+                    }
+                    final byte[] frame = decoded;
                     if (current != client || closed) {
                         handler.post(() -> {
                             busy = false;
@@ -1298,11 +1307,14 @@ final class CameraLink implements Closeable {
                         return;
                     }
                     if (frame == null) {
+                        // A still that will not decode is that still's failure, not the stream's: keep
+                        // the session and the viewfinder, and let the next shutter try again.
                         Log.w("iDroidCamera", "Failed to decode Camera2 JPEG still (" + jpeg.length + " B)");
                         handler.post(() -> {
                             busy = false;
                             finishInFlightJpeg(client);
-                            if (current == client && !closed) disconnect(client.socket);
+                            if (current == client && source == stillReader && readerGeneration == generation)
+                                onImageAvailable(source);
                         });
                         return;
                     }
