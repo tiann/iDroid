@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -16,6 +17,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -46,7 +48,7 @@ import java.util.List;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP, PERF }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -86,6 +88,12 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail, desktopDetail, macTouchDetail;
+    private android.view.View rootView;                       // the page's own canvas, for a look's background
+    private TextView perfFpsDetail, perfWhereDetail, perfDroppedDetail;
+    private final android.os.Handler perfHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable perfTick;
+    private long perfFramesAt, perfFramesSeen;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
@@ -369,7 +377,9 @@ public final class SettingsActivity extends Activity {
         scroll.addView(body);
         ui.column(body);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        rootView = root;
         setContentView(root);
+        PerformanceRecorder.settle(this);
 
         if (saved != null) {
             page = parsePage(saved.getString("page", Page.MAIN.name()));
@@ -508,6 +518,8 @@ public final class SettingsActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;  // a preference change can outlive the page
         clearRevealHighlight();
         body.removeAllViews();
+        if (rootView != null) rootView.setBackgroundColor(ui.bg);
+        body.setPadding(dp(16), dp(4), dp(16), dp(24));
         body.animate().cancel();
         body.setAlpha(1f);
         body.setScaleX(1f);
@@ -537,7 +549,9 @@ public final class SettingsActivity extends Activity {
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
             case MAC_DESKTOP: macDesktop(); break;
+            case PERF: perf(); break;
         }
+        if (page == Page.PERF) startPerfTick(); else stopPerfTick();
     }
 
     // ---- the pages ----
@@ -1376,6 +1390,9 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.diag_title,
                 "diagnostics boot stats 诊断 启动 统计", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
+        indexSetting(R.string.perf_title,
+                "performance fps frame rate slow lag heat record report 性能 帧率 卡顿 发热", Page.SUPPORT,
+                R.drawable.ic_ui_home_diagnostics, cyan);
         indexSetting(R.string.exit_title,
                 "exit report crash 退出 崩溃 报告", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
@@ -2021,9 +2038,422 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
         }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
+        row(g, getString(R.string.perf_title), getString(R.string.perf_detail), v -> go(Page.PERF));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
             row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
+    }
+
+    // ---- the performance report (PerformanceReport, PerformanceRecorder) ----
+
+    /**
+     * One page, four groups: what the panel is doing now, a recording the user starts, what
+     * else was on the screen, and the record itself. Off until a recording is started, and
+     * nothing here leaves the device.
+     */
+    private void perf() {
+        PerformanceLook.Kind kind = PerformanceLook.saved(this);
+        PerformanceLook.Style st = PerformanceLook.of(this, kind);
+        if (rootView != null) rootView.setBackgroundColor(st.bg);
+        body.setPadding(dp(st.sideMargin), dp(4), dp(st.sideMargin), dp(24));
+        title.setText(R.string.perf_title);
+        title.setTextColor(st.textPrimary);
+        if (back != null) back.setColorFilter(st.textPrimary);
+
+        // What the panel is doing, as it is doing it.
+        perfHeading(st, getString(R.string.perf_now));
+        LinearLayout now = perfCard(st);
+        perfFpsDetail = perfRow(st, now, getString(R.string.perf_fps), perfFps());
+        perfWhereDetail = perfRow(st, now, getString(R.string.perf_where), perfWhere());
+        perfDroppedDetail = perfRow(st, now, getString(R.string.perf_dropped), perfDropped());
+        perfRow(st, now, getString(R.string.perf_heat), perfHeat(), null);
+        perfNote(st, getString(R.string.perf_now_note));
+
+        // A recording, for as long as the user wants it.
+        perfHeading(st, getString(R.string.perf_record));
+        LinearLayout record = perfCard(st);
+        boolean recording = PerformanceRecorder.recording(this);
+        perfRow(st, record, getString(R.string.perf_record_for),
+                recording ? getResources().getQuantityString(R.plurals.perf_recording_now,
+                        PerformanceRecorder.minutes(this), PerformanceRecorder.minutes(this))
+                        : getResources().getQuantityString(R.plurals.perf_minutes,
+                                PerformanceRecorder.chosen(this), PerformanceRecorder.chosen(this)),
+                recording ? null : v -> choosePerfMinutes());
+        if (recording) {
+            perfRow(st, record, getString(R.string.perf_stop), null, v -> {
+                PerformanceRecorder.stop();
+                render();
+            });
+        }
+        String last = PerformanceRecorder.lastReport(this);
+        perfRow(st, record, getString(R.string.perf_last_report),
+                last != null ? getString(R.string.perf_last_ready) : getString(R.string.perf_last_none),
+                last != null ? v -> scrollToPerfReport() : null);
+        if (last != null) {
+            perfRow(st, record, getString(R.string.perf_delete), null, v -> {
+                PerformanceRecorder.deleteReport(this);
+                render();
+            });
+        }
+        perfNote(st, getString(R.string.perf_record_note));
+
+        // What else was running: the guest's own processes always, the Android app on screen
+        // only when the user allowed usage access.
+        perfHeading(st, getString(R.string.perf_else));
+        LinearLayout other = perfCard(st);
+        perfRow(st, other, getString(R.string.perf_usage),
+                getString(usageAllowed() ? R.string.perf_usage_on : R.string.perf_usage_off),
+                v -> openUsageAccess());
+        perfNote(st, getString(R.string.perf_usage_note));
+
+        // The surface, which is this page's alone.
+        perfHeading(st, getString(R.string.perf_look));
+        LinearLayout look = perfCard(st);
+        for (PerformanceLook.Kind k : PerformanceLook.Kind.values()) {
+            boolean on = k == kind;
+            String detail = getString(lookDetail(k));
+            perfRow(st, look, lookName(k), on ? "✓ " + detail : detail, v -> {
+                if (PerformanceLook.saved(this) == k) return;
+                PerformanceLook.save(this, k);
+                render();
+            });
+        }
+        perfNote(st, getString(R.string.perf_look_note));
+
+        // The record, to copy or share.
+        perfHeading(st, getString(R.string.perf_report));
+        if (last == null) {
+            perfNote(st, getString(R.string.perf_report_none));
+        } else {
+            perfMono(st, last);
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setPadding(dp(st.sideMargin), dp(10), dp(st.sideMargin), 0);
+            TextView copy = perfAction(st, getString(R.string.perf_copy));
+            copy.setOnClickListener(v -> copyPerfReport(last));
+            TextView share = perfAction(st, getString(R.string.perf_share));
+            share.setOnClickListener(v -> sharePerfReport(last));
+            actions.addView(copy);
+            actions.addView(share);
+            body.addView(actions);
+            perfNote(st, getString(R.string.perf_report_note));
+        }
+    }
+
+    private void perfHeading(PerformanceLook.Style st, String text) {
+        TextView h = new TextView(this);
+        h.setText(st.upperHeaders ? text.toUpperCase(java.util.Locale.getDefault()) : text);
+        h.setTextSize(TypedValue.COMPLEX_UNIT_SP, st.headingSize);
+        h.setTextColor(st.accent);
+        h.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        h.setPadding(dp(st.sideMargin), dp(st.kind == PerformanceLook.Kind.IOS ? 22 : 18), dp(st.sideMargin), dp(4));
+        body.addView(h);
+    }
+
+    private LinearLayout perfCard(PerformanceLook.Style st) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        if (st.gap > 0 || st.kind == PerformanceLook.Kind.IOS) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(st.card);
+            bg.setCornerRadius(dp(st.cardRadius));
+            card.setBackground(bg);
+            card.setClipToOutline(true);
+        } else {
+            card.setBackgroundColor(st.card);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(st.kind == PerformanceLook.Kind.IDROID ? 4 : 6);
+        body.addView(card, lp);
+        return card;
+    }
+
+    /** A row of a card that says something rather than going somewhere. */
+    private TextView perfRow(PerformanceLook.Style st, LinearLayout card, String label, String detail) {
+        return perfRow(st, card, label, detail, null);
+    }
+
+    /** A row of a card: its label, a line under it if given (returned, to change), and a tap. */
+    private TextView perfRow(PerformanceLook.Style st, LinearLayout card, String label, String detail,
+                             View.OnClickListener click) {
+        boolean segmented = st.gap > 0;
+        if (!segmented && st.dividers && card.getChildCount() > 0) {
+            View sep = new View(this);
+            sep.setBackgroundColor(st.line);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 1);
+            slp.leftMargin = dp(st.rowPadding);
+            card.addView(sep, slp);
+        }
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(st.rowHeight));
+        row.setPadding(dp(st.rowPadding), dp(10), dp(st.rowPadding), dp(10));
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(st.card);
+        shape.setCornerRadius(dp(segmented ? st.cardRadius : 0));
+        if (click != null) {
+            // The ripple keeps the row's own surface as what it draws: a tappable row that
+            // lost its colour to a transparent background would read as a gap in the card.
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(st.card);
+            mask.setCornerRadius(dp(segmented ? st.cardRadius : 0));
+            row.setBackground(new android.graphics.drawable.RippleDrawable(
+                    ColorStateList.valueOf((st.textPrimary & 0x00FFFFFF) | 0x22000000), shape, mask));
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setOnClickListener(click);
+        } else {
+            row.setBackground(shape);
+        }
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, st.rowTitleSize);
+        l.setTextColor(st.textPrimary);
+        l.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        row.addView(l);
+        TextView d = null;
+        if (detail != null) {
+            d = new TextView(this);
+            d.setText(detail);
+            d.setTextSize(TypedValue.COMPLEX_UNIT_SP, st.rowDetailSize);
+            d.setTextColor(st.textSecondary);
+            d.setLineSpacing(0, 1.2f);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            dlp.topMargin = dp(2);
+            row.addView(d, dlp);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (card.getChildCount() > 0) lp.topMargin = dp(st.gap);
+        card.addView(row, lp);
+        return d;
+    }
+
+    private void perfNote(PerformanceLook.Style st, String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, st.noteSize);
+        t.setTextColor(st.textSecondary);
+        t.setLineSpacing(0, 1.3f);
+        t.setPadding(dp(st.sideMargin + 2), dp(6), dp(st.sideMargin), dp(4));
+        body.addView(t);
+    }
+
+    /** The record itself: monospaced, selectable, on the card's own colour. */
+    private void perfMono(PerformanceLook.Style st, String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, st.monoSize);
+        t.setTextColor(st.textPrimary);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setLineSpacing(0, 1.2f);
+        t.setTextIsSelectable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(st.card);
+        bg.setCornerRadius(dp(8));
+        t.setBackground(bg);
+        t.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        body.addView(t, lp);
+    }
+
+    private TextView perfAction(PerformanceLook.Style st, String label) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTextColor(st.accent);
+        t.setPadding(dp(4), dp(8), dp(20), dp(8));
+        return t;
+    }
+
+    private int lookDetail(PerformanceLook.Kind kind) {
+        switch (kind) {
+            case ANDROID: return R.string.perf_look_android_detail;
+            case IOS: return R.string.perf_look_ios_detail;
+            default: return R.string.perf_look_idroid_detail;
+        }
+    }
+
+    private String lookName(PerformanceLook.Kind kind) {
+        switch (kind) {
+            case ANDROID: return getString(R.string.perf_look_android);
+            case IOS: return getString(R.string.perf_look_ios);
+            default: return getString(R.string.perf_look_idroid);
+        }
+    }
+
+    private void choosePerfMinutes() {
+        int[] minutes = PerformanceRecorder.MINUTES;
+        String[] labels = new String[minutes.length];
+        int checked = 0;
+        int now = PerformanceRecorder.chosen(this);
+        for (int i = 0; i < minutes.length; i++) {
+            labels[i] = getResources().getQuantityString(R.plurals.perf_minutes, minutes[i], minutes[i]);
+            if (minutes[i] == now) checked = i;
+        }
+        ui.choose(getString(R.string.perf_record_for), labels, checked, which -> {
+            PerformanceRecorder.choose(this, minutes[which]);
+            PerformanceRecorder.start(this, minutes[which]);
+            render();
+        });
+    }
+
+    /** The live line of the panel's own count: frames a second, against the screen's rate. */
+    private String perfFps() {
+        return getString(R.string.perf_fps_none);
+    }
+
+    /**
+     * The newest second gpu-host wrote of the swap path. Its log is read from the end, a
+     * window at a time, never whole: a long boot's log is megabytes and this page is one
+     * line of it.
+     */
+    private String perfWhere() {
+        String line = lastLogLine(true);
+        PerformanceReport.Swap s = line != null ? PerformanceReport.swap(line) : null;
+        return s != null ? getString(R.string.perf_where_value,
+                String.format(java.util.Locale.US, "%.1f", s.waitMs),
+                String.format(java.util.Locale.US, "%.1f", s.copyMs))
+                : getString(R.string.perf_where_none);
+    }
+
+    private String perfDropped() {
+        String line = lastLogLine(false);
+        PerformanceReport.Display d = line != null ? PerformanceReport.display(line) : null;
+        return d != null ? getString(R.string.perf_dropped_value, d.dropped, d.asked)
+                : getString(R.string.perf_dropped_none);
+    }
+
+    /** The last line of one kind in gpu-host's log, or null when it has none yet. */
+    private String lastLogLine(boolean swap) {
+        java.io.File file = new java.io.File(Kernel.home(this), "gpu-host.log");
+        if (!file.exists()) return null;
+        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(file, "r")) {
+            long from = Math.max(0, f.length() - 64 * 1024);
+            byte[] buf = new byte[(int) (f.length() - from)];
+            f.seek(from);
+            f.readFully(buf);
+            String[] lines = new String(buf, "UTF-8").split("\n");
+            for (int i = lines.length - 1; i >= 0; i--) {
+                boolean hit = swap ? PerformanceReport.swap(lines[i]) != null
+                        : PerformanceReport.display(lines[i]) != null;
+                if (hit) return lines[i];
+            }
+        } catch (java.io.IOException e) {
+            return null;
+        }
+        return null;
+    }
+
+    private String perfHeat() {
+        ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+        getSystemService(ActivityManager.class).getMemoryInfo(m);
+        int status = Build.VERSION.SDK_INT >= 29
+                ? getSystemService(PowerManager.class).getCurrentThermalStatus() : 0;
+        String[] levels = getResources().getStringArray(R.array.diag_heat);
+        String heat = status >= 0 && status < levels.length
+                ? levels[status] : getString(R.string.perf_unknown);
+        return getString(R.string.perf_heat_value, heat, m.availMem >> 20);
+    }
+
+    private void scrollToPerfReport() {
+        if (scroll != null) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void copyPerfReport(String text) {
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.perf_title), text));
+    }
+
+    private void sharePerfReport(String text) {
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_TEXT, text);
+        try {
+            startActivity(Intent.createChooser(send, getString(R.string.perf_share)));
+        } catch (RuntimeException e) {
+            copyPerfReport(text);   // nowhere to share: the record still reaches the clipboard
+        }
+    }
+
+    /** Whether usage access is granted: the one thing that names the Android app on screen. */
+    private boolean usageAllowed() {
+        try {
+            android.app.AppOpsManager ops = getSystemService(android.app.AppOpsManager.class);
+            int mode = ops.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(), getPackageName());
+            return mode == android.app.AppOpsManager.MODE_ALLOWED;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void openUsageAccess() {
+        try {
+            startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS,
+                    android.net.Uri.parse("package:" + getPackageName())));
+        } catch (RuntimeException e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+            } catch (RuntimeException again) {
+                Dialogs.builder(this).setTitle(R.string.perf_usage)
+                        .setMessage(R.string.perf_usage_failed)
+                        .setPositiveButton(android.R.string.ok, null).show();
+            }
+        }
+    }
+
+    /** The live numbers, once a second, only while this page is the one on screen. */
+    private void startPerfTick() {
+        stopPerfTick();
+        if (page != Page.PERF) return;
+        perfFramesSeen = DisplayLink.frames();
+        perfFramesAt = android.os.SystemClock.elapsedRealtime();
+        perfTick = new Runnable() {
+            @Override
+            public void run() {
+                if (page != Page.PERF || isFinishing()) return;
+                long now = android.os.SystemClock.elapsedRealtime();
+                long frames = DisplayLink.frames();
+                double seconds = (now - perfFramesAt) / 1000.0;
+                if (seconds > 0 && perfFpsDetail != null) {
+                    int hz = perfPanelHz();
+                    int fps = Math.round((frames - perfFramesSeen) / (float) seconds);
+                    perfFpsDetail.setText(hz > 0
+                            ? getString(R.string.perf_fps_value, fps, hz)
+                            : getString(R.string.perf_fps_no_hz, fps));
+                }
+                perfFramesSeen = frames;
+                perfFramesAt = now;
+                if (perfWhereDetail != null) perfWhereDetail.setText(perfWhere());
+                if (perfDroppedDetail != null) perfDroppedDetail.setText(perfDropped());
+                perfHandler.postDelayed(this, 1000);
+            }
+        };
+        perfHandler.postDelayed(perfTick, 1000);
+    }
+
+    private void stopPerfTick() {
+        if (perfTick != null) {
+            perfHandler.removeCallbacks(perfTick);
+            perfTick = null;
+        }
+    }
+
+    private int perfPanelHz() {
+        android.view.Display display = getWindowManager() != null
+                ? getWindowManager().getDefaultDisplay() : null;
+        if (display == null) return 0;
+        android.view.Display.Mode mode = display.getMode();
+        float hz = mode != null ? mode.getRefreshRate() : display.getRefreshRate();
+        return hz > 0 ? Math.round(hz) : 0;
     }
 
     private void chooseLanguage() {

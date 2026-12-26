@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- The performance report: what the panel did over a window the user picks, in the
+         numbers gpu-host already writes, and the guest processes that were using the
+         processor. Nothing here is measured until a recording is started. -->
+    <string name="perf_title">Performance report</string>
+    <string name="perf_detail">Record where a slow window went, and what was busy</string>
+
+    <string name="perf_now">Now</string>
+    <string name="perf_now_note">Sampled while this page is open. A recording measures a whole window, not one second.</string>
+    <string name="perf_fps">Frame rate</string>
+    <string name="perf_fps_value">%1$d fps · screen %2$d Hz</string>
+    <string name="perf_fps_no_hz">%1$d fps</string>
+    <string name="perf_fps_none">No reading yet</string>
+    <string name="perf_where">Where the time goes</string>
+    <string name="perf_where_value">wait %1$s ms · copy %2$s ms</string>
+    <string name="perf_where_none">No swap recorded yet</string>
+    <string name="perf_dropped">Dropped</string>
+    <string name="perf_dropped_value">%1$d of %2$d asked, in the last second</string>
+    <string name="perf_dropped_none">No frame counted yet</string>
+    <string name="perf_heat">Heat · Memory</string>
+    <string name="perf_unknown">—</string>
+    <string name="perf_heat_value">%1$s · %2$d MiB free</string>
+
+    <string name="perf_record">Record</string>
+    <string name="perf_record_for">Record for</string>
+    <plurals name="perf_minutes">
+        <item quantity="one">%1$d minute</item>
+        <item quantity="other">%1$d minutes</item>
+    </plurals>
+    <plurals name="perf_recording_now">
+        <item quantity="one">Recording now, %1$d minute</item>
+        <item quantity="other">Recording now, %1$d minutes</item>
+    </plurals>
+    <string name="perf_stop">Stop and keep the record</string>
+    <string name="perf_last_report">Last report</string>
+    <string name="perf_last_ready">Ready to copy or share</string>
+    <string name="perf_last_none">None yet</string>
+    <string name="perf_delete">Delete the last report</string>
+    <string name="perf_record_note">Nothing is measured until you start it. Leaving this page keeps the recording running; it stops on its own at the end.</string>
+
+    <string name="perf_else">What else was running</string>
+    <string name="perf_usage">Android app on screen</string>
+    <string name="perf_usage_on">On · the record names the app in front</string>
+    <string name="perf_usage_off">Off · tap to allow</string>
+    <string name="perf_usage_note">Usage access names the Android app that was in front during a recording. It does not give that app\'s processor time, which no app can read of another. Without it the record still names the apps inside iDroid.</string>
+    <string name="perf_usage_failed">This Android version has no usage access screen to open. The record still names the apps inside iDroid.</string>
+
+    <string name="perf_look">Look</string>
+    <string name="perf_look_idroid">iDroid</string>
+    <string name="perf_look_android">Android</string>
+    <string name="perf_look_ios">iOS</string>
+    <string name="perf_look_idroid_detail">Matches the rest of Settings</string>
+    <string name="perf_look_android_detail">Like Android's settings</string>
+    <string name="perf_look_ios_detail">Like iOS's settings</string>
+    <string name="perf_look_note">This changes this page only. Every other screen keeps the app\'s own look.</string>
+
+    <string name="perf_report">Report</string>
+    <string name="perf_report_none">No report yet. Start a recording and come back.</string>
+    <string name="perf_copy">Copy</string>
+    <string name="perf_share">Share</string>
+    <string name="perf_report_note">Measured on this device. Nothing is uploaded until you copy or share it, and the record names the apps that were busy: read it before posting.</string>
+</resources>

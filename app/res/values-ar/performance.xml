@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="perf_title">تقرير الأداء</string>
+    <string name="perf_detail">سجّل فين راح الوقت في فترة بطيئة، وإيه اللي كان مشغول</string>
+
+    <string name="perf_now">الآن</string>
+    <string name="perf_now_note">بيتقاس وانت على الصفحة دي. التسجيل بيقيس فترة كاملة، مش ثانية واحدة.</string>
+    <string name="perf_fps">معدل الإطارات</string>
+    <string name="perf_fps_value">%1$d إطار/ث · الشاشة %2$d هرتز</string>
+    <string name="perf_fps_no_hz">%1$d إطار/ث</string>
+    <string name="perf_fps_none">لسه مفيش قياس</string>
+    <string name="perf_where">فين بيروح الوقت</string>
+    <string name="perf_where_value">انتظار %1$s مللي · نسخ %2$s مللي</string>
+    <string name="perf_where_none">لسه مفيش قياس للعرض</string>
+    <string name="perf_dropped">إطارات ضايعة</string>
+    <string name="perf_dropped_value">%1$d من %2$d في الثانية الأخيرة</string>
+    <string name="perf_dropped_none">لسه مفيش إطار اتعد</string>
+    <string name="perf_heat">الحرارة · الذاكرة</string>
+    <string name="perf_unknown">—</string>
+    <string name="perf_heat_value">%1$s · %2$d ميجا فاضية</string>
+
+    <string name="perf_record">تسجيل</string>
+    <string name="perf_record_for">سجّل لمدة</string>
+    <plurals name="perf_minutes">
+        <item quantity="one">دقيقة واحدة</item>
+        <item quantity="two">دقيقتين</item>
+        <item quantity="few">%1$d دقائق</item>
+        <item quantity="many">%1$d دقيقة</item>
+        <item quantity="other">%1$d دقيقة</item>
+    </plurals>
+    <plurals name="perf_recording_now">
+        <item quantity="one">بيسجل دلوقتي، دقيقة واحدة</item>
+        <item quantity="two">بيسجل دلوقتي، دقيقتين</item>
+        <item quantity="few">بيسجل دلوقتي، %1$d دقائق</item>
+        <item quantity="many">بيسجل دلوقتي، %1$d دقيقة</item>
+        <item quantity="other">بيسجل دلوقتي، %1$d دقيقة</item>
+    </plurals>
+    <string name="perf_stop">اقف واحتفظ بالتقرير</string>
+    <string name="perf_last_report">آخر تقرير</string>
+    <string name="perf_last_ready">جاهز للنسخ أو الإرسال</string>
+    <string name="perf_last_none">لسه مفيش</string>
+    <string name="perf_delete">امسح آخر تقرير</string>
+    <string name="perf_record_note">مفيش حاجة بتتقاس غير لما تبدأ. لو سبت الصفحة التسجيل بيكمل، وبيقف لوحده في آخر المدة.</string>
+
+    <string name="perf_else">إيه اللي كان شغال كمان</string>
+    <string name="perf_usage">تطبيق أندرويد اللي كان على الشاشة</string>
+    <string name="perf_usage_on">مفتوح · التقرير بيسمّي التطبيق اللي كان في المقدمة</string>
+    <string name="perf_usage_off">مقفول · دوس للسماح</string>
+    <string name="perf_usage_note">صلاحية الاستخدام بتسمّي تطبيق أندرويد اللي كان في المقدمة وقت التسجيل. مش بتدي وقته على المعالج، ومفيش تطبيق يقدر يقرا وقت تطبيق تاني. من غيرها التقرير لسه بيسمّي التطبيقات اللي جوه iDroid.</string>
+    <string name="perf_usage_failed">نسخة أندرويد دي ملهاش شاشة صلاحية استخدام تتفتح. التقرير لسه بيسمّي التطبيقات اللي جوه iDroid.</string>
+
+    <string name="perf_look">الشكل</string>
+    <string name="perf_look_idroid">iDroid</string>
+    <string name="perf_look_android">أندرويد</string>
+    <string name="perf_look_ios">iOS</string>
+    <string name="perf_look_idroid_detail">زي باقي الإعدادات</string>
+    <string name="perf_look_android_detail">زي إعدادات أندرويد</string>
+    <string name="perf_look_ios_detail">زي إعدادات iOS</string>
+    <string name="perf_look_note">ده بيغيّر الصفحة دي بس. كل الشاشات التانية بتفضل بشكل التطبيق.</string>
+
+    <string name="perf_report">التقرير</string>
+    <string name="perf_report_none">لسه مفيش تقرير. ابدأ تسجيل وارجع.</string>
+    <string name="perf_copy">انسخ</string>
+    <string name="perf_share">ابعت</string>
+    <string name="perf_report_note">اتقاس على الجهاز ده. مفيش حاجة بتترفع لحد غير لما تنسخه أو تبعته، والتقرير بيسمّي التطبيقات اللي كانت شغالة: اقراه قبل ما تنشره.</string>
+</resources>
