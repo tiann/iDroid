@@ -826,6 +826,115 @@ func TestMacIconIndexUpgrade(t *testing.T) {
 	}
 }
 
+// A mac-5 root gets the vibrant text's opacity patch, and nothing else is done to it
+// again: neither the data repairs nor the removal of the icon indexes, but for one that
+// failed before and whose index is still the old one.
+func TestMacVibrantTextUpgrade(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	const addr, at = 0x18DEB6E6C, 0x1000 + 0x18DEB6E6C&0xfff
+	const nop = 0xD503201F // stands in for the firmware's two instructions
+	i := slices.IndexFunc(macCodePatches, func(p codePatch) bool { return p.addr == addr })
+	if i < 0 {
+		t.Fatal("no patch of the vibrant text")
+	}
+	sum := macCodePatches[i].sum
+	defer func() { macCodePatches[i].sum = sum }()
+	digest := sha256.Sum256(le.AppendUint32(le.AppendUint32(nil, nop), nop))
+	macCodePatches[i].sum = hex.EncodeToString(digest[:])
+
+	for _, c := range []struct {
+		name                 string
+		pending, regenerated bool
+		want                 string // what the index holds afterwards; "" for none
+	}{
+		{name: "no pending removal", want: "stale"},
+		{name: "pending removal", pending: true},
+		{name: "pending removal of a regenerated index", pending: true, regenerated: true, want: "fresh"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, index, _ := macIconRetryFixture(t)
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			if err := os.WriteFile(stamp, []byte("mac-5\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(root, "System/Library/dyld/dyld_shared_cache_arm64e")
+			b, err := os.ReadFile(cache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			le.PutUint64(b[0x100:], addr&^0xfff)
+			le.PutUint32(b[at:], nop)
+			le.PutUint32(b[at+4:], nop)
+			if err := os.WriteFile(cache, b, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			// Another user's index, which no removal is pending for.
+			other := filepath.Join(root, "private/var/folders/cd/other/C/com.apple.iconservices/store.index")
+			if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(other, []byte("kept"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if c.pending {
+				rel, err := filepath.Rel(root, index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Lstat(index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				item, err := iconIndexIdentity(rel, info)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeMacIconIndexRetries(root, []macIconIndexIdentity{item}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.regenerated {
+				if err := os.Rename(index, index+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(index, []byte("fresh"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := refreshMacCachePatches(root); err != nil {
+				t.Fatal(err)
+			}
+			if b, err = os.ReadFile(cache); err != nil {
+				t.Fatal(err)
+			}
+			if a, c := le.Uint32(b[at:]), le.Uint32(b[at+4:]); a != 0xF9416E68 || c != 0xFD401101 {
+				t.Fatalf("patched words = %#08x %#08x", a, c)
+			}
+			if got, err := os.ReadFile(stamp); err != nil || string(got) != macCachePatchVersion {
+				t.Fatalf("stamp = %q (%v), want %q", got, err, macCachePatchVersion)
+			}
+			got, err := os.ReadFile(index)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if string(got) != c.want {
+				t.Errorf("the icon index holds %q, want %q", got, c.want)
+			}
+			if got, err := os.ReadFile(other); err != nil || string(got) != "kept" {
+				t.Errorf("another user's icon index = %q (%v)", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(root, macIconIndexRetryFile)); !os.IsNotExist(err) {
+				t.Errorf("a removal is still pending: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "Users")); !os.IsNotExist(err) {
+				t.Errorf("the data repairs ran again: %v", err)
+			}
+		})
+	}
+}
+
 func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	old := activePatches
 	defer func() {
@@ -1411,5 +1520,110 @@ func TestRefreshSoftPacgaMacOS(t *testing.T) {
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/soft-pacga.version")
 	if sb, err := os.ReadFile(stamp); err != nil || string(sb) != softPacgaVersion {
 		t.Fatalf("stamp %q, %v", sb, err)
+	}
+}
+
+func TestCloneCachePreservesSource(t *testing.T) {
+	src := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(src, alias); err != nil {
+		t.Fatal(err)
+	}
+	const name = "dyld_shared_cache_arm64e"
+	for _, dir := range []string{src, alias} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("original"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cloneCache(src, dir); err == nil {
+			t.Errorf("accepted source directory as destination: %s", dir)
+		}
+		if b, err := os.ReadFile(filepath.Join(src, name)); err != nil || string(b) != "original" {
+			t.Errorf("source after clone to %s: %q, %v", dir, b, err)
+		}
+	}
+	dst := t.TempDir()
+	if err := cloneCache(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != "original" {
+		t.Fatalf("copied cache: %q, %v", b, err)
+	}
+}
+
+func TestMacHFPDelay(t *testing.T) {
+	// Synthetic dispatch_time call, error logger and retry edge.
+	const base = 0x10000
+	text := make([]byte, 512)
+	put := func(i int, w uint32) { le.PutUint32(text[i:], w) }
+	put(0, 0xd2800000) // mov x0, #0
+	put(4, 0x52800001|(1_000_000_000&65535)<<5)
+	put(8, 0x72a00001|(1_000_000_000>>16)<<5)
+	put(12, 0x94000000)
+	put(64, branch(64, 128)|0x80000000)
+	put(68, branch(68, 0))
+	page, add := adrpAdd(base+148, 3, base+256)
+	put(148, page)
+	put(152, add)
+	copy(text[256:], "Error getting controller info to determine HFP support")
+	p, ok := macHFPDelay(text, base)
+	if !ok || p.addr != base+4 {
+		t.Fatal("missing retry delay")
+	}
+	delay := uint64(p.words[0]>>5&65535)<<16 | uint64(p.words[1]>>5&65535)<<32
+	if delay != 60_000_000_000&^65535 {
+		t.Fatalf("delay %d ns", delay)
+	}
+	// Exercise selection and patching through the main cache's image table.
+	oldPatches, oldAudio := activePatches, macBluetoothAudio
+	defer func() { activePatches, macBluetoothAudio = oldPatches, oldAudio }()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	cache := make([]byte, 4096+len(text))
+	copy(cache, "dyld_v1  arm64e")
+	id, err := hex.DecodeString(macCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(cache[0x58:], id)
+	le.PutUint32(cache[0x10:], 0x200)
+	le.PutUint32(cache[0x14:], 1)
+	le.PutUint64(cache[0x200:], base)
+	le.PutUint64(cache[0x208:], uint64(len(text)))
+	le.PutUint64(cache[0x210:], 4096)
+	le.PutUint32(cache[0x21c:], 5)
+	le.PutUint32(cache[0x1c0:], 0x300)
+	le.PutUint32(cache[0x1c4:], 1)
+	le.PutUint64(cache[0x300:], base)
+	le.PutUint32(cache[0x318:], 0x400)
+	copy(cache[0x400:], "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio")
+	copy(cache[4096:], text)
+	if err := os.WriteFile(path, cache, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		if err := patchCache(dir); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		le.PutUint32(cache[4100:], p.words[0])
+		le.PutUint32(cache[4104:], p.words[1])
+		if !bytes.Equal(got, cache) {
+			t.Fatalf("unexpected cache contents after pass %d", pass)
+		}
+	}
+	put(4, p.words[0])
+	put(8, p.words[1])
+	if q, ok := macHFPDelay(text, base); !ok || !slices.Equal(q.words, p.words) {
+		t.Fatal("not idempotent")
+	}
+	for _, i := range []int{0, 4, 8, 68, 152, 256} {
+		text[i] ^= 1
+		if _, ok := macHFPDelay(text, base); ok {
+			t.Fatalf("matched modified offset %d", i)
+		}
+		text[i] ^= 1
 	}
 }

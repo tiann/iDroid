@@ -728,7 +728,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.locationd":                        true,
 	"com.apple.cloudd":                           true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
@@ -874,7 +873,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.remindd":                                      true,
 	"com.apple.suggestd":                                     true,
 	"com.apple.AppSSOAgent":                                  true,
-	"com.apple.CoreLocationAgent":                            true,
 	"com.apple.AirPlayUIAgent":                               true,
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
@@ -939,7 +937,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-16\n"
+const macLaunchdPruneVersion = "mac-17\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1224,6 +1222,37 @@ func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, er
 
 // Register the Mac binaries installed by GuestFiles in one pass over launchd's
 // cache. dev.idroid.dns takes com.apple.dnssd.service over from mDNSResponder
+const macLocationProgram = "/usr/libexec/idroid-location"
+
+func syncMacLocationJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	if !installed {
+		_, changed := jobs[locationJobKey]
+		delete(jobs, locationJobKey)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return changed, nil
+	}
+	job := locationJob()
+	changed := !reflect.DeepEqual(jobs[locationJobKey], job)
+	jobs[locationJobKey] = job
+	b, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		return false, err
+	}
+	if cur, err := os.ReadFile(path); err != nil || !bytes.Equal(cur, b) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return false, err
+		}
+		if err := writeFileAtomic(path, b); err != nil {
+			return false, err
+		}
+		_ = os.Chmod(path, 0o444)
+		changed = true
+	}
+	return changed, nil
+}
+
 // while installed. The input agent is independent of the DNS service.
 func ensureMacGuestJobs(root string) error {
 	oldMask := syscall.Umask(0)
@@ -1250,6 +1279,15 @@ func ensureMacGuestJobs(root string) error {
 	if agentErr != nil && !os.IsNotExist(agentErr) {
 		return agentErr
 	}
+	locPath := filepath.Join(root, locationJobKey)
+	locInfo, locErr := os.Lstat(filepath.Join(root, macLocationProgram))
+	if locErr != nil && !os.IsNotExist(locErr) {
+		return locErr
+	}
+	_, locPlistErr := os.Lstat(locPath)
+	if locPlistErr != nil && !os.IsNotExist(locPlistErr) {
+		return locPlistErr
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -1258,9 +1296,10 @@ func ensureMacGuestJobs(root string) error {
 		}
 		return err
 	}
-	// Older installations without either helper need no decoding or rewriting.
+	// Older installations without any helper need no decoding or rewriting.
 	hasInput := inputErr == nil || agentErr == nil || bytes.Contains(raw, []byte(macInputJobKey))
-	if !hasInput && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+	hasLoc := locErr == nil || locPlistErr == nil || bytes.Contains(raw, []byte(locationJobKey))
+	if !hasInput && !hasLoc && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -1274,6 +1313,13 @@ func ensureMacGuestJobs(root string) error {
 	inputChanged := false
 	if hasInput {
 		inputChanged, err = syncMacInputJob(inputPath, lds, inputErr == nil && input.Mode().IsRegular())
+		if err != nil {
+			return err
+		}
+	}
+	locChanged := false
+	if hasLoc {
+		locChanged, err = syncMacLocationJob(locPath, lds, locErr == nil && locInfo.Mode().IsRegular())
 		if err != nil {
 			return err
 		}
@@ -1305,7 +1351,7 @@ func ensureMacGuestJobs(root string) error {
 			changed = true
 		}
 	}
-	if !changed && !inputChanged {
+	if !changed && !inputChanged && !locChanged {
 		return nil
 	}
 	pruneMacSystemLibraryTreeState(doc)
@@ -1510,11 +1556,20 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			if reabsorbDisabled {
 				// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
 				dis := dir + ".disabled"
-				if disEntries, derr := os.ReadDir(dis); derr == nil {
-					for _, e := range disEntries {
-						_ = os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name()))
+				entries, err := os.ReadDir(dis)
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				if err == nil {
+					// Leave unmoved jobs for a retry before taking the .orig snapshot.
+					for _, e := range entries {
+						if err := os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name())); err != nil {
+							return err
+						}
 					}
-					_ = os.RemoveAll(dis)
+					if err := os.Remove(dis); err != nil {
+						return err
+					}
 				}
 			}
 			if err := os.Rename(dir, orig); err != nil {
@@ -2144,7 +2199,38 @@ func ensureMacFramebufferPrefs(root string) error {
 		}
 		_ = os.Chmod(dst, 0o644)
 	}
-	return nil
+	return ensureMacLinearWindowServerSurfaces(root)
+}
+
+// iDroid normalizes compressed IOSurface formats to linear storage. If
+// WindowServer expects compressed display pages it can reject the returned
+// format and clear a page before each composite. Set the default in the
+// WindowServer domain, which is distinct from the lowercase framebuffer plist.
+func ensureMacLinearWindowServerSurfaces(root string) error {
+	const key = "CAEnableIOSurfaceCompression"
+	path := filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist")
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var prefs map[string]any
+		if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+			return fmt.Errorf("decode %s: %w", path, err)
+		}
+		if _, set := prefs[key]; set {
+			return nil
+		}
+		return mergePlist(path, map[string]any{key: false})
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := plist.Marshal(map[string]any{key: false}, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
 }
 
 // macIdentityPanel reads the panel geometry from the root's identity file.
@@ -2439,21 +2525,21 @@ func preferMacLoginJPEG(root string) error {
 	return os.Rename(heic, backup)
 }
 
-// Photos and photolibraryd both link Data/Pictures to ~/Pictures. A dangling
-// link prevents the default library from being created and the Photos widget
-// exits before providing a timeline. Leave existing entries, including links,
-// alone. Photos itself owns the library inside the directory.
-func ensureMacPictures(root string) error {
+// Photos needs a real Pictures directory for its library. Foundation uses
+// ~/.Trash when resolving the home volume's Trash. Prepare both before login
+// and leave existing entries, including links, alone.
+func ensureMacHomeDirectories(root string) error {
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	err = r.Mkdir(filepath.Join("Users", macDefaultUser, "Pictures"), 0o700)
-	if os.IsExist(err) {
-		return nil
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if err := r.Mkdir(filepath.Join("Users", macDefaultUser, name), 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
@@ -2512,7 +2598,7 @@ func prepareMacOSData(root string) error {
 			return err
 		}
 	}
-	if err := ensureMacPictures(root); err != nil {
+	if err := ensureMacHomeDirectories(root); err != nil {
 		return err
 	}
 	if _, err := ensureDeviceIdentity(root); err != nil {

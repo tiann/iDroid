@@ -609,6 +609,107 @@ int main() {
   rmdir(sys);
   rmdir(apps);
 
+  // Sockets and FIFOs inherit their immediate parent directory's guest owner (Linux forbids
+  // user.* xattrs on them): inside a user-owned dir they report 501:20; directly inside a
+  // root-owned dir they still report 0:0.
+  {
+    char udir[512], usock[512], ufifo[512];
+    snprintf(udir, sizeof udir, "%s/user-owned", dir);
+    snprintf(usock, sizeof usock, "%s/u.sock", udir);
+    snprintf(ufifo, sizeof ufifo, "%s/u.fifo", udir);
+    check(mkdir(udir, 0700) == 0 && darwin::set_owner(udir, -1, 501, 20, false, true) == 0,
+          "create user-owned directory for socket/FIFO owner check");
+    if (mkfifo(ufifo, 0600) == 0) {
+      struct stat st{};
+      check(lstat(ufifo, &st) == 0, "lstat FIFO in user-owned directory");
+      darwin::apply_guest_mode(st, ufifo, -1, false);
+      check(st.st_uid == 501 && st.st_gid == 20, "FIFO inherits owner from user-owned parent directory");
+      unlink(ufifo);
+    }
+    int usfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (usfd >= 0) {
+      struct sockaddr_un uaddr{};
+      uaddr.sun_family = AF_UNIX;
+      snprintf(uaddr.sun_path, sizeof uaddr.sun_path, "%s", usock);
+      if (bind(usfd, reinterpret_cast<struct sockaddr*>(&uaddr), sizeof uaddr) == 0) {
+        struct stat st{};
+        check(lstat(usock, &st) == 0, "lstat Unix socket in user-owned directory");
+        darwin::apply_guest_mode(st, usock, -1, false);
+        check(st.st_uid == 501 && st.st_gid == 20,
+              "Unix socket inherits owner from user-owned parent directory");
+        unlink(usock);
+      }
+      close(usfd);
+    }
+    struct stat root_fifo_st{};
+    if (lstat(fifo, &root_fifo_st) == 0) {
+      darwin::apply_guest_mode(root_fifo_st, fifo, -1, false);
+      check(root_fifo_st.st_uid == 0 && root_fifo_st.st_gid == 0,
+            "FIFO in root-owned directory still reports root:wheel");
+    }
+    rmdir(udir);
+  }
+
+  // A file's ACL (kauth_filesec) round-trips through the host xattr, by path and by fd, so
+  // setattrlist's ATTR_CMN_EXTENDED_SECURITY and getattrlist's answer to it agree.
+  {
+    char acl[512], acldir[512], acllnk[512], sealed[512];
+    snprintf(acl, sizeof acl, "%s/acl", dir);
+    snprintf(acldir, sizeof acldir, "%s/acldir", dir);
+    snprintf(acllnk, sizeof acllnk, "%s/acllnk", dir);
+    snprintf(sealed, sizeof sealed, "%s/System/acl", dir);
+    close(open(acl, O_CREAT | O_RDWR, 0644));
+    mkdir(acldir, 0755);
+    check(symlink("acl", acllnk) == 0, "create symlink for ACL check");
+    uint8_t filesec[darwin::kFilesecHeader + 2 * darwin::kAclEntrySize] = {};
+    const uint32_t magic = darwin::kFilesecMagic, count = 1;
+    memcpy(filesec, &magic, 4);
+    memcpy(filesec + 36, &count, 4);
+    filesec[darwin::kFilesecHeader + 16] = 1;  // KAUTH_ACE_PERMIT
+    const size_t whole = darwin::filesec_size(magic, count);
+    uint8_t back[sizeof filesec] = {};
+    check(darwin::set_guest_acl(acl, -1, true, filesec, whole) == 0 &&
+              darwin::get_guest_acl(acl, -1, true, back, sizeof back) == static_cast<ssize_t>(whole) &&
+              memcmp(back, filesec, whole) == 0,
+          "ACL round trip by path");
+    int afd = open(acl, O_RDONLY);
+    int pfd = open(acl, O_PATH);
+    memset(back, 0, sizeof back);
+    check(afd >= 0 && pfd >= 0 &&
+              darwin::get_guest_acl(nullptr, afd, true, back, sizeof back) == static_cast<ssize_t>(whole) &&
+              memcmp(back, filesec, whole) == 0,
+          "ACL read back by descriptor");
+    memset(back, 0, sizeof back);
+    check(darwin::get_guest_acl(nullptr, pfd, true, back, sizeof back) == static_cast<ssize_t>(whole) &&
+              memcmp(back, filesec, whole) == 0,
+          "ACL read back by O_PATH descriptor");
+    if (afd >= 0) close(afd);
+    if (pfd >= 0) close(pfd);
+    check(darwin::set_guest_acl(acldir, -1, true, filesec, whole) == 0 &&
+              darwin::get_guest_acl(acldir, -1, true, back, sizeof back) == static_cast<ssize_t>(whole),
+          "ACL round trip on a directory");
+    check(darwin::set_guest_acl(acllnk, -1, false, filesec, whole) == 0 &&
+              darwin::get_guest_acl(acllnk, -1, false, back, sizeof back) == 0,
+          "symlink keeps no ACL");
+    check(darwin::set_guest_acl(acl, -1, true, nullptr, 0) == 0 &&
+              darwin::get_guest_acl(acl, -1, true, back, sizeof back) == 0,
+          "removing the ACL leaves none");
+    uint8_t noacl[darwin::kFilesecHeader] = {};
+    const uint32_t none = darwin::kFilesecNoAcl;
+    memcpy(noacl, &magic, 4);
+    memcpy(noacl + 36, &none, 4);
+    check(darwin::set_guest_acl(acl, -1, true, noacl, sizeof noacl) == 0 &&
+              darwin::get_guest_acl(acl, -1, true, back, sizeof back) == 0,
+          "get_guest_acl treats kFilesecNoAcl as absent");
+    darwin::g_macos_ssv = true;
+    check(darwin::set_guest_acl(sealed, -1, true, filesec, whole) == darwin::EROFS_,
+          "ACL refused on the sealed System volume");
+    darwin::g_macos_ssv = false;
+    unlink(acllnk);
+    rmdir(acldir);
+    unlink(acl);
+  }
+
   unlink(reg);
   unlink(sock);
   unlink(fifo);

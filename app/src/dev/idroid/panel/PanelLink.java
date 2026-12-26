@@ -31,6 +31,7 @@ final class PanelLink {
     private static final int WHEEL = 0x52434449;  // 'IDCR'
     static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
+    private static final int LOCATION_SENSOR = 8;
     private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
     private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
@@ -263,6 +264,17 @@ final class PanelLink {
         packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
     }
 
+    void consumerChord(int... changes) {
+        send(chord(PAGE_CONSUMER, changes));
+    }
+
+    private static ByteBuffer chord(int page, int[] changes) {
+        ByteBuffer packet = ByteBuffer.allocate(changes.length * 20).order(ByteOrder.LITTLE_ENDIAN);
+        for (int k : changes)
+            packet.putInt(KEY).putInt(page).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+        return packet;
+    }
+
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         send(keys(page, first, firstDown, second, secondDown));
@@ -299,10 +311,7 @@ final class PanelLink {
         if (outgoing.size() == 0) notifyAll();
         for (int i = 0; i < text.length(); i++) {
             int[] keys = MacKeyMap.textKeys(text.charAt(i));
-            ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
-            for (int k : keys)
-                packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
-            outgoing.text(packet.array(), keys[0] == MacKeyMap.HID_LALT);
+            outgoing.text(chord(PAGE_KEYBOARD, keys).array(), keys[0] == MacKeyMap.HID_LALT);
         }
         return true;
     }
@@ -346,6 +355,16 @@ final class PanelLink {
         if (!inputReady) return;
         send(device == null ? devicePacket(MOUSE_DEVICE, slot, 0, 0, 0, null, null)
                 : devicePacket(MOUSE_DEVICE, slot, device.vendor, device.product, device.flags(), device.uuid, device.name));
+    }
+
+    /** A magic as the links' records have them: 'I', then three of A-Z and 0-9 (kernel/panel_reader.h). */
+    static boolean linkMagic(int magic) {
+        if ((magic & 0xFF) != 'I') return false;
+        for (int shift = 8; shift < 32; shift += 8) {
+            int c = (magic >>> shift) & 0xFF;
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+        }
+        return true;
     }
 
     private static ByteBuffer devicePacket(int magic, int slot, int vendor, int product, int flags, String uuid, String name) {
@@ -457,6 +476,7 @@ final class PanelLink {
                 sensors.seedHostOrientation();
                 keyboard.connected();
                 gamepad.connected(this);
+                LocationLink.attach(context, this);
                 listener.onConnection(this, connection);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
@@ -490,7 +510,8 @@ final class PanelLink {
                     } else if (magic == GAMEPAD_MOTOR) {
                         gamepad.vibrate(this, c, a, b);
                     } else if (magic == SENSOR_RATE) {
-                        sensors.rate(a, b);
+                        if (a == LOCATION_SENSOR) LocationLink.setDemand(context, this, b);
+                        else sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         readFrame(in, a, b);
                     } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {
@@ -519,15 +540,19 @@ final class PanelLink {
                         int panelH = (c >>> 16) & 0x7FFF;
                         boolean visible = (c & 0x80000000) != 0;
                         listener.onCursorPos(x, y, w, hPx, panelW, panelH, visible);
-                    } else {
+                    } else if (magic == FRAME || magic == CURSOR_IMAGE || !linkMagic(magic)) {
+                        // No record, or a picture of a size that is none: its pixels may follow.
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
+                    // Else a record of a newer ikernel's: its 16 bytes are passed over. One
+                    // with bytes after them is sent only to a client that asked for it.
                 }
             } catch (IOException e) {
                 // Not running yet, or gone: try again.
             } finally {
                 releaseFrameBuffer();
                 sensors.off();
+                LocationLink.setDemand(context, this, 0);
                 synchronized (this) {
                     socket = null;
                     output = null;

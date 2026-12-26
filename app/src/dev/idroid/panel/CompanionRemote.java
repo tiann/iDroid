@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.DialogInterface;
 
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -92,7 +93,13 @@ final class CompanionRemote {
         try {
             for (int i = 0; i < 64; ++i) {
                 checkDeadline(start);
-                in.readFully(packet.array(), 0, 16);
+                int read = in.read(packet.array(), 0, 16);
+                if (read < 0) {
+                    // A clean close while waiting for wake does not undo a complete ACK.
+                    if (received) return power;
+                    throw new EOFException("No panel acknowledgement");
+                }
+                in.readFully(packet.array(), read, 16 - read);
                 int magic = packet.getInt(0);
                 if (magic == TIME_SAMPLE) {
                     if (packet.getLong(4) <= 0 || packet.getInt(12) != 0 || received)
@@ -111,7 +118,8 @@ final class CompanionRemote {
                         checkDeadline(start);
                         in.readFully(scratch, 0, Math.min(left, scratch.length));
                     }
-                } else if (magic != PanelLink.SENSOR_RATE) {
+                } else if (!PanelLink.linkMagic(magic)) {
+                    // A record this app does not know is passed over, as PanelLink's reader does.
                     throw new IOException("Unexpected panel record");
                 }
                 // A sleeping peer can wake after it has acknowledged the key.
