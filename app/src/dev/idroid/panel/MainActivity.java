@@ -411,6 +411,9 @@ public class MainActivity extends Activity {
             return;
         }
         visible = self;
+        // Android's Home can start this same activity (the manifest's alias): the alias follows
+        // the setting, and a Home start the setting no longer wants shows the picker instead.
+        LauncherMode.started(this, getIntent());
         if (!Device.current(this).wifiBridge()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
@@ -1407,6 +1410,11 @@ public class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        // Android can run a second panel: its Home task beside the one the launcher opened.
+        // Whichever is in front owns the guest's single visible slot and the kernel's end
+        // callback, so the one that comes back must take them, not leave them behind.
+        if (visible == null || visible.get() != this) visible = self;
+        if (Kernel.onEnd != end) Kernel.onEnd = end;
         if (batteryDialog != null && Setup.batteryUnrestricted(this)) {
             batteryDialog.dismiss();
             batteryDialog = null;

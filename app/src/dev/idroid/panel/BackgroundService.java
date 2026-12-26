@@ -113,6 +113,12 @@ public class BackgroundService extends Service {
         s.show();  // the service's type follows the setting
     }
 
+    /** A setting the notification shows changed: its actions follow it (main thread). */
+    static void settingsChanged() {
+        BackgroundService s = running;
+        if (s != null) s.show();
+    }
+
     private AudioLink releaseAudio() {
         AudioLink link = audio;
         audio = null;
@@ -237,6 +243,11 @@ public class BackgroundService extends Service {
             n.setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
                     .setShowActionsInCompactView(0, 1, 2));
         }
+        // Home (launcher) mode answers Android's Home itself, so the way back to another Home app
+        // is Android's own picker, kept within reach while iOS is on the screen.
+        if (LauncherMode.enabled(this))
+            n.addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.nav_switch),
+                    getString(R.string.nav_android_home), LauncherMode.pickerAction(this)).build());
         return n.build();
     }
 

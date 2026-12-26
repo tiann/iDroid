@@ -256,6 +256,15 @@
     <string name="settings_pin_screen">Pin screen to block Android gestures</string>
     <string name="settings_pin_screen_on">Requests Android Screen Pinning when opened, blocking Android Home, Recents, and notification shade swipes</string>
     <string name="settings_pin_screen_off">Android system gestures remain active at the top and bottom edges</string>
+    <string name="settings_launcher_home">Use iDroid as the Home app</string>
+    <string name="settings_launcher_home_on">Home returns to iDroid instead of the Android launcher</string>
+    <string name="settings_launcher_home_off">The Android launcher stays the Home app</string>
+    <string name="settings_launcher_home_pending">Not chosen yet: pick iDroid in Android\'s Home app list</string>
+    <string name="settings_launcher_home_confirm_title">Use iDroid as the Home app?</string>
+    <string name="settings_launcher_home_confirm">Android will ask which app is Home; choose iDroid there. Home then returns to the %1$s running here instead of your launcher. To leave later, tap Android Home in iDroid\'s notification, or pick another Home app in Android\'s Settings.</string>
+    <string name="settings_launcher_home_choose">Choose</string>
+    <string name="settings_launcher_pick">Choose the Home app</string>
+    <string name="settings_launcher_pick_detail">Android\'s own list of Home apps. Pick another one to leave iDroid.</string>
     <string name="location_access">Android location permission</string>
     <string name="location_allowed">Allowed. Each app also needs permission in the guest.</string>
     <string name="location_denied">Off. To use your location in Maps, open Permissions → Location and allow access while using iDroid.</string>

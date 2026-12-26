@@ -80,6 +80,7 @@ public final class SettingsActivity extends Activity {
     private android.graphics.drawable.Drawable revealRestoreBg;
     private android.widget.Switch rebuildIcons;
     private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
+    private Boolean launcherHomeShown;  // whether iDroid was the Home app, for the same reason
     private String lastMacDisplayDesc = "";
     private ImageView back;
     private TextView title;
@@ -184,6 +185,11 @@ public final class SettingsActivity extends Activity {
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
                 && padZoomShown != null
                 && padZoomShown != getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.PAD_ZOOM, true))
+            render();
+        // Android's home-app picker answers in another window: what it settled on is read again.
+        if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PHONE
+                && launcherHomeShown != null
+                && launcherHomeShown != (LauncherMode.wanted(this) && LauncherMode.isHome(this)))
             render();
         if (resumedOnce && Device.current(this) == Device.MAC) {
             if (page == Page.MAIN || page == Page.CONTROLS) {
@@ -524,6 +530,7 @@ public final class SettingsActivity extends Activity {
         homeSearchInput = null;
         rebuildIcons = null;
         padZoomShown = null;
+        launcherHomeShown = null;
         switch (page) {
             case MAIN: main(); break;
             case DEVICE: device(); break;
@@ -1221,6 +1228,10 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_pin_screen,
                         "pin screen lock task block gestures 固定屏幕 屏蔽手势", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                if (LauncherMode.wanted(this) || Device.PHONE.installed(this))
+                    indexSetting(R.string.settings_launcher_home,
+                            "home app launcher default home screen desktop 主屏幕 桌面 启动器 默认", Page.CONTROLS,
+                            R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.stop_on_remove,
                         "recent tasks swipe close 最近任务 划掉 关闭", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
@@ -1840,6 +1851,49 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.PIN_SCREEN, checked).apply();
                         button.post(this::render);
                     });
+            // Home (launcher) mode: Android can be told that iDroid is its Home app. The alias only
+            // offers it; Android's own picker is where the user chooses, and where they leave.
+            // Offered when there is a system to show, and kept while the setting is on so that a
+            // system deleted later can still be switched off.
+            boolean launcher = LauncherMode.wanted(this);
+            boolean offer = launcher || Device.PHONE.installed(this);
+            boolean home = launcher && LauncherMode.isHome(this);
+            launcherHomeShown = home;
+            if (offer) ui.switchRow(g, getString(R.string.settings_launcher_home),
+                    getString(!launcher ? R.string.settings_launcher_home_off
+                            : home ? R.string.settings_launcher_home_on
+                            : R.string.settings_launcher_home_pending),
+                    launcher, (button, checked) -> {
+                        if (checked) {
+                            Dialogs.builder(this)
+                                    .setTitle(R.string.settings_launcher_home_confirm_title)
+                                    .setMessage(getString(R.string.settings_launcher_home_confirm,
+                                            current.words(current.kind)))
+                                    .setNegativeButton(android.R.string.cancel,
+                                            (d, w) -> button.post(this::render))
+                                    .setOnCancelListener(d -> button.post(this::render))
+                                    .setPositiveButton(R.string.settings_launcher_home_choose, (d, w) -> {
+                                        LauncherMode.set(this, true);
+                                        BackgroundService.settingsChanged();
+                                        LauncherMode.picker(this);
+                                        button.post(this::render);
+                                    })
+                                    .show();
+                            return;
+                        }
+                        // iDroid was the Home app: its alias goes with the setting, and Android
+                        // has to be told which app is Home now, even where another launcher
+                        // exists, because a Home app that only waits for a launcher is not one.
+                        boolean wasHome = LauncherMode.isHome(this);
+                        LauncherMode.set(this, false);
+                        if (wasHome) LauncherMode.picker(this);
+                        BackgroundService.settingsChanged();
+                        button.post(this::render);
+                    });
+            if (launcher) {
+                row(g, getString(R.string.settings_launcher_pick),
+                        getString(R.string.settings_launcher_pick_detail), v -> LauncherMode.picker(this));
+            }
         }
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -2570,6 +2624,9 @@ public final class SettingsActivity extends Activity {
                         }
                         final boolean all = moved;
                         runOnUiThread(() -> {
+                            // The system launcher mode needs is gone: the alias goes with it, and a
+                            // phone that was left without a Home app is shown Android's picker.
+                            LauncherMode.recheck(this);
                             if (now) {
                                 // The app opens again at the guide's firmware step: this device went
                                 // through the steps before it already. A root that could not be moved

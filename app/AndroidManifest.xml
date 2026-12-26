@@ -56,11 +56,14 @@
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Panel">
+        <!-- One panel, one task: the launcher's icon, the Home activity below and the notification all
+             come to this one instance, which singleTask brings forward rather than making a second
+             panel with its own camera link and its own claim on the guest's visible slot. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:screenOrientation="unspecified"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
             android:windowSoftInputMode="adjustNothing|stateHidden"
             android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation">
@@ -70,6 +73,28 @@
             </intent-filter>
             <!-- A long press on the app's icon: the settings. -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+        </activity>
+        <!-- Home (launcher) mode: while the setting in Settings → Navigation and input is on, this
+             activity makes iDroid a Home app, so Android's Home returns to the panel above
+             instead of another launcher. It draws nothing: it brings the panel forward and
+             finishes, because Android keeps a Home activity in a task of its own and the panel
+             may not end up existing in two of them. LauncherMode keeps it in step with the
+             setting; it is declared disabled so that installing the app never offers a Home app
+             on its own. -->
+        <activity
+            android:name=".HomeActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="iDroid"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
         <!-- Keep the watch's process-local kernel, display and link state separate from iOS. -->
         <activity

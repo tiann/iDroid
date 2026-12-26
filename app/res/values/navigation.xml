@@ -25,6 +25,7 @@
     <string name="nav_pin">Pin screen (block Android gestures)</string>
     <string name="nav_unpin">Unpin screen</string>
     <string name="nav_pin_unavailable">Enable App Pinning in Android Security settings first</string>
+    <string name="nav_android_home">Android Home</string>
     <string name="companion_auto_float">Open Apple Watch with iPhone</string>
     <string name="companion_auto_float_detail">Float the watch when iPhone starts. Running both systems uses more memory and battery.</string>
     <string name="companion_open">Open Apple Watch</string>
