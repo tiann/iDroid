@@ -61,6 +61,10 @@ namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 bool net_route_fd(int fd);
+__attribute__((weak)) void net_route_changed(const NetworkRoute& route);
+__attribute__((weak)) void net_route_after_fork();
+__attribute__((weak)) void route_socket_opened(int fd);
+__attribute__((weak)) bool route_sockets_open();
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 bool local_dgram(int fd);
@@ -1094,6 +1098,7 @@ Sys open_route_socket(int type) {
   set_local_dgram(fd, true);
   meta_install_fresh(fd, false);
   g_has_routes = true;
+  if (route_socket_opened) route_socket_opened(fd);
   return Sys::ok(fd);
 }
 
@@ -4677,11 +4682,15 @@ void start_route_watch() {
 }
 
 bool have_clients() {
+  // A guest holding a PF_ROUTE socket waits for our notifications, so it keeps
+  // the route monitor alive as much as an NECP client does.
+  if (route_sockets_open && route_sockets_open()) return true;
   return std::any_of(g_necp.begin(), g_necp.end(), [](const auto& d) { return d.state->nclients != 0; });
 }
 
 void stop_unused_route_watch() {
-  if (have_clients() || g_route_source < 0) return;
+  if (have_clients()) return;
+  if (g_route_source < 0) return;
   close(g_route_source);
   g_route_source = -1;
 }
@@ -4719,6 +4728,9 @@ void refresh_route() {
       g_route_last = {};
     }
   }
+  // A guest holding a PF_ROUTE socket learns about the change the way it would on a
+  // device: one RTM_IFINFO, whether or not an NECP client happens to be open.
+  if (net_route_changed) net_route_changed(route);
   // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
   const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
   uint32_t generation = 0;
@@ -5311,6 +5323,29 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
   return -1;
 }
 
+// The identity of a socket, for the route subscription: every alias of a socket shares one
+// SocketMeta, so its address is the socket's identity for as long as one descriptor holds it.
+int64_t net_route_socket_id(int fd) {
+  auto meta = socket_meta(fd, true);
+  return meta ? static_cast<int64_t>(reinterpret_cast<intptr_t>(meta.get())) : 0;
+}
+
+// A guest's PF_ROUTE socket is a subscriber in its own right, so opening one starts the
+// monitor that NECP clients otherwise start. Defined outside the anonymous namespace: an
+// internal symbol is dropped and the guest's weak reference stays null.
+void net_route_socket_registered() {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  start_route_watch();
+  // The periodic check is what a guest has when the network file says nothing.
+  kevent::watch_network(-1);
+}
+
+// The last guest subscriber closing stops a monitor it alone was keeping open.
+void net_route_socket_released() {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  stop_unused_route_watch();
+}
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -5340,7 +5375,8 @@ bool necp_has_route_watch() { return g_has_necp.load(std::memory_order_acquire);
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
-  if (!g_has_necp) return;
+  // A guest holding a PF_ROUTE socket is a subscriber even when no NECP client is open.
+  if (!g_has_necp && !(route_sockets_open && route_sockets_open())) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (have_clients()) refresh_route();
   else stop_unused_route_watch();
@@ -5462,6 +5498,9 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
   if (how != NecpReset::Exec) {
+    // The parent notifies the routing sockets it shares with the child; both sending would
+    // put two copies of one record on the same socket. The child registers its own.
+    if (net_route_after_fork) net_route_after_fork();
     // Both Fork and Spawn children inherit any parent-thread shared_ptr reference
     // count without that thread; force-close the inherited auxiliary fd immediately.
     reset_carplay_mdns(/*force_close=*/true);

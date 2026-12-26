@@ -103,6 +103,9 @@ void net_lo_closed(int port);
 bool local_dgram(int fd);
 Sys net_dgram_write(int fd, iovec* iov, int count);
 bool net_route_fd(int fd);
+__attribute__((weak)) void route_socket_duplicated(int from, int to);  // bsd_if.cpp
+__attribute__((weak)) void route_socket_closed(int64_t id);           // bsd_if.cpp
+__attribute__((weak)) int64_t net_route_socket_id(int fd);            // bsd_net.cpp
 Sys net_route_write(int fd, uint64_t buf, size_t len);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
@@ -1437,7 +1440,8 @@ void dev_synth_duplicated(int from, int to);
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
     kevent::fd_duplicated(from, to);
-    necp_duplicated(from, to, clofork);
+    necp_duplicated(from, to, clofork);  // duplicates the socket metadata too
+    if (route_socket_duplicated) route_socket_duplicated(from, to);
     fsevents::fd_duplicated(from, to);
     dev_synth_duplicated(from, to);
   }
@@ -2951,15 +2955,22 @@ void reset_fd_slots_after_fork() {
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
+  // A route subscription follows the socket, so its identity is taken while the descriptor
+  // still names it.
+  const int64_t route_id = net_route_socket_id ? net_route_socket_id(fd) : 0;
   fd_replaced(fd);
-  return change_fd(fd, [&] { return close(fd); });
+  const int result = change_fd(fd, [&] { return close(fd); });
+  if (route_id && route_socket_closed) route_socket_closed(route_id);
+  return result;
 }
 
 int replace_guest_slot(int from, int to, int flags) {
   if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(to));
+  const int64_t route_id = net_route_socket_id ? net_route_socket_id(to) : 0;
   if (!flags) {
     int result = change_fd(to, [&] { return dup2(from, to); });
+    if (route_id && route_socket_closed) route_socket_closed(route_id);
     if (result >= 0 && from != to) fd_replaced(to);
     return result;
   }
@@ -2970,6 +2981,7 @@ int replace_guest_slot(int from, int to, int flags) {
     g_pending_pipe_dups.push_back(to);
   }
   int result = change_fd(to, [&] { return dup3(from, to, flags); });
+  if (route_id && route_socket_closed) route_socket_closed(route_id);
   if (result >= 0) fd_replaced(to);
   {
     Hold hold(g_pipe_exec_lock);

@@ -201,7 +201,9 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 namespace kevent {
 bool watch_network(int fd) {
   if (lazy_epoll && probe_epoll < 0) probe_epoll = epoll_create1(EPOLL_CLOEXEC);
-  route_source = fd;
+  // A negative fd asks for the periodic check and leaves the watched source alone,
+  // the way the real one does.
+  if (fd >= 0) route_source = fd;
   return true;
 }
 void wake_timers() {}
@@ -1857,6 +1859,23 @@ static void route_fallback() {
   check("route table fallback outside the Android app sandbox", route_opens > 0);
 }
 
+// The route subscription's identity comes from the socket itself: the kernel creates it on
+// demand, so a socket that subscribes has one without the caller supplying it.
+namespace idroid::trap {
+int64_t net_route_socket_id(int fd);
+}
+
+static void route_identity() {
+  const int one = socket(AF_UNIX, SOCK_DGRAM, 0);
+  const int two = socket(AF_UNIX, SOCK_DGRAM, 0);
+  const int64_t id = one >= 0 ? trap::net_route_socket_id(one) : 0;
+  const int64_t other = two >= 0 ? trap::net_route_socket_id(two) : 0;
+  check("a fresh socket has a route identity", id != 0);
+  check("a second socket has its own route identity", other != 0 && other != id);
+  if (one >= 0) close(one);
+  if (two >= 0) close(two);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
@@ -1867,6 +1886,7 @@ int main() {
   check("named IPv6 DNS scope", lo && trap::dns_scope_id("lo") == lo);
   check("invalid IPv6 DNS scope", !trap::dns_scope_id("") && !trap::dns_scope_id("0") &&
         !trap::dns_scope_id("2147483648") && !trap::dns_scope_id("4294967297"));
+  route_identity();
   necp_monitor();
   pending_error();
   ipv4_control_prefix();

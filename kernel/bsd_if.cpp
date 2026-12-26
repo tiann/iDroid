@@ -15,6 +15,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <vector>
 
 #include "darwin.h"
@@ -26,6 +30,7 @@
 #include "wifi.h"
 
 namespace idroid::trap {
+
 namespace {
 namespace d = idroid::darwin;
 
@@ -99,7 +104,7 @@ uint32_t ipv4_source(uint32_t destination) {
 }
 
 NetIfInfo net_if_info() {
-  const auto route = network_route();
+  auto route = network_route();
   if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
   NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
@@ -317,6 +322,271 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 }
 
 // NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
+}  // namespace
+
+bool net_route_fd(int fd);  // bsd_net.cpp: is this fd still a guest PF_ROUTE socket?
+
+// PF_ROUTE sockets the guest has open. A guest asks the routing table for its
+// current state, but configd, SCNetworkReachability and nw_path_monitor expect
+// the kernel to tell them when that state changes: without a message they keep
+// whatever they concluded when they subscribed, and an app that came up before
+// the default route did stays "offline" until it is relaunched (#210).
+//
+// A subscription belongs to the socket, not to a descriptor number: the kernel already gives
+// every socket an identity that all its aliases share (bsd_net's SocketMeta), and already
+// reports every duplication and every close. A slot here is one socket, and the count of the
+// guest's descriptors for it comes from those reports, so nothing has to be guessed by
+// looking through the descriptor table.
+//
+// A fixed array of atomics, not a vector behind a mutex: the guest forks a process per app,
+// and a child that inherits a held mutex would never release it.
+constexpr int kRouteSockets = 16;
+std::atomic<int64_t> g_route_id[kRouteSockets];
+std::atomic<int> g_route_own[kRouteSockets];
+std::atomic<int> g_route_refs[kRouteSockets];
+std::atomic<uint64_t> g_route_stamp[kRouteSockets];  // the socket's device and inode
+std::atomic<bool> g_route_busy[kRouteSockets];
+std::atomic<uint64_t> g_route_notified{0};
+std::atomic<bool> g_route_notified_set{false};
+
+uint64_t stamp_of(const struct stat& st) {
+  return (static_cast<uint64_t>(st.st_dev) << 32) ^ static_cast<uint64_t>(st.st_ino);
+}
+
+// The interface's flags as a notification reports them: a route the grace period still holds
+// up means the link carries traffic, whatever the interface's own address says this instant.
+int32_t route_flags(const NetworkRoute& route, const NetIfInfo& info) {
+  int32_t flags = en0_flags(info);
+  if (route.addr) flags |= 0x1 | 0x40;  // IFF_UP, IFF_RUNNING
+  return flags;
+}
+
+// The state a notification describes: the route and the interface's flags.
+uint64_t route_state(const NetworkRoute& route, const NetIfInfo& info, int32_t flags) {
+  uint64_t state = 1469598103934665603ull;
+  for (uint64_t field : {static_cast<uint64_t>(route.addr), static_cast<uint64_t>(route.mask),
+                         static_cast<uint64_t>(route.gateway), static_cast<uint64_t>(route.flags),
+                         static_cast<uint64_t>(flags)}) {
+    state = (state ^ field) * 1099511628211ull;
+  }
+  return state;
+}
+
+bool route_sockets_open() {
+  for (auto& refs : g_route_refs)
+    if (refs.load() > 0) return true;
+  return false;
+}
+
+__attribute__((weak)) int64_t net_route_socket_id(int fd);    // bsd_net.cpp
+__attribute__((weak)) void net_route_socket_registered();     // bsd_net.cpp
+__attribute__((weak)) void net_route_socket_released();       // bsd_net.cpp
+
+bool route_slot_hold(size_t i) {
+  bool free_slot = false;
+  return g_route_busy[i].compare_exchange_strong(free_slot, true);
+}
+
+void route_slot_release(size_t i) { g_route_busy[i] = false; }
+
+// The slot that carries `id`, or -1.
+int route_slot_of(int64_t id) {
+  if (!id) return -1;
+  for (size_t i = 0; i < kRouteSockets; ++i)
+    if (g_route_refs[i].load() > 0 && g_route_id[i].load() == id) return static_cast<int>(i);
+  return -1;
+}
+
+// A guest opened a routing socket: one subscription for its socket, however many descriptors
+// of it the guest ends up with.
+void route_socket_opened(int fd) {
+  // The guest may be the only subscriber: nothing else would start the monitor.
+  if (net_route_socket_registered) net_route_socket_registered();
+  const int64_t id = net_route_socket_id ? net_route_socket_id(fd) : 0;
+  if (!id) return;
+  const int known = route_slot_of(id);
+  if (known >= 0) {
+    g_route_refs[known]++;
+    return;
+  }
+  for (size_t i = 0; i < kRouteSockets; ++i) {
+    if (!route_slot_hold(i)) continue;
+    if (g_route_refs[i].load() != 0) {
+      route_slot_release(i);
+      continue;
+    }
+    // Above the range a guest normally uses, so a dup2 onto the number is not a case that
+    // occurs; the identity is still checked before every send.
+    const int own = fcntl(fd, F_DUPFD_CLOEXEC, 900);
+    struct stat st {};
+    if (own < 0) {
+      route_slot_release(i);
+      return;
+    }
+    g_route_stamp[i] = fstat(own, &st) ? 0 : stamp_of(st);
+    g_route_own[i] = own + 1;
+    g_route_id[i] = id;
+    g_route_refs[i] = 1;
+    // The first subscriber takes the state it finds as the one it already knows:
+    // a notification reports a change, not the state the guest just read.
+    if (!g_route_notified_set.load()) {
+      const NetworkRoute seeded = network_route();
+      const NetIfInfo seeded_info = net_if_info();
+      g_route_notified = route_state(seeded, seeded_info, route_flags(seeded, seeded_info));
+      g_route_notified_set = true;
+    }
+    route_slot_release(i);
+    return;
+  }
+}
+
+// The guest duplicated a descriptor: where it was a subscribed socket, the alias is one more
+// descriptor of the same subscription.
+void route_socket_duplicated(int from, int to) {
+  (void)from;
+  const int64_t id = net_route_socket_id ? net_route_socket_id(to) : 0;
+  const int i = route_slot_of(id);
+  if (i >= 0) g_route_refs[i]++;
+}
+
+// A descriptor of a subscribed socket went: the subscription ends with its last one.
+void route_socket_closed(int64_t id) {
+  const int i = route_slot_of(id);
+  if (i < 0) return;
+  int refs = g_route_refs[i].load();
+  while (refs > 0) {
+    if (refs > 1) {
+      if (g_route_refs[i].compare_exchange_weak(refs, refs - 1)) return;
+      continue;
+    }
+    if (!route_slot_hold(i)) {
+      // A send holds the slot for the length of one datagram. The subscription ends here
+      // anyway: the id goes, and the sender closes the duplicate when it sees no refs left.
+      g_route_refs[i] = 0;
+      g_route_id[i] = 0;
+      return;
+    }
+    const int own = g_route_own[i].load() - 1;
+    g_route_refs[i] = 0;
+    g_route_own[i] = 0;
+    g_route_id[i] = 0;
+    route_slot_release(i);
+    if (own >= 0) close(own);
+    // No subscriber keeps a baseline: the next one takes the state it finds.
+    if (!route_sockets_open()) {
+      g_route_notified_set = false;
+      if (net_route_socket_released) net_route_socket_released();
+    }
+    return;
+  }
+}
+
+// A forked child drops the registry: the parent notifies the socket they share, and both
+// would send twice. It registers its own when it opens one.
+void net_route_after_fork() {
+  for (size_t i = 0; i < kRouteSockets; ++i) {
+    g_route_own[i] = 0;
+    g_route_id[i] = 0;
+    g_route_refs[i] = 0;
+    g_route_busy[i] = false;
+  }
+  g_route_notified_set = false;
+}
+
+// One RTM_IFINFO for en0 in its current state: the same message NET_RT_IFLIST
+// carries, so a guest reading either path sees one interface description.
+size_t ifinfo_message(uint8_t* out, size_t cap, const NetIfInfo& info, int32_t flags) {
+  constexpr size_t hdr_len = 112;  // Darwin arm64 if_msghdr
+  constexpr size_t sdl_len = 24;   // sockaddr_dl
+  if (cap < hdr_len + sdl_len) return 0;
+  const uint16_t index = 4;
+  memset(out, 0, hdr_len + sdl_len);
+  uint16_t msglen16 = static_cast<uint16_t>(hdr_len + sdl_len);
+  memcpy(out + 0, &msglen16, 2);
+  out[2] = 5;     // RTM_VERSION
+  out[3] = 0x0e;  // RTM_IFINFO
+  int32_t addrs = 0x10;  // RTA_IFP
+  memcpy(out + 4, &addrs, 4);
+  memcpy(out + 8, &flags, 4);
+  memcpy(out + 12, &index, 2);
+  uint8_t* id = out + 16;  // if_data64 begins here in if_msghdr
+  id[0] = 0x06;            // ifi_type: IFT_ETHER
+  uint32_t mtu = 1500;
+  memcpy(id + 8, &mtu, 4);
+  interface_stats(id, false, false);
+  // The link-layer record that follows: a sockaddr_dl naming en0, with the
+  // address in its data and its lengths filled in, as XNU writes it.
+  uint8_t* sdl = out + hdr_len;
+  sdl[0] = static_cast<uint8_t>(sdl_len);  // sdl_len
+  sdl[1] = 18;                             // AF_LINK
+  memcpy(sdl + 2, &index, 2);              // sdl_index
+  sdl[4] = 0x06;                           // IFT_ETHER
+  sdl[5] = 3;                              // sdl_nlen: the interface's name
+  const uint8_t* mac = device_id::mac_wifi();
+  sdl[6] = mac ? 6 : 0;                    // sdl_alen
+  sdl[7] = 0;                              // sdl_slen
+  memcpy(sdl + 8, "en0", 3);
+  if (mac) memcpy(sdl + 8 + 3, mac, 6);
+  id[3] = sdl[6];  // ifi_addrlen
+  id[4] = sdl[6] ? 14 : 0;
+  return hdr_len + sdl_len;
+}
+
+// Tell one subscriber, holding its slot for the whole send. Returns false where the slot
+// could not be taken.
+bool notify_slot(size_t i, const uint8_t* message, size_t len) {
+  if (!route_slot_hold(i)) return false;
+  const int own = g_route_own[i].load() - 1;
+  if (own < 0) {
+    route_slot_release(i);
+    return true;
+  }
+  struct stat st {};
+  if (fstat(own, &st) || stamp_of(st) != g_route_stamp[i].load()) {
+    // The number is not the socket any more: the subscription cannot reach it.
+    g_route_own[i] = 0;
+    g_route_id[i] = 0;
+    g_route_refs[i] = 0;
+    route_slot_release(i);
+    return true;
+  }
+  send(own, message, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+  if (g_route_refs[i].load() == 0) {  // the last close came while this send was in flight
+    g_route_own[i] = 0;
+    g_route_id[i] = 0;
+    route_slot_release(i);
+    close(own);
+    // The next subscriber takes the state it finds. The monitor stops on the next tick:
+    // this runs under the monitor's own lock, which stopping the watch would take again.
+    if (!route_sockets_open()) g_route_notified_set = false;
+    return true;
+  }
+  route_slot_release(i);
+  return true;
+}
+
+void net_route_changed(const NetworkRoute& route) {
+  if (!route_sockets_open()) return;  // nobody to tell, and no probe to run
+  // One sample of the interface, so the key and the message describe the same
+  // state, hashed over every field rather than combined, where two different
+  // routes could cancel out.
+  const NetIfInfo info = net_if_info();
+  const int32_t flags = route_flags(route, info);
+  const uint64_t state = route_state(route, info, flags);
+  if (g_route_notified_set.load() && g_route_notified.load() == state) return;
+  g_route_notified = state;
+  g_route_notified_set = true;
+
+  uint8_t message[112 + 24];
+  const size_t len = ifinfo_message(message, sizeof message, info, flags);
+  if (!len) return;
+  // One pass: a slot that cannot be taken this instant is a registration in progress, and
+  // that subscriber takes the state it finds as its baseline.
+  for (size_t i = 0; i < kRouteSockets; ++i) notify_slot(i, message, len);
+}
+
+namespace {
+
 // Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
 // Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
 // configd see a default path.
