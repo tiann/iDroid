@@ -1429,21 +1429,22 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
   if (have > kBulkAttachments) return kIOReturnBadArgument;
   const bool seed_empty_dict = from && changed && have >= kBulkAttachments;
-  // Take the per-surface KV stripe outside g->lock so empty-dict metadata initialization
-  // cannot overwrite a concurrent selector 9/11 update, while keeping the live local
-  // reference check (no SurfacePin fallback).
+  // Pin both the global surface and the local state mapping before taking kv_lock_for(id)
+  // so a concurrent detach or final trap(5) cannot unmap or recycle its backing RAM while
+  // waiting for the stripe or mutating metadata, and so unpin_local/drop_global never run
+  // under kv_locks or g->lock.
+  SurfacePin pin(id, Access::Read);
+  if (!pin.state_addr) return kIOReturnNotFound;
   std::optional<shm::Hold> kh;
   if (seed_empty_dict) kh.emplace(kv_lock_for(id));
-  Local l;
-  if (!local(id, &l)) return kIOReturnNotFound;
   shm::Hold h(g->lock);  // two processes changing different ones
-  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + kStBulk), from, have, changed);
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(pin.state_addr + kStBulk), from, have, changed);
   // QuartzCore calls IOSurfaceCopyAllValues on surfaces with bulk attachments and passes the
   // result directly to CFDictionaryGetValue; IOSurfaceClientCopyAllValues returns NULL if
   // kStAttachSize is 0. Expose an empty dict (8B OSSerializeBinary) until KV entries exist.
-  if (seed_empty_dict && word(l, kStAttachSize)->load() == 0) {
-    word(l, kStAttachSize)->store(8);
-    if (word(l, kStAttachSeed)->load() == 0) word(l, kStAttachSeed)->store(3);
+  if (seed_empty_dict && word(pin.state_addr, kStAttachSize)->load() == 0) {
+    word(pin.state_addr, kStAttachSize)->store(8);
+    if (word(pin.state_addr, kStAttachSeed)->load() == 0) word(pin.state_addr, kStAttachSeed)->store(3);
   }
   return 0;
 }
@@ -1700,9 +1701,9 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
   uint32_t id = static_cast<uint32_t>(p[0]);
   switch (index) {
     case 0: case 1: {  // increment / decrement the global use count (id, category)
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
+      SurfacePin pin(id, Access::Read);
+      if (!pin.state_addr) return static_cast<uint32_t>(kIOReturnNotFound);
+      auto* n = reinterpret_cast<std::atomic<uint64_t>*>(pin.state_addr + kStUseCount);
       if (index == 0) {
         n->fetch_add(1);
       } else {
@@ -1840,15 +1841,15 @@ void registration_done(uint32_t id, uint64_t client) {
 }
 
 void cpu_reads(uint32_t id) {
-  Local l;
-  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  SurfacePin pin(id, Access::Read);
+  if (pin.state_addr && word(pin.state_addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
 }
 
 void cpu_writes(uint32_t id) {
-  Local l;
-  if (!local(id, &l)) return;
-  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
-  word(l, kStSeed)->fetch_add(1);
+  SurfacePin pin(id, Access::Read);
+  if (!pin.state_addr) return;
+  if (word(pin.state_addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
+  word(pin.state_addr, kStSeed)->fetch_add(1);
 }
 
 }  // namespace idroid::iosurface
