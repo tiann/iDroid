@@ -2494,8 +2494,11 @@ void socket_connecting(int fd) {
   }
 }
 
+__attribute__((weak)) void net_route_fd_closed(int fd);  // bsd_if.cpp
+
 void fd_replaced(int fd) {
   if (fd < 0) return;
+  if (net_route_fd_closed) net_route_fd_closed(fd);
   KevHold h;
   forget_socket(fd);
   set_fd_in_epoll(fd, false);
