@@ -123,6 +123,12 @@ a device with (and an optional third line, `adapt` or `small`, when the winning 
 a reduced mode after a capability refusal), tried first at the next boot while the package,
 the system and the selected driver mode are the same (changing any of them ignores the
 remembered winner and restores the selected mode's normal attempt order at the normal floor).
+`files/gpu-turnip-first` keeps the other side of that: where the runtime's floor refused the
+device's own driver and the packaged Turnip took the device after it, Turnip goes first at the
+next boot even after the package changes, since the refusal is about the device and the binaries
+that judge the floor rather than about the install. It is written with the system build and a
+digest of `libgpuhost.so` and `libreims_vgpu.so` (kept in `files/gpu-floor-id`), so a new system
+build or a new one of those two drops it, and the device's own driver is tried again.
 The `driver` part builds Turnip from the pinned Mesa and PanVK from the
 pinned JimVulkan/mali-panvk tree. It needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; PanVK additionally needs Linux, Ninja, pkg-config, clang,
