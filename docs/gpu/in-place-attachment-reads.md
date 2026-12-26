@@ -179,7 +179,49 @@ attachment. Extra barriers (WAR, WAW, `SUBPASS_EXTERNAL`), `LINEAR` tiling,
 `STORE_OP_DONT_CARE`, and stripping `STORAGE`/`SAMPLED`/`MUTABLE_FORMAT` flags also do not
 avoid it.
 
-## Two-Subpass Design and Compatibility Invariant
+## Ordering framebuffer fetches on Adreno 750
+
+The original Adreno 840 reproducer puts the empty subpass first.
+The current runtime keeps colour inputs in a **final** subpass on the
+`Core::separate_input_stores` path. It preserves the attachments that
+the final inputs do not reference. `Shape::can_separate_stores` excludes
+resolves and multisampling.
+
+On a device without rasterization order or the feedback loop, single-sample
+passes with multiple colours and no depth or stencil use up to twelve
+identical drawing subpasses before the final one. For a given device, the count
+depends only on the form, formats and sample count. The compatibility
+object and the object that begins rendering must agree on the count
+even when the encoder fills only one subpass. A graphics pipeline names
+its actual subpass index. Later indices have separate, lazily populated
+pipeline caches.
+
+A deferred rendering can keep drawing in the next subpass when the only
+required ordering is at the current pixel. Each subpass retains its two
+self-dependencies. A forward `BY_REGION` dependency orders colour reads,
+colour writes and input reads between adjacent subpasses in the colour
+output and fragment shader stages. It covers the first read in the new
+subpass. There is no new load to order. Reads after draws within that
+subpass still require their normal barriers.
+
+The encoder records each used subpass in a separate secondary. The primary
+executes them in order, visits any unused subpasses empty and advances to
+the stores. It tracks one union of draw bounds and written colour slots.
+An interruption that needs more than a pixel dependency, or the end of
+a full group, still stores live attachments and resumes across a global
+barrier. See [the current rendering rules](../../gpu/README.md) for the
+eligibility checks and failure paths.
+
+The device test `a_resumed_fetch_preserves_scratch_until_the_last_read`
+checks a clear outside the previous scissor, a late store, alternating
+direct and indexed updates across two full groups, an intermediate
+read-only colour and an unused scratch attachment. It also forces failures
+of secondary allocation, pipeline creation and an earlier secondary's end.
+
+## Original two-subpass design and compatibility invariant
+
+The following names and subpass order describe the original workaround
+and its standalone experiments.
 
 In `crates/metal2vulkan-runtime/src/render_pass.rs` and `render.rs`:
 
@@ -219,7 +261,7 @@ compatibility pass nor any execution pass carries resolve attachments, so attach
 references match across both subpasses by construction. 4× MSAA passes remain single-subpass
 and already stay on GMEM on Adreno 840 (verified 0 errors in standalone testing).
 
-## Performance Impact and Future Optimization
+## Performance impact of the original workaround
 
 ### Expected Runtime Cost
 

@@ -311,6 +311,7 @@ typedef struct Device {
     Map passes;  // key hash -> RenderPassEntry list
     struct PassEntry* pass_list;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
+    int store_none;      // an enabled extension provides VK_ATTACHMENT_STORE_OP_NONE
 #define FN(name) PFN_vk##name name;
 #include "vulkan_adapt_fns.inc"
 #undef FN
@@ -733,6 +734,14 @@ static void VKAPI_CALL DestroyImageView(VkDevice dev, VkImageView v,
 
 // ---- render passes: the runtime's own, and dynamic rendering's ----
 
+// The runtime uses NONE on a colour it loads, leaves unchanged and reads
+// again after a restart. Without that operation, store the loaded pixels.
+// DONT_CARE can lose them. A depth or stencil aspect sampled read-only
+// cannot take this extra write.
+static VkAttachmentStoreOp color_store(const Device* d, VkAttachmentStoreOp op) {
+    return op == VK_ATTACHMENT_STORE_OP_NONE && !d->store_none ? VK_ATTACHMENT_STORE_OP_STORE : op;
+}
+
 // A render pass of the runtime's own, with synchronization2's layouts made the aspect's, and a
 // subpass dependency's VkMemoryBarrier2 made its own masks.
 static VkResult VKAPI_CALL CreateRenderPass2(VkDevice dev, const VkRenderPassCreateInfo2* info,
@@ -743,6 +752,7 @@ static VkResult VKAPI_CALL CreateRenderPass2(VkDevice dev, const VkRenderPassCre
     for (uint32_t i = 0; i < info->attachmentCount; i++) {
         at[i] = info->pAttachments[i];
         VkImageAspectFlags as = aspects_of(at[i].format);
+        if (as == VK_IMAGE_ASPECT_COLOR_BIT) at[i].storeOp = color_store(d, at[i].storeOp);
         at[i].initialLayout = layout_for(at[i].initialLayout, as);
         at[i].finalLayout = layout_for(at[i].finalLayout, as);
     }
@@ -970,7 +980,7 @@ static void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cb, const VkRenderingIn
         k.samples = f.samples;
         k.c[i].format = f.format;
         k.c[i].load = a->loadOp;
-        k.c[i].store = a->storeOp;
+        k.c[i].store = color_store(d, a->storeOp);
         k.c[i].layout = a->imageLayout;
         if (a->resolveMode && a->resolveImageView) {
             k.c[i].resolve_mode = a->resolveMode;
@@ -2770,6 +2780,27 @@ static void add_name(const char*** names, uint32_t* n, const char* name) {
     (*names)[(*n)++] = name;
 }
 
+// The adapter implements dynamic rendering itself. Its presence on the
+// driver only provides STORE_OP_NONE if the caller actually enabled it.
+// Otherwise request a standalone extension where the driver offers one.
+static int enable_store_none(const Physical* p, const char*** names, uint32_t* n) {
+    static const char* const providers[] = {
+        "VK_KHR_load_store_op_none", "VK_EXT_load_store_op_none", "VK_QCOM_render_pass_store_ops",
+    };
+    const size_t count = sizeof providers / sizeof *providers;
+    for (uint32_t i = 0; i < *n; i++) {
+        if (!strcmp((*names)[i], "VK_KHR_dynamic_rendering")) return 1;
+        for (size_t j = 0; j < count; j++)
+            if (!strcmp((*names)[i], providers[j])) return 1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!has_ext(p, providers[i])) continue;
+        add_name(names, n, providers[i]);
+        return 1;
+    }
+    return 0;
+}
+
 static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* info,
                                         const VkAllocationCallbacks* alloc, VkDevice* out) {
     Physical* p;
@@ -2957,6 +2988,7 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     for (int i = 0; i < nkept; i++) kept[i]->pNext = i + 1 < nkept ? kept[i + 1] : (nours ? ours[0] : NULL);
     for (int i = 0; i < nours; i++) ours[i]->pNext = i + 1 < nours ? ours[i + 1] : NULL;
     c.pNext = nkept ? (void*)kept[0] : (nours ? (void*)ours[0] : NULL);
+    int store_none = enable_store_none(p, &names, &nnames);
     c.enabledExtensionCount = nnames;
     c.ppEnabledExtensionNames = names;
     VkResult r = in->CreateDevice(pd, &c, alloc, out);
@@ -2969,6 +3001,7 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     Device* d = calloc(1, sizeof *d);
     d->handle = *out;
     d->physical = p;
+    d->store_none = store_none;
     d->workgroup_zero =
         has_ext(p, "VK_KHR_zero_initialize_workgroup_memory") && ziwm.shaderZeroInitializeWorkgroupMemory;
     pthread_mutex_init(&d->lock, NULL);

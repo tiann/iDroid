@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:49:42 +0800
+Subject: [PATCH] Refresh the runtime API signatures
+
+Record the optional unused_memoryless_colors hint and the pipeline
+access query. Consumers spelling out a RenderPassDescriptor now need
+the new field (zero keeps the old behaviour). Include the missing
+DriverBug::TileImageColorRead variant from the preceding Mali fix,
+which also affects exhaustive matches. There are no other changes to
+the derived public surface.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan/tests/api_signatures.tsv | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 18e3947eea7face80390ec8efa618b8cddfafae7..4bb78674a87d1e8d709dff5d150982dcfc24190e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2068,6 +2068,7 @@ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_height	pub render
+ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_width	pub render_target_width: u32
+ field	metal2vulkan-runtime::RenderPassDescriptor.sample_positions	pub sample_positions: Vec<crate::SamplePosition>
+ field	metal2vulkan-runtime::RenderPassDescriptor.stencil_attachment	pub stencil_attachment: RenderPassStencilAttachmentDescriptor
++field	metal2vulkan-runtime::RenderPassDescriptor.unused_memoryless_colors	pub unused_memoryless_colors: u8
+ field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_buffer	pub visibility_result_buffer: Option<Buffer>
+ field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_type	pub visibility_result_type: VisibilityResultType
+ field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.clear_stencil	pub clear_stencil: u32
+@@ -6649,6 +6650,7 @@ method	metal2vulkan-runtime::RenderPipelineState::imageblock_sample_length	pub f
+ method	metal2vulkan-runtime::RenderPipelineState::max_total_threadgroups_per_mesh_grid	pub fn max_total_threadgroups_per_mesh_grid(&self) -> u32
+ method	metal2vulkan-runtime::RenderPipelineState::max_total_threads_per_mesh_threadgroup	pub fn max_total_threads_per_mesh_threadgroup(&self) -> u32
+ method	metal2vulkan-runtime::RenderPipelineState::max_total_threads_per_object_threadgroup	pub fn max_total_threads_per_object_threadgroup(&self) -> u32
++method	metal2vulkan-runtime::RenderPipelineState::memoryless_color_accesses	pub fn memoryless_color_accesses(&self) -> u8
+ method	metal2vulkan-runtime::RenderPipelineState::mesh_thread_execution_width	pub fn mesh_thread_execution_width(&self) -> u32
+ method	metal2vulkan-runtime::RenderPipelineState::new_visible_function_table	pub fn new_visible_function_table(&self, descriptor: &VisibleFunctionTableDescriptor) -> Result<VisibleFunctionTable, Error>
+ method	metal2vulkan-runtime::RenderPipelineState::new_visible_function_table_in	pub fn new_visible_function_table_in(&self, descriptor: &VisibleFunctionTableDescriptor, block: BlockId, offset: u64) -> Result<VisibleFunctionTable, Error>
+@@ -9506,6 +9508,7 @@ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfb
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
+ variant	metal2vulkan-runtime::floor::DriverBug::RasterOrderWrites	RasterOrderWrites
+ variant	metal2vulkan-runtime::floor::DriverBug::SecondaryInDynamicRendering	SecondaryInDynamicRendering
++variant	metal2vulkan-runtime::floor::DriverBug::TileImageColorRead	TileImageColorRead
+ variant	metal2vulkan-runtime::floor::IndirectCommandForm::Draws	Draws { most: u32, tessellation_stages: bool }
+ variant	metal2vulkan-runtime::floor::IndirectCommandForm::Generated	Generated(IndirectCommandLimits)
+ variant	metal2vulkan-runtime::floor::Missing::Extension	Extension(&'static CStr)

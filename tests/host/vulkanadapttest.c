@@ -190,6 +190,56 @@ static VkResult VKAPI_CALL make_pass(VkDevice dev, const VkRenderPassCreateInfo2
     return make_result;
 }
 
+// What an adapted driver sees for a scratch colour between two uses.
+static VkResult VKAPI_CALL scratch_pass(VkDevice dev, const VkRenderPassCreateInfo2* info,
+                                        const VkAllocationCallbacks* alloc, VkRenderPass* out) {
+    const VkAttachmentDescription2* at = info->pAttachments;
+    assert(info->attachmentCount == 3);
+    assert(at[0].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(at[1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(at[1].storeOp == (device_of(dev)->store_none ? VK_ATTACHMENT_STORE_OP_NONE
+                                                        : VK_ATTACHMENT_STORE_OP_STORE));
+    assert(at[2].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    *out = (VkRenderPass)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+
+static void scratch_stores(void) {
+    Physical p = {.adapted = 1};
+    Device device = {.physical = &p, .CreateRenderPass2 = scratch_pass};
+    VkDevice dev = (VkDevice)&device;
+    map_put(&devices, H(dev), &device);
+    VkAttachmentDescription2 at[3];
+    for (unsigned i = 0; i < 3; i++)
+        at[i] = (VkAttachmentDescription2){.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+                                           .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                           .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                           .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    at[1].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    at[2].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    VkRenderPassCreateInfo2 info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+                                    .attachmentCount = 3, .pAttachments = at};
+    VkExtensionProperties exts[] = {{"VK_KHR_dynamic_rendering"}, {"VK_EXT_load_store_op_none"},
+                                    {"VK_KHR_load_store_op_none"}, {"VK_QCOM_render_pass_store_ops"}};
+    for (unsigned i = 0; i < sizeof exts / sizeof *exts; i++) {
+        p.exts = &exts[i];
+        p.next = 1;
+        const char** names = NULL;
+        uint32_t n = 0;
+        // Advertising dynamic rendering alone does not enable its store operation.
+        device.store_none = enable_store_none(&p, &names, &n);
+        assert(device.store_none == (i != 0) && n == (i != 0));
+        if (!n) add_name(&names, &n, exts[i].extensionName);
+        assert(enable_store_none(&p, &names, &n) && n == 1);
+        assert(!strcmp(names[0], exts[i].extensionName));
+        free(names);
+        VkRenderPass pass;
+        assert(CreateRenderPass2(dev, &info, NULL, &pass) == VK_SUCCESS);
+        assert(at[1].storeOp == VK_ATTACHMENT_STORE_OP_NONE);
+    }
+    map_take(&devices, H(dev));
+}
+
 static VkResult VKAPI_CALL make_framebuffer(VkDevice dev, const VkFramebufferCreateInfo* info,
                                             const VkAllocationCallbacks* alloc, VkFramebuffer* out) {
     *out = (VkFramebuffer)(uintptr_t)1;
@@ -413,6 +463,8 @@ int main(void) {
     handle_reuse();
     concurrent_variants();
     puts("Vulkan adapter: reused handle and concurrent pipeline variants passed");
+    scratch_stores();
+    puts("Vulkan adapter: scratch store translation with and without STORE_OP_NONE passed");
     renderings_one_at_a_time();
     calls = 0;
     puts("Vulkan adapter: a render pass's begins and ends one at a time passed");

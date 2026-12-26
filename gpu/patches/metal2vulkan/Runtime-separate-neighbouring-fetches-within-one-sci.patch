@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:25:22 +0800
+Subject: [PATCH] Runtime: separate neighbouring fetches within one scissor
+ cell
+
+Keep the bounds of the tracked ordinary writes alongside their grid
+cells. Two edge-adjacent controls can share a cell without sharing
+pixels. If the bounds intersect, the grid still recognises holes between
+far-apart writes. Neither test drops outstanding writes after a disjoint
+split. Untracked work, new colours and whole fetches retain the same
+restart rules.
+
+Force unordered inputs for the scissor regression so devices with other
+attachment read paths exercise the code. Test direct and indexed draws
+at both cell and pixel edges and finish with a one-column overlap of the
+first ordinary write.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 52 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 43 +++++++++++----
+ 2 files changed, 78 insertions(+), 17 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4df67bef459319dcac9985cee8ed44ed03d042d0..a2c713fdad22e2d462e1357e039464c9093ff5b4 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1624,6 +1624,9 @@ pub struct RenderCommandEncoder {
+     /// Scissor cells an ordinary draw may have written since the last split restart.
+     /// Until the first split, every cell requires a restart.
+     fetch_hazards: u32,
++    /// Enclose those same writes in pixels, so adjacent controls sharing a cell
++    /// need not restart. Only meaningful for a nonempty tracked mask.
++    fetch_bounds: [[u32; 2]; 2],
+     /// Colours the last eligible fetch read. A tracked ordinary draw keeps the mask
+     /// for a disjoint split. Only relevant while `fetch_tail` or the split run holds.
+     fetch_colors: u8,
+@@ -1789,6 +1792,7 @@ impl CommandBuffer {
+             cleared: 0,
+             in_place_first_pending: true,
+             fetch_hazards: FETCH_RESTART,
++            fetch_bounds: [[0; 2]; 2],
+             fetch_colors: 0,
+             fetch_tail: false,
+             drew_here: false,
+@@ -4448,7 +4452,7 @@ impl RenderCommandEncoder {
+         }
+         if self.drew_here
+             && hazards != FETCH_RESTART
+-            && (hazards == 0 || (!self.owed && !self.wrote && hazards & self.scissor_cells() == 0))
++            && (hazards == 0 || (!self.owed && !self.wrote && self.fetch_disjoint(hazards)))
+         {
+             self.pixel_owed = true;
+             if let Some(building) = self.building.as_mut() {
+@@ -4460,9 +4464,12 @@ impl RenderCommandEncoder {
+         Ok(0)
+     }
+ 
+-    /// A conservative mask of cells covered by any of the draw's scissors.
+-    fn scissor_cells(&self) -> u32 {
+-        scissor_cells(self.pass.area, self.drawn_over(self.viewport_count.into()))
++    /// The pixel bounds can separate writes and reads within the same cell.
++    /// The grid still detects gaps between distant writes inside those bounds.
++    fn fetch_disjoint(&self, hazards: u32) -> bool {
++        let pixels = self.drawn_over(self.viewport_count.into());
++        scissors_disjoint(self.fetch_bounds, pixels)
++            || hazards & scissor_cells(self.pass.area, pixels) == 0
+     }
+ 
+     /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
+@@ -7098,7 +7105,13 @@ impl RenderCommandEncoder {
+             building.count(Metric::LevelFieldCommands);
+         }
+         if ordinary {
+-            self.fetch_hazards = fetch_hazards | self.scissor_cells();
++            let pixels = self.drawn_over(self.viewport_count.into());
++            self.fetch_bounds = if fetch_hazards == 0 {
++                pixels
++            } else {
++                scissor_union(self.fetch_bounds, pixels)
++            };
++            self.fetch_hazards = fetch_hazards | scissor_cells(self.pass.area, pixels);
+         }
+         Ok(())
+     }
+@@ -10029,6 +10042,11 @@ fn scissor_cells([width, height]: [u32; 2], [x, y]: [[u32; 2]; 2]) -> u32 {
+     (y[0] / h..=(y[1] - 1) / h).fold(0, |mask, r| mask | (row << (4 * r)))
+ }
+ 
++/// Touching half-open scissors share no pixel.
++fn scissors_disjoint([x, y]: [[u32; 2]; 2], [nx, ny]: [[u32; 2]; 2]) -> bool {
++    x[1] <= nx[0] || nx[1] <= x[0] || y[1] <= ny[0] || ny[1] <= y[0]
++}
++
+ /// Bounds of two half-open scissors, ignoring empty ones.
+ fn scissor_union([x, y]: [[u32; 2]; 2], [nx, ny]: [[u32; 2]; 2]) -> [[u32; 2]; 2] {
+     if nx[0] >= nx[1] || ny[0] >= ny[1] {
+@@ -10177,7 +10195,29 @@ pub(crate) fn shadow_clear_equivalent(
+ 
+ #[cfg(test)]
+ mod scissor_tests {
+-    use super::{scissor_cells, scissor_union};
++    use super::{scissor_cells, scissor_union, scissors_disjoint};
++
++    #[test]
++    fn adjacent_draws_in_one_cell_share_no_pixels() {
++        let area = [1170, 2538];
++        let button = [[39, 182], [188, 313]];
++        let cell = scissor_cells(area, button);
++        for next in [
++            [[182, 191], [200, 302]],
++            [[31, 39], [198, 233]],
++            [[44, 75], [313, 320]],
++            [[44, 59], [170, 188]],
++        ] {
++            assert_ne!(cell & scissor_cells(area, next), 0);
++            assert!(scissors_disjoint(button, next));
++            assert!(scissors_disjoint(next, button));
++        }
++        let corner = [[181, 191], [312, 320]];
++        assert!(!scissors_disjoint(button, corner));
++        assert!(!scissors_disjoint(corner, button));
++        let prior = scissor_union(button, [[0, 4], [0, 10]]);
++        assert!(!scissors_disjoint(prior, corner));
++    }
+ 
+     #[test]
+     fn only_nonempty_scissors_extend_the_rendering() {
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index bc09833bcd8b13c4f11f5b09fabb88429c532feb..52f4d4e6d657a29cc4b3aee0a3ba932f03515205 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -394,13 +394,23 @@ pub(crate) mod on_device {
+         ) else {
+             return;
+         };
+-        each_device(Label::FetchScissors, |name, _, device| {
+-            if !device.core().render_pass_inputs || device.core().raster_order {
+-                return;
+-            }
++        const WITHOUT: &[&std::ffi::CStr] = &[
++            ATTACHMENT_READ_EXTENSIONS[0],
++            ATTACHMENT_READ_EXTENSIONS[1],
++            ATTACHMENT_READ_EXTENSIONS[2],
++            TILE_IMAGE_EXTENSIONS[0],
++            crate::floor::RASTER_ORDER_EXTENSIONS[0],
++        ];
++        let options = || DeviceOptions {
++            without: WITHOUT,
++            ..DeviceOptions::default()
++        };
++        each_device_with(Label::FetchScissors, options, |name, _, device| {
++            assert!(device.core().render_pass_inputs && !device.core().raster_order);
+             device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
+             let color = readable(&device, format, 1, 4096);
+             if !color.takes_input() {
++                println!("SKIPPED: {name}: the colour takes no input attachment reads");
+                 return;
+             }
+             let fetch = state(name, &device, &fetch);
+@@ -423,19 +433,29 @@ pub(crate) mod on_device {
+             };
+             let counters = device.counters();
+             // Finish with either another split or a single triangle recorded whole.
+-            for (indexed, last) in [(false, 6), (true, 6), (false, 3), (true, 3)] {
++            for (indexed, last, edge) in [
++                (false, 6, 6),
++                (true, 6, 6),
++                (false, 3, 6),
++                (true, 3, 6),
++                (false, 6, 5),
++                (true, 6, 5),
++                (false, 3, 5),
++                (true, 3, 5),
++            ] {
+                 let before = counters.metrics();
+                 let command = queue.command_buffer().unwrap();
+                 let mut encoder = command.render_command_encoder(&pass).unwrap();
+                 encoder.set_vertex_buffer(Some(&xyz), 0, 0).unwrap();
+                 encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+-                // The first split orders the load. Columns 6–7 are clear of both writes,
+-                // but column 1 overlaps the first even after the second split.
++                // The second split starts just past both writes. At 5 it shares a
++                // grid cell with the second write, at 6 it does not. Column 1 of
++                // the last draw still overlaps the first write in either case.
+                 for (pipeline, x, width, n) in [
+                     (&fetch, 0, 8, 6),
+                     (&seed, 0, 2, 3),
+-                    (&seed, 4, 2, 3),
+-                    (&fetch, 6, 2, 6),
++                    (&seed, 4, edge - 4, 3),
++                    (&fetch, edge, 8 - edge, 6),
+                     (&fetch, 1, 2, last),
+                 ] {
+                     encoder.set_scissor_rect(ScissorRect {
+@@ -470,14 +490,15 @@ pub(crate) mod on_device {
+                 assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 2);
+                 // One triangle maps n to 3n + 1 in each lane, two to 9n + 4.
+                 let (one, four) = if last == 6 { (13, 40) } else { (4, 13) };
+-                let row: Vec<_> = [1u32, one, four, 4, 1, 1, 40, 40]
++                let fifth = if edge == 5 { 40 } else { 1 };
++                let row: Vec<_> = [1u32, one, four, 4, 1, fifth, 40, 40]
+                     .into_iter()
+                     .flat_map(|n| (1..=4).flat_map(move |k| (n * k).to_le_bytes()))
+                     .collect();
+                 assert_eq!(
+                     read(&color, 16),
+                     row.repeat(SIDE as usize),
+-                    "{name}: indexed={indexed}, last={last}"
++                    "{name}: indexed={indexed}, last={last}, edge={edge}"
+                 );
+             }
+         });

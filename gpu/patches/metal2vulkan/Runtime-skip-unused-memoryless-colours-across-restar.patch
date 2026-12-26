@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:17:58 +0800
+Subject: [PATCH] Runtime: skip unused memoryless colours across restarts
+
+Expose the union of a pipeline's writes and colour reads. Accept a mask
+of colours a consumer has proved unused by the whole encoder. Limit it
+to discardable memoryless scratch of single-sample colour passes.
+
+Give those slots DONT_CARE for both operations in the initial and
+resumed render pass objects. Keep every attachment reference and format
+identical. A colour needed later still loads on every restart, even in a
+rendering where no draw accesses it.
+
+Check the eligibility gates, the operations on each rendering and the
+output of a sequence that reads only its persistent colour.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 17 ++++++
+ crates/metal2vulkan-runtime/src/render.rs     | 13 +++++
+ .../src/render_encoder.rs                     |  3 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   | 22 ++++++-
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 58 +++++++++++++++++++
+ 5 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index e2c88a88fe928a17ae7af80419b1467776b5269d..db1d2a11dbb45c502d4008cde81a61db3cb87a4c 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -490,6 +490,11 @@ pub struct RenderPassDescriptor {
+     /// `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any in-place read
+     /// upgrades on demand.
+     pub prefer_own_inputs: bool,
++    /// No Metal counterpart: bit `i` promises that no draw in this entire pass will read or
++    /// write memoryless colour `i`. The caller must include all draws, even after a change of
++    /// pipeline. Leave zero unless this is known in advance. Only colours the pass can
++    /// discard without a resolve are eligible.
++    pub unused_memoryless_colors: u8,
+ }
+ 
+ impl RenderPassDescriptor {
+@@ -1237,6 +1242,8 @@ pub(crate) struct Pass {
+     pub(crate) render_area: vk::Rect2D,
+     /// Attachments whose stores the final rendering may omit.
+     pub(crate) discard: DiscardMask,
++    /// Subset of the discardable colours which no draw can access, across all interruptions.
++    pub(crate) unused_colors: u8,
+     /// Every attachment's samples, one bit: the pass refuses attachments of two counts.
+     pub(crate) samples: vk::SampleCountFlags,
+     /// The layers every attachment and resolve renders from its own slice:
+@@ -1285,6 +1292,7 @@ impl Default for Pass {
+             reach: [0; 2],
+             render_area: vk::Rect2D::default(),
+             discard: DiscardMask::EMPTY,
++            unused_colors: 0,
+             samples: vk::SampleCountFlags::empty(),
+             layers: 1,
+             resolving: false,
+@@ -2219,6 +2227,15 @@ impl Pass {
+             },
+         };
+         self.discard = discardable(self, d);
++        self.unused_colors = if !self.resolving
++            && self.depth.is_none()
++            && self.stencil.is_none()
++            && self.samples == vk::SampleCountFlags::TYPE_1
++        {
++            d.unused_memoryless_colors & self.discard.colors
++        } else {
++            0
++        };
+         if let Some([hx, hy, hw, hh]) = d.render_area_hint {
+             let mut has_target = false;
+             let mut safe = !self.resolving;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..dd75e44f5ebf11d6e1593186e3fc080f3e6cc712 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -5006,6 +5006,19 @@ impl RenderPipelineState {
+             || !draws.in_place_colors.is_empty()
+     }
+ 
++    /// No Metal counterpart: bit `i` for each memoryless colour attachment a draw of this
++    /// state can read or write. Count reads even where the colour write mask is empty.
++    /// A memoryless texture cannot be sampled through a bound texture slot: the draw would
++    /// fail its command buffer before reaching the attachment.
++    pub fn memoryless_color_accesses(&self) -> u8 {
++        let compiled = &self.inner.compiled;
++        let draws = &compiled.draws;
++        let colors = compiled.written_colors() | draws.fetch_mask;
++        draws.fetched.iter().fold(colors, |mask, &i| {
++            mask | 1u8.checked_shl(i).unwrap_or(u8::MAX)
++        })
++    }
++
+     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
+     /// rule (the threads of the descriptor's required size, else its maximum, else the object
+     /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4d7cf232768b48cd3c95dc5a74b51b8222f7bda9..bd04e8d8d1d3ebd88b07740239a0fb8c04ede49f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -8596,7 +8596,8 @@ impl RenderCommandEncoder {
+         let resumed = match recorded {
+             Secondary::First => None,
+             Secondary::Resumed { bounds, written } => {
+-                Some((rect(bounds), self.discard.colors & !written))
++                let unchanged = self.discard.colors & !written & !self.pass.unused_colors;
++                Some((rect(bounds), unchanged))
+             }
+         };
+         let secondary = self.command;
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 8eb7c2f9439c7bf7e25cf53614c482187f6452da..40b36d836f192dfe73497839e643047a2d6bbb20 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -277,7 +277,14 @@ impl Shape {
+     }
+ 
+     fn reload(&self, shape: &mut Shape) {
+-        for a in &mut shape.attachments {
++        for (initial, a) in self.attachments.iter().zip(&mut shape.attachments) {
++            // Only an unused scratch colour starts with both operations discarded.
++            // Check the original shape, before choosing any final stores.
++            if initial.load == vk::AttachmentLoadOp::DONT_CARE
++                && initial.store == vk::AttachmentStoreOp::DONT_CARE
++            {
++                continue;
++            }
+             a.load = vk::AttachmentLoadOp::LOAD;
+             a.stencil_load = vk::AttachmentLoadOp::LOAD;
+         }
+@@ -1300,8 +1307,17 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
+     };
+     let metal = pass.colors.len();
+     let mut colors: Vec<Option<u32>> = Vec::with_capacity(metal + pass.planes.len());
+-    for t in &pass.colors {
+-        colors.push(t.as_ref().map(|t| push(color(t))));
++    for (i, t) in pass.colors.iter().enumerate() {
++        colors.push(t.as_ref().map(|t| {
++            let mut laid = color(t);
++            if pass.unused_colors & (1 << i) != 0 {
++                // No access in this entire encoder, including any later rendering.
++                // Keep the slot and format for pipeline and framebuffer compatibility.
++                laid.described.load = vk::AttachmentLoadOp::DONT_CARE;
++                laid.described.store = vk::AttachmentStoreOp::DONT_CARE;
++            }
++            push(laid)
++        }));
+     }
+     for t in &pass.planes {
+         colors.push(Some(push(color(t))));
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index dc1ad450188312f3237bff05433ff3d0278b931d..25699f7dfe0309ab5e8459a233f3ca78cbc1c7cb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -3268,6 +3268,7 @@ mod on_device {
+             d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+             d
+         };
++        let seed = pipeline(step.function("mli_count_seed").unwrap());
+         let step = pipeline(step.function("mli_tag_step").unwrap());
+         let fold = pipeline(fold.function("exf2_fetch_unwritten").unwrap());
+         let count = pipeline(count.function("exf_fetch_count").unwrap());
+@@ -3454,6 +3455,63 @@ mod on_device {
+             }
+             drop(cb);
+ 
++            // The count pipeline never touches the tag. Its own-input colour is still live.
++            assert_eq!(count.memoryless_color_accesses(), 1);
++            assert_eq!(step.memoryless_color_accesses(), 2);
++            assert_eq!(fold.memoryless_color_accesses(), 3);
++            // A caller can name every slot. The pass still excludes the stored output,
++            // a late store, a query and a scratch attachment that actually loads.
++            let unused = |d: &RenderPassDescriptor| {
++                let mut checked = crate::pass::Pass::default();
++                checked.check(core, d).unwrap();
++                checked.unused_colors
++            };
++            let mut all = desc.clone();
++            assert_eq!(unused(&all), 0);
++            all.unused_memoryless_colors = u8::MAX;
++            assert_eq!(unused(&all), 2);
++            all.color_attachments[1].store_action = StoreAction::Unknown;
++            assert_eq!(unused(&all), 0);
++            all.color_attachments[1].store_action = StoreAction::DontCare;
++            all.color_attachments[1].load_action = LoadAction::Load;
++            assert_eq!(unused(&all), 0);
++            all.color_attachments[1].load_action = LoadAction::DontCare;
++            all.visibility_result_buffer = Some(colors.clone());
++            assert_eq!(unused(&all), 0);
++
++            let seed = state(name, &device, &seed);
++            let mut idle = desc.clone();
++            idle.unused_memoryless_colors =
++                !(count.memoryless_color_accesses() | seed.memoryless_color_accesses());
++            crate::render_pass::log_begins();
++            let cb = queue.command_buffer().unwrap();
++            let mut enc = cb.render_command_encoder(&idle).unwrap();
++            enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++            enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++            for pipeline in [&seed, &count, &seed, &count] {
++                enc.set_render_pipeline_state(pipeline).unwrap();
++                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++            }
++            enc.end_encoding();
++            assert_eq!(
++                core.render_passes.begins(),
++                [
++                    "secondary clear/store any/discard",
++                    "secondary load/store any/discard",
++                    "secondary load/store any/discard",
++                ],
++                "{name}: unused scratch stays discarded across restarts"
++            );
++            run(name, &cb);
++            output.get_bytes(&mut texels, 4096, 0, whole, 0, 0).unwrap();
++            for px in texels.as_chunks::<16>().0 {
++                for (i, lane) in px.as_chunks::<4>().0.iter().enumerate() {
++                    assert_eq!(u32::from_le_bytes(*lane), (i as u32 + 1) * 4, "{name}");
++                }
++            }
++            drop(cb);
++
+             // Repeatedly returning a warm recorder keeps the secondaries of
+             // the restarts, caps a burst and follows a shorter recording down.
+             let cap = crate::record::WARM_RESUMES;
