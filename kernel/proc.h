@@ -192,6 +192,7 @@ struct MemoryStatus {
   static constexpr int32_t kPrioDefaultAlias = -1;
   static constexpr int32_t kPrioIdle = 0;
   static constexpr int32_t kPrioAgingBand2 = 20;
+  static constexpr int32_t kPrioBackground = 30;
   static constexpr int32_t kPrioElevatedInactive = 40;
   static constexpr int32_t kPrioDriverApple = 150;
   static constexpr int32_t kPrioDefault = 180;
@@ -208,6 +209,7 @@ struct MemoryStatus {
   static constexpr uint32_t kPriorityUpdated = 1u << 1;    // P_MEMSTAT_PRIORITYUPDATED
   static constexpr uint32_t kPriorityAssertion = 1u << 2;  // P_MEMSTAT_PRIORITY_ASSERTION
   static constexpr uint32_t kElevatedInactive = 1u << 3;   // P_MEMSTAT_USE_ELEVATED_INACTIVE_BAND
+  static constexpr uint32_t kEffectiveInit = 1u << 4;      // effective_priority initialized
 
   // posix_spawnattr psa_jetsam_flags bits (XNU bsd/sys/spawn_internal.h).
   static constexpr uint16_t kSpawnJetsamSet = 0x8000;
@@ -230,7 +232,9 @@ struct MemoryStatus {
   static constexpr uint32_t kFlagGrpSetPriority = 0x8;
 
   int32_t requested_priority;
+  int32_t effective_priority;
   int32_t assertion_priority;
+  int64_t idle_since_ns;  // steady_clock ns when effective_priority last entered kPrioIdle
   uint64_t user_data;
   uint32_t state;
   uint8_t relaunch_flags;
@@ -243,6 +247,12 @@ struct MemoryStatus {
   int32_t effective_requested_priority() const {
     return (state & kPriorityUpdated) ? requested_priority : kPrioDefault;
   }
+  int32_t current_effective_priority() const {
+    return (state & kEffectiveInit) ? effective_priority : kPrioDefault;
+  }
+  bool in_idle_band() const {
+    return !(state & kEffectiveInit) || effective_priority == kPrioIdle;
+  }
   // XNU's long-idle reaper default mask is P_MEMSTAT_RELAUNCH_LOW | UNKNOWN
   // (kern_memorystatus.c: MEMORYSTATUS_REAPER_REAP_RELAUNCH_MASK_DEFAULT).
   bool relaunch_reapable() const {
@@ -250,10 +260,15 @@ struct MemoryStatus {
   }
 
   static bool normalize_priority(int32_t in, int32_t& out);
-  int set_priority(int32_t priority, uint64_t data, bool is_assertion, bool is_effective = false);
+  void apply_effective(int32_t target, const DirtyState& dirty, int64_t now_ns,
+                       bool allow_elevated = true);
+  int set_priority(int32_t priority, uint64_t data, bool is_assertion, const DirtyState& dirty,
+                   int64_t now_ns, bool is_effective = false);
+  void on_dirty_transition(const DirtyState& dirty, int64_t now_ns);
   void set_managed(bool on);
-  void set_elevated_inactive(bool on);
-  void apply_spawn(uint16_t jetsam_flags, int32_t priority, uint32_t proc_type);
+  void set_elevated_inactive(bool on, bool effective_now, const DirtyState& dirty, int64_t now_ns);
+  void apply_spawn(uint16_t jetsam_flags, int32_t priority, uint32_t proc_type,
+                   const DirtyState& dirty, int64_t now_ns);
 };
 // memorystatus_control(command, pid, flags, buffer, buffersize).
 trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64_t buffer,

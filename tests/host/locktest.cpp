@@ -790,29 +790,64 @@ int main() {
           printf("idle_exit_policy: FAILED\n");
           failures++;
         }
-        // MemoryStatus spawn & priority normalization semantics.
+        // MemoryStatus spawn, effective priority, assertion aging reset, and deferred elevated-inactive.
+        D ready_ie{};
+        ready_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, now - 130 * kSec);
+        ready_ie.clear(D::kLaunching);
+        D empty_dirty{};
         M ms_default{};
         M ms_low{};
-        ms_low.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchLow, 40, 0);
+        ms_low.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchLow, 40, 0, empty_dirty, 10 * kSec);
+        const bool low_spawn_not_idle = !ms_low.in_idle_band();
+        ms_low.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
         M ms_med{};
-        ms_med.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchMed, 90, 0);
+        ms_med.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchMed, 90, 0, empty_dirty, 10 * kSec);
+        ms_med.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
         M ms_high{};
-        ms_high.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchHigh, -1, 0);
+        ms_high.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchHigh, -1, 0, empty_dirty, 10 * kSec);
+        ms_high.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
+        M ms_promoted{};
+        ms_promoted.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
+        ms_promoted.set_priority(90, 0, /*is_assertion=*/false, ready_ie, now - 50 * kSec);
         M ms_assert{};
         ms_assert.set_managed(true);
-        ms_assert.set_priority(100, 0x42, /*is_assertion=*/true);
+        ms_assert.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
+        ms_assert.set_priority(100, 0x42, /*is_assertion=*/true, ready_ie, now - 100 * kSec);
+        // Relinquishing a long-held assertion at now - 50 s restarts idle aging at now - 50 s.
         M ms_assert_relinquished = ms_assert;
-        ms_assert_relinquished.set_priority(M::kPrioIdle, 0, /*is_assertion=*/true);
-        M ms_elev{};
-        ms_elev.set_elevated_inactive(true);
+        ms_assert_relinquished.set_priority(M::kPrioIdle, 0, /*is_assertion=*/true, ready_ie,
+                                            now - 50 * kSec);
+        // Deferred elevated-inactive (effective_now=false) on an already-idle daemon does not
+        // exempt it until the next transition; effective_now=true exempts it immediately.
+        M ms_elev_deferred{};
+        ms_elev_deferred.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
+        ms_elev_deferred.set_elevated_inactive(true, /*effective_now=*/false, ready_ie, now - 50 * kSec);
+        const bool deferred_elev_still_idle = ms_elev_deferred.in_idle_band();
+        ms_elev_deferred.on_dirty_transition(ready_ie, now - 40 * kSec);  // transition applies band 40
+        M ms_elev_now{};
+        ms_elev_now.on_dirty_transition(ready_ie, ready_ie.clean_at_ns);
+        ms_elev_now.set_elevated_inactive(true, /*effective_now=*/true, ready_ie, now - 50 * kSec);
+        M ms_elev_dis_deferred = ms_elev_now;
+        ms_elev_dis_deferred.set_elevated_inactive(false, /*effective_now=*/false, ready_ie,
+                                                   now - 20 * kSec);
+        M ms_elev_dis_now = ms_elev_now;
+        ms_elev_dis_now.set_elevated_inactive(false, /*effective_now=*/true, ready_ie,
+                                              now - 20 * kSec);
         M ms_driver{};
-        ms_driver.apply_spawn(M::kSpawnJetsamSet, 30, 0x0700);
-        if (ms_default.effective_requested_priority() != M::kPrioDefault ||
-            ms_low.effective_requested_priority() != 40 || !ms_low.relaunch_reapable() ||
-            ms_med.relaunch_reapable() || ms_high.relaunch_reapable() ||
+        ms_driver.apply_spawn(M::kSpawnJetsamSet, 30, 0x0700, empty_dirty, 10 * kSec);
+        if (ms_default.effective_requested_priority() != M::kPrioDefault || !low_spawn_not_idle ||
+            ms_low.effective_requested_priority() != 40 || !ms_low.in_idle_band() ||
+            !ms_low.relaunch_reapable() || ms_med.relaunch_reapable() ||
+            ms_high.relaunch_reapable() ||
             ms_high.effective_requested_priority() != M::kPrioDefault ||
+            ms_promoted.in_idle_band() || ms_promoted.current_effective_priority() != 90 ||
             !ms_assert.has_assertion() || ms_assert.assertion_priority != 100 ||
-            ms_assert_relinquished.has_assertion() || !ms_elev.elevated_inactive() ||
+            ms_assert_relinquished.has_assertion() || !ms_assert_relinquished.in_idle_band() ||
+            ms_assert_relinquished.idle_since_ns != now - 50 * kSec ||
+            !deferred_elev_still_idle || ms_elev_deferred.in_idle_band() ||
+            !ms_elev_now.elevated_inactive() || ms_elev_now.in_idle_band() ||
+            ms_elev_dis_deferred.in_idle_band() || !ms_elev_dis_now.in_idle_band() ||
+            ms_elev_dis_now.idle_since_ns != now - 20 * kSec ||
             ms_driver.effective_requested_priority() != M::kPrioDriverApple) {
           printf("MemoryStatus: FAILED\n");
           failures++;
@@ -825,20 +860,28 @@ int main() {
         deferred_old.track(D::kTracked | D::kIdleExit | D::kDefer, now - 250 * kSec);
         D launching_ie{};
         launching_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, 10 * kSec);
-        D ready_ie{};
-        ready_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, now - 130 * kSec);
-        ready_ie.clear(D::kLaunching);
         if (proc::is_reapable_idle_exit("/usr/libexec/passd", no_idle_exit, ms_default, now, 120 * kSec) ||
             proc::is_reapable_idle_exit("/usr/libexec/passd", deferred, ms_default, now, 120 * kSec) ||
             !proc::is_reapable_idle_exit("/usr/libexec/passd", deferred_old, ms_default, now, 120 * kSec) ||
             proc::is_reapable_idle_exit("/usr/libexec/passd", launching_ie, ms_default, now, 120 * kSec) ||
             proc::is_reapable_idle_exit("/usr/libexec/idroid-dns", ready_ie, ms_default, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_promoted, now, 120 * kSec) ||
             proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_assert, now, 120 * kSec) ||
-            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_elev, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_elev_now, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_elev_dis_deferred, now,
+                                        120 * kSec) ||
             proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_med, now, 120 * kSec) ||
             proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_high, now, 120 * kSec) ||
-            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_assert_relinquished, now,
-                                         120 * kSec) ||
+            // Released assertion only 50 s ago -> must wait full 120 s idle window from release.
+            proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_assert_relinquished, now,
+                                        120 * kSec) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_assert_relinquished,
+                                         now + 80 * kSec, 120 * kSec) ||
+            // Immediate elevated-inactive disable only 20 s ago -> must age from disable.
+            proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_elev_dis_now, now,
+                                        120 * kSec) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_elev_dis_now,
+                                         now + 110 * kSec, 120 * kSec) ||
             !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_low, now, 120 * kSec) ||
             proc::is_reapable_idle_exit("/Applications/Photos.app/Photos", ready_ie, ms_default, now,
                                         120 * kSec) ||
@@ -852,7 +895,8 @@ int main() {
                 ready_ie, ms_default, now, 120 * kSec, /*allow_early_appex=*/true) ||
             !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_default, now, 120 * kSec) ||
             proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", ready_ie, now, ms_assert) ||
-            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", ready_ie, now, ms_elev)) {
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", ready_ie, now, ms_promoted) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", ready_ie, now, ms_elev_now)) {
           printf("is_reapable_idle_exit: FAILED\n");
           failures++;
         }
