@@ -522,6 +522,7 @@ int main() {
       cpu_set_t online{};    // kernel cpu_active_mask / /sys/devices/system/cpu/online
       cpu_set_t fallback{};  // cpuset fallback if all CPUs in mask go offline
       bool online_ok = true;
+      bool fail_next_set = false;
       int set_calls = 0;
       void (*on_set)(FakeAff&) = nullptr;        // runs at start of next setaffinity()
       void (*on_after_set)(FakeAff&) = nullptr;  // runs right after next setaffinity()
@@ -558,6 +559,11 @@ int main() {
         auto hook = fake.on_set;
         fake.on_set = nullptr;
         hook(fake);
+      }
+      if (fake.fail_next_set) {
+        fake.fail_next_set = false;
+        errno = EPERM;
+        return -1;
       }
       cpu_set_t eff{};
       CPU_AND(&eff, m, &fake.online);
@@ -737,7 +743,8 @@ int main() {
     check(!launch_boost::active() && has_exact_cpus(fake.mask, {0, 1, 2, 3, 4, 5, 6, 7}),
           "end restores full saved mask after tightened 4P+4E boost and cpu7 returning online");
 
-    // External affinity change right between setaffinity and post-set getaffinity is preserved.
+    // External affinity change right between setaffinity and post-set getaffinity is preserved:
+    // outside requested set, single-core subset, and multi-core subset with all CPUs online.
     fake.online = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
     fake.mask = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
     fake.on_after_set = [](FakeAff& f) {
@@ -749,6 +756,71 @@ int main() {
     check(!launch_boost::begin_with(sm8850) && !launch_boost::active() &&
               has_exact_cpus(fake.mask, {0, 1, 2, 3}),
           "begin_with preserves intervening external affinity change during post-set check");
+
+    fake.online = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.mask = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.on_after_set = [](FakeAff& f) {
+      cpu_set_t s{};
+      CPU_ZERO(&s);
+      CPU_SET(6, &s);
+      f.mask = s;
+    };
+    const int sets_ext_single = fake.set_calls;
+    check(!launch_boost::begin_with(sm8850) && !launch_boost::active() &&
+              fake.set_calls == sets_ext_single + 1 && has_exact_cpus(fake.mask, {6}),
+          "begin_with preserves external single-core subset when all CPUs remain online");
+
+    fake.online = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.mask = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.on_after_set = [](FakeAff& f) {
+      cpu_set_t s{};
+      CPU_ZERO(&s);
+      for (int c = 4; c <= 6; ++c) CPU_SET(c, &s);
+      f.mask = s;
+    };
+    const int sets_ext_multi = fake.set_calls;
+    check(!launch_boost::begin_with(het44) && !launch_boost::active() &&
+              fake.set_calls == sets_ext_multi + 1 && has_exact_cpus(fake.mask, {4, 5, 6}),
+          "begin_with preserves external multi-core subset when all CPUs remain online");
+
+    // 4P+4E tightening retry failure: first setaffinity succeeds ({4,5,6,7} -> effective {4,5,6}),
+    // second setaffinity({4,5,6}) fails -> recovers saved mask instead of leaving thread pinned.
+    fake.online = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.mask = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.on_set = [](FakeAff& f) {
+      cpu_set_t s{};
+      CPU_ZERO(&s);
+      for (int c = 0; c <= 6; ++c) CPU_SET(c, &s);
+      f.set_online(s);
+    };
+    fake.on_after_set = [](FakeAff& f) { f.fail_next_set = true; };
+    check(!launch_boost::begin_with(het44) && !launch_boost::active() &&
+              has_exact_cpus(fake.mask, {0, 1, 2, 3, 4, 5, 6, 7}) &&
+              has_exact_cpus(fake.effective(), {0, 1, 2, 3, 4, 5, 6}),
+          "begin_with restores saved mask if tightening retry setaffinity fails while owned");
+
+    // Same retry failure, but an external subset change intervened before the failed retry:
+    // recovery must leave the external mask untouched.
+    fake.online = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.mask = set_mask({0, 1, 2, 3, 4, 5, 6, 7});
+    fake.on_set = [](FakeAff& f) {
+      cpu_set_t s{};
+      CPU_ZERO(&s);
+      for (int c = 0; c <= 6; ++c) CPU_SET(c, &s);
+      f.set_online(s);
+    };
+    fake.on_after_set = [](FakeAff& f) {
+      f.on_set = [](FakeAff& g) {
+        cpu_set_t s{};
+        CPU_ZERO(&s);
+        CPU_SET(4, &s);
+        g.mask = s;
+        g.fail_next_set = true;
+      };
+    };
+    check(!launch_boost::begin_with(het44) && !launch_boost::active() &&
+              has_exact_cpus(fake.mask, {4}),
+          "failed tightening retry preserves external mask if ownership was lost before retry");
 
     // 3) Mid-launch hotplug on 2P+6E: cpu7 goes offline after placement on {6,7}.
     // getaffinity() now returns {6}, yet end() recognizes hotplug and restores full {0..7}.

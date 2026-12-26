@@ -125,37 +125,60 @@ inline bool is_subset(const cpu_set_t& sub, const cpu_set_t& sup) {
   return CPU_EQUAL(&both, &sub);
 }
 
+enum class Ownership { kOwned, kExternal, kUnknown };
+
+inline Ownership check_ownership(const cpu_set_t& current, const cpu_set_t& expected_mask,
+                                 const Seams& s) {
+  if (CPU_EQUAL(&current, &expected_mask)) return Ownership::kOwned;
+  if (!s.read_online) return Ownership::kUnknown;
+  cpu_set_t online{};
+  if (!s.read_online(&online)) return Ownership::kUnknown;
+  cpu_set_t expected{};
+  CPU_AND(&expected, &expected_mask, &online);
+  return (CPU_COUNT(&expected) > 0 && CPU_EQUAL(&current, &expected)) ? Ownership::kOwned
+                                                                      : Ownership::kExternal;
+}
+
 // True when `current` still reflects `expected_mask`, either unchanged (fast
 // path, no sysfs I/O) or narrowed solely by Linux CPU hotplug offlining.
 // Unrelated external cpuset/affinity changes (or all CPUs in `expected_mask`
 // going offline so the kernel already fell back) return false.
 inline bool still_our_placement(const cpu_set_t& current, const cpu_set_t& expected_mask,
                                 const Seams& s) {
-  if (CPU_EQUAL(&current, &expected_mask)) return true;
-  if (!s.read_online) return false;
-  cpu_set_t online{};
-  if (!s.read_online(&online)) return false;
-  cpu_set_t expected{};
-  CPU_AND(&expected, &expected_mask, &online);
-  return CPU_COUNT(&expected) > 0 && CPU_EQUAL(&current, &expected);
+  return check_ownership(current, expected_mask, s) == Ownership::kOwned;
 }
 
 // Apply `requested` (a subset of topo.p_mask with >= 2 CPUs) and re-read
 // sched_getaffinity() to verify the effective placement still keeps at least 2
 // online P-cores. If hotplug shrinks the effective set during placement,
 // tighten to the remaining >= 2 P-cores or restore `saved` and abort. If an
-// unrelated external affinity change moved the thread outside `requested`,
-// leave it untouched and abort.
+// unrelated external affinity change intervened (including narrowing to a
+// subset while the other CPUs remain online), leave it untouched and abort.
 inline bool apply_placement(cpu_set_t requested, const cpu_set_t& saved, const Seams& s,
                             cpu_set_t* applied) {
+  cpu_set_t installed{};
+  bool has_installed = false;
   for (int attempt = 0; attempt < 2; ++attempt) {
-    if (s.setaffinity(0, sizeof requested, &requested) != 0) return false;
+    if (s.setaffinity(0, sizeof requested, &requested) != 0) {
+      if (has_installed) {
+        cpu_set_t cur{};
+        const bool have_cur = s.getaffinity(0, sizeof cur, &cur) == 0;
+        if (!have_cur || (is_subset(cur, installed) &&
+                          check_ownership(cur, installed, s) != Ownership::kExternal)) {
+          s.setaffinity(0, sizeof saved, &saved);
+        }
+      }
+      return false;
+    }
+    installed = requested;
+    has_installed = true;
     cpu_set_t effective{};
     if (s.getaffinity(0, sizeof effective, &effective) != 0) {
       s.setaffinity(0, sizeof saved, &saved);
       return false;
     }
     if (!is_subset(effective, requested)) return false;
+    if (check_ownership(effective, requested, s) == Ownership::kExternal) return false;
     if (CPU_COUNT(&effective) < 2) {
       s.setaffinity(0, sizeof saved, &saved);
       return false;
