@@ -3555,6 +3555,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::close_exec_pipes();
   trap::necp_reset(trap::NecpReset::Exec);
+  trap::close_cloexec_fds();
   exec_image_impl(gpath, gpath, argv, envp, setexec);
 }
 
@@ -3671,6 +3672,7 @@ static void prepare_exec_replace() {
   trap::reset_sync_after_fork();
   trap::close_exec_pipes();
   trap::necp_reset(trap::NecpReset::Exec);
+  trap::close_cloexec_fds();
 }
 
 // execve(path, argv, envp)
