@@ -66,6 +66,12 @@ These are facts about the present, and the reason for the planned work below.
 - **Magics are unique per link, not across links.** `IDTS` is a clock sample on the panel
   link and a status record on the torch link; `IDPT` is a pointer event on the panel link
   and an on-glass time on the display link.
+- **Numbers have already diverged between `main` and a fork.** Since
+  [carryseed](https://github.com/everettjf/carryseed) branched, both sides added to the same
+  number spaces. GPU link operations 15, 16 and 17 are `kSwap`, `kShown` and `kFrameThread`
+  on `main` and the VideoToolbox messages there. Panel sensors 6, 7 and 8 are ambient light,
+  compass motion and location on `main`, and heading, north-referenced motion and a hinge
+  angle there. A host of one cannot be used with an `ikernel` of the other.
 - **One argument per link**, each with its own name.
 - **Some links pass file descriptors** (`SCM_RIGHTS`): the GPU link's memory region and
   surface RAM, the display link's buffer handles and fences. These cannot cross a virtual
@@ -92,12 +98,17 @@ working with one that has it. New behaviour is negotiated, never assumed.
 - **L10. Unknown records are skipped.** New records carry their length, so a peer that
   does not know a magic passes over it. Ending the connection is reserved for a malformed
   stream.
-- **L11. One registry of magics**, unique across links, generated into C++, Java,
-  JavaScript and Python from one description file. The description is the contract; the
-  comments in the headers are generated from it or point to it.
+- **L11. One registry of numbers.** Magics (unique across links), GPU link operations,
+  sensor numbers and capability bits are allocated in one description file, from which the
+  C++, Java, JavaScript and Python constants are generated. The description is the
+  contract; the comments in the headers are generated from it or point to it. A range of
+  each number space is reserved for forks and experiments, and a number is moved into the
+  shared range when its record is accepted here. This comes first in the order of work:
+  every month without it adds collisions that someone has to renumber.
 - **L12. One argument.** `--link NAME=TRANSPORT:ADDRESS`, for example
   `--link panel=unix:/path/panel.sock` or `--link battery=tcp:127.0.0.1:27050`. The
-  existing arguments stay as aliases.
+  existing arguments stay as aliases. The address forms follow the ones carryseed already
+  uses for its GPU link: `tcp:HOST:PORT` and `vsock:CID:PORT`.
 - **L13. Transport independence.** A link is defined over an ordered, reliable byte
   stream or packet sequence. Transports: Unix socket, TCP, vsock (for a microVM), and
   whatever a WebAssembly substrate offers as a socket. Nothing in a record depends on the

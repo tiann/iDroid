@@ -113,7 +113,7 @@ Clauses are numbered so that tests and pull requests can cite them.
 | Android kernel, adb shell | Development boots (`IDROID_TARGET=shell`). |
 | Native arm64 Linux | `IDROID_TARGET=local`. Linux 5.13 or later with PAuth, 4.19 without. |
 | Docker on arm64 Linux or an Apple Silicon Mac | S10: `seccomp=unconfined`. |
-| Linux in a microVM (krun) | Community fork. S13 applies to how the root is shared with the VM. |
+| Linux in a microVM (libkrun on Apple's Hypervisor framework) | [carryseed](https://github.com/everettjf/carryseed). `ikernel` runs unchanged in the VM. S13 is met with the root on a disk image. Host links cross the boundary over vsock. |
 | unkernel + kwemu (WebAssembly) | Experimental, branch `browser-unkernel`. Built against musl. S2 to S5 are the emulator's to meet; S13 needs the root as a block device. |
 
 ## Planned
@@ -125,3 +125,9 @@ Clauses are numbered so that tests and pull requests can cite them.
   is supported at a tier ([../layers.md](../layers.md)) only while both pass on it.
 - **CPU features from the target profile** rather than from the machine `fwprep` runs on,
   for substrates where the two differ.
+- **S25. Guest RAM the host can map**, for hardware rendering across a virtual machine
+  boundary ([gpu.md](gpu.md), G12). The virtual machine monitor backs the guest's RAM with a
+  shared memory object, the guest kernel provides huge pages, and `ikernel` can read a
+  page's physical address (`/proc/self/pagemap`, which needs privilege inside the virtual
+  machine, an exception to S23 there). carryseed patches libkrun for the first.
+  Optional: without it the substrate is still valid, with copied frames only.

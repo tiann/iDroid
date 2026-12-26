@@ -77,7 +77,7 @@ A running system is one choice per layer. The ones known today:
 | Android phone | Android kernel | Unix sockets in the app's directory | metal2vulkan | `app/` | this repository |
 | Development boot | Android kernel (adb shell) | TCP on loopback | metal2vulkan | `tools/panel.py` | this repository |
 | arm64 Linux | Linux | TCP on loopback | none yet in tree | `tools/panel.py` | `IDROID_TARGET=local` |
-| Apple Silicon Mac | Linux in krun | across the VM boundary | Metal to Metal | macOS app | community fork |
+| Apple Silicon Mac | Linux in a libkrun microVM | vsock | reims-vgpu's Metal platform | Swift app | [carryseed](https://github.com/everettjf/carryseed) |
 | Web browser | unkernel + kwemu | `vm.connect` | AIR to WGSL on WebGPU | web page | branch `browser-unkernel`, experimental |
 
 ## Target profile (planned)
@@ -95,7 +95,7 @@ both `fwprep` and `ikernel`, with three parts:
 
 ## Support tiers
 
-What each tier is held to. The per-substrate test runs that tiers 2 and 3 rest on are step 6
+What each tier is held to. The per-substrate test runs that tiers 2 and 3 rest on are step 7
 of the order of work below; until they exist, only tier 1 is enforced.
 
 | Tier | Target | Meaning |
@@ -109,16 +109,21 @@ of the order of work below; until they exist, only tier 1 is enforced.
 Each step stands alone and is useful without the next.
 
 1. **Contracts written down** (this document and `docs/contracts/`). No code moves.
-2. **Link handshake**: version and capability words on every link, and one `--link`
-   argument in place of one argument per socket ([links.md](contracts/links.md)).
-3. **`gpu-host` split** into command stream decoder, translator and presenter
-   ([gpu.md](contracts/gpu.md)). The largest piece of real work.
-4. **Platform interface inside `ikernel`**, starting with trap entry and guest memory
+2. **Number registry**: one description file for magics, GPU link operations, sensor
+   numbers and capability bits, with ranges reserved for forks
+   ([links.md](contracts/links.md), L11). First, because `main` and a fork have already
+   given the same numbers different meanings.
+3. **Link handshake**: version and capability words on every link, and one `--link`
+   argument in place of one argument per socket.
+4. **GPU seams** ([gpu.md](contracts/gpu.md)): the presenter interface in
+   `gpu/host/display_out.hpp` freed of Android types; the patch series able to carry more
+   than one reims-vgpu platform; the GPU link over a stream with memory named by address.
+5. **Platform interface inside `ikernel`**, starting with trap entry and guest memory
    access, then wait/wake and the arena ([platform.md](contracts/platform.md)).
-5. **Target profile**, above.
-6. **Conformance tests**: `tests/abi` and `scripts/test-guest.sh` run per substrate; a
+6. **Target profile**, above.
+7. **Conformance tests**: `tests/abi` and `scripts/test-guest.sh` run per substrate; a
    reference host checks any backend against the link contract.
-7. **Directory moves** (`kernel/core`, `kernel/dev`, `kernel/platform`; `app/` to
+8. **Directory moves** (`kernel/core`, `kernel/dev`, `kernel/platform`; `app/` to
    `hosts/android/`). Mechanical, and it conflicts with every open pull request, so it is
    done last and in a quiet window.
 

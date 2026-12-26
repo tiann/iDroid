@@ -76,8 +76,8 @@ These are what a host on another system replaces.
 
 ## Planned
 
-`gpu-host` becomes three parts with two interfaces between them. The GPU link (G2) does not
-change.
+The forks show where the seams already are, so little of this is new design. The GPU link's
+operations (G2) do not change; its framing and memory do (G12).
 
 ```
    GPU link  ->  [ device core ]  ->  Translator  ->  host GPU
@@ -87,34 +87,47 @@ change.
 
 - **G9. Device core.** The link's server, client and region bookkeeping, shared events,
   the surface cache. No graphics API and no window system. Shared by every host.
-- **G10. Translator interface.** What the device core needs from whatever executes the
-  commands: create the device and report its record (G3), execute a client's work, import a
-  surface's pages as a texture, signal an event. Implementations:
+  `gpu/host/gpu-host.cpp` is close to this already: it is plain POSIX apart from what it
+  includes for the display.
+- **G10. The translator interface is reims-vgpu's `Platform` trait.** The library's core
+  is generic over one trait whose methods mirror Metal's
+  (`crates/reims-vgpu-vulkan/src/core/platform.rs`, with `ApiPlatform` in
+  `crates/reims-vgpu/src/platform.rs` for guest memory, the display's images and block
+  sources). A translator is an implementation of it. iDroid does not define an interface of
+  its own here. What is planned is that the patch series can carry more than one platform
+  and the build selects one.
 
   | Translator | Host graphics API | State |
   | --- | --- | --- |
-  | metal2vulkan | Vulkan (Android, Linux) | in tree |
-  | Metal to Metal | Metal (macOS) | community fork |
-  | AIR to WGSL | WebGPU (browser) | experimental, branch `browser-unkernel` |
+  | metal2vulkan (the library's Vulkan platform) | Vulkan (Android, Linux) | in tree |
+  | A Metal platform | Metal (macOS) | [carryseed](https://github.com/everettjf/carryseed): restores the Metal platform upstream once had and ports it to the current core |
+  | AIR to WGSL | WebGPU (browser) | experimental, branch `browser-unkernel`. It decodes the command stream in JavaScript and does not go through the trait |
 
-- **G11. Presenter interface.** Take a surface for a swap, show it, say when it reached the
-  glass, give it back; report the screen's refresh period; say whether pictures are being
-  taken at all. A presenter declares whether it is zero-copy or copies.
+- **G11. The presenter is what `gpu/host/display_out.hpp` does.** Take a surface for a
+  swap, show it, say when it reached the glass, give it back; report the screen's refresh
+  period; say whether pictures are being taken at all. A presenter declares whether it is
+  zero-copy or copies. Planned: that file's interface is written down and kept free of
+  Android types, so that another presenter is another file.
 
   | Presenter | Buffer | State |
   | --- | --- | --- |
   | Android | `AHardwareBuffer` to SurfaceFlinger, over the display link | in tree |
-  | macOS | IOSurface on a `CAMetalLayer` | community fork |
+  | macOS | a `CAMetalLayer` in the app's window | carryseed (`display_out_mac.mm`) |
   | Linux desktop | dmabuf to a Wayland compositor | none yet |
   | Browser | a canvas's WebGPU texture | experimental |
   | None | copied frames on the panel link (G5) | in tree |
 
 - **G12. Memory across a boundary.** Where the GPU host is not on `ikernel`'s kernel (a
   microVM, a browser), G4 cannot be met by passing descriptors. The region and the surface
-  RAM then come from memory both sides can already reach (a region shared with the virtual
-  machine, a `SharedArrayBuffer`), and the link names it by offset. This is a capability
-  of the link ([links.md](links.md), L14). A substrate with no shared memory at all gets
-  the copying path and no in-place surfaces.
+  RAM then lie in memory both sides can already map, and the link names them by address or
+  offset in place of a descriptor. carryseed does this: the virtual machine's RAM is one
+  shared memory object that the GPU host maps too, `ikernel` takes the region and the
+  surface RAM from huge pages and sends their guest-physical addresses in `kHello`, and the
+  link runs over a stream (`tcp:` or `vsock:`) with a fixed header before each payload. In a
+  browser the same memory is a `SharedArrayBuffer`. This requires a virtual machine monitor
+  that hands out the guest's RAM ([substrate.md](substrate.md)), and is a capability of the
+  link ([links.md](links.md), L14). A substrate with no shared memory at all gets the
+  copying path and no in-place surfaces.
 - **G13. No build-time switches for a host in shared code.** A translator or presenter is
   selected by what is linked and by the target profile, not by `#ifdef` in the device core.
 - **G14. Driver workarounds stay in their translator.** A fix for a Vulkan driver lives in
