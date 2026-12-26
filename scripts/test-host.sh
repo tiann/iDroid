@@ -132,6 +132,7 @@ HOST_TESTS="
   isacompattest
   rcpc2test
   panelreadtest
+  panelclientstest
   logtest
   displaysockettest
   regiontest
@@ -328,6 +329,7 @@ if [ -x "$CXX" ]; then
   link_test isacompattest  -Wl,--wrap=getauxval tests/host/isacompattest.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test rcpc2test      -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
+  link_test panelclientstest tests/host/panelclientstest.cpp
   link_test logtest        tests/host/logtest.cpp "$OBJ/log.o"
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
@@ -598,6 +600,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/panelreadtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/panelreadtest.cpp -o build/host/panelreadtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/panelclientstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/panelclientstest.cpp -o build/host/panelclientstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/displaysockettest ]; then
   "${CXX_HOST:-c++}" -std=gnu++17 -O2 -Wall -Wextra -Werror \
