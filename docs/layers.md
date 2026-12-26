@@ -109,10 +109,10 @@ of the order of work below; until they exist, only tier 1 is enforced.
 Each step stands alone and is useful without the next.
 
 1. **Contracts written down** (this document and `docs/contracts/`). No code moves.
-2. **Number registry**: one description file for magics, GPU link operations, sensor
-   numbers and capability bits, with ranges reserved for forks
-   ([links.md](contracts/links.md), L11). First, because `main` and a fork have already
-   given the same numbers different meanings.
+2. **Number registry**: one file that allocates magics, GPU link operations and sensor
+   numbers, with ranges reserved for forks ([links.md](contracts/links.md), L11). First,
+   because `main` and a fork have already given the same numbers different meanings. Done:
+   [contracts/numbers.toml](contracts/numbers.toml), checked in CI.
 3. **Link handshake**: version and capability words on every link, and one `--link`
    argument in place of one argument per socket.
 4. **GPU seams** ([gpu.md](contracts/gpu.md)): the presenter interface in

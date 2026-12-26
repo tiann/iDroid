@@ -78,6 +78,20 @@ These are facts about the present, and the reason for the planned work below.
   machine or a browser boundary as they are.
 - **The battery link carries three unrelated things** (battery, location, cellular).
 
+### The registry of numbers
+
+- **L11. Numbers are allocated in [numbers.toml](numbers.toml)** before a source file uses
+  them: record magics, GPU link operations (`kernel/gpu_link.h`, `enum Op`) and panel sensor
+  numbers (`kernel/hostlink.h`, `enum Sensor`). `tests/host/test_link_numbers.py` checks the
+  sources against it in CI: a number the registry lacks, a number given twice, or a magic
+  whose value is not its four characters fails.
+- **A new magic is unique across all links.** The three that are shared today (`IDTS`,
+  `IDPT`, `IDTM`) are listed as legacy and no more are added.
+- **Each space has a private range** for forks and experiments, which the registry never
+  allocates from: magics that begin with `IX` (shared ones begin with `ID`), GPU link
+  operations `0x1000` to `0x1fff`, sensor numbers 128 to 255. A private number moves into
+  the shared range when its record is accepted here.
+
 ### Checks that exist
 
 `tests/host`: `test_panel_*.py`, `panelreadtest.cpp`, `audiolinktest.cpp`,
@@ -98,13 +112,9 @@ working with one that has it. New behaviour is negotiated, never assumed.
 - **L10. Unknown records are skipped.** New records carry their length, so a peer that
   does not know a magic passes over it. Ending the connection is reserved for a malformed
   stream.
-- **L11. One registry of numbers.** Magics (unique across links), GPU link operations,
-  sensor numbers and capability bits are allocated in one description file, from which the
-  C++, Java, JavaScript and Python constants are generated. The description is the
-  contract; the comments in the headers are generated from it or point to it. A range of
-  each number space is reserved for forks and experiments, and a number is moved into the
-  shared range when its record is accepted here. This comes first in the order of work:
-  every month without it adds collisions that someone has to renumber.
+- **Generated constants.** The C++, Java, JavaScript and Python constants are generated
+  from the registry (L11), in place of being written by hand and checked against it. The
+  registry also takes capability bits (L9) and record lengths (L10) as those arrive.
 - **L12. One argument.** `--link NAME=TRANSPORT:ADDRESS`, for example
   `--link panel=unix:/path/panel.sock` or `--link battery=tcp:127.0.0.1:27050`. The
   existing arguments stay as aliases. The address forms follow the ones carryseed already
