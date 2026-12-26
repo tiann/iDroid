@@ -1472,8 +1472,8 @@ public class MainActivity extends Activity {
     }
 
     private final VolumeKeys volumeKeys = new VolumeKeys() {
-        @Override void delay(boolean start) {
-            if (start) volumeHandler.postDelayed(this, CHORD_MS);
+        @Override void delay(long ms) {
+            if (ms >= 0) volumeHandler.postDelayed(this, ms);
             else volumeHandler.removeCallbacks(this);
         }
         @Override void key(int usage, boolean down) { link.key(usage, down); }
