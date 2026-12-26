@@ -617,7 +617,12 @@ final class Kernel {
         // The processes are ending, not ended: the new device's system starts once the old
         // one's panel link is gone (its own socket), not beside the old one's last moments.
         awaitPanelGone(c);
+        Device previous = Device.current(c);
         Device.select(c, d);
+        if (Device.current(c) != previous) {
+            FirmwareDownload.status.phase = FirmwareDownload.Phase.IDLE;
+            FirmwareInstall.status.phase = FirmwareInstall.Phase.IDLE;
+        }
     }
 
     static synchronized void offline(Context c) throws IOException {
