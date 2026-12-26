@@ -74,6 +74,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
+#include "sysv_msg.h"
 #include "sysv_sem.h"
 #include "sysv_shm.h"
 #include "threads.h"
@@ -4206,6 +4207,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(msync(reinterpret_cast<void*>(addr), len, how));
     }
 
+    case B_msgget: return sysv_msg::get(static_cast<int32_t>(a[0]), static_cast<int>(a[1]));
+    case B_msgsnd: case B_msgsnd_nocancel:
+      return sysv_msg::send(static_cast<int>(a[0]), a[1], a[2], static_cast<int>(a[3]));
+    case B_msgrcv: case B_msgrcv_nocancel:
+      return sysv_msg::receive(static_cast<int>(a[0]), a[1], a[2], static_cast<int64_t>(a[3]),
+                               static_cast<int>(a[4]));
+    case B_msgctl: return sysv_msg::control(static_cast<int>(a[0]), static_cast<int>(a[1]), a[2]);
     case B_semget: return sysv_sem::get(a[0], a[1], a[2]);
     case B_semctl: return sysv_sem::control(a[0], a[1], a[2], a[3]);
     case B_semop: return sysv_sem::operate(a[0], a[1], a[2]);

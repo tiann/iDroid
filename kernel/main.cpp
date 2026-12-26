@@ -46,6 +46,7 @@
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
+#include "sysv_msg.h"
 #include "sysv_sem.h"
 #include "sysv_shm.h"
 #include "proc.h"
@@ -386,6 +387,7 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  sysv_msg::init();
   sysv_sem::init();
   sysv_shm::init();
   proc::load_tweak_daemons();
