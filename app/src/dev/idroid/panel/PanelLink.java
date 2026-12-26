@@ -540,7 +540,8 @@ final class PanelLink {
                         int panelH = (c >>> 16) & 0x7FFF;
                         boolean visible = (c & 0x80000000) != 0;
                         listener.onCursorPos(x, y, w, hPx, panelW, panelH, visible);
-                    } else if (!linkMagic(magic)) {
+                    } else if (magic == FRAME || magic == CURSOR_IMAGE || !linkMagic(magic)) {
+                        // No record, or a picture of a size that is none: its pixels may follow.
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
                     // Else a record of a newer ikernel's: its 16 bytes are passed over. One

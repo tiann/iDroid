@@ -83,9 +83,11 @@ These are facts about the present, and the reason for the planned work below.
 
 - **L10. On the panel link, a record a peer does not know is passed over** and the
   connection stays: 20 bytes from a client, a 16-byte header from `ikernel`
-  (`link_magic` in `kernel/panel_reader.h`, `PanelLink.java`, `tools/panel.py`). It is
+  (`link_magic` in `kernel/panel_reader.h`, `PanelLink.java`, `CompanionRemote.java`,
+  `tools/panel.py`). It is
   taken for a record where its magic is a link's: `I`, then three of `A`-`Z` and `0`-`9`.
-  Bytes that are no record end the connection. Two rules follow for new records: one from
+  Bytes that are no record end the connection, and so does a known record that is
+  malformed (a frame of a size that is none), since its payload may follow. Two rules follow for new records: one from
   a client is 20 bytes, and one from `ikernel` with a payload after its header is sent only
   to a client that asked for it.
 - **A peer from before this ends the connection on an unknown record**, in both
@@ -123,7 +125,9 @@ working with one that has it. New behaviour is negotiated, never assumed.
   and a word of capability bits. `ikernel` answers with its own, and only to a client that
   sent one, so a client that sends none sees today's behaviour. A server from before L10
   ends the connection on the hello; the client then connects again without it and treats
-  the server as version 0, as the GPU link asks an older host again in the older form.
+  the server as version 0, as the GPU link asks an older host again in the older form. A
+  server with L10 but no hello passes over it and says nothing, so a client does not wait
+  for the answer: the server is version 0 until its hello arrives.
   Capabilities replace the opt-in records and the ask-again probes over time.
 - **L10 on the other links.** The battery, torch and Wi-Fi links skip unknown records as
   the panel link does. New records carry their length, so that one with a payload can be
