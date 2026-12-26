@@ -4,8 +4,10 @@
 // descriptors (through a host epoll), on plain kqueues and on the process's workqueue
 // kqueue, whose events are delivered to workqueue threads (WQ_FLAG_THREAD_KEVENT).
 #pragma once
+#include <atomic>
 #include <cstdint>
 
+#include "shm.h"
 #include "trap.h"
 
 namespace idroid::kevent {
@@ -86,5 +88,24 @@ bool workq_pending(bool manager);
 
 // Logs this process's last delivered events and recent changes (for crash reports).
 void dump_recent();
+
+// Darwin <sys/mount.h> VQ_* bits delivered by EVFILT_FS.
+constexpr uint32_t VQ_MOUNT = 0x0008, VQ_UNMOUNT = 0x0010, VQ_UPDATE = 0x0100;
+struct FsEvents {
+  std::atomic<uint32_t> seq;
+  std::atomic<uint32_t> mounts;
+  std::atomic<uint32_t> unmounts;
+  std::atomic<uint32_t> updates;
+};
+inline void post_fs_events(FsEvents* fe, uint32_t flags) {
+  if (!fe || !flags) return;
+  if (flags & VQ_MOUNT) fe->mounts.fetch_add(1, std::memory_order_release);
+  if (flags & VQ_UNMOUNT) fe->unmounts.fetch_add(1, std::memory_order_release);
+  if (flags & VQ_UPDATE) fe->updates.fetch_add(1, std::memory_order_release);
+  fe->seq.fetch_add(1, std::memory_order_acq_rel);
+  shm::futex_wake_all(&fe->seq);
+}
+void set_fs_events(FsEvents* events);
+void post_fs_event(uint32_t flags);
 
 }  // namespace idroid::kevent

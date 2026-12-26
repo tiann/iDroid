@@ -16,6 +16,9 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace kevent {
+struct FsEvents;
+}
 }
 
 namespace idroid::trap {
@@ -130,17 +133,21 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
 // cannot be told about (/proc unreadable) is kept.
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
                uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending = false,
-               const char* token = nullptr);
+               const char* token = nullptr, const char* backing = nullptr);
+bool volume_backing(const char* on, char* out, size_t cap);
+int volume_backing_refs(const char* backing);
 bool publish_volume(int32_t fsid);
 bool cancel_volume(int32_t fsid);
 // The attached volumes (hdiutil info): at most cap of them, and how many.
 struct AttachedVolume {
   char on[256], image[1024];
   int32_t fsid;
+  int disk;
   uint64_t size;
 };
 int list_volumes(AttachedVolume* out, int cap);
 bool remove_volume(const char* on);
+kevent::FsEvents* fs_events();
 // An attach or eject is about to make (or move a volume into) a hidden folder of /Volumes
 // (diskimage::in_hidden_folder), and it is gone again: while one may be there, a descriptor's
 // file is looked at by the read-only checks too (read_only_folders). Their paths are read-only
@@ -200,6 +207,7 @@ class VolumeAccess {
  private:
   int volume_ = -1, slot_ = -1;
   uint64_t generation_ = 0;
+  bool is_backing_ = false;
   bool allowed_ = true;
 };
 
@@ -216,6 +224,16 @@ bool on_attached_volume(const char* host_path);
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
+// Device number from a resolved guest path directly (preserves the originating alias when
+// multiple mount points share a cached backing directory).
+int32_t volume_dev_for_guest(const char* guest_path, bool* at_root = nullptr);
+// Whether host_path lies inside the shared backing directory of the attached volume fsid.
+bool volume_backing_matches(int32_t fsid, const char* host_path);
+// Per-descriptor originating mount tracking for files opened through shared-backing aliases.
+void note_fd_volume(int fd, const char* guest_path);
+void dup_fd_volume(int from, int to);
+void forget_fd_volume(int fd);
+void reset_fd_volumes_after_fork();
 // Whether the file at host_path answers to fsid: the device it reports (volume_dev), or, for
 // a file on a Mac's firmlinked trees (/Users, /Applications, ...), also the Data volume's own
 // fsid, which statfs and ATTR_CMNEXT_REALFSID give for it.

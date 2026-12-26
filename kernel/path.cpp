@@ -55,14 +55,6 @@ void pop(char* p, size_t* len) {
   p[*len] = 0;
 }
 
-bool to_host(const char* guest, char* host) {
-  size_t n = strlen(guest);
-  if (g_root_len + n + 1 > kMax) return false;
-  memcpy(host, g_root, g_root_len);
-  memcpy(host + g_root_len, guest, n + 1);
-  return true;
-}
-
 constexpr size_t kSysCacheSlots = 1024;
 struct alignas(64) SysCacheSlot {
   std::atomic_flag busy{};
@@ -239,6 +231,24 @@ void maybe_invalidate_sys_cache_host(const char* host_path) {
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
 
+bool (*g_volume_to_host)(const char* guest, char* host) = nullptr;
+bool (*g_volume_host_to_guest)(const char* host, char* guest) = nullptr;
+int (*g_fd_volume_host_to_guest)(int fd, const char* host, char* guest, int32_t* stale_fsid) = nullptr;
+
+bool to_host(const char* guest, char* host) {
+  if (g_volume_to_host && g_volume_to_host(guest, host)) return true;
+  size_t n = strlen(guest);
+  if (g_root_len + n + 1 > kMax) return false;
+  memcpy(host, g_root, g_root_len);
+  memcpy(host + g_root_len, guest, n + 1);
+  return true;
+}
+
+bool host_to_guest(const char* host_path, char* guest_out) {
+  if (!host_path || !guest_out) return false;
+  if (g_volume_host_to_guest && g_volume_host_to_guest(host_path, guest_out)) return true;
+  return strip_root(host_path, guest_out);
+}
 void set_shm_parent(const char* dir) {
   char abs[kMax];
   snprintf(g_shm, sizeof g_shm, "%s/.ikernel-shm", realpath(dir, abs) ? abs : dir);
@@ -310,7 +320,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (g_direct_lookup && !no_link_anywhere &&
       direct_lookup(pending, plen, follow_last, tmp, st_out, have_st)) {
     if (guest_out) memcpy(guest_out, pending, plen + 1);
-    memcpy(host_out, tmp, g_root_len + plen + 1);
+    memcpy(host_out, tmp, strlen(tmp) + 1);
     ILOG(kPath, "path %s -> %s", pending, host_out);
     return 0;
   }
@@ -481,7 +491,13 @@ int fd_guest_path(int fd, char* out, char* sealed_host) {
   if (n <= 0) return darwin::EBADF_;
   if (n == sizeof host) return darwin::ENAMETOOLONG_;
   host[n] = 0;
-  const bool rooted = strip_root(host, out);
+  bool rooted = false;
+  if (g_fd_volume_host_to_guest) {
+    int vres = g_fd_volume_host_to_guest(fd, host, out, nullptr);
+    if (vres < 0) return darwin::EBADF_;
+    rooted = vres > 0;
+  }
+  if (!rooted) rooted = host_to_guest(host, out);
   if (!rooted) strcpy(out, host);
   if (sealed_host) {
     // The kernel's path to an open directory is already canonical. Keep
@@ -531,8 +547,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 }
 
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base) {
-  return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
+                 bool* have_st, const char* base, char* guest_out) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, false, st_out, have_st);
 }
 
 namespace {

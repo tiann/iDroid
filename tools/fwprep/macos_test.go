@@ -668,3 +668,30 @@ func TestPruneMacLaunchDirRetriesDisabledJobs(t *testing.T) {
 		t.Errorf("disabled directory after retry: %v", err)
 	}
 }
+
+func TestMacDisk0AutoDiskMountFalse(t *testing.T) {
+	reg := buildMacRegistry(identityTestTree("MacBookAir10,1"))
+	var disk0 *regNode
+	var visit func(n *regNode)
+	visit = func(n *regNode) {
+		if n.class == "IOMedia" {
+			if bsd, idx := n.props.get("BSD Name"); idx >= 0 && bsd == vStr("disk0") {
+				disk0 = n
+				return
+			}
+		}
+		for _, c := range n.children {
+			visit(c)
+			if disk0 != nil {
+				return
+			}
+		}
+	}
+	visit(reg)
+	if disk0 == nil {
+		t.Fatal("disk0 IOMedia not found in macOS registry")
+	}
+	if adm, idx := disk0.props.get("autodiskmount"); idx < 0 || adm != vBool(false) {
+		t.Fatalf("disk0 autodiskmount = %#v (idx=%d), want vBool(false)", adm, idx)
+	}
+}

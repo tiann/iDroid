@@ -346,6 +346,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
 			{"Content", vStr("GUID_partition_scheme")}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
 			{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
+			{"autodiskmount", vBool(false)},
 			// DiskArbitration takes a disk's icon from the media or the drivers above it.
 			{"IOMediaIcon", vDict{
 				{"CFBundleIdentifier", vStr("com.apple.iokit.IOStorageFamily")},

@@ -99,6 +99,7 @@ bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
 void net_fd_closed(int) {}
 void necp_duplicated(int, int) {}
+void forget_fd_volume(int) {}
 void note_exec_pipe(int) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
