@@ -592,7 +592,7 @@ struct ShmDiskImages {
   uint32_t event_seq;
   uint32_t next_slot;
   DiskEvent events[64];
-  DiskMatcher matchers[32];
+  DiskMatcher matchers[128];
   DiskSlot slots[kMaxDiskImages];
 };
 ShmDiskImages* g_disk_images = nullptr;
@@ -892,6 +892,13 @@ void add_disk_images() {
     a.arr.push_back(std::move(e));
     return a;
   };
+  auto media_icon = [&]() {
+    Value d;
+    d.t = Value::kDict;
+    d.dict = {{"CFBundleIdentifier", str("com.apple.iokit.IOStorageFamily")},
+              {"IOBundleResourceFile", str("Internal.icns")}};
+    return d;
+  };
   auto make_node = [&](int par, const char* name, const char* cls, std::vector<std::string> chain,
                        Value props, int8_t slot, uint8_t role) -> int {
     int idx = static_cast<int>(g_nodes.size());
@@ -942,6 +949,7 @@ void add_disk_images() {
     dev_props.dict = {{"IOClass", str("AppleDiskImageDevice")},
                       {"IOProviderClass", str("AppleDiskImagesController")},
                       {"IOUserClientClass", str("DIDeviceIOUserClient")},
+                      {"IOMediaIcon", media_icon()},
                       {"Device Characteristics", std::move(dev_chars)},
                       {"Protocol Characteristics", std::move(proto_chars)}};
     int dev_idx = make_node(
@@ -972,6 +980,8 @@ void add_disk_images() {
                         {"Preferred Block Size", num(4096)},
                         {"BSD Major", num(1)},
                         {"BSD Minor", num(minor_base)},
+                        {"BSD Unit", num(static_cast<uint64_t>(dnum))},
+                        {"IOMediaIcon", media_icon()},
                         {"Size", num(0)}};
     int whole_idx = make_node(drv_idx, "Apple disk image Media", "IOMedia", media_chain,
                               std::move(whole_props), static_cast<int8_t>(s), 3);
@@ -990,6 +1000,7 @@ void add_disk_images() {
                         {"Preferred Block Size", num(4096)},
                         {"BSD Major", num(1)},
                         {"BSD Minor", num(minor_base + 1)},
+                        {"BSD Unit", num(static_cast<uint64_t>(dnum))},
                         {"Size", num(0)}};
     int slice_idx = make_node(whole_idx, "Apple_APFS", "IOMedia", media_chain,
                               std::move(slice_props), static_cast<int8_t>(s), 4);
@@ -1011,6 +1022,7 @@ void add_disk_images() {
                       {"Whole", bl(false)},
                       {"Leaf", bl(true)},
                       {"Content", str("41504653-0000-11AA-AA11-00306543ECAC")},
+                      {"Content Hint", str("41504653-0000-11AA-AA11-00306543ECAC")},
                       {"Writable", bl(false)},
                       {"Removable", bl(true)},
                       {"Ejectable", bl(true)},
@@ -1021,6 +1033,7 @@ void add_disk_images() {
                       {"Preferred Block Size", num(4096)},
                       {"BSD Major", num(1)},
                       {"BSD Minor", num(minor_base + 2)},
+                      {"BSD Unit", num(static_cast<uint64_t>(dnum))},
                       {"Role", strs("None")},
                       {"RoleValue", num(0)},
                       {"Size", num(0)},
@@ -1196,17 +1209,25 @@ bool eject_disk_image_slot(int slot) {
 bool disk_image_filter_relevant(const Value& m) {
   if (!identity::mac()) return false;
   auto ok_cls = [](const std::string& cls) {
-    return cls == "IOService" || cls == "IORegistryEntry" || cls == "OSObject" ||
-           cls == "IOStorage" || cls == "IOMedia" || cls == "AppleAPFSVolume" ||
+    return cls == "IOStorage" || cls == "IOMedia" || cls == "AppleAPFSVolume" ||
            cls == "AppleAPFSContainer" || cls == "AppleAPFSContainerScheme" ||
            cls == "IOPartitionScheme" || cls == "AppleDiskImageDevice" ||
            cls == "IOBlockStorageDevice" || cls == "IOBlockStorageDriver";
   };
-  if (const Value* p = m.get("IOProviderClass"))
-    if (p->t == Value::kString && !ok_cls(p->s)) return false;
-  if (const Value* c = m.get("IOClass"))
-    if (c->t == Value::kString && !ok_cls(c->s)) return false;
-  return true;
+  bool has_cls = false;
+  if (const Value* p = m.get("IOProviderClass")) {
+    if (p->t == Value::kString) {
+      if (!ok_cls(p->s)) return false;
+      has_cls = true;
+    }
+  }
+  if (const Value* c = m.get("IOClass")) {
+    if (c->t == Value::kString) {
+      if (!ok_cls(c->s)) return false;
+      has_cls = true;
+    }
+  }
+  return has_cls;
 }
 
 void add_virtual_services() {
@@ -1731,8 +1752,15 @@ void size_disk() {
   }
   // spaceattributiond resolves the boot container's root disk size by walking up parents
   // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
-  // Ensure existing registries also sit the whole physical disk beneath one.
+  // Ensure existing registries also sit the whole physical disk beneath one, and
+  // mark synthetic disk0 autodiskmount=false so diskarbitrationd does not probe it.
   if (whole_disk >= 0) {
+    if (identity::mac() && !g_nodes[whole_disk].props.get("autodiskmount")) {
+      Value b;
+      b.t = Value::kBool;
+      b.b = false;
+      set_prop(g_nodes[whole_disk].props, "autodiskmount", std::move(b));
+    }
     bool has_blk = false;
     for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
       if (conforms(g_nodes[p], "IOBlockStorageDevice")) { has_blk = true; break; }
@@ -6825,6 +6853,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               dm.used = true;
               dm.notifier = out.reply_notifier;
               memcpy(&dm.header, &header, sizeof header);
+            } else {
+              logf("ikernel: DiskImages2 matchers full");
             }
           }
         }
@@ -7239,6 +7269,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
           close_package(*conn);  // which its daemon sees as the client's end
         }
+        if (g_nodes[cn.node].disk_image_slot >= 0 && g_nodes[cn.node].disk_image_role == 1 && g_disk_images) {
+          const int slot = g_nodes[cn.node].disk_image_slot;
+          bool owned = false;
+          {
+            shm::Hold dhold(g_disk_images->lock);
+            owned = g_disk_images->slots[slot].daemon_host_pid == getpid();
+          }
+          if (owned) eject_disk_image_slot(slot);
+        }
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
@@ -7599,9 +7638,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             for (int i = 0; i < kMaxDiskImages; ++i) {
               DiskSlot& s = g_disk_images->slots[i];
               if (s.allocated && s.instance_id[0] && strcmp(s.instance_id, inst_id) == 0) {
-                bool alive = s.daemon_host_pid <= 0 ||
-                             kill(s.daemon_host_pid, 0) == 0 || errno != ESRCH;
-                if (alive) { chosen = i; is_new = 0; break; }
+                bool alive = s.active && s.daemon_host_pid > 0 &&
+                             (kill(s.daemon_host_pid, 0) == 0 || errno != ESRCH);
+                chosen = i;
+                is_new = alive ? 0 : 1;
+                break;
               }
             }
             if (chosen < 0) {
@@ -7615,7 +7656,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               for (int n = 0; n < kMaxDiskImages; ++n) {
                 int i = static_cast<int>((g_disk_images->next_slot + n) % kMaxDiskImages);
                 DiskSlot& s = g_disk_images->slots[i];
-                if (s.daemon_host_pid > 0 && kill(s.daemon_host_pid, 0) != 0 && errno == ESRCH) {
+                if (!s.active ||
+                    (s.daemon_host_pid > 0 && kill(s.daemon_host_pid, 0) != 0 && errno == ESRCH)) {
                   chosen = i;
                   break;
                 }
@@ -7730,12 +7772,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
-        static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140, 0x2};
-        if (idx >= std::size(kRoles) || (idx == kUserVolume && !identity::homeview())) {
-          out.ret = kIOReturnNotFound;
-          return true;
+        const Node& cont = g_nodes[cn.node];
+        uint16_t role = 0;
+        bool have_role = false;
+        if (idx < cont.children.size()) {
+          const int child = cont.children[idx];
+          if (child >= 0 && static_cast<size_t>(child) < g_nodes.size()) {
+            if (const Value* rv = g_nodes[child].props.get("RoleValue");
+                rv && rv->t == Value::kNumber) {
+              role = static_cast<uint16_t>(rv->num);
+              have_role = true;
+            }
+          }
         }
-        memcpy(obytes.data(), &kRoles[idx], 2);
+        if (!have_role) {
+          static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140, 0x2};
+          if (idx >= std::size(kRoles) || (idx == kUserVolume && !identity::homeview())) {
+            out.ret = kIOReturnNotFound;
+            return true;
+          }
+          role = kRoles[idx];
+        }
+        memcpy(obytes.data(), &role, 2);
       } else if (cls == "AppleAPFSContainer" && selector == 44) {
         // APFS volume-group membership lookup (APFS.framework -> DiskManagement / StorageKit):
         // 17-byte input is a 16-byte raw VolGroupUUID + u8 max_count (capped at 100);
