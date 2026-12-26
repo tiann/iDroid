@@ -11,8 +11,10 @@
 // to use the full allowed CPU mask.
 #pragma once
 
+#include <fcntl.h>
 #include <sched.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -32,6 +34,7 @@ struct Seams {
   int64_t (*now_ns)() = nullptr;
   int (*getaffinity)(pid_t pid, size_t size, cpu_set_t* mask) = nullptr;
   int (*setaffinity)(pid_t pid, size_t size, const cpu_set_t* mask) = nullptr;
+  bool (*read_online)(cpu_set_t* mask) = nullptr;
 };
 
 inline int64_t monotonic_ns() {
@@ -48,8 +51,33 @@ inline int sys_setaffinity(pid_t pid, size_t size, const cpu_set_t* mask) {
   return sched_setaffinity(pid, size, mask);
 }
 
+inline bool sys_read_online(cpu_set_t* mask) {
+  const int fd = open("/sys/devices/system/cpu/online", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[256];
+  size_t len = 0;
+  while (len < sizeof buf - 1) {
+    const ssize_t n = read(fd, buf + len, sizeof buf - 1 - len);
+    if (n > 0) {
+      len += static_cast<size_t>(n);
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      close(fd);
+      return false;
+    }
+  }
+  close(fd);
+  if (len == 0) return false;
+  buf[len] = '\0';
+  CPU_ZERO(mask);
+  int count = 0;
+  cpu_topo::parse_cpu_list(buf, mask, &count);
+  return count > 0;
+}
+
 inline Seams& seams() {
-  static Seams s{&monotonic_ns, &sys_getaffinity, &sys_setaffinity};
+  static Seams s{&monotonic_ns, &sys_getaffinity, &sys_setaffinity, &sys_read_online};
   return s;
 }
 
@@ -91,12 +119,65 @@ inline thread_local State tls_state;
 
 inline bool active() { return tls_state.active; }
 
+inline bool is_subset(const cpu_set_t& sub, const cpu_set_t& sup) {
+  cpu_set_t both{};
+  CPU_AND(&both, &sub, &sup);
+  return CPU_EQUAL(&both, &sub);
+}
+
+// True when `current` still reflects `expected_mask`, either unchanged (fast
+// path, no sysfs I/O) or narrowed solely by Linux CPU hotplug offlining.
+// Unrelated external cpuset/affinity changes (or all CPUs in `expected_mask`
+// going offline so the kernel already fell back) return false.
+inline bool still_our_placement(const cpu_set_t& current, const cpu_set_t& expected_mask,
+                                const Seams& s) {
+  if (CPU_EQUAL(&current, &expected_mask)) return true;
+  if (!s.read_online) return false;
+  cpu_set_t online{};
+  if (!s.read_online(&online)) return false;
+  cpu_set_t expected{};
+  CPU_AND(&expected, &expected_mask, &online);
+  return CPU_COUNT(&expected) > 0 && CPU_EQUAL(&current, &expected);
+}
+
+// Apply `requested` (a subset of topo.p_mask with >= 2 CPUs) and re-read
+// sched_getaffinity() to verify the effective placement still keeps at least 2
+// online P-cores. If hotplug shrinks the effective set during placement,
+// tighten to the remaining >= 2 P-cores or restore `saved` and abort. If an
+// unrelated external affinity change moved the thread outside `requested`,
+// leave it untouched and abort.
+inline bool apply_placement(cpu_set_t requested, const cpu_set_t& saved, const Seams& s,
+                            cpu_set_t* applied) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (s.setaffinity(0, sizeof requested, &requested) != 0) return false;
+    cpu_set_t effective{};
+    if (s.getaffinity(0, sizeof effective, &effective) != 0) {
+      s.setaffinity(0, sizeof saved, &saved);
+      return false;
+    }
+    if (!is_subset(effective, requested)) return false;
+    if (CPU_COUNT(&effective) < 2) {
+      s.setaffinity(0, sizeof saved, &saved);
+      return false;
+    }
+    if (CPU_EQUAL(&effective, &requested)) {
+      *applied = effective;
+      return true;
+    }
+    requested = effective;
+  }
+  s.setaffinity(0, sizeof saved, &saved);
+  return false;
+}
+
 inline void restore_mask(State& st, bool log_error) {
   if (!st.placed) return;
   const Seams& s = seams();
   cpu_set_t current{};
-  // Respect an intervening cpuset or affinity change from Android/cgroups.
-  if (s.getaffinity(0, sizeof current, &current) != 0 || CPU_EQUAL(&current, &st.fast)) {
+  // Respect an intervening cpuset or affinity change from Android/cgroups,
+  // while still restoring if our mask only shrank due to CPU hotplug offlining.
+  if (s.getaffinity(0, sizeof current, &current) != 0 ||
+      still_our_placement(current, st.fast, s)) {
     if (s.setaffinity(0, sizeof st.saved, &st.saved) != 0 && log_error)
       logf("launch-boost: cannot restore affinity (errno %d)", errno);
   }
@@ -115,9 +196,10 @@ inline bool begin_with(const cpu_topo::Info& topo, int64_t limit_ns = kLimitNs) 
   if (s.getaffinity(0, sizeof allowed, &allowed) != 0) return false;
   cpu_set_t fast{};
   if (!home_cores::choose(topo, allowed, &fast)) return false;
-  if (s.setaffinity(0, sizeof fast, &fast) != 0) return false;
+  cpu_set_t applied{};
+  if (!apply_placement(fast, allowed, s, &applied)) return false;
   st.saved = allowed;
-  st.fast = fast;
+  st.fast = applied;
   st.deadline_ns = s.now_ns() + limit_ns;
   st.active = true;
   st.placed = true;
@@ -155,7 +237,8 @@ class CloneGuard {
     if (!st.active || !st.placed) return;
     const Seams& s = seams();
     cpu_set_t current{};
-    if (s.getaffinity(0, sizeof current, &current) == 0 && !CPU_EQUAL(&current, &st.fast)) {
+    const bool have_current = s.getaffinity(0, sizeof current, &current) == 0;
+    if (have_current && !still_our_placement(current, st.fast, s)) {
       // External cpuset change superseded our placement: end cleanly without touching affinity.
       st.placed = false;
       st.active = false;
@@ -164,7 +247,13 @@ class CloneGuard {
     }
     if (s.setaffinity(0, sizeof st.saved, &st.saved) == 0) {
       st.placed = false;
-      reapply_ = true;
+      if (!have_current || CPU_COUNT(&current) >= 2) {
+        reapply_ = true;
+      } else {
+        // Hotplug already dropped us below 2 online P-cores; stay restored.
+        st.active = false;
+        st.deadline_ns = 0;
+      }
     }
   }
 
@@ -189,7 +278,16 @@ class CloneGuard {
       st.deadline_ns = 0;
       return;
     }
-    if (s.setaffinity(0, sizeof st.fast, &st.fast) == 0) {
+    cpu_set_t current{};
+    if (s.getaffinity(0, sizeof current, &current) == 0 &&
+        !still_our_placement(current, st.saved, s)) {
+      st.active = false;
+      st.deadline_ns = 0;
+      return;
+    }
+    cpu_set_t applied{};
+    if (apply_placement(st.fast, st.saved, s, &applied)) {
+      st.fast = applied;
       st.placed = true;
     } else {
       st.active = false;
