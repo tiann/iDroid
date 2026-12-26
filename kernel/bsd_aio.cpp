@@ -24,6 +24,7 @@
 
 #include "darwin.h"
 #include "shm.h"
+#include "signals.h"
 #include "gen/trap_names.inc"
 
 namespace idroid::bsd_aio {
@@ -327,6 +328,7 @@ Sys do_aio_suspend(uint64_t list_addr, int nent, uint64_t timeout_addr, const Op
     return Sys::fail(d::EFAULT_);
   }
 
+  ThreadHost* th = current_thread();
   while (true) {
     uint32_t seq;
     bool any_pending = false;
@@ -355,9 +357,15 @@ Sys do_aio_suspend(uint64_t list_addr, int nent, uint64_t timeout_addr, const Op
       return Sys::fail(d::EINVAL_);
     }
 
+    if (th) __atomic_store_n(&th->location_wait, &g_seq, __ATOMIC_RELEASE);
+    const bool stop = thread_ending() || (th && guest_signal_has_pending(th));
     bool interrupted = false;
-    bool woke = shm::wait(&g_seq, seq, left, &interrupted);
-    if (interrupted) return Sys::fail(d::EINTR_);
+    bool woke = !stop && shm::wait(&g_seq, seq, left, &interrupted);
+    if (th) __atomic_store_n(&th->location_wait, nullptr, __ATOMIC_RELEASE);
+    if (stop || thread_ending() || (th && guest_signal_has_pending(th))) {
+      return Sys::fail(d::EINTR_);
+    }
+    if (interrupted) continue;
     if (!woke && has_timeout) {
       // Re-check once in case a matching op completed as the timeout expired.
       shm::Hold h(g_lock);

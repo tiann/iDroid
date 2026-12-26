@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -20,10 +21,18 @@
 
 #include "../../kernel/bsd_aio.h"
 #include "../../kernel/darwin.h"
+#include "../../kernel/shm.h"
+#include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
 #include "../../kernel/gen/trap_names.inc"
 
 namespace idroid {
+static std::atomic<bool> g_thread_ending{false};
+static volatile sig_atomic_t g_sig_pending = 0;
+static ThreadHost g_fake_thread{};
+bool thread_ending() { return g_thread_ending.load(std::memory_order_acquire); }
+ThreadHost* current_thread() { return &g_fake_thread; }
+bool guest_signal_has_pending(ThreadHost*) { return g_sig_pending != 0; }
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -669,6 +678,184 @@ int main() {
     idroid::threads::g_blocking_leave = prev_leave;
     check(guard_enters >= 1 && guard_enters == guard_leaves,
           "aio_suspend enters and leaves BlockingGuard on constrained worker");
+  }
+
+  // 11. aio_suspend honors thread_ending and guest signals via location_wait while
+  // retrying across host-internal EINTR (e.g. thread_suspend).
+  {
+    static volatile sig_atomic_t usr1_hits = 0;
+    static volatile sig_atomic_t usr1_set_guest = 0;
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = [](int) {
+      ++usr1_hits;
+      if (usr1_set_guest) {
+        g_sig_pending = 1;
+        if (auto* w = __atomic_load_n(&g_fake_thread.location_wait, __ATOMIC_ACQUIRE)) {
+          w->fetch_add(1, std::memory_order_release);
+        }
+      }
+    };
+    sigemptyset(&sa.sa_mask);
+    const bool installed_sig = sigaction(SIGUSR1, &sa, &old_sa) == 0;
+    check(installed_sig, "aio_suspend signal test: install SIGUSR1 handler");
+
+    if (installed_sig) {
+      // Seed one in-flight gated write so aio_suspend has an active pending entry.
+      char gdata[] = "WAIT";
+      DarwinAiocb gcb = make_cb(fd, 80, gdata, 4);
+      uint64_t glist[1] = {ptr(&gcb)};
+      d::timespec_ long_ts{5, 0};
+
+      auto start_gated_write = [&](pthread_t* out_th) -> bool {
+        pthread_mutex_lock(&g_write_gate.mu);
+        g_write_gate.entered = false;
+        g_write_gate.release = false;
+        pthread_mutex_unlock(&g_write_gate.mu);
+        g_gate_addr.store(ptr(gdata), std::memory_order_release);
+        struct Arg { DarwinAiocb* cb; };
+        static Arg arg;
+        arg.cb = &gcb;
+        if (pthread_create(out_th, nullptr,
+                           [](void* p) -> void* {
+                             auto* a = static_cast<Arg*>(p);
+                             run(B_aio_write, ptr(a->cb));
+                             return nullptr;
+                           },
+                           &arg) != 0) {
+          g_gate_addr.store(0, std::memory_order_release);
+          return false;
+        }
+        pthread_mutex_lock(&g_write_gate.mu);
+        while (!g_write_gate.entered) pthread_cond_wait(&g_write_gate.cv, &g_write_gate.mu);
+        pthread_mutex_unlock(&g_write_gate.mu);
+        return true;
+      };
+      auto finish_gated_write = [&](pthread_t th) {
+        pthread_mutex_lock(&g_write_gate.mu);
+        g_write_gate.release = true;
+        pthread_cond_broadcast(&g_write_gate.cv);
+        pthread_mutex_unlock(&g_write_gate.mu);
+        pthread_join(th, nullptr);
+        g_gate_addr.store(0, std::memory_order_release);
+        run(B_aio_return, ptr(&gcb));
+      };
+
+      // 11a. thread_ending() returns EINTR immediately without sleeping.
+      pthread_t wth{};
+      if (start_gated_write(&wth)) {
+        g_thread_ending.store(true, std::memory_order_release);
+        auto tr = run(B_aio_suspend, ptr(glist), 1, ptr(&long_ts));
+        g_thread_ending.store(false, std::memory_order_release);
+        check(tr.err == d::EINTR_ && g_fake_thread.location_wait == nullptr,
+              "aio_suspend returns EINTR immediately when thread_ending");
+
+        // 11b. Guest signal arriving after pre-check (via BlockingGuard hook) wakes via location_wait.
+        static bool saw_loc = false;
+        saw_loc = false;
+        auto* prev_enter = idroid::threads::g_blocking_enter;
+        auto* prev_leave = idroid::threads::g_blocking_leave;
+        bool prev_worker = idroid::threads::t_constrained_worker;
+        idroid::threads::t_constrained_worker = true;
+        idroid::threads::g_blocking_enter = [](bool* active) {
+          *active = true;
+          if (auto* w = __atomic_load_n(&g_fake_thread.location_wait, __ATOMIC_ACQUIRE)) {
+            saw_loc = true;
+            g_sig_pending = 1;
+            w->fetch_add(1, std::memory_order_release);
+            shm::futex_wake_all(w);
+          }
+        };
+        idroid::threads::g_blocking_leave = [](bool) {};
+        g_sig_pending = 0;
+        timespec t0{}, t1{};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        auto wr = run(B_aio_suspend, ptr(glist), 1, ptr(&long_ts));
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        idroid::threads::t_constrained_worker = prev_worker;
+        idroid::threads::g_blocking_enter = prev_enter;
+        idroid::threads::g_blocking_leave = prev_leave;
+        g_sig_pending = 0;
+        const int64_t win_ms =
+            (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
+        check(wr.err == d::EINTR_ && saw_loc && win_ms < 1000 &&
+                  g_fake_thread.location_wait == nullptr,
+              "aio_suspend wakes via location_wait on check-to-sleep guest signal");
+
+        // 11c. Host-internal SIGUSR1 (no pending guest signal) retries until write finishes.
+        struct SigCtx { pthread_t target; bool release_write; };
+        SigCtx sctx{pthread_self(), true};
+        usr1_hits = 0;
+        usr1_set_guest = 0;
+        pthread_t sth{};
+        const bool spawned_host =
+            pthread_create(&sth, nullptr,
+                           [](void* p) -> void* {
+                             auto* c = static_cast<SigCtx*>(p);
+                             timespec dly{0, 15000000};
+                             nanosleep(&dly, nullptr);
+                             pthread_kill(c->target, SIGUSR1);
+                             if (c->release_write) {
+                               nanosleep(&dly, nullptr);
+                               pthread_mutex_lock(&g_write_gate.mu);
+                               g_write_gate.release = true;
+                               pthread_cond_broadcast(&g_write_gate.cv);
+                               pthread_mutex_unlock(&g_write_gate.mu);
+                             }
+                             return nullptr;
+                           },
+                           &sctx) == 0;
+        check(spawned_host, "aio_suspend signal test: spawn host-EINTR waker");
+        if (spawned_host) {
+          auto hr = run(B_aio_suspend, ptr(glist), 1, ptr(&long_ts));
+          pthread_join(sth, nullptr);
+          check(hr.err == 0 && usr1_hits >= 1 && g_fake_thread.location_wait == nullptr,
+                "aio_suspend ignores host-internal EINTR and completes once write finishes");
+        }
+        finish_gated_write(wth);
+      } else {
+        check(false, "aio_suspend signal test: start gated write");
+      }
+
+      // 11d. Pending guest signal via real SIGUSR1 interrupts 5 s aio_suspend promptly.
+      if (start_gated_write(&wth)) {
+        struct SigOnly { pthread_t target; };
+        SigOnly so{pthread_self()};
+        usr1_hits = 0;
+        usr1_set_guest = 1;
+        g_sig_pending = 0;
+        pthread_t sth2{};
+        const bool spawned_guest =
+            pthread_create(&sth2, nullptr,
+                           [](void* p) -> void* {
+                             auto* c = static_cast<SigOnly*>(p);
+                             timespec dly{0, 15000000};
+                             nanosleep(&dly, nullptr);
+                             pthread_kill(c->target, SIGUSR1);
+                             return nullptr;
+                           },
+                           &so) == 0;
+        check(spawned_guest, "aio_suspend signal test: spawn guest-signal waker");
+        if (spawned_guest) {
+          timespec t0{}, t1{};
+          clock_gettime(CLOCK_MONOTONIC, &t0);
+          auto gr = run(B_aio_suspend, ptr(glist), 1, ptr(&long_ts));
+          clock_gettime(CLOCK_MONOTONIC, &t1);
+          pthread_join(sth2, nullptr);
+          const int64_t g_ms =
+              (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
+          check(gr.err == d::EINTR_ && g_ms < 1000 && usr1_hits >= 1 &&
+                    g_fake_thread.location_wait == nullptr,
+                "aio_suspend returns EINTR promptly on pending guest signal");
+        }
+        g_sig_pending = 0;
+        usr1_set_guest = 0;
+        finish_gated_write(wth);
+      } else {
+        check(false, "aio_suspend signal test: start gated write for guest signal");
+      }
+
+      sigaction(SIGUSR1, &old_sa, nullptr);
+    }
   }
 
   close(fd);
