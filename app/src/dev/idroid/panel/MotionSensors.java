@@ -36,7 +36,7 @@ import android.view.WindowManager;
 final class MotionSensors implements SensorEventListener {
     static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4,
             ORIENTATION = PanelOutbox.ORIENTATION, AMBIENT_LIGHT = PanelOutbox.AMBIENT_LIGHT,
-            COMPASS_MOTION = PanelOutbox.COMPASS_MOTION;
+            COMPASS_MOTION = PanelOutbox.COMPASS_MOTION, HINGE = PanelOutbox.HINGE;
     // 200 Hz: faster needs HIGH_SAMPLING_RATE_SENSORS (Android 12), and iOS asks 100 at most.
     private static final int FASTEST_US = 5000;
     // Debounce slower non-zero ReportInterval step-downs so brief locationd subscriber bounces
