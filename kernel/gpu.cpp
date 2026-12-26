@@ -1157,26 +1157,56 @@ void event_port_gone(uint64_t name) {
 
 namespace {
 // The display's connection to the host: the thread that shows swaps is its only user.
-int g_display_fd = -1;
+std::atomic<int> g_display_fd{-1};
 int g_display_pid = 0;
 
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
+  int fd = g_display_fd.load(std::memory_order_relaxed);
   if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
-    if (g_display_fd >= 0) ::close(g_display_fd);
-    g_display_fd = -1;
+    if (fd >= 0) ::close(fd);
+    fd = -1;
+    g_display_fd.store(-1, std::memory_order_relaxed);
     g_display_pid = getpid();
   }
-  if (g_display_fd < 0) g_display_fd = dial();
-  if (g_display_fd < 0) return kIOReturnNotReady;
-  const int32_t r = plain_call(g_display_fd, op, in, out0);
+  if (fd < 0) {
+    fd = dial();
+    g_display_fd.store(fd, std::memory_order_relaxed);
+  }
+  if (fd < 0) return kIOReturnNotReady;
+  const int32_t r = plain_call(fd, op, in, out0);
   if (r == kIOReturnNotReady) {  // no answer, or the port names no event
-    ::close(g_display_fd);
-    g_display_fd = -1;
+    ::close(fd);
+    g_display_fd.store(-1, std::memory_order_relaxed);
   }
   return r;
 }
 }  // namespace
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  if (fd == g_host_pidfd || fd == g_display_fd.load(std::memory_order_relaxed)) return true;
+  {
+    std::lock_guard<std::mutex> hold(g_ram_lock);
+    if (fd == g_ram_fd) return true;
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    for (int f : g_plain_all)
+      if (f == fd) return true;
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (fd == g_region_fd) return true;
+    for (int f : g_idle)
+      if (f == fd) return true;
+    for (int f : g_busy)
+      if (f == fd) return true;
+    for (int f : g_connecting)
+      if (f == fd) return true;
+  }
+  return false;
+}
 
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
   return display_call(gpulink::kEventWait, {name, value, timeout_ms}) == 0;

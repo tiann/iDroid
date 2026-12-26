@@ -6,10 +6,12 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,8 +21,10 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "gpu.h"
 #include "identity.h"
+#include "iokit.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -197,7 +201,7 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
   if (fd < 0 || fd == self_dir_fd || fd == kLogFd) return true;
   if (target == caller) {
     return is_open_receiver(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
-           gpu::is_host_pidfd(fd) ||
+           gpu::is_internal_fd(fd) || iokit::is_internal_fd(fd) ||
            kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd);
   }
   return fd >= fileport::kPrivate;
@@ -712,6 +716,34 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 8:   // PROC_INFO_CALL_DIRTYCONTROL
       return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
+    case 17:    // PROC_INFO_CALL_SIGNAL_AUDITTOKEN
+    case 19: {  // PROC_INFO_CALL_SIGNAL_DELEGATE
+      const uint64_t expected = (call == 17) ? 32 : 64;
+      if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
+      uint32_t tok[8] = {};
+      if (!idroid::trap::copy_in(tok, buf, sizeof tok)) return Sys::fail(d::EFAULT_);
+      const int32_t target = static_cast<int32_t>(tok[5]);
+      if (target <= 0 || static_cast<uint32_t>(flavor) >= 32) return Sys::fail(d::EINVAL_);
+      if (proc::host_pid_of(target) <= 0 || tok[7] != 1) return Sys::fail(d::ESRCH_);
+      if (!proc::may_signal(target, flavor)) return Sys::fail(d::EPERM_);
+      int error = proc::signal_process(target, flavor);
+      return error ? Sys::fail(error) : Sys::ok();
+    }
+    case 18:    // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
+    case 20: {  // PROC_INFO_CALL_TERMINATE_DELEGATE
+      const uint64_t expected = (call == 18) ? 32 : 64;
+      if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
+      uint32_t tok[8] = {};
+      if (!idroid::trap::copy_in(tok, buf, sizeof tok)) return Sys::fail(d::EFAULT_);
+      const int32_t target = static_cast<int32_t>(tok[5]);
+      if (target <= 0) return Sys::fail(d::EINVAL_);
+      if (proc::host_pid_of(target) <= 0 || tok[7] != 1) return Sys::fail(d::ESRCH_);
+      if (target == caller) return Sys::fail(d::EPERM_);
+      if (!proc::may_signal(target, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
+      int error = proc::terminate_process(target);
+      if (error) return Sys::fail(error);
+      return Sys::ok(SIGKILL);
+    }
     case 5:   // SETCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
@@ -723,6 +755,37 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     default:
       ILOG(kMissing, "proc_info call %d flavor %d", call, flavor);
       return Sys::fail(d::ENOTSUP_);
+  }
+}
+
+void close_cloexec_fds() {
+  const int self = proc::self_pid();
+  std::vector<int> to_close;
+  auto collect = [&](int fd, int skip) {
+    if (is_hidden_fd(self, self, fd, skip)) return;
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0 && (fl & FD_CLOEXEC)) to_close.push_back(fd);
+  };
+  if (DIR* dir = opendir("/proc/self/fd")) {
+    const int skip = dirfd(dir);
+    while (dirent* ent = readdir(dir)) {
+      int fd = -1;
+      if (!parse_fd_name(ent->d_name, &fd)) continue;
+      collect(fd, skip);
+    }
+    closedir(dir);
+  } else {
+    rlimit rl{};
+    int max_fd = fileport::kPrivate;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0)
+      max_fd = static_cast<int>(std::min<rlim_t>(rl.rlim_cur, 65536));
+    for (int fd = 0; fd < max_fd; ++fd) collect(fd, -1);
+  }
+  for (int fd : to_close) {
+    kevent::fd_gone(fd);
+    net_fd_closed(fd);
+    fsevents::forget(fd);
+    close_guest_slot(fd);
   }
 }
 

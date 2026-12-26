@@ -1425,6 +1425,64 @@ void q1_stray_waitid_errors() {
   finish_rejected(y, "collected on a later pass");
   puts("ok stray collect errors: EINTR retried, other errors keep the record");
 }
+void signal_process_basics() {
+  check(p::signal_process(0, SIGTERM) == d::EINVAL_, "signal_process(0) EINVAL");
+  check(p::signal_process(-1, SIGTERM) == d::EINVAL_, "signal_process(-1) EINVAL");
+  check(p::signal_process(1, 32) == d::EINVAL_, "signal_process bad sig EINVAL");
+  check(p::signal_process(999999, SIGTERM) == d::ESRCH_, "signal_process missing ESRCH");
+  Child c = child(false, false);
+  check(p::signal_process(c.pid, 0) == 0, "signal_process(0 sig) probes live child");
+  check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process sends SIGTERM");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+        "child ended on SIGTERM and reaped");
+  close(c.go);
+  refs(baseline_refs);
+  puts("ok signal_process basics");
+}
+void responsible_pid_basics() {
+  check(p::responsible_pid_of(1) == 1, "self responsible pid defaults to 1");
+  check(p::responsible_pid_of(999999) == 0, "missing pid responsible pid is 0");
+  Child c = child(false, false);
+  check(p::responsible_pid_of(c.pid) == c.pid, "child responsible pid defaults to self");
+  check(p::set_responsible_pid(c.pid, 1), "set child responsible pid to parent");
+  check(p::responsible_pid_of(c.pid) == 1, "child reports parent as responsible pid");
+  check(!p::set_responsible_pid(c.pid, 999999), "missing responsible pid rejected");
+  check(p::responsible_pid_of(c.pid) == 1, "rejected update preserves responsible pid");
+  check(p::set_responsible_pid(c.pid, 0), "reset child responsible pid to self");
+  check(p::responsible_pid_of(c.pid) == c.pid, "reset child reports self");
+  check(p::set_responsible_pid(1, c.pid), "set parent responsible pid to child");
+  check(p::responsible_pid_of(1) == c.pid, "parent reports child as responsible pid");
+  check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process ends child");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+        "child ended on SIGTERM and reaped");
+  check(p::responsible_pid_of(1) == 1, "exited responsible pid falls back to self");
+  check(p::set_responsible_pid(1, 0), "clear parent responsible pid");
+  close(c.go);
+
+  // Inheritance semantics: pid 1 children start independent (0); non-pid-1 children
+  // inherit the parent's effective responsible pid (self when 0, else parent's).
+  check(p::inherited_responsible_pid() == 0, "pid 1 children start independent");
+  Child mid = child(false, false);
+  check(p::inherited_responsible_pid() == 0, "pid 1 still spawns independent");
+  int prev_self = p::g_self;
+  p::g_self = mid.slot;
+  check(p::inherited_responsible_pid() == mid.pid, "non-pid-1 self=0 passes own pid");
+  check(p::set_responsible_pid(mid.pid, 1), "set mid responsible pid to 1");
+  check(p::inherited_responsible_pid() == 1, "non-pid-1 passes explicit responsible pid");
+  check(p::set_responsible_pid(mid.pid, 0), "reset mid responsible pid to 0");
+  p::g_self = prev_self;
+  check(p::signal_process(mid.pid, SIGTERM) == 0, "signal_process ends mid");
+  Sys mwr = wait_guest(mid.pid, 0, &st);
+  check(!mwr.err && static_cast<int32_t>(mwr.v0) == mid.pid, "mid reaped");
+  close(mid.go);
+
+  refs(baseline_refs);
+  puts("ok responsible_pid basics");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1456,7 +1514,11 @@ int main(int argc, char** argv) {
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
-  if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
+  if (!strcmp(group, "all") || !strcmp(group, "dyld")) {
+    dyld_record();
+    signal_process_basics();
+    responsible_pid_basics();
+  }
   // Manual polls must not race an observer thread: run them before any test starts one
   // (the observer, once started, runs for the rest of the process).
   if (!strcmp(group, "all") || !strcmp(group, "q1")) {

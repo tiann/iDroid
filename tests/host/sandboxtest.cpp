@@ -5,7 +5,10 @@
 // container isolation, Keychains/keybags protection, and container-manager authorization.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #include <cstdio>
@@ -470,6 +473,174 @@ static void test_macos_sip_protected_paths() {
         !sb::should_deny_macos_sip_write(false, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", true));
 }
 
+static void test_write_sandbox() {
+  static constexpr char kBrewProfile[] = R"(
+(version 1)
+(debug deny)
+(allow file-write*
+    (subpath "/private/tmp")
+    (literal "/dev/null")
+    (regex #"^/private/var/folders/[^/]+/[^/]+/[C,T]/")
+    (subpath (param "WORK_DIR"))
+)
+(deny file-write*)
+(allow process-exec
+    (literal "/bin/ps")
+    (with no-sandbox)
+)
+(allow default)
+)";
+  const char* pkeys[] = {"WORK_DIR"};
+  const char* pvals[] = {"/tmp/brew-work"};
+  sb::WriteSandbox ws{};
+  check("parse Homebrew seatbelt profile",
+        ws.parse_seatbelt_profile(kBrewProfile, strlen(kBrewProfile), pkeys, pvals, 1) && ws.valid);
+  ws.active = true;
+  check("write to /opt/homebrew/bin/brew denied", !ws.allows_write("/opt/homebrew/bin/brew"));
+  check("write to /private/tmp/foo allowed", ws.allows_write("/private/tmp/foo"));
+  check("write to /tmp/foo alias allowed", ws.allows_write("/tmp/foo"));
+  check("write to /private/tmp2/foo denied", !ws.allows_write("/private/tmp2/foo"));
+  check("write to /dev/null allowed", ws.allows_write("/dev/null"));
+  check("write to /private/var/folders/vb/abc/T/x allowed",
+        ws.allows_write("/private/var/folders/vb/abc/T/x"));
+  check("write to /var/folders/vb/abc/T/x alias allowed",
+        ws.allows_write("/var/folders/vb/abc/T/x"));
+  check("write to param WORK_DIR allowed", ws.allows_write("/private/tmp/brew-work/out"));
+  check("/bin/ps marked no-sandbox", ws.is_no_sandbox_exec("/bin/ps"));
+  check("/bin/sh not marked no-sandbox", !ws.is_no_sandbox_exec("/bin/sh"));
+
+  static constexpr char kImportProfile[] = R"((import "bsd.sb")(deny file-write*)(allow file-write* (literal "/dev/null")))";
+  check("profile with import rejected",
+        !ws.parse_seatbelt_profile(kImportProfile, strlen(kImportProfile)));
+  static constexpr char kNoDenyProfile[] = R"((version 1)(allow file-write* (literal "/dev/null")))";
+  check("profile without deny file-write* rejected",
+        !ws.parse_seatbelt_profile(kNoDenyProfile, strlen(kNoDenyProfile)));
+
+  // read_regular_profile_file must read regular files cleanly, reject oversized files,
+  // and ignore FIFOs without blocking or consuming bytes queued for sandbox-exec itself.
+  char pdir[] = "/data/local/tmp/sandboxtest-prof.XXXXXX";
+  char* pbase = mkdtemp(pdir);
+  if (!pbase) pbase = mkdtemp(strcpy(pdir, "/tmp/sandboxtest-prof.XXXXXX"));
+  check("profile file test directory", pbase != nullptr);
+  if (pbase) {
+    std::string reg = std::string(pbase) + "/profile.sb";
+    int rfd = open(reg.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (rfd >= 0) {
+      ssize_t w = write(rfd, kBrewProfile, strlen(kBrewProfile));
+      (void)w;
+      close(rfd);
+    }
+    std::string loaded;
+    check("read_regular_profile_file reads regular profile",
+          sb::read_regular_profile_file(reg.c_str(), loaded, 256 * 1024) &&
+              loaded == kBrewProfile);
+    check("read_regular_profile_file rejects profile at or above size limit",
+          !sb::read_regular_profile_file(reg.c_str(), loaded, strlen(kBrewProfile)) && loaded.empty());
+
+    std::string fifo = std::string(pbase) + "/profile.fifo";
+    if (mkfifo(fifo.c_str(), 0600) == 0) {
+      // Unopened FIFO (no writer): O_NONBLOCK avoids blocking and returns false immediately.
+      check("read_regular_profile_file skips FIFO without writer without blocking",
+            !sb::read_regular_profile_file(fifo.c_str(), loaded, 256 * 1024) && loaded.empty());
+      // Open FIFO with queued data: read_regular_profile_file must leave the bytes unconsumed.
+      int f_rw = open(fifo.c_str(), O_RDWR | O_NONBLOCK);
+      const char msg[] = "(version 1)(deny file-write*)";
+      bool wrote = f_rw >= 0 && write(f_rw, msg, sizeof msg - 1) == static_cast<ssize_t>(sizeof msg - 1);
+      bool skipped = wrote && !sb::read_regular_profile_file(fifo.c_str(), loaded, 256 * 1024) &&
+                     loaded.empty();
+      char verify[64] = {};
+      ssize_t got = f_rw >= 0 ? read(f_rw, verify, sizeof verify - 1) : -1;
+      if (f_rw >= 0) close(f_rw);
+      check("read_regular_profile_file leaves FIFO payload unconsumed",
+            skipped && got == static_cast<ssize_t>(sizeof msg - 1) && strcmp(verify, msg) == 0);
+
+      // A writer blocked in open(O_WRONLY) waiting for its first reader must NOT be woken
+      // or receive EPIPE when read_regular_profile_file inspects the FIFO path.
+      int sync_pipe[2] = {-1, -1};
+      if (pipe(sync_pipe) == 0) {
+        pid_t writer = fork();
+        if (writer == 0) {
+          close(sync_pipe[0]);
+          signal(SIGPIPE, SIG_IGN);
+          char ready_b = 'R';
+          (void)write(sync_pipe[1], &ready_b, 1);
+          int wfd = open(fifo.c_str(), O_WRONLY);
+          if (wfd < 0) _exit(2);
+          char opened_b = 'O';
+          (void)write(sync_pipe[1], &opened_b, 1);
+          ssize_t wn = write(wfd, msg, sizeof msg - 1);
+          close(wfd);
+          close(sync_pipe[1]);
+          _exit(wn == static_cast<ssize_t>(sizeof msg - 1) ? 0 : 3);
+        }
+        close(sync_pipe[1]);
+        char b = 0;
+        bool started = (writer > 0) && read(sync_pipe[0], &b, 1) == 1 && b == 'R';
+        if (started) {
+          usleep(20000);  // allow child to enter blocking open(O_WRONLY)
+          bool ignored = !sb::read_regular_profile_file(fifo.c_str(), loaded, 256 * 1024) &&
+                         loaded.empty();
+          usleep(20000);
+          int fl = fcntl(sync_pipe[0], F_GETFL, 0);
+          fcntl(sync_pipe[0], F_SETFL, fl | O_NONBLOCK);
+          char probe_b = 0;
+          ssize_t premature = read(sync_pipe[0], &probe_b, 1);
+          int wst = 0;
+          pid_t reaped = waitpid(writer, &wst, WNOHANG);
+          bool still_waiting = (premature < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) &&
+                               reaped == 0;
+          // Open nonblocking so a regressed/exited writer can never hang the test, then
+          // poll with a bounded timeout for full delivery.
+          char rbuf[64] = {};
+          size_t rlen = 0;
+          if (still_waiting) {
+            int rfd_real = open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+            if (rfd_real >= 0) {
+              for (int step = 0; step < 200 && rlen < sizeof msg - 1; ++step) {
+                struct pollfd pfd{rfd_real, POLLIN, 0};
+                int pr = poll(&pfd, 1, 10);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr <= 0) continue;
+                ssize_t got_n = read(rfd_real, rbuf + rlen, (sizeof msg - 1) - rlen);
+                if (got_n > 0) {
+                  rlen += static_cast<size_t>(got_n);
+                } else if (got_n == 0) {
+                  break;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                  break;
+                }
+              }
+              close(rfd_real);
+            }
+          }
+          // Bounded reap: terminate the writer if it is still blocked on timeout or failure.
+          if (reaped == 0) {
+            for (int w = 0; w < 100 && reaped == 0; ++w) {
+              reaped = waitpid(writer, &wst, WNOHANG);
+              if (reaped == 0) usleep(10000);
+            }
+            if (reaped == 0) {
+              kill(writer, SIGKILL);
+              reaped = waitpid(writer, &wst, 0);
+            }
+          }
+          bool child_ok = reaped == writer && WIFEXITED(wst) && WEXITSTATUS(wst) == 0;
+          check("read_regular_profile_file does not wake waiting FIFO writer",
+                ignored && still_waiting && child_ok &&
+                    rlen == sizeof msg - 1 && strcmp(rbuf, msg) == 0);
+        } else if (writer > 0) {
+          kill(writer, SIGKILL);
+          waitpid(writer, nullptr, 0);
+        }
+        close(sync_pipe[0]);
+      }
+      unlink(fifo.c_str());
+    }
+    unlink(reg.c_str());
+    rmdir(pbase);
+  }
+}
+
 int main() {
   auto cls = [](const char* c) { return sb::sandbox_profile_class(c, strlen(c)); };
   check("Shortcuts profile vault class", cls("shortcuts_sandbox_profile"));
@@ -484,6 +655,7 @@ int main() {
   test_extension_table_and_policy();
   test_container_manager_auth();
   test_macos_sip_protected_paths();
+  test_write_sandbox();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }
