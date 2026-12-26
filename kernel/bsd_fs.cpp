@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <new>
 #include <string_view>
 #include <unordered_set>
 
@@ -212,6 +214,38 @@ const VolumeCopy* attached_volume(const Mount& m) {
   return nullptr;
 }
 
+VolumeUuidFn g_volume_uuid_fn = nullptr;
+std::mutex g_vol_uuid_mu;
+struct CachedVolUuid {
+  int32_t fsid;
+  uint8_t uuid[16];
+  bool valid;
+};
+CachedVolUuid g_vol_uuid_cache[8]{};
+
+bool fixed_volume_uuid(const Mount& mnt, uint8_t out[16]) {
+  if (!g_volume_uuid_fn || strncmp(mnt.from, "/dev/", 5) != 0) return false;
+  std::lock_guard<std::mutex> hold(g_vol_uuid_mu);
+  for (const CachedVolUuid& e : g_vol_uuid_cache) {
+    if (e.valid && e.fsid == mnt.fsid) {
+      memcpy(out, e.uuid, 16);
+      return true;
+    }
+  }
+  uint8_t parsed[16]{};
+  if (!g_volume_uuid_fn(mnt.from + 5, parsed)) return false;
+  for (CachedVolUuid& e : g_vol_uuid_cache) {
+    if (!e.valid) {
+      e.fsid = mnt.fsid;
+      memcpy(e.uuid, parsed, 16);
+      e.valid = true;
+      break;
+    }
+  }
+  memcpy(out, parsed, 16);
+  return true;
+}
+
 const Mount& mount_of(const char* guest) {
   if (firmlink_mount(guest)) return kMacData;
   int n_mounts = 0;
@@ -339,6 +373,8 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 72), m.type, 15);
   strncpy(reinterpret_cast<char*>(out + 88), m.on, 1023);
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
+  uint32_t flags_ext = (d::g_macos_ssv && m.fsid == kMacData.fsid) ? 0x1u /*MNT_EXT_ROOT_DATA_VOL*/ : 0u;
+  memcpy(out + 2136, &flags_ext, 4);
 }
 
 using path::fd_guest_path;
@@ -701,7 +737,8 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
 }
 
-constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
+constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptReturnRealDev = 0x200,
+                   kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
 constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
@@ -884,6 +921,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   const bool listed = bulk != nullptr;
   Mount mnt = mount_of(guest_path);
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
+  // FSOPT_RETURN_REALDEV (bsd/sys/attr.h): return the physical mount's dev/fsid in
+  // ATTR_CMN_DEVID and ATTR_CMN_FSID (used by statfs_ext(STATFS_EXT_NOBLOCK)), while
+  // keeping inode-path cache entries indexed under the logical device.
+  const int32_t report_dev = (options & kFsoptReturnRealDev) ? mnt.fsid : devid;
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) {
     mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
@@ -940,8 +981,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
-      case 0x2: o.put32(static_cast<uint32_t>(devid)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {devid, 0x1a}; o.put(f, 8); break; }
+      case 0x2: o.put32(static_cast<uint32_t>(report_dev)); break;  // DEVID: the fsid's first word
+      case 0x4: { int32_t f[2] = {report_dev, mount_type(mnt)}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
@@ -1028,8 +1069,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
+          const uint32_t vol_groups =
+              (d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid))
+                  ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/
+                  : 0u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (path_from_id ? 0x4000u : 0u) | 0x10000 | 0x20000 |
+                                    vol_groups |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
@@ -1040,8 +1086,19 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put(caps, 32);
           break;
         }
-        case 0x40000: { uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)}; o.put(u, 16); break; }
-        case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
+        case 0x40000: {
+          uint8_t u[16] = {};
+          if (fixed_volume_uuid(mnt, u)) {
+            o.put(u, 16);
+          } else {
+            u[0] = static_cast<uint8_t>(mnt.fsid);
+            o.put(u, 16);
+          }
+          break;
+        }
+        case 0x80000:
+          o.put32((d::g_macos_ssv && mnt.fsid == kMacData.fsid) ? 0x1u /*MNT_EXT_ROOT_DATA_VOL*/ : 0u);
+          break;  // MOUNTEXTFLAGS
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
@@ -1716,6 +1773,17 @@ bool set_casefold_volume(const char* guest) {
   strcpy(g_fold_mount, guest);
   g_fold_len = strlen(guest);
   return true;
+}
+
+void set_volume_uuid_resolver(VolumeUuidFn fn) {
+  std::lock_guard<std::mutex> hold(g_vol_uuid_mu);
+  g_volume_uuid_fn = fn;
+  for (CachedVolUuid& e : g_vol_uuid_cache) e.valid = false;
+}
+
+void reset_volume_uuid_cache_after_fork() {
+  new (&g_vol_uuid_mu) std::mutex();
+  for (CachedVolUuid& e : g_vol_uuid_cache) e = {};
 }
 
 void init_ino_cache() {
@@ -3538,8 +3606,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 kFsoptNoFollow | kFsoptCmnExtended | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
-                                 &bulk);
+                                 kFsoptNoFollow | kFsoptCmnExtended |
+                                     (a[4] & (0x8 /*FSOPT_PACK_INVAL_ATTRS*/ | kFsoptReturnRealDev)),
+                                 -1, false, &bulk);
           if (r.err) {
             // A failed document lookup must not silently hide a Mac file.
             // Return completed records first, then retry from this entry.
