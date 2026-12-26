@@ -67,14 +67,23 @@ public final class SettingsActivity extends Activity {
     private final java.util.Map<Integer, String> searchTranslationCache = new java.util.HashMap<>();
     private java.util.List<android.content.res.Resources> searchLocaleResources;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
+
+    private void logRotation(String event) {
+        android.content.res.Configuration config = getResources().getConfiguration();
+        int rotation = getWindowManager().getDefaultDisplay().getRotation();
+        android.util.Log.i("iDroid-Rotation", "SettingsActivity " + event
+                + " orientation=" + config.orientation + " rotation=" + rotation
+                + " changing=" + isChangingConfigurations() + " page=" + page);
+    }
     private boolean appliedMonet;
     private String appliedModel;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
+    private boolean macRestartPromptShown;
+    private Dialogs.Modal sileoProgress;
     private boolean micEnabled, cellularGranted, shownBattery;
-    private boolean restartingMac;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
     private android.graphics.drawable.Drawable revealRestoreBg;
@@ -153,6 +162,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        logRotation("onResume");
         // Each instance owns its window: a brightness changed on a subpage must follow us
         // back, not snap Home to the override it was created with.
         WindowBrightness.apply(this);
@@ -200,6 +210,13 @@ public final class SettingsActivity extends Activity {
         // was covered (or may finish while this one is active). Adopt state and deliver any
         // one-time result once on this resumed page.
         resumedInstance = new java.lang.ref.WeakReference<>(this);
+        deliverSafeBootResult(this);
+        deliverMacRestartOperation(this);
+        SileoOperation sileo = sileoOperation;
+        if (sileo != null) {
+            if (sileo.finished && page == Page.DEVICE) finishSileoOperation(sileo);
+            else if (!sileo.finished) syncSileoProgress();
+        }
         if (page == Page.ABOUT) {
             if (updateDetail != null && (checking || updateFinished)) applyUpdateResult(updateDetail);
             deliverPendingUpdateOffer(this);
@@ -219,6 +236,7 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        logRotation("onPause");
         if (resumedInstance.get() == this) {
             resumedInstance = new java.lang.ref.WeakReference<>(null);
         }
@@ -232,9 +250,40 @@ public final class SettingsActivity extends Activity {
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
         if (crashes != null) crashes.dismiss();
+        dismissSileoProgress();
         super.onStop();
     }
     private static boolean checking, collecting, shuttingDown;
+    private static SileoOperation sileoOperation;
+    private static SafeBootOperation safeBootOperation;
+
+    private static MacRestartOperation macRestartOperation;
+
+    private static final class MacRestartOperation {
+        static final int PROBING = 0, CONFIRMATION = 1, RESTARTING = 2, FINISHED = 3;
+        volatile int stage = PROBING;
+        volatile String desiredSpec;
+        volatile String runningSpec;
+        volatile boolean restartNeeded;
+        volatile String error;
+        boolean delivered;
+    }
+
+    private static final class SafeBootOperation {
+        volatile boolean finished;
+        volatile String error;
+        boolean delivered;
+    }
+
+    /** Download state outlives SettingsActivity; only the currently resumed screen owns its dialog. */
+    private static final class SileoOperation {
+        final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        volatile int percent;
+        volatile boolean finished;
+        volatile String error;
+        volatile String preferenceKey;
+    }
+
     private static java.lang.ref.WeakReference<SettingsActivity> resumedInstance =
             new java.lang.ref.WeakReference<>(null);
     // The channel and outcome of the latest update check, kept beside the guard so a newly
@@ -323,6 +372,7 @@ public final class SettingsActivity extends Activity {
     protected void onCreate(Bundle saved) {
         if (ThemePrefs.monet(this)) setTheme(R.style.Theme_Idroid_Monet);
         super.onCreate(saved);
+        logRotation("onCreate saved=" + (saved != null));
         appliedModel = Device.current(this).model;
         WindowBrightness.apply(this);
         ui = new Ui(this);
@@ -411,6 +461,7 @@ public final class SettingsActivity extends Activity {
         out.putString("text", textAsset);
         out.putBoolean("desktop_setup", showDesktopSetup);
         if (page == Page.MAIN) out.putString("home_query", homeQuery);
+        logRotation("onSaveInstanceState");
     }
 
     private void goBack() {
@@ -1553,48 +1604,88 @@ public final class SettingsActivity extends Activity {
                     v -> deleteSystem());
     }
 
-    /** Fetches the bootstrap and Sileo from their projects; the setting goes on when both are there. */
+    /** Fetches the bootstrap and Sileo; the operation survives Activity recreation. */
     private void downloadSileo(java.io.File home, android.content.SharedPreferences prefs, String key) {
-        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
-        Dialogs.Modal progress = Dialogs.builder(this)
-                .setTitle(R.string.settings_sileo)
-                .setMessage(getString(R.string.settings_sileo_downloading, 0))
-                .setCancelable(false)
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelled.set(true))
-                .show();
+        if (sileoOperation != null && !sileoOperation.finished) {
+            syncSileoProgress();
+            return;
+        }
+        final SileoOperation operation = new SileoOperation();
+        operation.preferenceKey = key;
+        sileoOperation = operation;
+        syncSileoProgress();
+
+        final android.content.Context app = getApplicationContext();
         java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         String agent = "iDroid/" + UpdateCheck.currentVersion(this);
         new Thread(() -> {
             String error = null;
             try {
-                int[] shown = {0};
                 SileoDownload.fetch(SileoDownload.items(fwprep), SileoDownload.dir(home),
                         SileoDownload.https(agent), (done, total) -> {
-                            int percent = (int) (done * 100 / total);
-                            if (percent == shown[0]) return;
-                            shown[0] = percent;
-                            runOnUiThread(() -> progress.setMessage(
-                                    getString(R.string.settings_sileo_downloading, percent)));
-                        }, cancelled);
-            } catch (java.io.IOException e) {
+                            int percent = total > 0 ? (int) (done * 100 / total) : 0;
+                            if (percent == operation.percent) return;
+                            operation.percent = percent;
+                            new Handler(Looper.getMainLooper()).post(() -> {
+                                SettingsActivity target = activeInstance();
+                                if (target != null && target.sileoOperation == operation) target.syncSileoProgress();
+                            });
+                        }, operation.cancelled);
+            } catch (java.io.IOException | RuntimeException e) {
                 error = e.getMessage() != null ? e.getMessage() : e.toString();
             }
-            String failure = error;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                progress.dismiss();
-                if (failure == null) {
-                    prefs.edit().putBoolean(key, true).apply();
-                    render();
-                } else if (!cancelled.get()) {
-                    Dialogs.builder(this)
-                            .setTitle(R.string.settings_sileo)
-                            .setMessage(getString(R.string.settings_sileo_download_failed, failure))
-                            .setPositiveButton(android.R.string.ok, null)
-                            .show();
-                }
+
+            operation.error = error;
+            operation.finished = true;
+            if (error == null && !operation.cancelled.get()) {
+                // Commit success independently of the Activity that initiated the download.
+                app.getSharedPreferences("panel", MODE_PRIVATE).edit()
+                        .putBoolean(operation.preferenceKey, true).commit();
+            }
+            new Handler(Looper.getMainLooper()).post(() -> {
+                SettingsActivity target = activeInstance();
+                if (target != null) target.finishSileoOperation(operation);
             });
         }, "sileo-download").start();
+    }
+
+    private void syncSileoProgress() {
+        SileoOperation operation = sileoOperation;
+        if (operation == null || operation.finished || page != Page.DEVICE
+                || isFinishing() || isDestroyed()) return;
+        if (sileoProgress != null && sileoProgress.isShowing()) {
+            sileoProgress.setMessage(getString(R.string.settings_sileo_downloading, operation.percent));
+            return;
+        }
+        sileoProgress = Dialogs.builder(this)
+                .setTitle(R.string.settings_sileo)
+                .setMessage(getString(R.string.settings_sileo_downloading, operation.percent))
+                .setCancelable(false)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> operation.cancelled.set(true))
+                .show();
+    }
+
+    private void dismissSileoProgress() {
+        if (sileoProgress != null) {
+            sileoProgress.dismiss();
+            sileoProgress = null;
+        }
+    }
+
+    private void finishSileoOperation(SileoOperation operation) {
+        if (sileoOperation != operation || page != Page.DEVICE
+                || isFinishing() || isDestroyed()) return;
+        dismissSileoProgress();
+        sileoOperation = null;
+        if (operation.error == null && !operation.cancelled.get()) {
+            render();
+        } else if (operation.error != null && !operation.cancelled.get()) {
+            Dialogs.builder(this)
+                    .setTitle(R.string.settings_sileo)
+                    .setMessage(getString(R.string.settings_sileo_download_failed, operation.error))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+        }
     }
 
     private void display() {
@@ -2819,9 +2910,9 @@ public final class SettingsActivity extends Activity {
             ui.label(launchBody, getString(R.string.mac_desktop_launch_external_note), 14, GREY);
         }
         Button startBtn = ui.button(launchBody,
-                getString(restartingMac ? R.string.mac_desktop_restarting : R.string.mac_desktop_start),
+                getString(isMacRestarting() ? R.string.mac_desktop_restarting : R.string.mac_desktop_start),
                 v -> startMacDesktop(cfg));
-        startBtn.setEnabled(!restartingMac);
+        startBtn.setEnabled(!macRestartPending());
         ui.primary(startBtn);
         LinearLayout.LayoutParams startLp = (LinearLayout.LayoutParams) startBtn.getLayoutParams();
         startLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
@@ -3223,48 +3314,119 @@ public final class SettingsActivity extends Activity {
         });
     }
 
+    /** Any unfinished probe, confirmation, or restart blocks a second launch. */
+    private boolean macRestartPending() {
+        MacRestartOperation operation = macRestartOperation;
+        return operation != null && operation.stage != MacRestartOperation.FINISHED;
+    }
+
+    /** The label should say "restarting" only after the user confirmed the restart. */
+    private boolean isMacRestarting() {
+        MacRestartOperation operation = macRestartOperation;
+        return operation != null && operation.stage == MacRestartOperation.RESTARTING;
+    }
+
     private void startMacDesktop(MacDesktop.Config cfg) {
-        if (restartingMac) return;
+        if (macRestartPending()) return;
         cfg.enabled = true;
         MacDesktopPrefs.save(this, cfg);
         final android.content.Context app = getApplicationContext();
-        final String desiredSpec = Kernel.effectiveMacPanelSpec(app);
+        final MacRestartOperation operation = new MacRestartOperation();
+        operation.desiredSpec = Kernel.effectiveMacPanelSpec(app);
+        macRestartOperation = operation;
+        render();
+
         new Thread(() -> {
-            final String runningSpec = Kernel.probeRunningMacPanelSpec(app);
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (!BootStats.macDesktopRestartNeeded(runningSpec, desiredSpec)) {
-                    openMainActivity();
-                    return;
-                }
-                String body = runningSpec.isEmpty()
-                        ? getString(R.string.mac_desktop_restart_body_unknown, desiredSpec)
-                        : getString(R.string.mac_desktop_restart_body, runningSpec);
-                Dialogs.danger(Dialogs.builder(this)
-                        .setTitle(getString(R.string.mac_desktop_restart_title, desiredSpec))
-                        .setMessage(body)
-                        .setNegativeButton(R.string.mac_desktop_open_without_restart, (d, w) -> openMainActivity())
-                        .setPositiveButton(R.string.mac_desktop_restart_now, (d, w) -> {
-                            if (restartingMac) return;
-                            restartingMac = true;
-                            render();
-                            new Thread(() -> {
-                                Kernel.restartMac(app);
-                                runOnUiThread(() -> {
-                                    restartingMac = false;
-                                    if (!isFinishing() && !isDestroyed()) reopenMainActivityAfterRestart();
-                                });
-                            }, "restart-mac").start();
-                        })
-                        .show());
+            try {
+                String runningSpec = Kernel.probeRunningMacPanelSpec(app);
+                operation.runningSpec = runningSpec;
+                operation.restartNeeded = BootStats.macDesktopRestartNeeded(runningSpec, operation.desiredSpec);
+                operation.stage = MacRestartOperation.CONFIRMATION;
+            } catch (RuntimeException e) {
+                operation.error = e.getMessage() == null
+                        ? e.getClass().getSimpleName() : e.getMessage();
+                operation.stage = MacRestartOperation.FINISHED;
+            }
+            new Handler(Looper.getMainLooper()).post(() -> {
+                SettingsActivity target = activeInstance();
+                if (target != null) deliverMacRestartOperation(target);
             });
         }, "probe-mac").start();
     }
 
-    private boolean startingSafe;
+    /** Reconnect the in-flight probe/restart to the currently resumed Settings screen. */
+    private static void deliverMacRestartOperation(SettingsActivity target) {
+        MacRestartOperation operation = macRestartOperation;
+        if (operation == null || target.isFinishing() || target.isDestroyed()) return;
+
+        if (operation.stage == MacRestartOperation.CONFIRMATION) {
+            if (!operation.restartNeeded) {
+                macRestartOperation = null;
+                target.openMainActivity();
+                return;
+            }
+            if (target.macRestartPromptShown) return;
+            target.macRestartPromptShown = true;
+            String body = operation.runningSpec == null || operation.runningSpec.isEmpty()
+                    ? target.getString(R.string.mac_desktop_restart_body_unknown, operation.desiredSpec)
+                    : target.getString(R.string.mac_desktop_restart_body, operation.runningSpec);
+            Dialogs.danger(Dialogs.builder(target)
+                    .setTitle(target.getString(R.string.mac_desktop_restart_title, operation.desiredSpec))
+                    .setMessage(body)
+                    .setOnCancelListener(d -> {
+                        if (macRestartOperation == operation
+                                && operation.stage == MacRestartOperation.CONFIRMATION) {
+                            macRestartOperation = null;
+                        }
+                        target.macRestartPromptShown = false;
+                        if (!target.isFinishing() && !target.isDestroyed()) target.render();
+                    })
+                    .setNegativeButton(R.string.mac_desktop_open_without_restart, (d, w) -> {
+                        if (macRestartOperation != operation) return;
+                        macRestartOperation = null;
+                        target.macRestartPromptShown = false;
+                        target.openMainActivity();
+                    })
+                    .setPositiveButton(R.string.mac_desktop_restart_now, (d, w) -> {
+                        if (macRestartOperation != operation
+                                || operation.stage != MacRestartOperation.CONFIRMATION) return;
+                        target.macRestartPromptShown = false;
+                        operation.stage = MacRestartOperation.RESTARTING;
+                        target.render();
+                        final android.content.Context app = target.getApplicationContext();
+                        new Thread(() -> {
+                            String failure = null;
+                            try {
+                                Kernel.restartMac(app);
+                            } catch (RuntimeException e) {
+                                failure = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                            }
+                            operation.error = failure;
+                            operation.stage = MacRestartOperation.FINISHED;
+                            new Handler(Looper.getMainLooper()).post(() -> {
+                                SettingsActivity current = activeInstance();
+                                if (current != null) deliverMacRestartOperation(current);
+                            });
+                        }, "restart-mac").start();
+                    })
+                    .show());
+            return;
+        }
+
+        if (operation.stage == MacRestartOperation.FINISHED && !operation.delivered) {
+            operation.delivered = true;
+            macRestartOperation = null;
+            if (operation.error == null) {
+                target.reopenMainActivityAfterRestart();
+            } else {
+                android.widget.Toast.makeText(target, operation.error, android.widget.Toast.LENGTH_LONG).show();
+                target.render();
+            }
+        }
+    }
 
     private void safeStart() {
-        if (startingSafe || deleting) return;
+        if (safeBootOperation != null && !safeBootOperation.finished || deleting) return;
         if (DownloadService.running()) {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
@@ -3282,26 +3444,40 @@ public final class SettingsActivity extends Activity {
         Dialogs.builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    if (startingSafe || deleting) return;
-                    startingSafe = true;
+                    if (safeBootOperation != null || deleting) return;
+                    final SafeBootOperation operation = new SafeBootOperation();
+                    safeBootOperation = operation;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
                         String failure = null;
                         try {
                             if (Kernel.safeBoot(app) != Kernel.State.RUNNING)
-                                failure = getString(R.string.safe_failed);
+                                failure = app.getString(R.string.safe_failed);
                         } catch (java.io.IOException | RuntimeException e) {
-                            failure = getString(R.string.safe_failed) + " " + e.getMessage();
+                            failure = app.getString(R.string.safe_failed) + " " + e.getMessage();
                         }
-                        String error = failure;
-                        runOnUiThread(() -> {
-                            startingSafe = false;
-                            if (isDestroyed() || isFinishing()) return;
-                            if (error == null) reopenMainActivityAfterRestart();
-                            else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
+                        operation.error = failure;
+                        operation.finished = true;
+                        new Handler(Looper.getMainLooper()).post(() -> {
+                            SettingsActivity target = activeInstance();
+                            if (target != null) deliverSafeBootResult(target);
                         });
                     }, "safe boot").start();
                 }).show();
+    }
+
+    /** Deliver the safe-boot outcome once, to whichever Settings instance is currently resumed. */
+    private static void deliverSafeBootResult(SettingsActivity target) {
+        SafeBootOperation operation = safeBootOperation;
+        if (operation == null || !operation.finished || operation.delivered
+                || target.isFinishing() || target.isDestroyed()) return;
+        operation.delivered = true;
+        safeBootOperation = null;
+        if (operation.error == null) {
+            target.reopenMainActivityAfterRestart();
+        } else {
+            android.widget.Toast.makeText(target, operation.error, android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     private void openMainActivity() {
