@@ -654,30 +654,45 @@ public class MainActivity extends Activity {
      * Android's back gesture from the left edge — and from the right edge where right-edge-to-Home
      * is turned off — is forwarded directly to iOS as an edge swipe as it happens (PanelView.backStart),
      * so pages and horizontal gestures follow the finger without Android kicking iOS to Home.
-     * Right-edge swipes with right-edge-to-Home on (the default), or a hardware/3-button back with no
-     * edge, go through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
+     * On iPhone and iPad with right-edge-to-Home on (the default), a right-edge swipe is mapped live
+     * to iOS's bottom-edge Home swipe (PanelView.homeStart), so apps shrink interactively with the
+     * finger instead of waiting for release. A hardware/3-button back with no edge, or non-iOS guests,
+     * go through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
-                    private boolean following;   // a gesture under way, which iOS takes
-                    private boolean fromEdge;    // a gesture from an edge owned by iOS (taken or not)
+                    private boolean following;    // a gesture under way, which iOS takes
+                    private boolean fromEdge;     // a gesture from an edge owned by iOS (taken or not)
+                    private boolean homeGesture;  // right-edge swipe mapped to iOS's bottom-edge Home swipe
 
                     @Override
                     public void onBackStarted(BackEvent e) {
                         int swipeEdge = e.getSwipeEdge();
                         boolean left = swipeEdge == BackEvent.EDGE_LEFT;
-                        boolean rightForIos = swipeEdge == BackEvent.EDGE_RIGHT && rightEdgeForwardsToIos(MainActivity.this);
-                        fromEdge = !mac && (left || rightForIos);
+                        boolean right = swipeEdge == BackEvent.EDGE_RIGHT;
+                        boolean rightForIos = right && rightEdgeForwardsToIos(MainActivity.this);
+                        boolean rightForHome = right && !rightForIos && Device.current(MainActivity.this).ios();
+                        fromEdge = !mac && (left || rightForIos || rightForHome);
+                        homeGesture = !mac && rightForHome;
                         float[] at = inPanel(e);
-                        following = fromEdge && panel.backStart(at[0], at[1], rightForIos);
+                        if (homeGesture) {
+                            boolean hasTouch = e.getTouchX() != 0f || e.getTouchY() != 0f;
+                            following = panel.homeStart(hasTouch ? at[0] : Float.NaN, e.getProgress());
+                        } else {
+                            following = fromEdge && panel.backStart(at[0], at[1], rightForIos);
+                        }
                     }
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (following) {
-                            float[] at = inPanel(e);
+                        if (!following) return;
+                        float[] at = inPanel(e);
+                        if (homeGesture) {
+                            boolean hasTouch = e.getTouchX() != 0f || e.getTouchY() != 0f;
+                            panel.homeMove(hasTouch ? at[0] : Float.NaN, e.getProgress());
+                        } else {
                             panel.backMove(at[0], at[1]);
                         }
                     }
@@ -685,13 +700,13 @@ public class MainActivity extends Activity {
                     @Override
                     public void onBackCancelled() {
                         if (following) panel.backEnd(false);
-                        following = fromEdge = false;
+                        following = fromEdge = homeGesture = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
                         boolean wasFollowing = following, wasFromEdge = fromEdge;
-                        following = fromEdge = false;
+                        following = fromEdge = homeGesture = false;
                         if (wasFollowing) panel.backEnd(true);
                         // An edge swipe meant for iOS that iOS did not take is no Home either.
                         else if (!wasFromEdge || !panel.showsIos()) backWithoutGesture();
