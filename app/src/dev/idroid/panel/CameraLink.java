@@ -173,6 +173,9 @@ final class CameraLink implements Closeable {
     private static final long AE_PRECAPTURE_TIMEOUT_MS = 1500;
     private final Runnable previewFlashTimeout = this::recoverPreviewFlash;
     private static final long PREVIEW_FLASH_TIMEOUT_MS = 3000;
+    /** The video sizes a phone may be asked to record at, largest first. */
+    private static final int[][] VIDEO_SIZES = {{3840, 2160}, {1920, 1080}, {640, 480}};
+
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
@@ -692,8 +695,11 @@ final class CameraLink implements Closeable {
         boolean preferWide = Device.current(context) == Device.PHONE
                 && context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
         Source backFpsSource = CameraSelection.rearCapabilitySource(preferWide, cameras.back, cameras.wide);
-        if (cameras.front != null) lenses.put("Front Camera", lens(context, cameras.front, cameras.front));
-        if (cameras.back != null) lenses.put("Back Camera", lens(context, cameras.back, backFpsSource));
+        // Camera recording is AVC only (guest/camera/provider.m registers no other codec), so the
+        // largest size a hardware AVC encoder accepts is the largest size a video can record at.
+        int[] video = VideoEncoderLink.largestCameraSize(VIDEO_SIZES);
+        if (cameras.front != null) lenses.put("Front Camera", lens(context, cameras.front, cameras.front, video));
+        if (cameras.back != null) lenses.put("Back Camera", lens(context, cameras.back, backFpsSource, video));
         if (!noUltraWide && cameras.wide != null) {
             CameraCharacteristics info = cameras.wide.info;
             Size still = cameras.wide.still;
@@ -707,6 +713,7 @@ final class CameraLink implements Closeable {
             wide.put("width", still.getWidth()).put("height", still.getHeight());
             int maxFps = advertisedMaxFrameRate(context, cameras.wide);
             if (maxFps > 30) wide.put("maxFrameRate", maxFps);
+            if (video != null) wide.put("maxVideoWidth", video[0]).put("maxVideoHeight", video[1]);
             if (focal != null && focal.length > 0) wide.put("FocalLength", focal[0] * zoom);
             CameraCharacteristics ultra = widestPhysical(manager, info);
             if (ultra != null) {
@@ -724,13 +731,14 @@ final class CameraLink implements Closeable {
         return lenses;
     }
 
-    private static JSONObject lens(Context context, Source source, Source fpsSource) throws JSONException {
+    private static JSONObject lens(Context context, Source source, Source fpsSource, int[] video) throws JSONException {
         CameraCharacteristics info = source.info;
         Size still = source.still;
         JSONObject lens = new JSONObject();
         lens.put("width", still.getWidth()).put("height", still.getHeight());
         int maxFps = advertisedMaxFrameRate(context, fpsSource);
         if (maxFps > 30) lens.put("maxFrameRate", maxFps);
+        if (video != null) lens.put("maxVideoWidth", video[0]).put("maxVideoHeight", video[1]);
         float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
         SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);

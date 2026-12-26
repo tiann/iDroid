@@ -18,6 +18,32 @@ type cameraLens struct {
 	MaxFrameRate                        int
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
+	// The largest size a hardware AVC encoder on the phone accepts, 0 when the app could not
+	// measure it. Camera recording is AVC only, so a preset above it would be recorded without
+	// a video track rather than at its own size.
+	MaxVideoWidth, MaxVideoHeight int
+}
+
+// bestEncoding returns the largest of the profile's video sizes that is no larger than limit,
+// no larger than the lens, and accepted by the phone's encoder: what a preset the encoder cannot
+// reach records at instead.
+func (l cameraLens) bestEncoding(limitWidth, limitHeight int) (int, int, bool) {
+	for _, size := range [][2]int{{3840, 2160}, {1920, 1080}, {1280, 720}, {640, 480}} {
+		w, h := size[0], size[1]
+		if w <= limitWidth && h <= limitHeight && l.Width >= w && l.Height >= h && l.encodes(w, h) {
+			return w, h, true
+		}
+	}
+	return 0, 0, false
+}
+
+// encodes reports whether the phone's encoder accepts a video size. A limit the app did not
+// report (0) accepts every size, which is what the profile advertised before it existed.
+func (l cameraLens) encodes(width, height int) bool {
+	if l.MaxVideoWidth <= 0 || l.MaxVideoHeight <= 0 {
+		return true
+	}
+	return width <= l.MaxVideoWidth && height <= l.MaxVideoHeight
 }
 
 func lensMaxFrameRate(rate int) int {
@@ -227,11 +253,22 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 				for _, size := range [][2]int{{640, 480}, {1920, 1080}, {3840, 2160}} {
 					w, h := size[0], size[1]
 					key := fmt.Sprintf("%dx%d", w, h)
-					if strings.HasSuffix(p, key) && lens.Width >= w && lens.Height >= h {
+					if !strings.HasSuffix(p, key) || lens.Width < w || lens.Height < h {
+						continue
+					}
+					if lens.encodes(w, h) {
 						f = key
 						formats[f] = map[string]any{"Width": w, "Height": h, "CaptureStreamFormat": format, "MaxFrameRateOverride": maxFPS}
 						break
 					}
+					// The lens captures this size but the encoder cannot take it: record at the
+					// largest size that is both, rather than at the profile's default. A preset
+					// the lens itself cannot reach keeps the default, as it always has.
+					if vw, vh, ok := lens.bestEncoding(w, h); ok {
+						f = fmt.Sprintf("%dx%d", vw, vh)
+						formats[f] = map[string]any{"Width": vw, "Height": vh, "CaptureStreamFormat": format, "MaxFrameRateOverride": maxFPS}
+					}
+					break
 				}
 				if p == "AVCaptureSessionPresetHigh60" {
 					presetMaxFPS = maxFPS

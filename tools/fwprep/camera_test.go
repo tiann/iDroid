@@ -608,3 +608,70 @@ func TestCameraBackARKitFormats(t *testing.T) {
 		t.Fatalf("Front High60 preset should stay 30 fps when lens max is 30")
 	}
 }
+
+// A phone whose AVC encoder tops out below its camera's largest preset records at the profile's
+// default video format there, rather than at a size the encoder cannot take.
+func TestCameraPresetsAboveTheEncoderLimit(t *testing.T) {
+	presetFormats := func(lens cameraLens) map[string]string {
+		source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{map[string]any{
+			"uniqueName": "Back Camera",
+			"MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{
+				"AVCaptureSessionPreset640x480":   map[string]any{},
+				"AVCaptureSessionPreset1920x1080": map[string]any{},
+				"AVCaptureSessionPreset3840x2160": map[string]any{},
+				"High":                            map[string]any{},
+				"Photo":                           map[string]any{},
+			}},
+		}}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(source, map[string]cameraLens{"Back Camera": lens}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			AVCaptureDevices []struct {
+				MultiStream struct {
+					AVCaptureSessionPresets map[string]struct{ DeviceFormat string }
+				}
+			}
+		}
+		if _, err := plist.Unmarshal(out, &result); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for name, preset := range result.AVCaptureDevices[0].MultiStream.AVCaptureSessionPresets {
+			got[name] = preset.DeviceFormat
+		}
+		return got
+	}
+
+	sensor := cameraLens{Width: 4096, Height: 3072}
+	if got := presetFormats(sensor); got["AVCaptureSessionPreset3840x2160"] != "3840x2160" {
+		t.Fatalf("a limit the app did not report must keep every preset: %v", got)
+	}
+
+	capable := sensor
+	capable.MaxVideoWidth, capable.MaxVideoHeight = 3840, 2160
+	if got := presetFormats(capable); got["AVCaptureSessionPreset3840x2160"] != "3840x2160" {
+		t.Fatalf("a 4K encoder must keep the 4K preset: %v", got)
+	}
+
+	capped := sensor
+	capped.MaxVideoWidth, capped.MaxVideoHeight = 1920, 1080
+	got := presetFormats(capped)
+	if got["AVCaptureSessionPreset3840x2160"] != "1920x1080" {
+		t.Fatalf("4K preset above a 1080p encoder = %q, want the encoder's 1080p", got["AVCaptureSessionPreset3840x2160"])
+	}
+	if got["AVCaptureSessionPreset1920x1080"] != "1920x1080" || got["AVCaptureSessionPreset640x480"] != "640x480" {
+		t.Fatalf("presets at or below the encoder's limit changed: %v", got)
+	}
+
+	// The fallback is bounded by the lens: a 720p camera records 720p, never the encoder's 1080p.
+	small := cameraLens{Width: 1280, Height: 720, MaxVideoWidth: 1920, MaxVideoHeight: 1080}
+	got = presetFormats(small)
+	if got["AVCaptureSessionPreset3840x2160"] != "720p30" || got["AVCaptureSessionPreset1920x1080"] != "720p30" {
+		t.Fatalf("a 720p lens must not record above itself: %v", got)
+	}
+}
