@@ -143,6 +143,9 @@ uint64_t absolute_time() {
 
 static constexpr uint32_t kSwapSurfBase = 100;
 static constexpr size_t kSwapSurfCount = 128;
+static constexpr uint32_t kInvalidXr10AlphaSurf = kSwapSurfBase + kSwapSurfCount - 4;
+static constexpr uint32_t kInvalidTwoPlaneSurf = kSwapSurfBase + kSwapSurfCount - 3;
+static constexpr uint32_t kXr10Surf = kSwapSurfBase + kSwapSurfCount - 2;
 static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
 static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
 static std::mutex g_swap_test_lock;
@@ -322,6 +325,7 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint32_t g_fake_cursor_format = 0x42475241u;  // 'BGRA'
 static uint32_t g_fake_cursor_width = 128;
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
+static uint8_t g_fake_desktop_xr10[64 * 64 * 5];
 
 namespace iosurface {
 static int desktop_refs = 0;
@@ -367,10 +371,22 @@ bool hold(uint32_t id, Props* out, void** base) {
     out->element_height = 1;
     out->alloc_size = sizeof g_fake_desktop_bgra;
     out->pixel_format = 0x42475241u;  // 'BGRA'
-    if (id == kInvalidLayoutSurf) out->plane_count = 2;  // rejected by valid_picture_layout
     *base = g_fake_desktop_bgra;
+    if (id == kInvalidLayoutSurf) {
+      out->plane_count = 2;  // rejected by valid_picture_layout
+    } else if (id == kXr10Surf || id == kInvalidTwoPlaneSurf || id == kInvalidXr10AlphaSurf) {
+      out->pixel_format = (id == kInvalidTwoPlaneSurf) ? 0x42475241u : 0x62336138u;  // 'BGRA' vs 'b3a8'
+      out->plane_count = 2;
+      out->alloc_size = sizeof g_fake_desktop_xr10;
+      out->planes[0] = {64, 64, 0, 64 * 4, 64 * 64 * 4, 4, 1, 1};
+      out->planes[1] = {64, 64, 64 * 64 * 4, 64, 64 * 64,
+                        static_cast<uint16_t>(id == kInvalidXr10AlphaSurf ? 2 : 1), 1, 1};
+      *base = g_fake_desktop_xr10;
+    }
     g_swap_surf_holds[id - kSwapSurfBase].fetch_add(1, std::memory_order_acq_rel);
-    if (id != kInvalidLayoutSurf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
+    const bool invalid_surf =
+        id == kInvalidLayoutSurf || id == kInvalidTwoPlaneSurf || id == kInvalidXr10AlphaSurf;
+    if (!invalid_surf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
       std::lock_guard<std::mutex> lock(g_swap_test_lock);
       g_swap_presented.push_back(id);
       g_swap_test_cv.notify_all();
@@ -4024,6 +4040,44 @@ int main() {
         }
         g_swap_wait_hook = nullptr;
         g_present_surface_hook = nullptr;
+      }
+
+      // L: Two-plane XR10 (b3a8) scanout validation — accept valid b3a8 surfaces and mark
+      // Picture::xr, while rejecting two-plane non-b3a8 surfaces with matching first-plane
+      // geometry and b3a8 surfaces with an invalid alpha plane without displacing a valid frame.
+      {
+        check_child("enqueue valid two-plane b3a8 XR10 swap", sendFrame(173, kXr10Surf) == 0);
+        check_child("valid two-plane b3a8 XR10 swap presented", wait_front(kXr10Surf));
+        hostlink::Picture pic{};
+        const bool locked = hostlink::g_front_lock && hostlink::g_front_lock(&pic);
+        if (locked && hostlink::g_front_unlock) hostlink::g_front_unlock();
+        check_child("presented b3a8 XR10 picture has bgr10xr=true and colour plane geometry",
+                    locked && pic.bgr10xr && !pic.rgba16f && pic.width == 64 && pic.height == 64 &&
+                        pic.bytes_per_row == 64 * 4 && pic.pixels == g_fake_desktop_xr10);
+
+        arm_block(174);
+        check_child("enqueue blocker swap 174", sendFrame(174, 174) == 0);
+        check_child("show_swaps blocked on surface 174", wait_blocked());
+        check_child("enqueue valid swap 175", sendFrame(175, 175) == 0);
+        check_child("enqueue non-b3a8 two-plane swap", sendFrame(176, kInvalidTwoPlaneSurf) == 0);
+        check_child("enqueue bad-alpha b3a8 swap", sendFrame(177, kInvalidXr10AlphaSurf) == 0);
+        check_child("valid swap 175 preserved behind non-b3a8 and bad-alpha swaps",
+                    holds_of(175) == 1);
+        unblock();
+        check_child("valid swap 175 presented after invalid two-plane swaps", wait_front(175));
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool drained = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return holds_of(kInvalidTwoPlaneSurf) == 0 && holds_of(kInvalidXr10AlphaSurf) == 0;
+          });
+          check_child("invalid two-plane swaps drained and unheld", drained);
+        }
+        hostlink::Picture bgra{};
+        const bool bgra_locked = hostlink::g_front_lock && hostlink::g_front_lock(&bgra);
+        if (bgra_locked && hostlink::g_front_unlock) hostlink::g_front_unlock();
+        check_child("front buffer stayed valid BGRA swap 175",
+                    bgra_locked && !bgra.bgr10xr && bgra.pixels == g_fake_desktop_bgra &&
+                        holds_of(175) == 1);
       }
       sendPower(1);  // restore shared g_panel_on state
       _exit(child_fail ? 1 : 0);
