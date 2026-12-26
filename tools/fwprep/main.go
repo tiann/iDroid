@@ -12,6 +12,7 @@
 //	fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
 //	                                                         the Data volume's restore leftovers
 //	                                                         (data.go; scripts/prepare-data.sh)
+//	fwprep exchange-data -root DIR                          swap offline Data with the saved copy, again to undo
 //	fwprep job -root DIR [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]   iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
@@ -31,6 +32,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
@@ -65,6 +67,14 @@ func main() {
 		err = registryCmd(os.Args[2:])
 	case "data":
 		err = dataCmd(os.Args[2:])
+	case "exchange-data":
+		if err := exchangeDataCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "fwprep:", err)
+			if errors.Is(err, errExchangeIdentity) {
+				os.Exit(23)
+			}
+			os.Exit(1)
+		}
 	case "decrypt":
 		err = decryptCmd(os.Args[2:])
 	case "watch-timer":
@@ -102,6 +112,7 @@ func usage() {
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
+       fwprep exchange-data -root DIR
        fwprep watch-timer < watch-timer-preferences
        fwprep job -root DIR [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]

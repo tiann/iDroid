@@ -534,7 +534,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		physical.children[0].chain = cat(media, "AppleAPFSMedia")
 	}
 	blkDev := &regNode{name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
-		chain: []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
 		planes: 1, id: id.take(), children: []*regNode{physical}}
 	services = append(services, blkDev)
 
@@ -1178,68 +1178,89 @@ func refreshRegistry(root, tree string) (bool, error) {
 // upgraded roots instead of serving stale cached answers. Symlinked directories and files
 // are skipped so a guest-controlled link cannot redirect deletion outside root.
 func clearMobileGestaltCache(root string) {
-	if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
-		return
+	data, err := cacheDir(nil, root, "private", "var")
+	if data != nil {
+		defer data.Close()
+		err = clearDataMobileGestaltCache(data)
 	}
-	removeGuestRegularFile(root, "private", "var", "mobile", "Library", "Caches", "com.apple.MobileGestalt.plist")
-	sg := walkRealDirs(root, "private", "var", "containers", "Shared", "SystemGroup")
-	if sg == "" {
-		return
-	}
-	entries, err := os.ReadDir(sg)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot scan SystemGroup for MobileGestalt cache: %v\n", err)
-		}
-		return
-	}
-	for _, entry := range entries {
-		group := filepath.Join(sg, entry.Name())
-		if fi, err := os.Lstat(group); err != nil || !fi.IsDir() {
-			continue
-		}
-		removeGuestRegularFile(group, "Library", "Caches", "com.apple.MobileGestalt.plist")
+		fmt.Fprintf(os.Stderr, "fwprep: cannot clear MobileGestalt cache: %v\n", err)
 	}
 }
 
-func walkRealDirs(base string, dirs ...string) string {
-	fi, err := os.Lstat(base)
-	if err != nil || !fi.IsDir() {
-		return ""
+// Follow no guest links, including intermediate directories. Callers pass
+// one component at a time below the caller-supplied host path.
+func openGuestFile(parent *os.File, name string, flags int) (*os.File, error) {
+	at := unix.AT_FDCWD
+	if parent != nil {
+		at = int(parent.Fd())
 	}
-	cur := base
-	for _, d := range dirs {
-		cur = filepath.Join(cur, d)
-		fi, err := os.Lstat(cur)
-		if err != nil || !fi.IsDir() {
-			return ""
-		}
+	fd, err := unix.Openat(at, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|flags, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
 	}
-	return cur
+	return os.NewFile(uintptr(fd), name), nil
 }
 
-func removeGuestRegularFile(base string, components ...string) {
-	if len(components) == 0 {
-		return
+func openGuestDir(parent *os.File, name string, rest ...string) (*os.File, error) {
+	dir, err := openGuestFile(parent, name, unix.O_DIRECTORY)
+	if err != nil || len(rest) == 0 {
+		return dir, err
 	}
-	dir := walkRealDirs(base, components[:len(components)-1]...)
-	if dir == "" {
-		return
+	defer dir.Close()
+	return openGuestDir(dir, rest[0], rest[1:]...)
+}
+
+// Cache paths are optional. A symlink or a non-directory is skipped.
+func cacheDir(parent *os.File, name string, rest ...string) (*os.File, error) {
+	dir, err := openGuestDir(parent, name, rest...)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+		return nil, nil
 	}
-	target := filepath.Join(dir, components[len(components)-1])
-	fi, err := os.Lstat(target)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot inspect MobileGestalt cache %s: %v\n", target, err)
+	return dir, err
+}
+
+// Registry refresh is best effort. Exchange must see any invalidation error
+// before it makes the incoming Data volume live.
+func clearDataMobileGestaltCache(data *os.File) error {
+	return visitDataGestaltCaches(data, func(fd int, name string) error {
+		return unix.Unlinkat(fd, name, 0)
+	})
+}
+
+func visitDataGestaltCaches(data *os.File, visit func(int, string) error) error {
+	err := visitGestaltCache(data, "mobile", visit)
+	groups, scanErr := cacheDir(data, "containers", "Shared", "SystemGroup")
+	if groups == nil {
+		return errors.Join(err, scanErr)
+	}
+	defer groups.Close()
+	names, scanErr := groups.Readdirnames(-1)
+	for _, name := range names {
+		if e := visitGestaltCache(groups, name, visit); e != nil {
+			err = errors.Join(err, e)
 		}
-		return
 	}
-	if !fi.Mode().IsRegular() {
-		return
+	return errors.Join(err, scanErr)
+}
+
+func visitGestaltCache(parent *os.File, name string, visit func(int, string) error) error {
+	dir, err := cacheDir(parent, name, "Library", "Caches")
+	if dir == nil {
+		return err
 	}
-	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "fwprep: cannot remove MobileGestalt cache %s: %v\n", target, err)
+	defer dir.Close()
+	const cache = "com.apple.MobileGestalt.plist"
+	fd := int(dir.Fd())
+	var st unix.Stat_t
+	err = unix.Fstatat(fd, cache, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
+		err = visit(fd, cache)
 	}
+	if err == unix.ENOENT {
+		return nil
+	}
+	return err
 }
 
 // installRegistry makes the root's registry from the device tree, and keeps the tree and
