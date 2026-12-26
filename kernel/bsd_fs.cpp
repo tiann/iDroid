@@ -2793,7 +2793,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       {
         const EventFile gone(fsevents::kDelete, hp);
         *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
-        if (!out->err) gone.post();
+        if (!out->err) {
+          path::maybe_invalidate_sys_cache_host(hp);
+          gone.post();
+        }
       }
       return true;
     case B_unlink: case B_unlinkat: {
@@ -2811,7 +2814,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       const EventFile gone(fsevents::kDelete, hp);
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
-      if (!out->err) gone.post();
+      if (!out->err) {
+        path::maybe_invalidate_sys_cache_host(hp);
+        gone.post();
+      }
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
@@ -2842,6 +2848,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const EventFile from(fsevents::kRename, hp), to(fsevents::kRename, hp2);  // to: what it replaces
       *out = rename_files(hp, hp2, lf);
       if (!out->err) {
+        path::maybe_invalidate_sys_cache_host(hp);
+        path::maybe_invalidate_sys_cache_host(hp2);
         from.post(&to);
         if (lf & 2u) to.post(&from);  // XNU tells of a swap as two renames
       }
@@ -2856,7 +2864,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gpath, hp));
-      if (!out->err) event_created(hp);
+      if (!out->err) {
+        path::maybe_invalidate_sys_cache_host(hp);
+        event_created(hp);
+      }
       return true;
     }
     case B_link: case B_linkat: {
@@ -2889,7 +2900,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         e = path::link_fallback(hp, hp2, errno);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
-      if (!out->err) event_created(hp2);
+      if (!out->err) {
+        path::maybe_invalidate_sys_cache_host(hp2);
+        event_created(hp2);
+      }
       return true;
     }
     case B_chmod_extended: {

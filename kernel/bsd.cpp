@@ -2671,13 +2671,25 @@ Sys psynch_rw_unlock(const uint64_t* a) {
 // Waiters per unfair-lock address in this process. XNU returns how many waiters remain
 // after this one leaves: libplatform keeps the lock's "waiters" bit from it (its unlock
 // then wakes the next one), and pthread_dependency_wait_np accepts only 0.
-struct UlockWaiters {
+// Sharded into 64 independent stripes so concurrent unfair locks do not serialize on a
+// process-global lock, with a lock-free per-stripe waiter count that lets ulock_wait
+// mismatches and ulock_wake with no waiters avoid SYS_futex altogether.
+struct UlockWaiterSlot {
   uint64_t addr;
   int32_t n;
 };
-constexpr int kUlockSlots = 512;
-UlockWaiters g_ulock_waiters[kUlockSlots];
-Lock g_ulock_waiters_lock;
+constexpr size_t kUlockStripes = 64;
+constexpr size_t kUlockStripeSlots = 16;
+struct alignas(64) UlockStripe {
+  Lock lock;
+  std::atomic<uint32_t> total{0};
+  UlockWaiterSlot slots[kUlockStripeSlots]{};
+};
+UlockStripe g_ulock_stripes[kUlockStripes];
+
+inline UlockStripe& ulock_stripe(uint64_t addr) {
+  return g_ulock_stripes[(static_cast<uint32_t>(addr >> 2) * 0x9e3779b1u) >> 26];
+}
 
 }  // namespace
 
@@ -2864,8 +2876,11 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
-  new (&g_ulock_waiters_lock) Lock();
+  for (auto& s : g_ulock_stripes) {
+    new (&s.lock) Lock();
+    s.total.store(0, std::memory_order_relaxed);
+    for (auto& w : s.slots) w = {0, 0};
+  }
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
@@ -2963,39 +2978,69 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiter_enter(uint64_t addr) {
-  Hold h(g_ulock_waiters_lock);
-  int free_slot = -1;
-  for (int i = 0; i < kUlockSlots; ++i) {
-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
-      ++g_ulock_waiters[i].n;
-      return;
-    }
-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
-  }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
+int32_t ulock_waiter_count(uint64_t addr) {
+  UlockStripe& s = ulock_stripe(addr);
+  if (s.total.load(std::memory_order_acquire) == 0) return 0;
+  Hold h(s.lock);
+  for (const auto& w : s.slots)
+    if (w.n > 0 && w.addr == addr) return w.n;
+  return 0;
 }
 
-// Leaves and returns the waiters that remain.
-int ulock_waiter_leave(uint64_t addr) {
-  Hold h(g_ulock_waiters_lock);
-  int left = 0;
-  for (auto& w : g_ulock_waiters)
+void ulock_waiter_enter(uint64_t addr) {
+  UlockStripe& s = ulock_stripe(addr);
+  Hold h(s.lock);
+  int free_slot = -1;
+  for (size_t i = 0; i < kUlockStripeSlots; ++i) {
+    if (s.slots[i].n > 0 && s.slots[i].addr == addr) {
+      ++s.slots[i].n;
+      s.total.fetch_add(1, std::memory_order_seq_cst);
+      return;
+    }
+    if (free_slot < 0 && s.slots[i].n == 0) free_slot = static_cast<int>(i);
+  }
+  if (free_slot >= 0) s.slots[free_slot] = {addr, 1};
+  s.total.fetch_add(1, std::memory_order_seq_cst);
+}
+
+// Leaves and returns the waiters that remain on this exact address.
+int32_t ulock_waiter_leave(uint64_t addr) {
+  UlockStripe& s = ulock_stripe(addr);
+  Hold h(s.lock);
+  int32_t left = 0;
+  for (auto& w : s.slots)
     if (w.n > 0 && w.addr == addr) {
       left = --w.n;
       break;
     }
+  s.total.fetch_sub(1, std::memory_order_acq_rel);
   return left;
 }
 
 Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
-  if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
-  if (ulock_64(type)) {
+  bool is64 = ulock_64(type);
+  bool unfair = type == 2 || type == 4;
+  if (!vm::range_in_guest(addr, is64 ? 8 : 4)) return ulock_result(op, d::EFAULT_);
+  if (addr & 3) return ulock_result(op, d::EINVAL_);
+  // Early value check before waiter registration, BlockingGuard, or SYS_futex (matching
+  // XNU's early copyin mismatch check in sys_ulock_wait2): contended short unfair locks
+  // (such as libobjc's runtimeLock during app launch) frequently unlock before the waiter
+  // enters the kernel. Avoiding waiter_enter also prevents transient EAGAIN callers from
+  // inflating remaining-waiter counts and triggering spurious ulock_wake traps.
+  if (is64) {
     uint64_t cur = 0;
     if (!copy_in(&cur, addr, 8)) return ulock_result(op, d::EFAULT_);
     if (cur != value) return ulock_result(op, 0);
+  } else {
+    uint64_t cur64 = 0;
+    if (idroid_guest_load_acq(reinterpret_cast<const void*>(addr), &cur64, 4) != 0)
+      return ulock_result(op, d::EFAULT_);
+    if (static_cast<uint32_t>(cur64) != static_cast<uint32_t>(value)) {
+      uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_count(addr)) : 1;
+      return unfair ? Sys::ok(left) : ulock_result(op, 0);
+    }
   }
   struct timespec ts, *tp = nullptr;
   if (timeout_ns) {
@@ -3005,15 +3050,28 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   }
   // Unfair locks report the waiters that remain (process-private ones are counted here;
   // a shared one across processes reports one, which costs at most a needless wake).
-  bool unfair = type == 2 || type == 4;
   if (type == 2) ulock_waiter_enter(addr);
-  long r;
-  {
-    threads::BlockingGuard bg;
-    r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
-                static_cast<uint32_t>(value), tp, 0, 0);
+  int err = 0;
+  bool did_futex = true;
+  if (type == 2) {
+    // Re-check after seq_cst publication in ulock_waiter_enter so a concurrent unlocker
+    // that skipped FUTEX_WAKE upon seeing total == 0 cannot cause a lost wakeup.
+    uint64_t cur64 = 0;
+    if (idroid_guest_load_acq(reinterpret_cast<const void*>(addr), &cur64, 4) != 0) {
+      ulock_waiter_leave(addr);
+      return ulock_result(op, d::EFAULT_);
+    }
+    if (static_cast<uint32_t>(cur64) != static_cast<uint32_t>(value)) {
+      did_futex = false;
+      err = EAGAIN;
+    }
   }
-  int err = r < 0 ? errno : 0;
+  if (did_futex) {
+    threads::BlockingGuard bg;
+    long r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
+                     static_cast<uint32_t>(value), tp, 0, 0);
+    err = r < 0 ? errno : 0;
+  }
   uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr)) : 1;
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
   if (err == EINTR) return ulock_result(op, d::EINTR_);
@@ -3025,6 +3083,15 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   bool all = op & 0x100;  // ULF_WAKE_ALL
+  if (type == 2) {
+    if (!vm::range_in_guest(addr, 4)) return ulock_result(op, d::EFAULT_);
+    if (addr & 3) return ulock_result(op, d::EINVAL_);
+    // Pairs with waiter's seq_cst fetch_add before load_acq(*addr): the guest has already
+    // stored the unlocked word before trapping into ulock_wake.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (ulock_stripe(addr).total.load(std::memory_order_relaxed) == 0)
+      return ulock_result(op, d::ENOENT_);
+  }
   long r = syscall(SYS_futex, addr, shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1, 0, 0, 0);
   if (r < 0) return ulock_result(op, d::err(errno));
   if (r == 0) return ulock_result(op, d::ENOENT_);

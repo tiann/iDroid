@@ -1468,7 +1468,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (initprot & 4) {
             auto* w = reinterpret_cast<uint32_t*>(vmaddr);
             const std::vector<uint32_t>* candidates = nullptr;
-            if (filetype == 7 && filesize <= UINT32_MAX && darwin::is_macos_sealed_guest_path(canonical)) {
+            if (filetype == 7 && filesize <= UINT32_MAX &&
+                (!darwin::g_macos_ssv || darwin::is_macos_sealed_guest_path(canonical))) {
               candidates = &dyld_candidates(st, base + fileoff, w, filesize);
               for (uint32_t i : *candidates) {
                 if (rewrite_thread_read(w[i])) flush_word(w + i);

@@ -2135,6 +2135,136 @@ bool test_task_hold_startup_suspend_and_get_state() {
   return true;
 }
 
+bool test_ulock_unfair_fast_paths() {
+  using namespace idroid;
+  using namespace idroid::gen;
+  constexpr uint32_t kUnfairNoErrno = 2u | 0x01000000u;  // UL_UNFAIR_LOCK | ULF_NO_ERRNO
+  uint64_t page = 0x170040000ull;
+  if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+
+  // Find two distinct 4-byte aligned addresses in the same page that collide on the 64-stripe hash.
+  auto stripe_of = [](uint64_t a) { return (static_cast<uint32_t>(a >> 2) * 0x9e3779b1u) >> 26; };
+  uint64_t a1 = page;
+  uint64_t a2 = 0;
+  for (uint64_t off = 4; off < vm::kPage; off += 4) {
+    if (stripe_of(page + off) == stripe_of(a1)) {
+      a2 = page + off;
+      break;
+    }
+  }
+  if (!a2) {
+    fprintf(stderr, "ulock test: failed to find colliding stripe address\n");
+    return false;
+  }
+
+  auto* w1 = reinterpret_cast<std::atomic<uint32_t>*>(a1);
+  auto* w2 = reinterpret_cast<std::atomic<uint32_t>*>(a2);
+  w1->store(0, std::memory_order_relaxed);
+  w2->store(0, std::memory_order_relaxed);
+
+  // 1. Wake with zero waiters returns -ENOENT via the lock-free fast path.
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
+  uint64_t wake_args[9] = {kUnfairNoErrno, a1, 0, 0, 0, 0, 0, 0, 0};
+  trap::Sys wr = trap::bsd(ctx, B_ulock_wake, wake_args);
+  if (wr.err != 0 || static_cast<int64_t>(wr.v0) != -darwin::ENOENT_) {
+    fprintf(stderr, "ulock test: empty wake expected -ENOENT, got err=%d v0=%lld\n",
+            wr.err, static_cast<long long>(wr.v0));
+    return false;
+  }
+
+  // 2. Wait mismatch with zero waiters returns 0 immediately.
+  w1->store(7, std::memory_order_relaxed);
+  uint64_t wait_args[9] = {kUnfairNoErrno, a1, 5, 0, 0, 0, 0, 0, 0};
+  trap::Sys r = trap::bsd(ctx, B_ulock_wait2, wait_args);
+  if (r.err != 0 || r.v0 != 0) {
+    fprintf(stderr, "ulock test: mismatch wait expected 0, got err=%d v0=%llu\n",
+            r.err, static_cast<unsigned long long>(r.v0));
+    return false;
+  }
+
+  // 3. Exact per-address count on stripe collision: a thread blocked on a1 must report
+  //    left=1 for a1 mismatch and exact left=0 for colliding address a2 mismatch.
+  w1->store(0x102u, std::memory_order_release);
+  w2->store(0x203u, std::memory_order_release);
+  std::atomic<bool> t1_started{false};
+  std::atomic<int64_t> t1_ret{-999};
+  std::thread t1([&] {
+    ucontext_t tuc{};
+    trap::Ctx tctx{&tuc, thread_prepare()};
+    t1_started.store(true, std::memory_order_release);
+    uint64_t a[9] = {kUnfairNoErrno, a1, 0x102u, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(tctx, B_ulock_wait2, a);
+    t1_ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  while (!t1_started.load(std::memory_order_acquire)) usleep(100);
+  // Wait briefly for t1 to register in the stripe waiter table and sleep in futex.
+  uint64_t left_a1 = 0;
+  for (int i = 0; i < 200; ++i) {
+    uint64_t a[9] = {kUnfairNoErrno, a1, 0x999u, 0, 0, 0, 0, 0, 0};
+    trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, a);
+    if (mr.err == 0 && mr.v0 == 1) { left_a1 = mr.v0; break; }
+    usleep(1000);
+  }
+  uint64_t a2_args[9] = {kUnfairNoErrno, a2, 0x999u, 0, 0, 0, 0, 0, 0};
+  trap::Sys m2 = trap::bsd(ctx, B_ulock_wait2, a2_args);
+  // Unlock a1 and wake t1.
+  w1->store(0, std::memory_order_release);
+  trap::Sys wk = trap::bsd(ctx, B_ulock_wake, wake_args);
+  t1.join();
+  if (left_a1 != 1 || m2.err != 0 || m2.v0 != 0 || wk.err != 0 || wk.v0 != 0 || t1_ret.load() != 0) {
+    fprintf(stderr, "ulock test: stripe exactness failed left_a1=%llu m2=(%d,%llu) wk=(%d,%llu) t1=%lld\n",
+            static_cast<unsigned long long>(left_a1), m2.err, static_cast<unsigned long long>(m2.v0),
+            wk.err, static_cast<unsigned long long>(wk.v0), static_cast<long long>(t1_ret.load()));
+    return false;
+  }
+
+  // 4. Contended unfair-lock Dekker stress (2 threads x 2000 lock/unlock cycles, zero lost wakes).
+  w1->store(0, std::memory_order_release);
+  std::atomic<uint32_t> counter{0};
+  auto run_lock_worker = [&](uint32_t self_tid) {
+    ucontext_t wuc{};
+    trap::Ctx wctx{&wuc, thread_prepare()};
+    for (int iter = 0; iter < 2000; ++iter) {
+      uint32_t waiters_mask = 0;
+      uint32_t cur = 0;
+      while (true) {
+        uint32_t want = self_tid & ~waiters_mask;
+        uint32_t expected = 0;
+        if (w1->compare_exchange_weak(expected, want, std::memory_order_acquire, std::memory_order_relaxed))
+          break;
+        cur = expected;
+        uint32_t next = cur & ~1u;
+        if (cur != next && !w1->compare_exchange_strong(cur, next, std::memory_order_relaxed))
+          continue;
+        uint64_t wa[9] = {kUnfairNoErrno, a1, next, 5000000000ull, 0, 0, 0, 0, 0};
+        trap::Sys tr = trap::bsd(wctx, B_ulock_wait2, wa);
+        if (tr.err != 0 || static_cast<int64_t>(tr.v0) < 0) {
+          fprintf(stderr, "ulock stress: wait2 failed/timed out err=%d v0=%lld\n",
+                  tr.err, static_cast<long long>(tr.v0));
+          _exit(2);
+        }
+        if (tr.v0 > 0) waiters_mask = 1u;
+      }
+      counter.fetch_add(1, std::memory_order_relaxed);
+      uint32_t prev = w1->exchange(0, std::memory_order_release);
+      if ((prev & 1u) == 0) {
+        uint64_t ka[9] = {kUnfairNoErrno, a1, 0, 0, 0, 0, 0, 0, 0};
+        trap::bsd(wctx, B_ulock_wake, ka);
+      }
+    }
+  };
+  std::thread s1(run_lock_worker, 0x103u);
+  std::thread s2(run_lock_worker, 0x203u);
+  s1.join();
+  s2.join();
+  if (counter.load() != 4000) {
+    fprintf(stderr, "ulock stress: expected counter=4000, got %u\n", counter.load());
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2165,6 +2295,7 @@ int main() {
   if (!run_in_fork(test_unentered_worker_suspend_and_get_state)) return 1;
   if (!run_in_fork(test_suspended_pthread_get_state_before_resume)) return 1;
   if (!run_in_fork(test_task_hold_startup_suspend_and_get_state)) return 1;
+  if (!run_in_fork(test_ulock_unfair_fast_paths)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};
   if (!delivered(1)) return 1;
   auto child = proc::fork();

@@ -490,15 +490,43 @@ int main() {
     at("/usr/local/link", p);
     symlink("a", p);
 
-    // 1. iOS (unsealed): replacing symlink must be visible immediately.
+    // 1. iOS: immutable system prefixes (/System outside Caches/Volumes, /usr outside /usr/local,
+    // /bin, /sbin) are cached and invalidated on guest mutation; writable subtrees stay uncached.
     darwin::g_macos_ssv = false;
     at("/usr/lib/a", want);
     expect("/usr/lib/link", 0, want);
     at("/usr/lib/link", p);
     unlink(p);
     symlink("b", p);
+    // Still cached until invalidated (simulating guest mutation path via bsd_fs).
+    expect("/usr/lib/link", 0, want);
+    path::maybe_invalidate_sys_cache_host(p);
     at("/usr/lib/b", want);
     expect("/usr/lib/link", 0, want);
+    // Writable subtrees must remain uncached on iOS without invalidation.
+    at("/usr/local/a", want);
+    expect("/usr/local/link", 0, want);
+    at("/usr/local/link", p);
+    unlink(p);
+    symlink("b", p);
+    at("/usr/local/b", want);
+    expect("/usr/local/link", 0, want);
+    // Reset /usr/local/link back to "a" for the macOS SSV check below.
+    unlink(p);
+    symlink("a", p);
+    // fd_guest_path returns canonical sealed_host only for cacheable system directories on iOS.
+    for (const char* dir : {"/usr/lib", "/usr/local", "/System/Library/Caches", "/System/Volumes/Data"}) {
+      at(dir, p);
+      int fd = open(p, O_RDONLY | O_DIRECTORY);
+      char guest[path::kMax], sealed[path::kMax];
+      const bool immutable = !strcmp(dir, "/usr/lib");
+      if (fd < 0 || path::fd_guest_path(fd, guest, sealed) || strcmp(guest, dir) ||
+          strcmp(sealed, immutable ? p : "")) {
+        fprintf(stderr, "FAIL iOS fd_guest_path sealed_host for %s\n", dir);
+        ++failures;
+      }
+      if (fd >= 0) close(fd);
+    }
 
     // 2. macOS sealed root: verify resolve_stat returns final metadata and exclusions stay uncached.
     darwin::g_macos_ssv = true;
