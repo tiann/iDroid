@@ -29,8 +29,9 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
 - **G1. The guest side does not know the translator.** The bundle and `kernel/gpu.cpp`
   are the same whatever carries out the commands. `ikernel` forwards calls by selector and
   does not interpret Metal.
-- **G2. The GPU link is the stage boundary.** One `SOCK_SEQPACKET` connection per call in
-  flight, one request and one reply a packet, magic `IGLK`, operations 1 to 20
+- **G2. The GPU link is the stage boundary.** `SOCK_SEQPACKET` connections carrying
+  requests and replies (or one-way `kMethodNoReply` packets on the client's ordered
+  connection when `kOpen` advertises `kOpenOneWay`), magic `IGLK`, operations 1 to 21
   (`kernel/gpu_link.h`). `gpu_link.h` includes no `ikernel` header, so a host builds
   against it alone.
 - **G3. The device is described before it is opened.** `kHello` returns a device record
