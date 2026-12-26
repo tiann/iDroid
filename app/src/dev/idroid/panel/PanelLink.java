@@ -201,6 +201,15 @@ final class PanelLink {
         if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
     }
 
+    /**
+     * Whether the panel is made landscape, as the panel itself decides it (PanelView). Every
+     * sample is remapped into the guest's portrait frame by it, so it has to be the flag the
+     * picture is turned by, or the guest tilts against its own UI.
+     */
+    void setPanelLandscape(boolean landscape) {
+        if (MotionSensors.setPanelLandscape(landscape)) refreshDisplayRotation();
+    }
+
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
     void resyncOrientation() {
         resyncOrientation(null);

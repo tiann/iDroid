@@ -192,6 +192,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
+    private final android.graphics.Point displaySize = new android.graphics.Point();  // UI thread
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
@@ -614,23 +615,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
+    @SuppressWarnings("deprecation")  // getRealSize: the display's own size, not the window's
     private int displayQuarterTurns(int width, int height) {
         int q = 0;
+        Display d = getDisplay();
+        int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
+        int displayWidth = 0, displayHeight = 0;
+        if (d != null) {
+            d.getRealSize(displaySize);
+            displayWidth = displaySize.x;
+            displayHeight = displaySize.y;
+        }
+        // The sensor frame is the panel's as well (MotionSensors), so it takes the same flag:
+        // a frame that disagreed with the picture would tilt the guest against its own UI.
+        boolean naturalLandscape = PhoneDisplay.naturalLandscape(rot, displayWidth, displayHeight, width, height);
+        PanelLink target;
+        synchronized (lock) { target = link; }
+        if (target != null) target.setPanelLandscape(naturalLandscape);
         if (!watch && !mac && !homeView && remote == null && !portraitLocked) {
-            Display d = getDisplay();
-            int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
             q = rot & 3;
-            boolean naturalLandscape = false;
-            if (d != null) {
-                Display.Mode mode = d.getMode();
-                if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
-                    naturalLandscape = mode.getPhysicalWidth() > mode.getPhysicalHeight();
-                } else if (width > 0 && height > 0) {
-                    naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
-                            ? (width > height)
-                            : (height > width);
-                }
-            }
             if (naturalLandscape) q = (q + 1) & 3;
         }
         return q;

@@ -281,13 +281,32 @@ final class MotionSensors implements SensorEventListener {
      * Fixed rotation from Android's hardware sensor axes to the guest's portrait device frame.
      * Independent of the current UI display rotation so CoreMotion stays device-relative when
      * the activity rotates freely (portrait-natural phones: ROTATION_0; landscape-natural
-     * tablets/foldables where natural landscape is guest LandscapeLeft: ROTATION_270).
+     * tablets/foldables where natural landscape is guest LandscapeLeft: ROTATION_270). The
+     * panel's shape comes from the panel itself ({@link #setPanelLandscape}); the display mode's
+     * is only the answer until it has said.
      */
     private int readPortraitSensorRotation() {
         return portraitSensorRotation(currentDisplay(context));
     }
 
+    /** The panel's own shape, as the panel that lays it out reported it: -1 unknown, 0 portrait, 1 landscape. */
+    private static volatile int panelLandscape = -1;
+
+    /**
+     * Whether the panel is made landscape, from the panel that lays it out. It is fixed for a
+     * display, unlike its rotation, so every sample is remapped into the guest's portrait frame
+     * by it whichever way the window is turned. True when it changed.
+     */
+    static boolean setPanelLandscape(boolean landscape) {
+        int value = landscape ? 1 : 0;
+        if (panelLandscape == value) return false;
+        panelLandscape = value;
+        return true;
+    }
+
     static int portraitSensorRotation(Display display) {
+        int panel = panelLandscape;
+        if (panel >= 0) return panel == 1 ? Surface.ROTATION_270 : Surface.ROTATION_0;
         Display.Mode mode = display == null ? null : display.getMode();
         return mode == null ? Surface.ROTATION_0 :
                 MotionAxes.portraitRotation(mode.getPhysicalWidth(), mode.getPhysicalHeight());
