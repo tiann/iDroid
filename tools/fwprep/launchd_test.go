@@ -173,8 +173,9 @@ func TestDNSJob(t *testing.T) {
 // v38 disabled imagent (#1627).
 // v39 still disabled mediaanalysisd (#3703).
 // v40 kept com.apple.icloud.fmflocatord. v41 still disabled fitcore (Fitness stayed black).
+// v42 still disabled itunescloudd (Music could not ask for its subscription).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", "p1-2-v40\n", "p1-2-v41\n", "p1-2-v41-noapp\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", "p1-2-v40\n", "p1-2-v41\n", "p1-2-v41-noapp\n", "p1-2-v42\n", "p1-2-v42-noapp\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -281,7 +282,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent",
 		"com.apple.rapportd",
 		"com.apple.biomed", "com.apple.searchd", "com.apple.spotlight.IndexAgent",
-		"com.apple.accessoryd", "com.apple.fitcore",
+		"com.apple.accessoryd", "com.apple.fitcore", "com.apple.itunescloudd",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	weather := map[string]any{
@@ -1117,6 +1118,34 @@ func TestFitcoreIsTheOnlyFitnessDaemon(t *testing.T) {
 		}
 		if !reflect.DeepEqual(jobs, want) {
 			t.Errorf("watch %t: Fitness jobs = %#v, want %#v", watch, jobs, want)
+		}
+	}
+}
+
+// Music starts itunescloudd: the phone keeps its services on demand, without its launch events
+// and the one apsd would start it by at every boot. A watch does not get it.
+func TestItunescloudd(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		const label = "com.apple.itunescloudd"
+		jobs := map[string]any{label: map[string]any{
+			"Label": label,
+			"MachServices": map[string]any{
+				"com.apple.itunescloudd.xpc":                              true,
+				"com.apple.itunescloud.music-subscription-status-service": true,
+				"com.apple.aps.itunescloudd":                              true,
+			},
+			"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+		}}
+		pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+		want := map[string]any{}
+		if !watch {
+			want[label] = map[string]any{"Label": label, "MachServices": map[string]any{
+				"com.apple.itunescloudd.xpc":                              true,
+				"com.apple.itunescloud.music-subscription-status-service": true,
+			}}
+		}
+		if !reflect.DeepEqual(jobs, want) {
+			t.Errorf("watch %t: jobs = %#v, want %#v", watch, jobs, want)
 		}
 	}
 }
@@ -4434,10 +4463,10 @@ func TestRefreshMacLaunchdKeepsBiometrickitd(t *testing.T) {
 	}
 
 	job := map[string]any{
-		"Label":       "com.apple.biometrickitd",
-		"Program":     program,
-		"RunAtLoad":   true,
-		"KeepAlive":   map[string]any{"Crashed": true},
+		"Label":        "com.apple.biometrickitd",
+		"Program":      program,
+		"RunAtLoad":    true,
+		"KeepAlive":    map[string]any{"Crashed": true},
 		"MachServices": map[string]any{"com.apple.biometrickitd": true},
 	}
 	raw, err := plist.Marshal(job, plist.XMLFormat)
@@ -4638,10 +4667,10 @@ func TestPruneSpaceAttributiondClearsDeviceTreeLimit(t *testing.T) {
 	doc := map[string]any{
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist": map[string]any{
-				"Label":                   "com.apple.spaceattributiond",
-				"MachServices":            map[string]any{"com.apple.spaceattributiond": true},
-				"_LimitLoadToDeviceTree":  []any{"filesystems:e-apfs"},
-				"LaunchEvents":            map[string]any{"com.apple.bg.system.task": map[string]any{}},
+				"Label":                  "com.apple.spaceattributiond",
+				"MachServices":           map[string]any{"com.apple.spaceattributiond": true},
+				"_LimitLoadToDeviceTree": []any{"filesystems:e-apfs"},
+				"LaunchEvents":           map[string]any{"com.apple.bg.system.task": map[string]any{}},
 			},
 			"/System/Library/LaunchDaemons/com.apple.otherd.plist": map[string]any{
 				"Label":                  "com.apple.otherd",

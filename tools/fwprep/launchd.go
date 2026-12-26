@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v42\n"
+const launchdPruneVersion = "p1-2-v43\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -192,7 +192,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
-	"com.apple.itunescloudd",
 	"com.apple.icloudmailagent",
 	"com.apple.atc",
 	"com.apple.biomesyncd",
@@ -387,8 +386,11 @@ var accountServiceLabels = []string{
 //	had here, and shows nothing until it knows: a query that fails is only logged, so without
 //	the daemon the app stays black. Nothing else asks for it: it starts when Fitness is opened
 //	(pruneLaunchdDocWith leaves out the service apsd would start it by at every boot).
+//	com.apple.itunescloudd: Music asks it for the subscription's status, the library's token
+//	and the store account (com.apple.itunescloud.*). No other job has these services.
 var launchdReenabledLabels = append([]string{
 	"com.apple.fitcore",
+	"com.apple.itunescloudd",
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
@@ -751,6 +753,7 @@ var watchDisabledLabels = []string{
 	"com.apple.locationd",
 	"com.apple.passd",
 	"com.apple.fitcore",
+	"com.apple.itunescloudd",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -834,8 +837,14 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 			// has registered: opened once, Fitness would leave a daemon that starts with iOS
 			// from then on. Without the service for it ApplePushService says so in the log and
 			// keeps no registration beyond the process.
-			if services, ok := job["MachServices"].(map[string]any); ok && label == "com.apple.fitcore" {
-				delete(services, "com.apple.aps.seymour")
+			// The same goes for itunescloudd, which Music starts.
+			if services, ok := job["MachServices"].(map[string]any); ok {
+				switch label {
+				case "com.apple.fitcore":
+					delete(services, "com.apple.aps.seymour")
+				case "com.apple.itunescloudd":
+					delete(services, "com.apple.aps.itunescloudd")
+				}
 			}
 		}
 	}
