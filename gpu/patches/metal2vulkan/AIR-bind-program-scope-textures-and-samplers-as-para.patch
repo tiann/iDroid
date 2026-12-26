@@ -5,20 +5,22 @@ Subject: [PATCH] AIR: bind program-scope textures and samplers as parameters
 
 A texture or a sampler bound at program scope (MSL 3.2's !air.global_bindings)
 is a global holding the handle a [[texture(n)]] or [[sampler(n)]] parameter
-holds, each read a load of it. Make it a parameter, as a bound buffer is.
+holds, each read a load of it. Make it a parameter, as a bound buffer is,
+and validate that its table slot falls within Metal's argument table bounds.
 An iPhone Duo's wallpaper (MercuryPosterExtension's V68::Sky::frag) reads one.
 
 Upstream-Status: Pending
 Signed-off-by: tiiime <kjxstar@gmail.com>
 ---
- .../src/canon/global_binding.rs               | 45 +++++++-----
- .../src/canon/tests/global_bindings.rs        | 70 ++++++++++++++++++-
+ .../src/canon/global_binding.rs               | 66 +++++++++-----
+ .../metal2vulkan-air/src/canon/interface.rs   |  2 +-
+ .../src/canon/tests/global_bindings.rs        | 87 ++++++++++++++++++-
  crates/metal2vulkan-air/src/error.rs          |  6 +-
  crates/metal2vulkan/src/error/mod.rs          |  6 +-
- 4 files changed, 103 insertions(+), 24 deletions(-)
+ 5 files changed, 138 insertions(+), 29 deletions(-)
 
 diff --git a/crates/metal2vulkan-air/src/canon/global_binding.rs b/crates/metal2vulkan-air/src/canon/global_binding.rs
-index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..e585991a3ea942997e1a8abf775374d0ab929f09 100644
+index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..456e3fbbc8cb3d9535738daf37df6f389215fd0c 100644
 --- a/crates/metal2vulkan-air/src/canon/global_binding.rs
 +++ b/crates/metal2vulkan-air/src/canon/global_binding.rs
 @@ -1,4 +1,4 @@
@@ -27,7 +29,7 @@ index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..e585991a3ea942997e1a8abf775374d0
  //!
  //! MSL 3.2 lets a program bind a buffer at program scope (`constant T * constant p
  //! [[buffer(n)]];`), which every function may read. `xcrun metal` 32023.922 makes it a
-@@ -13,10 +13,15 @@
+@@ -13,35 +13,48 @@
  //! else one `expand` adds, shared by the bindings of one role and type. Lowering then binds an
  //! added parameter where a `[[buffer(n)]]` parameter binds.
  //!
@@ -45,7 +47,13 @@ index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..e585991a3ea942997e1a8abf775374d0
  
  use crate::abi::{AbiInt, EntryPoint, GlobalBinding, ParamBinding, ParamRole, Slot};
  use crate::budget::Meter;
-@@ -27,21 +32,27 @@ use super::interface;
+-use crate::error::{DiagName, Error, Feature, Location, Unsupported};
++use crate::error::{
++    AbiError, DiagName, Error, Feature, InputError, InputErrorKind, Location, Unsupported,
++};
+ use crate::ir::{AddrSpace, ArgIdx, Body, Const, GlobalId, InstKind, ModuleParts, TypeId, Value};
+ 
+ use super::interface;
  use super::rewrite::{append_params, apply, scoped, BodyEdit};
  
  /// The space of the pointer a load of binding `b`'s global reads, where `expand` makes such a load
@@ -83,7 +91,7 @@ index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..e585991a3ea942997e1a8abf775374d0
          _ => None,
      }
  }
-@@ -67,7 +78,7 @@ fn bound<'b>(
+@@ -67,7 +80,7 @@ fn bound<'b>(
          return None;
      };
      let b = bindings.iter().find(|b| b.global == *g)?;
@@ -92,7 +100,37 @@ index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..e585991a3ea942997e1a8abf775374d0
  }
  
  /// Make each load of a bound buffer's pointer in the entry `ep`'s `body` a read of a parameter
-@@ -180,9 +191,9 @@ pub(super) fn left(
+@@ -149,15 +162,26 @@ fn own(ep: &EntryPoint, b: &GlobalBinding) -> Option<u32> {
+         .map(|p| p.param)
+ }
+ 
+-/// Refuse the first of the `added` parameters whose buffer slot a present parameter of the entry
+-/// `params`, or an earlier added one, also binds: Metal reads the one buffer bound there through
+-/// both, which two parameters do not model.
++/// Refuse the first of the `added` parameters whose slot runs past Metal's argument table for its
++/// kind (`AbiError::SlotPastTable`), or whose slot a present parameter of the entry `params` or an
++/// earlier added one also binds (`Feature::ProgramScopeSharedSlot`).
+ pub(super) fn shared_slot(
+     name: &DiagName,
+     params: &[ParamBinding],
+     added: &[ParamBinding],
+ ) -> Result<(), Error> {
+     for (i, p) in added.iter().enumerate() {
++        if interface::past_table(&p.role) {
++            return Err(InputError::new(
++                InputErrorKind::Abi(AbiError::SlotPastTable),
++                Location::metadata(
++                    Some(name.clone()),
++                    Some(p.param),
++                    Some("air.global_bindings"),
++                ),
++            )
++            .into());
++        }
+         let mut earlier = params.iter().chain(added.get(..i).unwrap_or_default());
+         if earlier.any(|q| interface::overlap(p, q)) {
+             return Err(refused(
+@@ -180,9 +204,9 @@ pub(super) fn left(
      let Some(b) = bindings.iter().find(|b| kept(b.global)) else {
          return Ok(());
      };
@@ -105,8 +143,21 @@ index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..e585991a3ea942997e1a8abf775374d0
      };
      Err(refused(feature, name, b.name.clone()))
  }
+diff --git a/crates/metal2vulkan-air/src/canon/interface.rs b/crates/metal2vulkan-air/src/canon/interface.rs
+index 79bb5c9f2ad02939ee2469b5d3d6e90736625222..6e101b4f634b016da8c9580e6bf2f45cd7324a7e 100644
+--- a/crates/metal2vulkan-air/src/canon/interface.rs
++++ b/crates/metal2vulkan-air/src/canon/interface.rs
+@@ -358,7 +358,7 @@ fn table_slots(r: &ParamRole) -> Option<(Table, Slot)> {
+ /// Whether the resolved argument-table slots of entry parameter role `r` run past Metal's table
+ /// for its kind ([`table_slots`]). No Metal compiler emits such a binding, so it is malformed AIR
+ /// (`AbiError::SlotPastTable`).
+-fn past_table(r: &ParamRole) -> bool {
++pub(super) fn past_table(r: &ParamRole) -> bool {
+     let Some((table, location)) = table_slots(r) else {
+         return false;
+     };
 diff --git a/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs b/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
-index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f27163e4bb 100644
+index 168e62ae71319b46940bb94f0a632b8e85e28ef5..72b08e71352aed73c75f3b0c6e0959a2997eb8c7 100644
 --- a/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
 +++ b/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
 @@ -3,7 +3,7 @@
@@ -118,16 +169,16 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f2
  use crate::error::Feature;
  use crate::ir::Type;
  
-@@ -212,3 +212,71 @@ fn a_bound_global_read_otherwise_is_refused() {
+@@ -212,3 +212,88 @@ fn a_bound_global_read_otherwise_is_refused() {
          Feature::ProgramScopeResource
      );
  }
 +
 +/// `kernel k(device i32* out [[buffer(0)]])` that loads the handles a texture bound at program
-+/// scope at `texture(2)` and a sampler bound at `sampler(1)` hold, a pointer of the device and of
-+/// the constant space each, and stores them to `out` (twice for the texture: one parameter serves
-+/// both loads). `array` binds the texture as an array of two instead.
-+fn handles(array: bool) -> Result<Entry, Error> {
++/// scope at `texture(tex_index)` and a sampler bound at `sampler(smp_index)` hold, a pointer of
++/// the device and of the constant space each, and stores them to `out` (twice for the texture: one
++/// parameter serves both loads). `array` binds the texture as an array of two instead.
++fn handles_at(tex_index: u32, smp_index: u32, array: bool) -> Result<Entry, Error> {
 +    let mut m = ModuleBuilder::new();
 +    let globals = [bound_global(&mut m, "t"), bound_global(&mut m, "s")];
 +    let void = m.void();
@@ -154,7 +205,7 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f2
 +        binding(
 +            globals[0],
 +            ParamRole::Texture(TextureArg {
-+                location: slot(2, if array { 2 } else { 1 }),
++                location: slot(tex_index, if array { 2 } else { 1 }),
 +                access: Access::Sample,
 +                raster_order_group: None,
 +            }),
@@ -163,7 +214,7 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f2
 +        binding(
 +            globals[1],
 +            ParamRole::Sampler {
-+                location: slot(1, 1),
++                location: slot(smp_index, 1),
 +            },
 +            "s",
 +        ),
@@ -176,7 +227,7 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f2
 +/// no global is left; an array of textures bound so stays refused.
 +#[test]
 +fn bound_textures_and_samplers_become_parameters() {
-+    let e = handles(false).unwrap();
++    let e = handles_at(2, 1, false).unwrap();
 +    let roles: Vec<_> = e.ep.params.iter().map(|p| (p.param, p.role.clone())).collect();
 +    assert_eq!(roles.len(), 3, "{roles:?}");
 +    assert!(
@@ -188,7 +239,24 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f2
 +        "{roles:?}"
 +    );
 +    assert_eq!(e.module.parts().globals.len(), 0, "{}", body_text(&e));
-+    assert_eq!(refusal(handles(true)), Feature::ProgramScopeResource);
++    assert_eq!(refusal(handles_at(2, 1, true)), Feature::ProgramScopeResource);
++}
++
++/// Program-scope texture and sampler parameters respect Metal's argument table bounds (128
++/// textures: 0..=127; 16 samplers: 0..=15), rejecting out-of-range indices with `SlotPastTable`.
++#[test]
++fn bound_texture_and_sampler_table_bounds() {
++    use crate::error::{AbiError, InputErrorKind};
++    let ok = handles_at(127, 15, false).unwrap();
++    assert_eq!(ok.ep.params.len(), 3);
++    assert!(matches!(
++        handles_at(128, 0, false),
++        Err(Error::InvalidInput(ref e)) if e.kind == InputErrorKind::Abi(AbiError::SlotPastTable)
++    ));
++    assert!(matches!(
++        handles_at(0, 16, false),
++        Err(Error::InvalidInput(ref e)) if e.kind == InputErrorKind::Abi(AbiError::SlotPastTable)
++    ));
 +}
 diff --git a/crates/metal2vulkan-air/src/error.rs b/crates/metal2vulkan-air/src/error.rs
 index db3942b0165e6da70eb6c69c99432fb8c16b996b..e6991348b7fb6fa6ac79b03085099319ebfc2b76 100644
