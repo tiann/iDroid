@@ -1,0 +1,427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:29:33 +0800
+Subject: [PATCH] capture_replay_repro: add a churn mode for Qualcomm's driver
+
+The Qualcomm CaptureReplay row has no program that shows the fault. The
+churn mode makes and frees blocks on one device as the runtime's pool
+does, with the capture-replay flags and no address asked, and stops at
+the first make that fails. It runs on Android, Linux and Windows. The
+row's repro names it.
+
+On an Adreno 750 under driver 512.762.44 the first refusal came at make
+3551 in both of two runs.
+
+Upstream-Status: Pending
+Signed-off-by: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+---
+ crates/metal2vulkan-devtools/Cargo.toml       |  12 +-
+ .../examples/capture_replay_repro/churn.rs    | 282 ++++++++++++++++++
+ .../examples/capture_replay_repro/main.rs     |  33 +-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |   2 +-
+ 4 files changed, 316 insertions(+), 13 deletions(-)
+ create mode 100644 crates/metal2vulkan-devtools/examples/capture_replay_repro/churn.rs
+
+diff --git a/crates/metal2vulkan-devtools/Cargo.toml b/crates/metal2vulkan-devtools/Cargo.toml
+index 14d2e52d3808319000326b35a63ad287c068079a..19fa9ad45ce61d9c297519c8829a4f28ea8fad1b 100644
+--- a/crates/metal2vulkan-devtools/Cargo.toml
++++ b/crates/metal2vulkan-devtools/Cargo.toml
+@@ -27,10 +27,11 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
+ # `examples/no_linear_storage_icd.rs` and the `examples/icd_shim/` they share): Vulkan's types,
+ # and the real driver's library loaded through dlopen. The driver-bug repros
+ # (`examples/pipeline_library_repro/`, `examples/linear_pitch_repro/`,
+-# `examples/capture_replay_repro/`, `examples/multisample_stencil_copy_repro.rs`,
+-# `examples/raster_order_repro.rs`, on Android too, `examples/indirect_patch_instances_repro.rs`,
+-# on macOS too, and `examples/drawless_resolve_repro.rs` on all four platforms) use Vulkan's types
+-# and the loader loaded through ash.
++# `examples/capture_replay_repro/`, on Android too in its `churn` mode,
++# `examples/multisample_stencil_copy_repro.rs`, `examples/raster_order_repro.rs`, on Android
++# too, `examples/indirect_patch_instances_repro.rs`, on macOS too, and
++# `examples/drawless_resolve_repro.rs` on all four platforms) use Vulkan's types and the loader
++# loaded through ash.
+ [target.'cfg(any(target_os = "android", target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+ ash = { workspace = true, features = ["loaded"] }
+ [target.'cfg(target_os = "linux")'.dev-dependencies]
+@@ -84,7 +85,8 @@ name = "linear_pitch_repro"
+ # (`metal2vulkan-runtime/src/driver_bugs.rs`, their `repro`), with no part of this repository in it:
+ # a minimal repro of a driver whose linear image, bound over memory made with the capture-replay
+ # flag, reads bytes other than those a buffer over the same range wrote, on Linux; and, in its
+-# `makes` mode, of one that makes no such buffer on a process's second device, on Linux and Windows.
++# `makes` mode, of one that makes no such buffer on a process's second device, on Linux and Windows;
++# in its `churn` mode, of one that stops making such memory, on Android, Linux and Windows.
+ [[example]]
+ name = "capture_replay_repro"
+ 
+diff --git a/crates/metal2vulkan-devtools/examples/capture_replay_repro/churn.rs b/crates/metal2vulkan-devtools/examples/capture_replay_repro/churn.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d1c2475bf486af3cc1cb77c2b3310e11fb676f1
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/examples/capture_replay_repro/churn.rs
+@@ -0,0 +1,282 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! `capture_replay_repro churn [MINUTES]`: whether a device goes on making memory with the
++//! capture-replay flag while blocks are made and freed.
++//!
++//! One device makes and frees buffers as metal2vulkan's pool makes its blocks: the pool's usage,
++//! memory of its own, device-local or host-visible and cached, with the capture-replay flags and no
++//! address asked. Each round frees a random share of the live ones and makes new ones of 16 to 25
++//! MiB up to a random level, at most [`LIVE`] bytes; the host-visible ones are mapped and written.
++//! The seed is fixed, so every run asks for the same makes in the same order. At the first make
++//! that fails it makes the same one without the flags, then with them 10 times more, and stops.
++//!
++//! It runs for MINUTES (default 3) and exits 0 where nothing failed, 1 where a make answered
++//! `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`, 2 where the device does not report
++//! `bufferDeviceAddressCaptureReplay` and 3 on any other failure.
++//!
++//! On an Adreno 750 under Qualcomm's driver, 512.762.44, the first failure came at make 3551 in
++//! both of two runs (after 55 s and 29 s): `vkAllocateMemory` of 16 MiB of host-visible memory,
++//! with 27 blocks of 493 MiB live. The same make without the flags succeeded, and 10 of 10 more
++//! with them failed.
++
++use ash::vk;
++use std::error::Error;
++use std::time::{Duration, Instant};
++
++type Result<T> = std::result::Result<T, Box<dyn Error>>;
++type Make = std::result::Result<Block, (&'static str, vk::Result)>;
++
++const MIB: u64 = 1 << 20;
++/// The most bytes live at once.
++const LIVE: u64 = 1536 * MIB;
++
++struct Block {
++    buffer: vk::Buffer,
++    memory: vk::DeviceMemory,
++    len: u64,
++}
++
++struct Gpu {
++    device: ash::Device,
++    /// The device-local and the host-visible cached memory type.
++    types: [u32; 2],
++}
++
++impl Gpu {
++    /// A buffer of `len` bytes in memory of its own of type `class` of [`Gpu::types`], with the
++    /// capture-replay flags where `replay`; the call that failed and its answer otherwise.
++    fn make(&self, len: u64, class: usize, replay: bool) -> Make {
++        let device = &self.device;
++        let mut flags = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
++        let mut create = vk::BufferCreateFlags::empty();
++        if replay {
++            flags |= vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
++            create = vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
++        }
++        let usage = vk::BufferUsageFlags::TRANSFER_SRC
++            | vk::BufferUsageFlags::TRANSFER_DST
++            | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
++            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
++            | vk::BufferUsageFlags::UNIFORM_BUFFER
++            | vk::BufferUsageFlags::STORAGE_BUFFER
++            | vk::BufferUsageFlags::INDEX_BUFFER
++            | vk::BufferUsageFlags::VERTEX_BUFFER
++            | vk::BufferUsageFlags::INDIRECT_BUFFER
++            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
++        let info = vk::BufferCreateInfo::default()
++            .flags(create)
++            .size(len)
++            .usage(usage);
++        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(flags);
++        // SAFETY: the infos live through their calls and are valid for the enabled features; the
++        // mapping is of the whole of host-visible memory; what was made is destroyed where a later
++        // call fails.
++        unsafe {
++            let buffer =
++                (device.create_buffer(&info, None)).map_err(|error| ("vkCreateBuffer", error))?;
++            let needs = device.get_buffer_memory_requirements(buffer);
++            let info = vk::MemoryAllocateInfo::default()
++                .allocation_size(needs.size.max(len))
++                .memory_type_index(self.types[class])
++                .push_next(&mut flags);
++            let memory = device.allocate_memory(&info, None).map_err(|error| {
++                device.destroy_buffer(buffer, None);
++                ("vkAllocateMemory", error)
++            })?;
++            let block = Block {
++                buffer,
++                memory,
++                len,
++            };
++            if let Err(error) = device.bind_buffer_memory(buffer, memory, 0) {
++                self.free(&block);
++                return Err(("vkBindBufferMemory", error));
++            }
++            let of = vk::BufferDeviceAddressInfo::default().buffer(buffer);
++            device.get_buffer_device_address(&of);
++            if replay {
++                let from = vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(memory);
++                device.get_buffer_opaque_capture_address(&of);
++                device.get_device_memory_opaque_capture_address(&from);
++            }
++            if class == 1 {
++                match device.map_memory(memory, 0, len, vk::MemoryMapFlags::empty()) {
++                    Ok(at) => std::ptr::write_bytes(at.cast::<u8>(), 1, len as usize),
++                    Err(error) => {
++                        self.free(&block);
++                        return Err(("vkMapMemory", error));
++                    }
++                }
++            }
++            Ok(block)
++        }
++    }
++
++    fn free(&self, block: &Block) {
++        // SAFETY: no command names either; freeing the memory unmaps it.
++        unsafe {
++            self.device.destroy_buffer(block.buffer, None);
++            self.device.free_memory(block.memory, None);
++        }
++    }
++
++    /// Prints the failed make of `len` bytes of `class`, then how the same make goes without the
++    /// flags and 10 times more with them.
++    fn report(&self, len: u64, class: usize) {
++        match self.make(len, class, false) {
++            Ok(block) => {
++                println!("the same make without the flags: succeeded");
++                self.free(&block);
++            }
++            Err((call, error)) => println!("without the flags: {call} {error:?}"),
++        }
++        let failed = (0..10)
++            .filter(|_| match self.make(len, class, true) {
++                Ok(block) => {
++                    self.free(&block);
++                    false
++                }
++                Err(_) => true,
++            })
++            .count();
++        println!("with the flags again: {failed} of 10 failed");
++    }
++
++    /// Makes and frees for `minutes`: the exit code.
++    fn run(&self, minutes: u64) -> u8 {
++        // xorshift64 from a fixed seed.
++        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
++        let mut random = move |below: u64| {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            seed % below
++        };
++        let start = Instant::now();
++        let until = Duration::from_secs(minutes.saturating_mul(60));
++        let mut said = start;
++        let (mut blocks, mut live, mut makes) = (Vec::<Block>::new(), 0u64, 0u64);
++        let code = 'all: loop {
++            // A random share of the live blocks freed, then filled up to a random level.
++            let keep = blocks.len() as u64 * random(100) / 100;
++            while blocks.len() as u64 > keep {
++                let block = blocks.swap_remove(random(blocks.len() as u64) as usize);
++                self.free(&block);
++                live -= block.len;
++            }
++            let level = LIVE / 4 + random(LIVE * 3 / 4);
++            loop {
++                if start.elapsed() >= until {
++                    break 'all 0;
++                }
++                let len = match random(4) {
++                    0 | 1 => 16 * MIB,
++                    2 => 24_838_144,
++                    _ => 16 * MIB + random(9 * 16) * (MIB / 16),
++                };
++                if live + len > level {
++                    break;
++                }
++                let class = usize::from(random(3) == 0);
++                makes += 1;
++                match self.make(len, class, true) {
++                    Ok(block) => {
++                        blocks.push(block);
++                        live += len;
++                    }
++                    Err((call, error)) => {
++                        println!(
++                            "failed after {} s, make {makes}: {call} {error:?}; {len} bytes, {}; \
++                             {} blocks of {} MiB live",
++                            start.elapsed().as_secs(),
++                            ["device-local", "host-visible"][class],
++                            blocks.len(),
++                            live / MIB,
++                        );
++                        self.report(len, class);
++                        break 'all match error {
++                            vk::Result::ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS => 1,
++                            _ => 3,
++                        };
++                    }
++                }
++            }
++            if said.elapsed() >= Duration::from_secs(30) {
++                said = Instant::now();
++                println!("{} s, {makes} makes", start.elapsed().as_secs());
++            }
++        };
++        println!(
++            "{makes} makes in {} s, exit {code}",
++            start.elapsed().as_secs()
++        );
++        blocks.iter().for_each(|block| self.free(block));
++        code
++    }
++}
++
++/// Runs for `minutes` on the first device the loader lists: the exit code.
++pub(crate) fn main(minutes: u64) -> Result<u8> {
++    // SAFETY: the loader is the system's Vulkan loader, loaded once and kept for the process.
++    let entry = unsafe { ash::Entry::load()? };
++    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
++    let info = vk::InstanceCreateInfo::default().application_info(&app);
++    // SAFETY: the create info and what it points to live through the call.
++    let instance = unsafe { entry.create_instance(&info, None)? };
++    // SAFETY: the instance is live.
++    let physical = *unsafe { instance.enumerate_physical_devices()? }
++        .first()
++        .ok_or("no device")?;
++    let mut driver = vk::PhysicalDeviceDriverProperties::default();
++    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
++    let mut reported = vk::PhysicalDeviceVulkan12Features::default();
++    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut reported);
++    // SAFETY: `physical` is the instance's, and the chains live through the calls.
++    let memory = unsafe {
++        instance.get_physical_device_properties2(physical, &mut properties);
++        instance.get_physical_device_features2(physical, &mut features);
++        instance.get_physical_device_memory_properties(physical)
++    };
++    let properties = properties.properties;
++    println!(
++        "device {}, driver {} ({:#x})",
++        properties.device_name_as_c_str()?.to_string_lossy(),
++        driver.driver_info_as_c_str()?.to_string_lossy(),
++        properties.driver_version,
++    );
++    if reported.buffer_device_address_capture_replay != vk::TRUE {
++        println!("the device does not report bufferDeviceAddressCaptureReplay");
++        // SAFETY: the instance has no device.
++        unsafe { instance.destroy_instance(None) };
++        return Ok(2);
++    }
++    let find = |want: vk::MemoryPropertyFlags| {
++        (0u32..)
++            .zip(memory.memory_types_as_slice())
++            .find(|(_, ty)| ty.property_flags.contains(want))
++            .map(|(index, _)| index)
++    };
++    let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
++    let types = [
++        find(vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local type")?,
++        find(cached | vk::MemoryPropertyFlags::HOST_COHERENT)
++            .or_else(|| find(cached))
++            .ok_or("no host-visible cached type")?,
++    ];
++    let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.0])];
++    let mut twelve = vk::PhysicalDeviceVulkan12Features::default()
++        .buffer_device_address(true)
++        .buffer_device_address_capture_replay(true);
++    let info = vk::DeviceCreateInfo::default()
++        .queue_create_infos(&queues)
++        .push_next(&mut twelve);
++    // SAFETY: the infos live through the call, and the device reports the features.
++    let device = unsafe { instance.create_device(physical, &info, None)? };
++    let gpu = Gpu { device, types };
++    let code = gpu.run(minutes);
++    // SAFETY: everything made on them was freed.
++    unsafe {
++        gpu.device.destroy_device(None);
++        instance.destroy_instance(None);
++    }
++    Ok(code)
++}
+diff --git a/crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs b/crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs
+index b4740bce6f3cf2efdcb51a98106dc31abe6dd4a6..42d530204284cb6c6dafe7ef38b44a7964ce0f43 100644
+--- a/crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs
++++ b/crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs
+@@ -2,12 +2,14 @@
+ //! `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` whose bytes a linear image reads wrong
+ //! where a buffer is bound over the same range and wrote them, on Linux; and, in its `makes` mode
+ //! (`makes.rs`), for a device that makes no buffer with the capture-replay flag where no address
+-//! was asked for, on Linux and Windows. It loads the system's Vulkan loader and takes the first
+-//! physical device the loader lists.
++//! was asked for, on Linux and Windows; and, in its `churn` mode (`churn.rs`), for one that stops
++//! making memory with it as blocks are made and freed, on Android, Linux and Windows. It loads the
++//! system's Vulkan loader and takes the first physical device the loader lists.
+ //!
+ //! ```text
+ //! capture_replay_repro [PASSES] [ITERATIONS]
+ //! capture_replay_repro makes [MAKES]
++//! capture_replay_repro churn [MINUTES]
+ //! ```
+ //!
+ //! The first mode runs each cell of `CELLS` once a pass (default 1), the order turned each pass, for
+@@ -37,13 +39,25 @@
+ //! RX 7900 XTX, of 345,600 on a Radeon 780M and of 153,600 on an RX 550. Without the flag, and in the
+ //! buffer's copy, none was wrong on any.
+ 
++#[cfg(any(target_os = "android", target_os = "linux", windows))]
++mod churn;
+ #[cfg(any(target_os = "linux", windows))]
+ mod makes;
+ 
+-#[cfg(any(target_os = "linux", windows))]
++#[cfg(any(target_os = "android", target_os = "linux", windows))]
+ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+     let mut args = std::env::args().skip(1);
+-    if args.next().is_some_and(|mode| mode == "makes") {
++    let mode = args.next();
++    if mode.as_deref() == Some("churn") {
++        let minutes = args.next().map_or(Ok(3), |arg| arg.parse());
++        let code = minutes.map_err(Into::into).and_then(churn::main);
++        return Ok(std::process::ExitCode::from(code.unwrap_or_else(|error| {
++            eprintln!("{error}");
++            3
++        })));
++    }
++    #[cfg(any(target_os = "linux", windows))]
++    if mode.as_deref() == Some("makes") {
+         let makes = args.next().map_or(Ok(64), |arg| arg.parse())?;
+         return Ok(match makes::main(makes)? {
+             true => std::process::ExitCode::SUCCESS,
+@@ -54,14 +68,19 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+     return repro::main();
+     #[cfg(windows)]
+     {
+-        eprintln!("on Windows capture_replay_repro runs its `makes` mode alone");
++        eprintln!("on Windows capture_replay_repro runs its `makes` and `churn` modes alone");
++        Ok(std::process::ExitCode::from(2))
++    }
++    #[cfg(target_os = "android")]
++    {
++        eprintln!("on Android capture_replay_repro runs its `churn` mode alone");
+         Ok(std::process::ExitCode::from(2))
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "linux", windows)))]
++#[cfg(not(any(target_os = "android", target_os = "linux", windows)))]
+ fn main() {
+-    eprintln!("capture_replay_repro runs on Linux and Windows alone");
++    eprintln!("capture_replay_repro runs on Android, Linux and Windows alone");
+     std::process::exit(2);
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 20fe17a140f65e0a558e73d778a66ca1b221d03f..ead6e04c0b67c51d280d440a118702be2a8f1dea 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -290,7 +290,7 @@ const ROWS: &[Row] = rows! {
+         bug: DriverBug::CaptureReplay,
+         driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+         versions: 0..,
+-        repro: "https://github.com/tiann/iDroid/issues/4826",
++        repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/churn.rs",
+     },
+     // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
+     // driverVersion 0x0c401000, Android 17): single-sample 2D colour OPTIMAL images with AFBC
