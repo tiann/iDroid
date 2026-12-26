@@ -2193,6 +2193,35 @@ bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const Memo
   return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
 }
 
+bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
+                                    const MemoryStatus& memstat, bool held, int64_t held_since_ns,
+                                    int64_t now_ns, int64_t min_idle_ns) {
+  if (!path || !*path || min_idle_ns <= 0) return false;
+  if (!held || held_since_ns <= 0) return false;
+  if (!memstat.managed()) return false;
+  // Require RunningBoard to have explicitly demoted the extension to JETSAM_PRIORITY_IDLE
+  // with no active assertion, and honor XNU's LOW/UNKNOWN relaunch mask.
+  if (!(memstat.state & MemoryStatus::kEffectiveInit) ||
+      memstat.effective_priority != MemoryStatus::kPrioIdle || memstat.idle_since_ns <= 0 ||
+      memstat.has_assertion() || !memstat.relaunch_reapable()) {
+    return false;
+  }
+  int64_t idle_at_ns = std::max(held_since_ns, memstat.idle_since_ns);
+  const int64_t base_idle = std::max<int64_t>(min_idle_ns, DirtyState::kIdleAfterNs);
+  int64_t need_idle = base_idle;
+  if (dirty.flags & DirtyState::kTracked) {
+    if ((dirty.flags & DirtyState::kLaunching) || dirty.dirty() || dirty.clean_at_ns <= 0)
+      return false;
+    idle_at_ns = std::max(idle_at_ns, dirty.clean_at_ns);
+    if (dirty.flags & (DirtyState::kDefer | DirtyState::kDeferAlways)) need_idle = base_idle * 2;
+  }
+  if (now_ns < idle_at_ns || (now_ns - idle_at_ns) < need_idle) return false;
+  if (is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") == std::string_view::npos || is_webkit_helper(gp)) return false;
+  return true;
+}
+
 uint64_t IdleExitHistory::hash(const char* path) {
   uint64_t h = 1469598103934665603ull;
   for (const char* s = path; *s; ++s) {
@@ -2381,8 +2410,13 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  if (!is_reapable_idle_exit(p->path, p->dirty, p->memstat, now, min_idle_ns, allow_early_appex))
-    return false;
+  const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
+  const bool ok =
+      is_reapable_idle_exit(p->path, p->dirty, p->memstat, now, min_idle_ns, allow_early_appex) ||
+      (allow_early_appex &&
+       is_reapable_idle_managed_appex(p->path, p->dirty, p->memstat, held, p->held_since_ns, now,
+                                      min_idle_ns));
+  if (!ok) return false;
   const int32_t before = p->killed_by;
   p->killed_by = kKilledByJetsam;
   if (::kill(host, SIGKILL) == 0) return true;
@@ -2510,15 +2544,28 @@ void shed_under_pressure() {
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
-      if (iep.budget > 0 &&
-          is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
-        idle_cands[nidle].pid = p.pid;
-        idle_cands[nidle].host = p.host_pid;
-        idle_cands[nidle].tier = 0;
-        idle_cands[nidle].from_swap_policy = false;
-        idle_cands[nidle].stamp_ns = std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns);
-        snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
-        ++nidle;
+      if (iep.budget > 0) {
+        if (is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
+          idle_cands[nidle].pid = p.pid;
+          idle_cands[nidle].host = p.host_pid;
+          idle_cands[nidle].tier = 0;
+          idle_cands[nidle].from_swap_policy = false;
+          idle_cands[nidle].stamp_ns = std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns);
+          snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+          ++nidle;
+        } else if (!is_mac &&
+                   is_reapable_idle_managed_appex(p.path, p.dirty, p.memstat, held,
+                                                  p.held_since_ns, now, iep.min_idle_ns)) {
+          idle_cands[nidle].pid = p.pid;
+          idle_cands[nidle].host = p.host_pid;
+          idle_cands[nidle].tier = 1;
+          idle_cands[nidle].from_swap_policy = false;
+          int64_t stamp = std::max(p.held_since_ns, p.memstat.idle_since_ns);
+          if (p.dirty.flags & DirtyState::kTracked) stamp = std::max(stamp, p.dirty.clean_at_ns);
+          idle_cands[nidle].stamp_ns = stamp;
+          snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+          ++nidle;
+        }
       }
     }
   }
@@ -2625,9 +2672,10 @@ void shed_under_pressure() {
       ++idle_killed;
       idle_history.reaped(idle_cands[i].path, now);
       history.shed(idle_cands[i].path, now);
-      logf("ikernel: jetsam: pid %d (%s, host %d) idle-exit after %lld s clean",
+      logf("ikernel: jetsam: pid %d (%s, host %d) idle-exit after %lld s %s",
            idle_cands[i].pid, idle_cands[i].path, idle_cands[i].host,
-           static_cast<long long>((now - idle_cands[i].stamp_ns) / 1000000000LL));
+           static_cast<long long>((now - idle_cands[i].stamp_ns) / 1000000000LL),
+           idle_cands[i].tier ? "suspended" : "clean");
     }
   }
 }

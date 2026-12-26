@@ -900,6 +900,53 @@ int main() {
           printf("is_reapable_idle_exit: FAILED\n");
           failures++;
         }
+        // RunningBoard-managed suspended .appex extensions (no DirtyState::kIdleExit):
+        M ms_appex_idle{};
+        ms_appex_idle.set_managed(true);
+        ms_appex_idle.set_priority(M::kPrioIdle, 0, /*is_assertion=*/true, empty_dirty,
+                                   now - 130 * kSec);
+        M ms_appex_recent = ms_appex_idle;
+        ms_appex_recent.set_priority(100, 0, /*is_assertion=*/true, empty_dirty, now - 60 * kSec);
+        ms_appex_recent.set_priority(M::kPrioIdle, 0, /*is_assertion=*/true, empty_dirty,
+                                     now - 50 * kSec);
+        M ms_appex_uninit{};
+        ms_appex_uninit.set_managed(true);
+        M ms_appex_high = ms_appex_idle;
+        ms_appex_high.relaunch_flags = M::kRelaunchHigh;
+        const char* kPoster =
+            "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster";
+        const char* kPhotosPoster =
+            "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
+        const char* kWebContent =
+            "/System/Library/Frameworks/WebKit.framework/XPCServices/"
+            "com.apple.WebKit.WebContent.xpc/com.apple.WebKit.WebContent";
+        const int64_t held_old = now - 140 * kSec;
+        const int64_t held_recent = now - 40 * kSec;
+        if (proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_appex_idle, false,
+                                                 held_old, now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_appex_idle, true,
+                                                 held_recent, now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_default, true, held_old,
+                                                 now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_appex_uninit, true,
+                                                 held_old, now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_assert, true, held_old,
+                                                 now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_appex_recent, true,
+                                                 held_old, now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_appex_high, true,
+                                                 held_old, now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex("/Applications/Photos.app/Photos", empty_dirty,
+                                                 ms_appex_idle, true, held_old, now, 120 * kSec) ||
+            proc::is_reapable_idle_managed_appex(kWebContent, empty_dirty, ms_appex_idle, true,
+                                                 held_old, now, 120 * kSec) ||
+            !proc::is_reapable_idle_managed_appex(kPoster, empty_dirty, ms_appex_idle, true,
+                                                  held_old, now, 120 * kSec) ||
+            !proc::is_reapable_idle_managed_appex(kPhotosPoster, empty_dirty, ms_appex_idle, true,
+                                                  held_old, now, 120 * kSec)) {
+          printf("is_reapable_idle_managed_appex: FAILED\n");
+          failures++;
+        }
         // IdleExitHistory: fast respawn pins the daemon out of proactive reaping permanently;
         // a pre-existing sibling (clean_at <= last_reap) and a daemon only started again much
         // later (> 5 min) stay reapable.

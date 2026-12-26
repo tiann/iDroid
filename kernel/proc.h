@@ -394,6 +394,12 @@ IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int li
                                 bool is_mac);
 bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
                            int64_t now_ns, int64_t min_idle_ns, bool allow_early_appex = true);
+// True when a RunningBoard-managed .appex extension (which does not use DirtyState::kIdleExit)
+// has been suspended via pid_suspend and explicitly demoted into JETSAM_PRIORITY_IDLE with no
+// active assertion for at least min_idle_ns.
+bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
+                                    const MemoryStatus& memstat, bool held, int64_t held_since_ns,
+                                    int64_t now_ns, int64_t min_idle_ns);
 // Tracks paths reaped by proactive kIdleExit so daemons immediately respawned by a live XPC
 // client are detected as client-pinned and never churned in a respawn loop, while truly
 // one-shot daemons remain reapable if started again much later.

@@ -333,6 +333,38 @@ int main() {
     chk("reaped after full idle window",
         p::reap_picked_idle_exit(2, host, back_idle_at + 70000000000LL, 60000000000LL) &&
             calls == 4 && child.killed_by == p::kKilledByJetsam);
+    // Managed suspended .appex (untracked by DirtyState) is reaped only when suspended + IDLE,
+    // and spared when resumed, asserted, or when allow_early_appex is false (macOS).
+    child.killed_by = 0;
+    child.dirty = {};
+    child.memstat = {};
+    snprintf(child.path, sizeof child.path,
+             "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster");
+    chk("managed appex setup",
+        p::memorystatus_control(M::kCmdSetProcessIsManaged, 2, 1, 0, 0).err == 0);
+    mpp.priority = 0;
+    chk("managed appex demote to IDLE",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0);
+    const int64_t appex_idle = child.memstat.idle_since_ns;
+    // Not suspended yet -> spared.
+    chk("unsuspended managed appex spared",
+        !p::reap_picked_idle_exit(2, host, appex_idle + 130000000000LL, 120000000000LL) &&
+            calls == 4);
+    // Suspended -> spared on macOS (allow_early_appex=false), reaped on iOS after idle window.
+    child.hold.held = 1;
+    child.held_since_ns = appex_idle;
+    chk("managed appex spared when allow_early_appex=false",
+        !p::reap_picked_idle_exit(2, host, appex_idle + 130000000000LL, 120000000000LL,
+                                  /*allow_early_appex=*/false) &&
+            calls == 4);
+    chk("managed appex reaped on iOS after idle window",
+        p::reap_picked_idle_exit(2, host, appex_idle + 130000000000LL, 120000000000LL,
+                                 /*allow_early_appex=*/true) &&
+            calls == 5 && child.killed_by == p::kKilledByJetsam);
+    child.hold.held = 0;
+    child.held_since_ns = 0;
     child.memstat = {};
     child.dirty = dirty_before;
     child.killed_by = 0;
