@@ -259,6 +259,7 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);
+Sys make_node(const char* guest_path, int64_t dirfd, uint32_t mode, uint32_t dev);
 Sys named_sem_unlink(const char* name);
 
 // APFS fsctl/ffsctl handlers, path getattrlist, and fd setattrlist (bsd_fs.cpp).

@@ -111,6 +111,7 @@ EXPECTED_HOST_ORDER = [
     "procpathtest",
     "fchmodexttest",
     "semopentest",
+    "mknodtest",
     "displayrefreshtest",
     "displaygatetest",
     "displayeventstest",
@@ -262,7 +263,7 @@ class HostWrapperTest(unittest.TestCase):
 
     def test_missing_prebuilt_uses_native_fallback(self):
         root, log_path = self.make_workspace()
-        for name in ("memobjsparsetest", "tsdtest", "workqtest"):
+        for name in ("memobjsparsetest", "tsdtest", "workqtest", "mknodtest"):
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
         tmpdir = root / "Build Temp"
