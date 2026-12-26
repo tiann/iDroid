@@ -418,7 +418,7 @@ RssiChangedData rssi_changed(const Report& r) {
   d.rssi = std::clamp(r.rssi, -100, -20);
   d.noise = -95;
   d.snr = static_cast<int16_t>(std::max(0, d.rssi + 95));
-  d.tx_rate = d.rx_rate = r.link_speed;
+  d.tx_rate = r.link_speed;  // Android's transmit speed; the receive speed is not known here
   return d;
 }
 
@@ -996,6 +996,15 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
   }
 }
 
+bool link_differs(const Report& prev, const Report& now) {
+  const bool prev_assoc = prev.powered && prev.associated;
+  const bool now_assoc = now.powered && now.associated;
+  return prev_assoc != now_assoc ||
+         (now_assoc && (prev.ssid_len != now.ssid_len ||
+                        memcmp(prev.ssid, now.ssid, std::min<uint32_t>(now.ssid_len, 32)) != 0 ||
+                        memcmp(prev.bssid, now.bssid, 6) != 0 || prev.security != now.security));
+}
+
 // Pushes the events of the guest's view of Wi-Fi going from `prev` to `now`, and of en0's
 // default-route and CarPlay IPv4 addresses. Says whether there were any.
 bool push_transition_locked(const Report& prev, const Report& now,
@@ -1010,12 +1019,7 @@ bool push_transition_locked(const Report& prev, const Report& now,
     push_80211_event_locked(kEvtPowerChanged);
     pushed = true;
   }
-  bool link_changed = (prev_assoc != now_assoc) ||
-                      (now_assoc &&
-                       ((prev.ssid_len != now.ssid_len) ||
-                        (memcmp(prev.ssid, now.ssid, std::min<uint32_t>(now.ssid_len, 32)) != 0) ||
-                        (memcmp(prev.bssid, now.bssid, 6) != 0) ||
-                        (prev.security != now.security)));
+  const bool link_changed = link_differs(prev, now);
   if (link_changed) {
     LinkChangedData lc{};
     lc.down = now_assoc ? 0 : 1;
@@ -1515,9 +1519,10 @@ void report(const Report& r) {
       notify_events = push_transition_locked(prev, now_eff, prev_eff_addr, prev_eff_mask,
                                              eff_addr, eff_mask, prev_cp_addr, prev_cp_mask,
                                              cp_addr, cp_mask);
-      // On its own a new signal strength is no transition: it comes every few seconds.
-      if (prev.powered && prev.associated && now_eff.powered && now_eff.associated &&
-          prev.rssi != now_eff.rssi) {
+      // On its own a new signal strength is no transition: it comes every few seconds. A
+      // changed link has been told of it above.
+      if (now_eff.powered && now_eff.associated && prev.rssi != now_eff.rssi &&
+          !link_differs(prev, now_eff)) {
         push_rssi_changed_locked(now_eff);
         notify_signal = true;
       }

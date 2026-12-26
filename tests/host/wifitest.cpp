@@ -1436,14 +1436,15 @@ void test_rssi_changed() {
   auto is_signal = [&](int32_t rssi) {
     int32_t got = 0;
     int16_t snr = 0, noise = 0;
-    uint32_t rate = 0;
+    uint32_t tx_rate = 0, rx_rate = 1;
     memcpy(&got, ev.data + 16 + 4, 4);
     memcpy(&snr, ev.data + 16 + 0x0c, 2);
     memcpy(&noise, ev.data + 16 + 0x10, 2);
-    memcpy(&rate, ev.data + 16 + 0x90, 4);
+    memcpy(&tx_rate, ev.data + 16 + 0x90, 4);
+    memcpy(&rx_rate, ev.data + 16 + 0x98, 4);
     return ev.event_code == 39 && ev.total_size == 24 + 16 + 0x250 && !strcmp(reinterpret_cast<char*>(ev.data), "en0") &&
            ev.data[16] == 1 && got == rssi && ev.data[16 + 0x0b] == 1 && snr == rssi + 95 &&
-           ev.data[16 + 0x0e] == 1 && noise == -95 && rate == r.link_speed;
+           ev.data[16 + 0x0e] == 1 && noise == -95 && tx_rate == r.link_speed && rx_rate == 0;
   };
   wifi::report(r);
   check(!recv_kev(fd, &ev, 50), "the same signal makes no event");
@@ -1452,11 +1453,32 @@ void test_rssi_changed() {
   check(recv_kev(fd, &ev, 200) && is_signal(-71), "a new signal is one RSSI_CHANGED");
   check(!recv_kev(fd, &ev, 50), "and nothing else");
 
-  // The address and the signal change in one report: both are told.
-  r.ipv4_addr = htonl(0x0a000003u);
+  // en0's address and the signal change in one report: both are told.
+  int fd_inet = open_filtered_kev(1, 1);
+  const uint32_t old_en0 = g_mock_en0_addr.load(std::memory_order_acquire);
+  g_mock_en0_addr.store(htonl(0x0a000003u), std::memory_order_release);
   r.rssi = -66;
   wifi::report(r);
-  check(recv_kev(fd, &ev, 200) && is_signal(-66), "RSSI_CHANGED beside another change");
+  KevMsg inet{};
+  check(recv_kev(fd_inet, &inet, 200) && inet.event_code == 3, "the old address goes");
+  check(recv_kev(fd_inet, &inet, 200) && inet.event_code == 1, "the new address comes");
+  check(recv_kev(fd, &ev, 200) && is_signal(-66), "RSSI_CHANGED beside an address change");
+  check(!recv_kev(fd, &ev, 50), "one RSSI_CHANGED beside an address change");
+  g_mock_en0_addr.store(old_en0, std::memory_order_release);
+  wifi::report(r);
+  wifi::on_fd_closed(fd_inet);
+  close(fd_inet);
+
+  // A roam: the link's events carry the signal, once.
+  r.bssid[5] ^= 1;
+  r.rssi = -58;
+  wifi::report(r);
+  int roam_links = 0, roam_signals = 0;
+  while (recv_kev(fd, &ev, 100)) {
+    if (ev.event_code == 4) ++roam_links;
+    if (ev.event_code == 39) roam_signals += is_signal(-58) ? 1 : 100;
+  }
+  check(roam_links == 1 && roam_signals == 1, "one RSSI_CHANGED for a roam");
 
   r.associated = 0;
   wifi::report(r);
