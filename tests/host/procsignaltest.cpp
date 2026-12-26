@@ -193,6 +193,18 @@ int main() {
     child.dirty.clean_at_ns = 1000;  // past aging window
     ok &= p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3 &&
           child.killed_by == p::kKilledByJetsam;
+    // Proactive kIdleExit reaping requires kIdleExit, !kLaunching, !dirty, and min_idle_ns.
+    child.killed_by = 0;
+    child.dirty = {};
+    child.dirty.track(D::kTracked, 1000);  // no kIdleExit
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 1000);
+    child.dirty.set(true, true, 1000);  // dirty
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty.set(true, false, 1000);  // clean since 1000 ns (long past 60 s)
+    ok &= p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 4 &&
+          child.killed_by == p::kKilledByJetsam;
     child.dirty = dirty_before;
     child.killed_by = 0;
     child.path[0] = 0;

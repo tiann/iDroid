@@ -1903,6 +1903,8 @@ bool is_protected_daemon(const char* path) {
       "/usr/libexec/idroid-dns",
       "/usr/libexec/idroid-location",
       "/usr/libexec/idroid-cellular",
+      "/usr/libexec/idroid-anisette",
+      "/usr/libexec/idroid-nacd",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -1924,7 +1926,8 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "idroid-location",     "idroid-cellular",  "cameracaptured",
+      "idroid-dns",           "idroid-location",     "idroid-cellular",  "idroid-anisette",
+      "idroid-nacd",          "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -2084,6 +2087,103 @@ bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_
   return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
 }
 
+IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
+                                bool /*is_mac*/) {
+  IdleExitPolicy p{};
+  constexpr int64_t kSec = 1000000000LL;
+  // Let boot and initial migrations settle before proactive idle-exit begins.
+  if (uptime_ns < 90 * kSec) return p;
+  if (hidden_for_ns >= 15 * kSec && live_procs > 65) {
+    p.min_idle_ns = 20 * kSec;
+    p.budget = 3;
+  } else if (live_procs > 80) {
+    p.min_idle_ns = 60 * kSec;
+    p.budget = 2;
+  }
+  return p;
+}
+
+bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, int64_t now_ns,
+                           int64_t min_idle_ns, bool allow_early_appex) {
+  if (!path || !*path || min_idle_ns <= 0) return false;
+  if (!(dirty.flags & DirtyState::kTracked)) return false;
+  if (!(dirty.flags & DirtyState::kIdleExit)) return false;
+  if (dirty.flags & DirtyState::kLaunching) return false;
+  if (dirty.dirty()) return false;
+  const int64_t base_idle = std::max<int64_t>(min_idle_ns, DirtyState::kIdleAfterNs);
+  const bool deferred = (dirty.flags & (DirtyState::kDefer | DirtyState::kDeferAlways)) != 0;
+  const int64_t need_idle = deferred ? base_idle * 2 : base_idle;
+  if (dirty.clean_at_ns <= 0 || now_ns < dirty.clean_at_ns ||
+      (now_ns - dirty.clean_at_ns) < need_idle) {
+    return false;
+  }
+  if (is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") != std::string_view::npos)
+    return allow_early_appex && is_early_shed_appex(path);
+  if (gp.find(".app/") != std::string_view::npos) return false;
+  if (!gp.starts_with("/usr/libexec/") && !gp.starts_with("/System/Library/")) return false;
+  // Persistent UI/SpringBoard session peers reconnect immediately when killed; spare them from
+  // proactive idle-exit (emergency low-memory jetsam still handles them below severe_pct).
+  const size_t slash = gp.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
+  static constexpr std::string_view kUiSessionPeers[] = {
+      "chronod", "usernotificationsd", "mediaremoted", "liveactivitiesd", "systemstatusd", "sleepd",
+  };
+  for (std::string_view k : kUiSessionPeers)
+    if (base == k) return false;
+  return true;
+}
+
+uint64_t IdleExitHistory::hash(const char* path) {
+  uint64_t h = 1469598103934665603ull;
+  for (const char* s = path; *s; ++s) {
+    h ^= static_cast<uint8_t>(*s);
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1;
+}
+
+bool IdleExitHistory::may_reap(const char* path, int64_t clean_at_ns) {
+  if (!path || !*path || clean_at_ns <= 0) return false;
+  const uint64_t h = hash(path);
+  for (Entry& e : entries_) {
+    if (e.hash != h) continue;
+    if (e.pinned) return false;
+    // A pre-existing sibling instance of the same binary went clean before the reap and is
+    // not a respawn; allow reaping it without false-pinning the path.
+    if (clean_at_ns <= e.last_reap_ns) return true;
+    // Reappeared and went clean again quickly after reaping: held by an auto-reconnecting
+    // live client. Pin it out of proactive idle-exit to avoid respawn storms.
+    if ((clean_at_ns - e.last_reap_ns) < kFastRespawnNs) {
+      e.pinned = true;
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+void IdleExitHistory::reaped(const char* path, int64_t now_ns) {
+  if (!path || !*path) return;
+  const uint64_t h = hash(path);
+  Entry* free_slot = nullptr;
+  Entry* oldest_unpinned = nullptr;
+  Entry* oldest_any = &entries_[0];
+  for (Entry& e : entries_) {
+    if (e.hash == h) {
+      e.last_reap_ns = now_ns;
+      return;
+    }
+    if (!e.hash && !free_slot) free_slot = &e;
+    if (e.hash && !e.pinned && (!oldest_unpinned || e.last_reap_ns < oldest_unpinned->last_reap_ns))
+      oldest_unpinned = &e;
+    if (e.hash && e.last_reap_ns < oldest_any->last_reap_ns) oldest_any = &e;
+  }
+  Entry* dst = free_slot ? free_slot : oldest_unpinned ? oldest_unpinned : oldest_any;
+  *dst = {h, now_ns, false};
+}
+
 bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
                                 int64_t now_ns, int64_t min_suspended_ns) {
   if (!held || held_since_ns <= 0 || now_ns < held_since_ns ||
@@ -2191,6 +2291,19 @@ bool shed_picked_suspended_app(int32_t pid, pid_t host, int64_t expected_held_si
   return false;
 }
 
+bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idle_ns,
+                           bool allow_early_appex = true) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return false;
+  if (!is_reapable_idle_exit(p->path, p->dirty, now, min_idle_ns, allow_early_appex)) return false;
+  const int32_t before = p->killed_by;
+  p->killed_by = kKilledByJetsam;
+  if (::kill(host, SIGKILL) == 0) return true;
+  p->killed_by = before;
+  return false;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2224,7 +2337,9 @@ void shed_under_pressure() {
     first_ns.compare_exchange_strong(booted_at, now, std::memory_order_relaxed);
     booted_at = first_ns.load(std::memory_order_relaxed);
   }
-  const bool past_boot_grace = (now - booted_at) >= 60000000000LL;
+  const int64_t uptime_ns = now >= booted_at ? (now - booted_at) : 0;
+  const bool past_boot_grace = uptime_ns >= 60000000000LL;
+  const bool is_mac = identity::mac();
 
   const long pct = pressure.level;
   const int64_t hidden_since = g->panel_hidden_since_ns.load(std::memory_order_acquire);
@@ -2238,7 +2353,7 @@ void shed_under_pressure() {
   // A Mac shows its interactive extensions in place: System Settings' panes (the open one's
   // loss reads "Extension process exited") and the desktop's wallpaper providers. macOS has no
   // jetsam for them, so they go only with WebKit's helpers, at the severe level.
-  if (identity::mac()) levels.interactive_pct = levels.severe_pct;
+  if (is_mac) levels.interactive_pct = levels.severe_pct;
   int early_appex = 0;
   int live_procs = 0;
   {
@@ -2251,8 +2366,9 @@ void shed_under_pressure() {
   }
   SwapPressurePolicy sp = past_boot_grace
                               ? swap_pressure_policy(total_kb, avail_kb, swap_total_kb, swap_free_kb,
-                                                     hidden_for, identity::mac(), live_procs)
+                                                     hidden_for, is_mac, live_procs)
                               : SwapPressurePolicy{};
+  const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   const int swap_tier0_cap =
       (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
@@ -2260,20 +2376,22 @@ void shed_under_pressure() {
           : 0;
   const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
   g->pressure.store({static_cast<int16_t>(report_pressure ? 20 : pct), false});
-  if (orig_budget <= 0 && sp.swap_budget <= 0) return;
+  if (orig_budget <= 0 && sp.swap_budget <= 0 && iep.budget <= 0) return;
 
   struct Victim {
     int32_t pid;
     int32_t host;
     int tier;
     bool from_swap_policy;
-    int64_t held_since_ns;
+    int64_t stamp_ns;  // held_since_ns (susp_apps) or clean_at_ns (idle_cands)
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
   static thread_local Victim susp_apps[kMaxProcs];
+  static thread_local Victim idle_cands[kMaxProcs];
   int n = 0;
   int nsusp = 0;
+  int nidle = 0;
   {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
@@ -2285,7 +2403,7 @@ void shed_under_pressure() {
         susp_apps[nsusp].host = p.host_pid;
         susp_apps[nsusp].tier = 0;
         susp_apps[nsusp].from_swap_policy = true;
-        susp_apps[nsusp].held_since_ns = p.held_since_ns;
+        susp_apps[nsusp].stamp_ns = p.held_since_ns;
         snprintf(susp_apps[nsusp].path, sizeof susp_apps[nsusp].path, "%s", p.path);
         ++nsusp;
         continue;
@@ -2296,14 +2414,25 @@ void shed_under_pressure() {
         tier = 1;
         from_swap_policy = true;
       }
-      if (tier < 0) continue;
-      victims[n].pid = p.pid;
-      victims[n].host = p.host_pid;
-      victims[n].tier = tier;
-      victims[n].from_swap_policy = from_swap_policy;
-      victims[n].held_since_ns = 0;
-      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
-      ++n;
+      if (tier >= 0) {
+        victims[n].pid = p.pid;
+        victims[n].host = p.host_pid;
+        victims[n].tier = tier;
+        victims[n].from_swap_policy = from_swap_policy;
+        victims[n].stamp_ns = 0;
+        snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
+        ++n;
+      }
+      if (iep.budget > 0 &&
+          is_reapable_idle_exit(p.path, p.dirty, now, iep.min_idle_ns, !is_mac)) {
+        idle_cands[nidle].pid = p.pid;
+        idle_cands[nidle].host = p.host_pid;
+        idle_cands[nidle].tier = 0;
+        idle_cands[nidle].from_swap_policy = false;
+        idle_cands[nidle].stamp_ns = p.dirty.clean_at_ns;
+        snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+        ++nidle;
+      }
     }
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
@@ -2315,21 +2444,32 @@ void shed_under_pressure() {
   const bool severe = pct < levels.severe_pct;
   int orig_killed = 0;
   int swap_killed = 0;
+  int32_t killed_pids[64];
+  int nkilled_pids = 0;
+  auto record_killed = [&](int32_t pid) {
+    if (nkilled_pids < 64) killed_pids[nkilled_pids++] = pid;
+  };
+  auto was_killed = [&](int32_t pid) {
+    for (int j = 0; j < nkilled_pids; ++j)
+      if (killed_pids[j] == pid) return true;
+    return false;
+  };
 
   // 1. Shed excess stale suspended background apps (LRU: oldest suspended first), always
   // sparing the `keep_suspended_apps` most recently suspended apps for instant app switching.
   if (sp.keep_suspended_apps >= 0 && nsusp > sp.keep_suspended_apps) {
     std::sort(susp_apps, susp_apps + nsusp, [](const Victim& a, const Victim& b) {
-      return a.held_since_ns < b.held_since_ns;
+      return a.stamp_ns < b.stamp_ns;
     });
     const int excess = nsusp - sp.keep_suspended_apps;
     for (int i = 0; i < excess && swap_killed < sp.swap_budget; ++i) {
       if (!history.may_shed(susp_apps[i].path, now, severe)) continue;
       if (!shed_picked_suspended_app(susp_apps[i].pid, susp_apps[i].host,
-                                     susp_apps[i].held_since_ns, now, sp.min_suspended_ns)) {
+                                     susp_apps[i].stamp_ns, now, sp.min_suspended_ns)) {
         continue;
       }
       ++swap_killed;
+      record_killed(susp_apps[i].pid);
       history.shed(susp_apps[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed suspended app at memory level %d "
            "(available %ld of %ld kB, swap %ld of %ld kB)",
@@ -2370,10 +2510,37 @@ void shed_under_pressure() {
       } else {
         ++orig_killed;
       }
+      record_killed(victims[i].pid);
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
            tier == 2 ? ", at work" : "");
+    }
+  }
+
+  // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
+  // strictly capped by iep.budget and protected by IdleExitHistory so daemons respawned
+  // quickly by live clients are pinned out and never churned in a loop.
+  static IdleExitHistory idle_history;
+  if (iep.budget > 0 && nidle > 0) {
+    std::sort(idle_cands, idle_cands + nidle, [](const Victim& a, const Victim& b) {
+      return a.stamp_ns < b.stamp_ns;
+    });
+    int idle_killed = 0;
+    for (int i = 0; i < nidle && idle_killed < iep.budget; ++i) {
+      if (was_killed(idle_cands[i].pid)) continue;
+      if (!history.may_shed(idle_cands[i].path, now, /*severe=*/false)) continue;
+      if (!idle_history.may_reap(idle_cands[i].path, idle_cands[i].stamp_ns)) continue;
+      if (!reap_picked_idle_exit(idle_cands[i].pid, idle_cands[i].host, now, iep.min_idle_ns,
+                                 !is_mac)) {
+        continue;
+      }
+      ++idle_killed;
+      idle_history.reaped(idle_cands[i].path, now);
+      history.shed(idle_cands[i].path, now);
+      logf("ikernel: jetsam: pid %d (%s, host %d) idle-exit after %lld s clean",
+           idle_cands[i].pid, idle_cands[i].path, idle_cands[i].host,
+           static_cast<long long>((now - idle_cands[i].stamp_ns) / 1000000000LL));
     }
   }
 }

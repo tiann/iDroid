@@ -717,7 +717,9 @@ int main() {
         failures++;
       }
       if (!proc::is_protected_daemon("/usr/libexec/idroid-location") ||
-          !proc::is_protected_daemon("/usr/libexec/idroid-cellular")) {
+          !proc::is_protected_daemon("/usr/libexec/idroid-cellular") ||
+          !proc::is_protected_daemon("/usr/libexec/idroid-anisette") ||
+          !proc::is_protected_daemon("/usr/libexec/idroid-nacd")) {
         printf("is_protected_daemon(idroid bridges): FAILED\n");
         failures++;
       }
@@ -745,6 +747,93 @@ int main() {
             proc::is_early_shed_idle_daemon("/Applications/Photos.app/Photos", idle_d, now) ||
             !proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", idle_d, now)) {
           printf("is_early_shed_idle_daemon: FAILED\n");
+          failures++;
+        }
+      }
+      // Proactive kIdleExit policy & eligibility:
+      {
+        using D = proc::DirtyState;
+        const int64_t now = 500 * kSec;
+        // Boot grace (< 90 s): never reaps.
+        const auto boot_iep = proc::idle_exit_policy(60 * kSec, 30 * kSec, 150, false);
+        // Lean process count (<= 65): never reaps.
+        const auto lean_iep = proc::idle_exit_policy(120 * kSec, 30 * kSec, 65, false);
+        // Foreground with > 80 procs: 60 s clean window, budget 2.
+        const auto fg_iep = proc::idle_exit_policy(120 * kSec, 0, 120, false);
+        // Background >= 15 s with > 65 procs: 20 s clean window, budget 3.
+        const auto bg_iep = proc::idle_exit_policy(120 * kSec, 20 * kSec, 90, false);
+        if (boot_iep.budget != 0 || lean_iep.budget != 0 ||
+            fg_iep.budget != 2 || fg_iep.min_idle_ns != 60 * kSec ||
+            bg_iep.budget != 3 || bg_iep.min_idle_ns != 20 * kSec) {
+          printf("idle_exit_policy: FAILED\n");
+          failures++;
+        }
+        D no_idle_exit{};
+        no_idle_exit.track(D::kTracked, 10 * kSec);  // tracked, but no kIdleExit opt-in
+        D deferred{};
+        deferred.track(D::kTracked | D::kIdleExit | D::kDefer, now - 80 * kSec);  // needs 2*60s=120s
+        D deferred_old{};
+        deferred_old.track(D::kTracked | D::kIdleExit | D::kDefer, now - 130 * kSec);
+        D launching_ie{};
+        launching_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, 10 * kSec);
+        D ready_ie{};
+        ready_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, now - 70 * kSec);
+        ready_ie.clear(D::kLaunching);
+        if (proc::is_reapable_idle_exit("/usr/libexec/passd", no_idle_exit, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/passd", deferred, now, 60 * kSec) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", deferred_old, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/passd", launching_ie, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/idroid-dns", ready_ie, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
+                                        ready_ie, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/usernotificationsd", ready_ie, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/Applications/Photos.app/Photos", ready_ie, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share",
+                                        ready_ie, now, 60 * kSec) ||
+            proc::is_reapable_idle_exit(
+                "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
+                ready_ie, now, 60 * kSec, /*allow_early_appex=*/false) ||
+            !proc::is_reapable_idle_exit(
+                "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
+                ready_ie, now, 60 * kSec, /*allow_early_appex=*/true) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, now, 60 * kSec)) {
+          printf("is_reapable_idle_exit: FAILED\n");
+          failures++;
+        }
+        // IdleExitHistory: fast respawn pins the daemon out of proactive reaping permanently;
+        // a pre-existing sibling (clean_at <= last_reap) and a daemon only started again much
+        // later (> 5 min) stay reapable.
+        proc::IdleExitHistory ih;
+        const int64_t t1 = 1000 * kSec;
+        if (!ih.may_reap("/usr/libexec/passd", t1 - 70 * kSec)) {
+          printf("IdleExitHistory(initial): FAILED\n");
+          failures++;
+        }
+        ih.reaped("/usr/libexec/passd", t1);
+        // Fast respawn (went clean 12 s after reap) -> pinned!
+        if (ih.may_reap("/usr/libexec/passd", t1 + 12 * kSec) ||
+            ih.may_reap("/usr/libexec/passd", t1 + 900 * kSec)) {
+          printf("IdleExitHistory(fast respawn pin): FAILED\n");
+          failures++;
+        }
+        // Pre-existing sibling of a multi-instance XPC service (clean before reap) -> not pinned.
+        if (!ih.may_reap("/usr/libexec/AudioConverterService", t1 - 80 * kSec)) {
+          printf("IdleExitHistory(sibling initial): FAILED\n");
+          failures++;
+        }
+        ih.reaped("/usr/libexec/AudioConverterService", t1);
+        if (!ih.may_reap("/usr/libexec/AudioConverterService", t1 - 75 * kSec)) {
+          printf("IdleExitHistory(pre-existing sibling): FAILED\n");
+          failures++;
+        }
+        // One-shot daemon that stays dead and is only started again 10 min later -> reapable again.
+        if (!ih.may_reap("/usr/libexec/assetsd", t1 - 70 * kSec)) {
+          printf("IdleExitHistory(one-shot initial): FAILED\n");
+          failures++;
+        }
+        ih.reaped("/usr/libexec/assetsd", t1);
+        if (!ih.may_reap("/usr/libexec/assetsd", t1 + 600 * kSec)) {
+          printf("IdleExitHistory(one-shot later reap): FAILED\n");
           failures++;
         }
       }

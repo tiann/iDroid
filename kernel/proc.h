@@ -289,6 +289,37 @@ bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_
 // True when a non-core daemon is eligible for early (above-severe) swap-pressure shedding:
 // requires established dirty tracking, completed launch, and the clean-idle aging window.
 bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns);
+// Proactive XNU-style idle-exit policy for daemons and restartable extensions that opted into
+// PROC_DIRTY_ALLOWS_IDLE_EXIT (DirtyState::kIdleExit): reaps clean, long-idle processes even
+// before host memory drops to severe levels, keeping resident process count and ZRAM growth
+// bounded while preserving on-demand XPC respawn via launchd.
+struct IdleExitPolicy {
+  int64_t min_idle_ns = 0;  // minimum clean-idle age (doubled when kDefer/kDeferAlways)
+  int budget = 0;           // per-tick cap, independent of orig_budget and swap_budget
+};
+IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
+                                bool is_mac);
+bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, int64_t now_ns,
+                           int64_t min_idle_ns, bool allow_early_appex = true);
+// Tracks paths reaped by proactive kIdleExit so daemons immediately respawned by a live XPC
+// client are detected as client-pinned and never churned in a respawn loop, while truly
+// one-shot daemons remain reapable if started again much later.
+class IdleExitHistory {
+ public:
+  static constexpr int64_t kFastRespawnNs = 300000000000LL;  // 5 minutes
+  bool may_reap(const char* path, int64_t clean_at_ns);
+  void reaped(const char* path, int64_t now_ns);
+
+ private:
+  static constexpr int kCap = 256;
+  struct Entry {
+    uint64_t hash;  // 0: free
+    int64_t last_reap_ns;
+    bool pinned;
+  };
+  static uint64_t hash(const char* path);
+  Entry entries_[kCap] = {};
+};
 // Notify jetsam whether the Android panel is currently attached/visible.
 void set_panel_visible(bool visible);
 // What was shed, by path, so that one iOS starts again at once is not killed in a loop. The
