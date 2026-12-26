@@ -25,6 +25,7 @@ PREBUILT_TESTS="
   deviceidtest
   displaygeometrytest
   displayreleasetest
+  displayrelaytest
   gpuperftest
   iokittest
   isacompattest
@@ -155,6 +156,7 @@ HOST_TESTS="
   displayeventstest
   displaygeometrytest
   displayreleasetest
+  displayrelaytest
   keygrabtest
   scalertransfertest
   clipboardrestoretest
@@ -356,6 +358,9 @@ if [ -x "$CXX" ]; then
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=pthread_create \
     tests/host/displayreleasetest.c -o build/host/displayreleasetest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/displayrelaytest.c -o build/host/displayrelaytest
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/keygrabtest.c -o build/host/keygrabtest
   link_test scalertransfertest tests/host/scalertransfertest.cpp "$OBJ/scaler.o"
