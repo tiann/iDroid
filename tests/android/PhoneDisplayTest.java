@@ -5,6 +5,7 @@ public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
         cameraHole();
         navigationBar();
+        naturalLandscape();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
         float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);
@@ -297,5 +298,29 @@ public final class PhoneDisplayTest {
                 || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1600, 2400, 764, 30, 836, 102) != null
                 || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1812, 2176, 870, 30, 942, 102) != null)
             throw new AssertionError("no camera hole to line up with");
+    }
+
+    private static void naturalLandscape() {
+        // The panel's shape is the display's size at its natural rotation: at ROTATION_0/180 the
+        // size is the panel's, at ROTATION_90/270 it is the panel turned a quarter, so a portrait
+        // size there is a landscape panel.
+        if (!PhoneDisplay.naturalLandscape(0, 2560, 1600, 0, 0)
+                || PhoneDisplay.naturalLandscape(0, 1080, 2400, 0, 0)
+                || !PhoneDisplay.naturalLandscape(2, 2560, 1600, 0, 0)
+                || PhoneDisplay.naturalLandscape(2, 1080, 2400, 0, 0))
+            throw new AssertionError("panel shape at the natural rotation");
+        // A MatePad Pro reports 1600 x 2560 in both orientations (a portrait Display.Mode for a
+        // landscape panel); the size it reports while rotated is what says so.
+        if (!PhoneDisplay.naturalLandscape(1, 1600, 2560, 0, 0)
+                || !PhoneDisplay.naturalLandscape(3, 1600, 2560, 0, 0)
+                || PhoneDisplay.naturalLandscape(1, 2400, 1080, 0, 0)
+                || PhoneDisplay.naturalLandscape(3, 2400, 1080, 0, 0))
+            throw new AssertionError("panel shape while rotated");
+        // Without a display size the window stands in for it.
+        if (!PhoneDisplay.naturalLandscape(0, 0, 0, 2560, 1600)
+                || PhoneDisplay.naturalLandscape(0, 0, 0, 1600, 2560)
+                || !PhoneDisplay.naturalLandscape(1, 0, 0, 961, 1709)
+                || PhoneDisplay.naturalLandscape(1, 0, 0, 1709, 961))
+            throw new AssertionError("panel shape from the window");
     }
 }
