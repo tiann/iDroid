@@ -543,6 +543,22 @@ public class MainActivity extends Activity {
         if (savedInstanceState == null) handleQuickActions(getIntent());
         else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
+        if (savedInstanceState == null) maybeWarnBatteryOptimization();
+    }
+
+    private Dialogs.Modal batteryDialog;
+
+    private void maybeWarnBatteryOptimization() {
+        if (isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        if (!Setup.shouldPromptBatteryOnLaunch(this)) return;
+        if (batteryDialog != null) batteryDialog.dismiss();
+        batteryDialog = Dialogs.builder(this)
+                .setTitle(R.string.battery_warn_title)
+                .setMessage(Device.current(this).words(getString(R.string.battery_warn_body)))
+                .setPositiveButton(R.string.battery_allow, (d, w) -> Setup.requestBatteryUnrestricted(this))
+                .setNeutralButton(R.string.battery_skip_confirm, null)
+                .setNegativeButton(R.string.battery_dont_ask, (d, w) -> Setup.dismissBatteryPrompt(this))
+                .show();
     }
 
     @Override
@@ -1376,6 +1392,10 @@ public class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        if (batteryDialog != null && Setup.batteryUnrestricted(this)) {
+            batteryDialog.dismiss();
+            batteryDialog = null;
+        }
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
@@ -1906,6 +1926,7 @@ public class MainActivity extends Activity {
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (camera != null) { camera.close(); camera = null; }
         if (keyCapture != null) { keyCapture.stop(); keyCapture = null; }
+        if (batteryDialog != null) { batteryDialog.dismiss(); batteryDialog = null; }
         if (mac && isFinishing()) ExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }
