@@ -823,6 +823,13 @@ keeps up to ten extra secondary command buffers. The limit follows the last
 recording's demand. Ordinary resolve passes retain the original limit of
 one per cached primary. The device-wide idle trim still counts the extras.
 
+A primary-only recording drops those extras without resetting an unused
+secondary pool. On Arm's proprietary driver the primary pool releases memory
+at the next reset after 64 dynamic renderings. The encoder counts each
+dynamic rendering when the primary begins it, including an inline fallback
+or a deferred begin. Drawing subpasses inside a render pass object do not
+advance that counter.
+
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the
