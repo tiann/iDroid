@@ -679,6 +679,26 @@ int main() {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
+    // CoreSimulator non-core runtime daemons shed at tier 1 under severe pressure,
+    // while CoreSimulator / Device Hub core processes stay protected.
+    const char* sim_mlhost =
+        "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/Library/Developer/CoreSimulator/"
+        "Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/mlhostd";
+    const char* sim_render =
+        "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/"
+        "SimRenderingServices.simdeviceio/Contents/XPCServices/SimRenderServer.xpc/Contents/MacOS/SimRenderServer";
+    const char* sim_dtinfo =
+        "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/"
+        "Platforms/iphoneos/usr/libexec/dtdeviceinfod";
+    const char* sim_launchd =
+        "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/Library/Developer/CoreSimulator/"
+        "Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim";
+    if (proc::shed_tier(sim_mlhost, 5, big) != 1 || proc::shed_tier(sim_mlhost, 8, big) != -1 ||
+        proc::shed_tier(sim_render, 1, big) != -1 || proc::shed_tier(sim_dtinfo, 1, big) != -1 ||
+        proc::shed_tier(sim_launchd, 1, big) != -1) {
+      printf("shed_tier(Simulator daemons vs core): FAILED\n");
+      failures++;
+    }
     // P1: swap-pressure & background jetsam policy (protects core processes from OEM swapout).
     {
       constexpr int64_t kSec = 1000000000LL;

@@ -668,3 +668,201 @@ func TestPruneMacLaunchDirRetriesDisabledJobs(t *testing.T) {
 		t.Errorf("disabled directory after retry: %v", err)
 	}
 }
+
+func TestPruneCachedSimulatorRuntimes(t *testing.T) {
+	macRoot := t.TempDir()
+	rt := filepath.Join(macRoot, "Library/Developer/CoreSimulator/.idroid-cache/abc-123/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot")
+	xpcDir := filepath.Join(rt, "System/Library/xpc")
+	ldDir := filepath.Join(rt, "System/Library/LaunchDaemons")
+	if err := os.MkdirAll(xpcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dropLabels := []string{
+		"com.apple.mlhostd",
+		"com.apple.fileindexerd",
+		"com.apple.gamed",
+		"com.apple.wcd",
+		"com.apple.modelcatalogd",
+	}
+	coreLabels := []string{
+		"com.apple.SpringBoard",
+		"com.apple.backboardd",
+		"com.apple.configd_sim",
+		"com.apple.chronod",
+		"com.apple.coredevice.dtdeviceinfod",
+	}
+	onDemandLabels := []string{
+		"com.apple.biomed",
+		"com.apple.routined",
+		"com.apple.mediaanalysisd",
+		"com.apple.sleepd",
+		"com.apple.nanoregistryd",
+		"com.apple.nanoregistrylaunchd",
+	}
+	autoStartKeys := []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"}
+	allLabels := append(append([]string(nil), dropLabels...), coreLabels...)
+	allLabels = append(allLabels, onDemandLabels...)
+	lds := map[string]any{}
+	for _, lbl := range allLabels {
+		j := map[string]any{
+			"Label":                 lbl,
+			"MachServices":          map[string]any{lbl + ".xpc": true},
+			"RunAtLoad":             true,
+			"KeepAlive":             true,
+			"LaunchEvents":          map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+			"StartInterval":         60,
+			"StartCalendarInterval": map[string]any{"Hour": 3},
+		}
+		lds["/System/Library/LaunchDaemons/"+lbl+".plist"] = j
+		jb, err := plist.Marshal(j, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ldDir, lbl+".plist"), jb, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := plist.Marshal(map[string]any{"LaunchDaemons": lds}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, "launchd.plist"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pruneCachedSimulatorRuntimes(macRoot); err != nil {
+		t.Fatalf("pruneCachedSimulatorRuntimes failed: %v", err)
+	}
+	outBytes, err := os.ReadFile(filepath.Join(xpcDir, "launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if _, err := plist.Unmarshal(outBytes, &out); err != nil {
+		t.Fatal(err)
+	}
+	gotLds := out["LaunchDaemons"].(map[string]any)
+	for _, drop := range dropLabels {
+		if _, exists := gotLds["/System/Library/LaunchDaemons/"+drop+".plist"]; exists {
+			t.Fatalf("%s still present in launchd.plist", drop)
+		}
+		if _, err := os.Stat(filepath.Join(ldDir, drop+".plist")); !os.IsNotExist(err) {
+			t.Fatalf("%s.plist still present on disk", drop)
+		}
+	}
+	checkJob := func(lbl string, expectAutoStart bool) {
+		key := "/System/Library/LaunchDaemons/" + lbl + ".plist"
+		gotJob, ok := gotLds[key].(map[string]any)
+		if !ok || gotJob == nil {
+			t.Fatalf("%s was unexpectedly removed from launchd.plist", lbl)
+		}
+		if gotJob["MachServices"] == nil {
+			t.Fatalf("%s MachServices missing in launchd.plist", lbl)
+		}
+		diskBytes, err := os.ReadFile(filepath.Join(ldDir, lbl+".plist"))
+		if err != nil {
+			t.Fatalf("%s.plist missing on disk: %v", lbl, err)
+		}
+		var diskJob map[string]any
+		if _, err := plist.Unmarshal(diskBytes, &diskJob); err != nil {
+			t.Fatalf("%s.plist unmarshal failed: %v", lbl, err)
+		}
+		if diskJob["MachServices"] == nil {
+			t.Fatalf("%s.plist MachServices missing on disk", lbl)
+		}
+		for _, k := range autoStartKeys {
+			_, inCache := gotJob[k]
+			_, inDisk := diskJob[k]
+			if inCache != expectAutoStart {
+				t.Fatalf("%s launchd.plist %s present=%v, want %v", lbl, k, inCache, expectAutoStart)
+			}
+			if inDisk != expectAutoStart {
+				t.Fatalf("%s.plist on disk %s present=%v, want %v", lbl, k, inDisk, expectAutoStart)
+			}
+		}
+	}
+	for _, keep := range coreLabels {
+		checkJob(keep, true)
+	}
+	for _, od := range onDemandLabels {
+		checkJob(od, false)
+	}
+	stamp, err := os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
+	if err != nil || string(stamp) != simLaunchdPruneVersion {
+		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, simLaunchdPruneVersion)
+	}
+	// Verify idempotency: second call with current stamp does not rewrite launchd.plist.
+	sentinel := []byte("sentinel")
+	if err := os.Chmod(filepath.Join(xpcDir, "launchd.plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, "launchd.plist"), sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneCachedSimulatorRuntimes(macRoot); err != nil {
+		t.Fatalf("idempotent pruneCachedSimulatorRuntimes failed: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(xpcDir, "launchd.plist"))
+	if err != nil || !bytes.Equal(after, sentinel) {
+		t.Fatalf("idempotent run rewrote launchd.plist")
+	}
+	// Verify refreshMacLaunchd upgrades an outdated sim-4 stamp even when macOS .launchd.pruned is current.
+	macXpc := filepath.Join(macRoot, "System/Library/xpc")
+	if err := os.MkdirAll(macXpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macXpc, "launchd.plist"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macXpc, ".launchd.pruned"), []byte(macLaunchdPruneVersion), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(xpcDir, ".sim-launchd.pruned"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".sim-launchd.pruned"), []byte("sim-4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(macRoot); err != nil {
+		t.Fatalf("refreshMacLaunchd failed: %v", err)
+	}
+	stamp, err = os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
+	if err != nil || string(stamp) != simLaunchdPruneVersion {
+		t.Fatalf("refreshMacLaunchd sim stamp = %q (%v), want %q", stamp, err, simLaunchdPruneVersion)
+	}
+
+	// A broken cached runtime must not abort refreshMacLaunchd or block pruning of sibling
+	// cached runtimes, while pruneSimulatorVolume still surfaces extraction-time failures.
+	brokenVol := filepath.Join(macRoot, "Library/Developer/CoreSimulator/.idroid-cache/000-broken")
+	brokenXpc := filepath.Join(brokenVol, "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/System/Library/xpc")
+	if err := os.MkdirAll(brokenXpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenXpc, "launchd.plist"), []byte("not-a-plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenXpc, ".sim-launchd.pruned"), []byte("sim-old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(xpcDir, ".sim-launchd.pruned"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".sim-launchd.pruned"), []byte("sim-old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(macRoot); err != nil {
+		t.Fatalf("refreshMacLaunchd aborted on broken cached runtime: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(brokenXpc, ".sim-launchd.pruned")); err != nil || string(b) != "sim-old\n" {
+		t.Fatalf("broken runtime stamp = %q (%v), want stale sim-old", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned")); err != nil || string(b) != simLaunchdPruneVersion {
+		t.Fatalf("healthy sibling runtime stamp = %q (%v), want %q", b, err, simLaunchdPruneVersion)
+	}
+	if err := pruneSimulatorVolume(brokenVol); err == nil {
+		t.Fatalf("pruneSimulatorVolume should still return an error for a broken runtime")
+	}
+}
