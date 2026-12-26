@@ -1033,10 +1033,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
           // sensitive and preserving, fast statfs, 2TB, hidden files, decmpfs, 64-bit ids.
-          // Use the real file IDs on the Mac's Preboot volume. Carbon's fallback
-          // FileIDTree can lose track of the App cryptex's nested bundle paths.
-          // Leave the firmlinked Mac system/data tree on path-based bookmarks.
-          const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
+          // Use the real file IDs on the Mac's Preboot volume and attached disk images
+          // (such as CoreSimulator runtimes). Carbon's fallback FileIDTree can lose track
+          // of nested bundle paths. Leave the firmlinked Mac system/data tree on path-based
+          // bookmarks.
+          const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot) ||
+                                    attached_volume(mnt) != nullptr;
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
@@ -1963,7 +1965,33 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
         }
         v.fsid = new_fsid;
         v.disk = 4 + i;
-        if (getrandom(v.uuid, sizeof v.uuid, 0) != static_cast<ssize_t>(sizeof v.uuid)) {
+        if (backing && backing[0]) {
+          // Deterministic UUID for cached backing images (e.g. CoreSimulator runtimes)
+          // keyed on backing + mount point so ATTR_VOL_UUID stays stable across reboots
+          // while concurrent mounts of the same backing keep distinct UUIDs.
+          auto hash64 = [](uint64_t h, const char* a, const char* b) {
+            auto mix_str = [&](const char* s) {
+              for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+                h ^= *p;
+                h *= 0x100000001b3ull;
+              }
+              h ^= 0xffu;
+              h *= 0x100000001b3ull;
+            };
+            mix_str(a);
+            mix_str(b);
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ull;
+            h ^= h >> 27;
+            h *= 0x94d049bb133111ebull;
+            h ^= h >> 31;
+            return h;
+          };
+          const uint64_t hi = hash64(0xcbf29ce484222325ull, backing, on);
+          const uint64_t lo = hash64(0x9e3779b97f4a7c15ull, on, backing);
+          memcpy(v.uuid, &hi, 8);
+          memcpy(v.uuid + 8, &lo, 8);
+        } else if (getrandom(v.uuid, sizeof v.uuid, 0) != static_cast<ssize_t>(sizeof v.uuid)) {
           memset(v.uuid, 0, sizeof v.uuid);
           memcpy(v.uuid, &v.fsid, sizeof v.fsid);
           memcpy(v.uuid + 8, &v.generation, sizeof v.generation);

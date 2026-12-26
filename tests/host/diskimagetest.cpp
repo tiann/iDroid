@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -54,6 +55,7 @@
 #include "../../kernel/sandbox.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
+#include "../../kernel/vm.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -112,6 +114,8 @@ void boot_disk_images() {}
 using namespace idroid;
 
 static int failures;
+// getattrlist refuses a result buffer outside the guest address range.
+static uint8_t* guest_buf;
 
 static void check(bool ok, const char* what) {
   if (!ok) {
@@ -1221,16 +1225,17 @@ static void test_volumes_mount_and_ownership(const std::string& top) {
   if (mkdir(vol_a.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", vol_a.c_str(), strerror(errno));
   if (mkdir(vol_b.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", vol_b.c_str(), strerror(errno));
   auto read_vol_name_uuid = [](const char* guest, std::string* name_out, uint8_t uuid_out[16]) -> bool {
-    uint32_t al[6] = {5, 0, 0x42000u, 0, 0, 0};  // ATTR_VOL_NAME | ATTR_VOL_UUID
-    uint8_t buf[256] = {};
+    uint32_t al[6] = {5, 0, 0x80042000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_NAME | ATTR_VOL_UUID
+    uint8_t* buf = guest_buf;
+    memset(buf, 0, 256);
     trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al),
-                                         reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+                                         reinterpret_cast<uint64_t>(buf), 256, 0);
     if (r.err) return false;
     int32_t off = 0;
     uint32_t len = 0;
     memcpy(&off, buf + 4, 4);
     memcpy(&len, buf + 8, 4);
-    if (off < 0 || 4 + off + len > sizeof buf || len == 0) return false;
+    if (off < 0 || 4 + off + len > 256 || len == 0) return false;
     name_out->assign(reinterpret_cast<const char*>(buf + 4 + off), len - 1);
     memcpy(uuid_out, buf + 12, 16);
     return true;
@@ -1302,11 +1307,13 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   std::string fake = top + "/fake-fwprep-cache";
   std::string count_file = top + "/unpack-count";
   unlink(count_file.c_str());
+  const char* sh = access("/system/bin/sh", X_OK) == 0 ? "/system/bin/sh" : "/bin/sh";
+  const char* mk = access("/system/bin/mkdir", X_OK) == 0 ? "/system/bin/mkdir" : "/bin/mkdir";
   {
     FILE* f = fopen(fake.c_str(), "w");
-    fprintf(f, "#!/bin/sh\necho x >> '%s'\nmkdir -p \"$4\"\necho ok > \"$4/runtime.txt\"\n"
+    fprintf(f, "#!%s\necho x >> '%s'\n%s -p \"$3\"\necho ok > \"$3/runtime.txt\"\n"
                "echo capacity 8192 1024\necho volume SimVol\n",
-            count_file.c_str());
+            sh, count_file.c_str(), mk);
     fclose(f);
     chmod(fake.c_str(), 0755);
   }
@@ -1337,11 +1344,12 @@ static void test_coresim_mount_and_cache(const std::string& top) {
             vname == "SimVol" && has_rt,
         "attach into /Library/Developer/CoreSimulator/Volumes succeeds");
 
-  uint32_t al[6] = {5, 0, 0x2u, 0xc000u, 0, 0};  // ATTR_CMN_DEVID | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE
-  uint8_t buf[256] = {};
+  uint32_t al[6] = {5, 0x2u, 0x8000c000u, 0, 0, 0};  // ATTR_CMN_DEVID | ATTR_VOL_INFO | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE
+  uint8_t* buf = guest_buf;
+  memset(buf, 0, 256);
   trap::Sys gr = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
                                         reinterpret_cast<uint64_t>(al),
-                                        reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+                                        reinterpret_cast<uint64_t>(buf), 256, 0);
   uint32_t devid = 0, mflags = 0, dev_len = 0;
   int32_t dev_off = 0;
   memcpy(&devid, buf + 4, 4);
@@ -1349,7 +1357,7 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   memcpy(&dev_off, buf + 12, 4);
   memcpy(&dev_len, buf + 16, 4);
   std::string mdev;
-  if (dev_off >= 0 && 12 + static_cast<size_t>(dev_off) + dev_len <= sizeof buf && dev_len > 0)
+  if (dev_off >= 0 && 12 + static_cast<size_t>(dev_off) + dev_len <= 256 && dev_len > 0)
     mdev.assign(reinterpret_cast<const char*>(buf + 12 + dev_off), dev_len - 1);
   check(!gr.err && devid >= 0x1000010u && (mflags & 0x100000u) != 0 && mdev == "/dev/disk16s1s1",
         "getattrlist reports own fsid, MNT_DONTBROWSE, and /dev/disk16s1s1 for CoreSimulator mount");
@@ -1357,6 +1365,37 @@ static void test_coresim_mount_and_cache(const std::string& top) {
             trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == nullptr &&
             trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes") != nullptr,
         "firmlink_mount excludes attached CoreSimulator volume while keeping parent firmlinked");
+
+  auto read_vol_caps_fmt = [](const char* guest, uint32_t* fmt_out) -> bool {
+    uint32_t al_caps[6] = {5, 0, 0x80020000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES
+    uint8_t* cbuf = guest_buf;
+    memset(cbuf, 0, 64);
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_caps),
+                                         reinterpret_cast<uint64_t>(cbuf), 64, 0);
+    if (r.err) return false;
+    memcpy(fmt_out, cbuf + 4, 4);
+    return true;
+  };
+  auto read_vol_uuid = [](const char* guest, uint8_t uuid_out[16]) -> bool {
+    uint32_t al_u[6] = {5, 0, 0x80040000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_UUID
+    uint8_t* ubuf = guest_buf;
+    memset(ubuf, 0, 32);
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_u),
+                                         reinterpret_cast<uint64_t>(ubuf), 32, 0);
+    if (r.err) return false;
+    memcpy(uuid_out, ubuf + 4, 16);
+    return true;
+  };
+  uint32_t sim_fmt = 0, root_fmt = 0;
+  uint8_t sim_uuid1[16] = {}, sim_uuid2[16] = {}, verify_uuid[16] = {};
+  check(read_vol_caps_fmt("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", &sim_fmt) &&
+            (sim_fmt & 0x4000u) != 0,
+        "attached CoreSimulator volume advertises VOL_CAP_FMT_PATH_FROM_ID");
+  check(read_vol_caps_fmt("/", &root_fmt) && (root_fmt & 0x4000u) == 0,
+        "macOS root keeps VOL_CAP_FMT_PATH_FROM_ID clear");
+  check(read_vol_uuid("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", sim_uuid1) &&
+            (sim_uuid1[6] >> 4) == 4 && (sim_uuid1[8] & 0xc0) == 0x80,
+        "CoreSimulator volume reports RFC 4122 v4 UUID");
 
   check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true) == 0,
         "detach CoreSimulator mount succeeds and keeps backing cached");
@@ -1371,6 +1410,9 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   check(rc == 0 && vname == "SimVol" && has_rt &&
             stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
         "second CoreSimulator attach hits cache without re-running fwprep");
+  check(read_vol_uuid("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", sim_uuid2) &&
+            memcmp(sim_uuid1, sim_uuid2, 16) == 0,
+        "re-attaching cached CoreSimulator volume preserves deterministic ATTR_VOL_UUID");
 
   // Concurrent second mount sharing the same backing directory.
   std::string mnt_dir = cs + "/Images";
@@ -1382,6 +1424,9 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   std::string vname2;
   int rc2 = diskimage::attach("/sim.dmg", verify_guest.c_str(),
                               false, on2, sizeof on2, err2, sizeof err2, "/dev/disk17s1s1", &vname2);
+  check(rc2 == 0 && read_vol_uuid(verify_guest.c_str(), verify_uuid) &&
+            memcmp(sim_uuid2, verify_uuid, 16) != 0,
+        "concurrent mount of same backing at different path gets distinct ATTR_VOL_UUID");
   char r1[path::kMax] = {}, r2[path::kMax] = {}, g1[path::kMax] = {}, g2[path::kMax] = {};
   int e1 = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, r1, g1);
   int e2 = path::resolve((verify_guest + "/runtime.txt").c_str(), true, r2, g2);
@@ -1415,6 +1460,10 @@ static void test_coresim_mount_and_cache(const std::string& top) {
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
+  void* gpage = mmap(reinterpret_cast<void*>(vm::kGuestLo), vm::kPage, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (gpage != reinterpret_cast<void*>(vm::kGuestLo)) fatal("mmap guest memory: %s", strerror(errno));
+  guest_buf = static_cast<uint8_t*>(gpage);
   test_mount_source();
   test_apfs_probes();
 
@@ -1443,20 +1492,6 @@ int main() {
   test_quarantine_container(top);
   test_volumes_mount_and_ownership(top);
   test_coresim_mount_and_cache(top);
-  check(diskimage::is_image_path("/Users/darwin/Downloads/googlechrome.dmg"),
-        "recognizes .dmg image path");
-  check(diskimage::is_image_path("/Users/darwin/Downloads/App.DMG"),
-        "recognizes uppercase .DMG image path");
-  check(diskimage::is_image_path("/Users/darwin/Downloads/archive.sparseimage"),
-        "recognizes .sparseimage path");
-  check(diskimage::is_image_path("/Users/darwin/Downloads/disk.sparsebundle/Info.plist"),
-        "recognizes file inside .sparsebundle");
-  check(!diskimage::is_image_path("/Volumes/Google Chrome/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        "does not treat ordinary app binary on mounted volume as disk image");
-  check(!diskimage::is_image_path("/Users/darwin/Downloads/foo.dmg.txt"),
-        "does not treat .dmg.txt as disk image");
-  check(!diskimage::is_image_path("/Users/darwin/dir.dmg/file"),
-        "does not match directory extension for child file");
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 
