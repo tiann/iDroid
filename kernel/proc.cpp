@@ -243,6 +243,7 @@ struct Proc {
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
                                   // across exec, as XNU's p_cru; a new process starts with none)
+  shm::PeerQuiesce shm_quiesce;   // padded shared shm::Lock quiesce block (alignof <= 16)
 };
 
 constexpr int kMaxTweakDaemons = 64;
@@ -531,20 +532,51 @@ constexpr int32_t kKilledByJetsam = -1;
 // (its low memory killer, a vendor's process manager) cannot be told apart from without it.
 // A refused kill takes the record back. Returns ::kill's result, errno kept. g->lock not held.
 static int sigkill_from(int32_t gpid, pid_t hpid, int32_t sender) {
+  int slot = -1;
+  shm::PeerQuiesce* pq = nullptr;
   {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
-    if (p && p->host_pid == hpid && !p->exited) p->killed_by = sender;
+    if (!p || p->host_pid != hpid) {
+      errno = ESRCH;
+      return -1;
+    }
+    if (p->exited) return 0;
+    if (p == &self() || !shm::begin_peer_quiesce(&p->shm_quiesce)) {
+      const int32_t before = p->killed_by;
+      p->killed_by = sender;
+      if (::kill(hpid, SIGKILL) == 0) return 0;
+      const int err = errno;
+      p->killed_by = before;
+      if (p != &self()) shm::cancel_peer_quiesce(&p->shm_quiesce);
+      errno = err;
+      return -1;
+    }
+    slot = static_cast<int>(p - g->procs);
+    pq = &p->shm_quiesce;
   }
-  if (::kill(hpid, SIGKILL) == 0) return 0;
-  const int err = errno;
+  shm::wait_peer_quiesce(pq);
   {
     shm::Hold h(g->lock);
-    Proc* p = by_pid(gpid);
-    if (p && p->host_pid == hpid && p->killed_by == sender) p->killed_by = 0;
+    Proc& p = g->procs[slot];
+    const bool same = p.used && p.pid == gpid && p.host_pid == hpid;
+    if (!same) {
+      errno = ESRCH;
+      return -1;
+    }
+    if (p.exited) {
+      shm::cancel_peer_quiesce(pq);
+      return 0;
+    }
+    const int32_t before = p.killed_by;
+    p.killed_by = sender;
+    if (::kill(hpid, SIGKILL) == 0) return 0;
+    const int err = errno;
+    p.killed_by = before;
+    shm::cancel_peer_quiesce(pq);
+    errno = err;
+    return -1;
   }
-  errno = err;
-  return -1;
 }
 
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
@@ -906,6 +938,7 @@ void init_first(int32_t pid) {
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
   g_task_hold = &self().hold;
+  shm::bind_quiesce(&self().shm_quiesce);
 }
 
 int32_t self_pid() { return self().pid; }
@@ -1834,6 +1867,9 @@ void on_exit(int status) {
   shm::quiesce_others();
   // A sibling blocked in semop must not consume an adjustment as we exit.
   if (g) release_process_state(self_pid());
+  // Detach from self().shm_quiesce before Wakes/release_slot so a detached exit cannot
+  // decrement a reused slot's counter when Wakes' QuiesceGuard unwinds after release_slot.
+  shm::unbind_quiesce();
   if (g && g_self != 0) {
     Wakes w;
     {
@@ -2160,35 +2196,108 @@ namespace {
 // is not killed as an idle one. Returns whether it was killed.
 bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels,
                  int64_t now, bool allow_idle_daemon = false) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p || p->exited || p->host_pid != host) return false;
-  int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
-  if (still < 0 && allow_idle_daemon && is_early_shed_idle_daemon(p->path, p->dirty, now)) {
-    still = 1;
+  auto effective_tier = [&](const Proc& p, int64_t at) {
+    int still = shed_tier(p.path, pct, levels, p.dirty.busy(at));
+    if (still < 0 && allow_idle_daemon && is_early_shed_idle_daemon(p.path, p.dirty, at)) {
+      still = 1;
+    }
+    return still;
+  };
+  int slot = -1;
+  shm::PeerQuiesce* pq = nullptr;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p || p->exited || p->host_pid != host) return false;
+    const int still = effective_tier(*p, now);
+    if (still < 0 || still > tier) return false;
+    if (p == &self() || !shm::begin_peer_quiesce(&p->shm_quiesce)) {
+      const int32_t before = p->killed_by;
+      p->killed_by = kKilledByJetsam;  // first, as sigkill_from
+      if (::kill(host, SIGKILL) == 0) return true;
+      p->killed_by = before;
+      if (p != &self()) shm::cancel_peer_quiesce(&p->shm_quiesce);
+      return false;
+    }
+    slot = static_cast<int>(p - g->procs);
+    pq = &p->shm_quiesce;
   }
-  if (still < 0 || still > tier) return false;
-  const int32_t before = p->killed_by;
-  p->killed_by = kKilledByJetsam;  // first, as sigkill_from
-  if (::kill(host, SIGKILL) == 0) return true;
-  p->killed_by = before;
-  return false;
+  shm::wait_peer_quiesce(pq);
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[slot];
+    const bool same = p.used && p.pid == pid && p.host_pid == host;
+    if (!same) return false;
+    if (p.exited) {
+      shm::cancel_peer_quiesce(pq);
+      return false;
+    }
+    const int64_t recheck_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+    const int still = effective_tier(p, recheck_now);
+    if (still < 0 || still > tier) {
+      shm::cancel_peer_quiesce(pq);
+      return false;
+    }
+    const int32_t before = p.killed_by;
+    p.killed_by = kKilledByJetsam;
+    if (::kill(host, SIGKILL) == 0) return true;
+    p.killed_by = before;
+    shm::cancel_peer_quiesce(pq);
+    return false;
+  }
 }
 
 bool shed_picked_suspended_app(int32_t pid, pid_t host, int64_t expected_held_since_ns,
                                int64_t now, int64_t min_suspended_ns) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p || p->exited || p->host_pid != host) return false;
-  const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
-  if (!held || p->held_since_ns != expected_held_since_ns) return false;
-  if (!is_sheddable_suspended_app(p->path, held, p->held_since_ns, now, min_suspended_ns))
+  int slot = -1;
+  shm::PeerQuiesce* pq = nullptr;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p || p->exited || p->host_pid != host) return false;
+    const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
+    if (!held || p->held_since_ns != expected_held_since_ns) return false;
+    if (!is_sheddable_suspended_app(p->path, held, p->held_since_ns, now, min_suspended_ns))
+      return false;
+    if (p == &self() || !shm::begin_peer_quiesce(&p->shm_quiesce)) {
+      const int32_t before = p->killed_by;
+      p->killed_by = kKilledByJetsam;
+      if (::kill(host, SIGKILL) == 0) return true;
+      p->killed_by = before;
+      if (p != &self()) shm::cancel_peer_quiesce(&p->shm_quiesce);
+      return false;
+    }
+    slot = static_cast<int>(p - g->procs);
+    pq = &p->shm_quiesce;
+  }
+  shm::wait_peer_quiesce(pq);
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[slot];
+    const bool same = p.used && p.pid == pid && p.host_pid == host;
+    if (!same) return false;
+    if (p.exited) {
+      shm::cancel_peer_quiesce(pq);
+      return false;
+    }
+    const bool held = __atomic_load_n(&p.hold.held, __ATOMIC_ACQUIRE) != 0;
+    const int64_t recheck_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+    if (!held || p.held_since_ns != expected_held_since_ns ||
+        !is_sheddable_suspended_app(p.path, held, p.held_since_ns, recheck_now, min_suspended_ns)) {
+      shm::cancel_peer_quiesce(pq);
+      return false;
+    }
+    const int32_t before = p.killed_by;
+    p.killed_by = kKilledByJetsam;
+    if (::kill(host, SIGKILL) == 0) return true;
+    p.killed_by = before;
+    shm::cancel_peer_quiesce(pq);
     return false;
-  const int32_t before = p->killed_by;
-  p->killed_by = kKilledByJetsam;
-  if (::kill(host, SIGKILL) == 0) return true;
-  p->killed_by = before;
-  return false;
+  }
 }
 
 void shed_under_pressure() {
@@ -3072,7 +3181,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     slot = ipc::task_create_for_spawn(pid, self().task);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
     Proc& p = g->procs[pslot];
+    const uint32_t old_quiesce = p.shm_quiesce.state.load(std::memory_order_relaxed);
     memset(static_cast<void*>(&p), 0, sizeof p);
+    if (old_quiesce != 0) shm::futex_wake_all(&p.shm_quiesce.state);
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
@@ -3187,6 +3298,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     g_self = pslot;
     g_task_hold = &self().hold;
     claim_reservation_or_exit(pslot, pid);
+    shm::bind_quiesce(&self().shm_quiesce);
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -3335,7 +3447,9 @@ trap::Sys fork() {
     slot = ipc::task_create_for_spawn(pid, self().task, /*inherit_vm=*/true);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
     Proc& p = g->procs[pslot];
+    const uint32_t old_quiesce = p.shm_quiesce.state.load(std::memory_order_relaxed);
     memset(static_cast<void*>(&p), 0, sizeof p);
+    if (old_quiesce != 0) shm::futex_wake_all(&p.shm_quiesce.state);
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
@@ -3395,6 +3509,7 @@ trap::Sys fork() {
   g_self = pslot;
   g_task_hold = &self().hold;
   claim_reservation_or_exit(pslot, pid);
+  shm::bind_quiesce(&self().shm_quiesce);
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)

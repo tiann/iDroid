@@ -47,11 +47,39 @@ struct Hold {
   Lock& l_;
 };
 
+// Process-shared quiescence block embedded in Proc (explicitly padded without raising
+// alignment past shm::alloc's 16-byte guarantee).
+struct PeerQuiesce {
+  uint8_t pad_before[64];
+  std::atomic<uint32_t> state;  // kStopping | peer_refs (bits 20..30) | active (bits 0..19)
+  uint32_t pad_mid;
+  std::atomic<uint64_t> owner;  // (boot_ticks << 32) | killer_tid for dead-killer recovery
+  uint8_t pad_after[48];
+};
+static_assert(alignof(PeerQuiesce) <= 16, "PeerQuiesce must fit shm::alloc 16-byte alignment");
+
 // Process-local exit coordination: blocks sibling threads in this host process from
 // acquiring a new outermost shm::Lock and waits briefly for any sibling currently inside
 // a shm::Lock to finish and park on unlock, so _exit() does not abandon shared locks
 // mid-critical-section.
 void quiesce_others();
+// Binds this process's quiesce counter to a process-shared block (Proc::shm_quiesce) so
+// cross-process SIGKILL callers can drain active shm::Lock holders before sending SIGKILL.
+void bind_quiesce(PeerQuiesce* shared_block);
+// Detaches this process from its shared quiesce block after quiesce_others() (before
+// releasing its Proc slot on detached exit) while keeping kStopping set locally.
+void unbind_quiesce();
+// Increments the peer-stopping count on a target process's PeerQuiesce block, blocking new
+// outermost shm::Lock acquisitions in that peer until cancelled or killed. Returns true if
+// the peer currently has active shm::Lock holders to drain via wait_peer_quiesce().
+bool begin_peer_quiesce(PeerQuiesce* peer);
+// Reverses one begin_peer_quiesce() on failure or changed eligibility, waking peer-stopped
+// threads once no peer killers remain.
+void cancel_peer_quiesce(PeerQuiesce* peer);
+// Waits briefly (bounded) for active shm::Lock holders in a peer marked by
+// begin_peer_quiesce() to unlock and pause before SIGKILL. Must not be called while holding
+// an shm::Lock.
+void wait_peer_quiesce(PeerQuiesce* peer);
 // Clears process-local quiesce state in a forked child before it takes any shm::Lock.
 void reset_after_fork();
 // Invalidates the calling thread's cached TID (used around CLONE_VM|CLONE_VFORK helpers).
