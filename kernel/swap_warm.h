@@ -397,6 +397,8 @@ inline Stats warm_swapped_pages(const Config& cfg = {}, const std::atomic<bool>*
 struct MemfdRange {
   uint64_t offset = 0;
   uint64_t length = 0;
+  uint32_t id = 0;
+  uint64_t serial = 0;
 };
 
 struct MemfdSeams {
@@ -408,6 +410,10 @@ struct MemfdSeams {
   int (*mincore_fn)(uint64_t addr, uint64_t len, uint8_t* vec, void* ctx) = nullptr;
   int (*advise)(uint64_t lo, uint64_t len, int advice, void* ctx) = nullptr;
   void (*yield_fn)(void* ctx) = nullptr;
+  // Optional lifetime pin around each range so retirement/hole-punching waits until scanning
+  // and population of that range finish. Returning false skips the already-retiring range.
+  bool (*pin_range)(const MemfdRange& range, void* ctx) = nullptr;
+  void (*unpin_range)(const MemfdRange& range, void* ctx) = nullptr;
   void* ctx = nullptr;
 };
 
@@ -514,6 +520,15 @@ inline Stats warm_memfd_ranges(int fd, uint64_t base, uint64_t mapping_size,
     uint64_t hi = ((raw_hi + page_size - 1) / page_size) * page_size;
     if (hi > mapping_size) hi = (mapping_size / page_size) * page_size;
     if (hi <= lo) continue;
+    if (seams.pin_range && !seams.pin_range(r, seams.ctx)) continue;
+    struct UnpinGuard {
+      void (*fn)(const MemfdRange&, void*);
+      const MemfdRange& range;
+      void* ctx;
+      ~UnpinGuard() {
+        if (fn) fn(range, ctx);
+      }
+    } unpin_guard{seams.unpin_range, r, seams.ctx};
     ++stats.vmas_scanned;
 
     uint64_t cursor = lo;
@@ -595,8 +610,14 @@ inline Stats warm_memfd_ranges(int fd, uint64_t base, uint64_t mapping_size,
 
 inline Stats warm_memfd_ranges(int fd, uint64_t base, uint64_t mapping_size,
                                const std::vector<MemfdRange>& ranges,
-                               const Config& cfg = {}, const std::atomic<bool>* cancel = nullptr) {
+                               const Config& cfg = {}, const std::atomic<bool>* cancel = nullptr,
+                               bool (*pin_range)(const MemfdRange&, void*) = nullptr,
+                               void (*unpin_range)(const MemfdRange&, void*) = nullptr,
+                               void* pin_ctx = nullptr) {
   MemfdSeams defaults{};
+  defaults.pin_range = pin_range;
+  defaults.unpin_range = unpin_range;
+  defaults.ctx = pin_ctx;
   Config c = cfg;
   const long ps = sysconf(_SC_PAGESIZE);
   if (ps > 0) c.page_size = static_cast<size_t>(ps);

@@ -65,10 +65,15 @@ class MemWarm {
 
   using Clock = std::chrono::steady_clock;
 
-  // Snapshot callback supplied by Host: fills live surface [offset, length] ranges in priority
-  // order inside the owned surface-RAM memfd. Returns false when in-place surfaces are inactive.
-  using SurfaceProvider = bool (*)(void* ctx, int* fd, uint64_t* base, uint64_t* size,
-                                   std::vector<idroid::swap_warm::MemfdRange>* out);
+  // Snapshot + per-surface lifetime pin callbacks supplied by Host so surface retirement
+  // (and ikernel hole punching) cannot race between SEEK_DATA/mincore and MADV_POPULATE_READ.
+  struct SurfaceProvider {
+    bool (*snapshot)(void* ctx, int* fd, uint64_t* base, uint64_t* size,
+                     std::vector<idroid::swap_warm::MemfdRange>* out) = nullptr;
+    bool (*pin)(const idroid::swap_warm::MemfdRange& range, void* ctx) = nullptr;
+    void (*unpin)(const idroid::swap_warm::MemfdRange& range, void* ctx) = nullptr;
+    void* ctx = nullptr;
+  };
 
   // Optional test hooks; null members fall back to production implementations.
   struct Hooks {
@@ -86,10 +91,9 @@ class MemWarm {
   MemWarm(void (*say)(const char* fmt, ...), Policy policy, Hooks hooks)
       : say_(say), policy_(policy), hooks_(hooks) {}
 
-  void set_surface_provider(SurfaceProvider provider, void* ctx) {
+  void set_surface_provider(SurfaceProvider provider) {
     std::lock_guard<std::mutex> hold(lock_);
     surface_provider_ = provider;
-    surface_provider_ctx_ = ctx;
   }
 
   ~MemWarm() { stop(); }
@@ -312,22 +316,21 @@ class MemWarm {
           if (hooks_.warm_surfaces) {
             surface_stats = hooks_.warm_surfaces(&cancel_, hooks_.ctx);
           } else {
-            SurfaceProvider provider = nullptr;
-            void* pctx = nullptr;
+            SurfaceProvider provider{};
             {
               std::lock_guard<std::mutex> hold(lock_);
               provider = surface_provider_;
-              pctx = surface_provider_ctx_;
             }
-            if (provider) {
+            if (provider.snapshot) {
               int sfd = -1;
               uint64_t sbase = 0, ssize = 0;
               std::vector<idroid::swap_warm::MemfdRange> ranges;
-              if (provider(pctx, &sfd, &sbase, &ssize, &ranges) && !ranges.empty()) {
+              if (provider.snapshot(provider.ctx, &sfd, &sbase, &ssize, &ranges) && !ranges.empty()) {
                 idroid::swap_warm::Config scfg;
                 scfg.max_warm_bytes = policy_.max_surface_warm_bytes;
-                surface_stats =
-                    idroid::swap_warm::warm_memfd_ranges(sfd, sbase, ssize, ranges, scfg, &cancel_);
+                surface_stats = idroid::swap_warm::warm_memfd_ranges(
+                    sfd, sbase, ssize, ranges, scfg, &cancel_,
+                    provider.pin, provider.unpin, provider.ctx);
               }
             }
           }
@@ -369,8 +372,7 @@ class MemWarm {
   void (*say_)(const char* fmt, ...) = nullptr;
   Policy policy_;
   Hooks hooks_{};
-  SurfaceProvider surface_provider_ = nullptr;
-  void* surface_provider_ctx_ = nullptr;
+  SurfaceProvider surface_provider_{};
   std::string cache_dir_;
   std::mutex lock_;
   std::condition_variable cv_;

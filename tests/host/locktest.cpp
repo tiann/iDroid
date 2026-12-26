@@ -731,6 +731,15 @@ int main() {
         printf("is_resume_warm_shell: FAILED\n");
         failures++;
       }
+      // Shell resume-warm gate: ignore spurious/unchanged wakes, hidden panel, and self-owned
+      // panel listener (e.g. WindowServer running hostlink::changed locally).
+      if (proc::should_run_shell_resume_warm(5, 5, false, 100, 200) ||
+          proc::should_run_shell_resume_warm(5, 6, true, 100, 200) ||
+          proc::should_run_shell_resume_warm(5, 6, false, 200, 200) ||
+          !proc::should_run_shell_resume_warm(5, 6, false, 100, 200)) {
+        printf("should_run_shell_resume_warm: FAILED\n");
+        failures++;
+      }
       // is_early_shed_idle_daemon: requires established kTracked, not kLaunching, not dirty,
       // and past kIdleAfterNs so freshly spawned/exec'd daemons are never killed during launch.
       {

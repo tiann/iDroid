@@ -274,6 +274,7 @@ struct Table {
   std::atomic<int64_t> panel_hidden_since_ns;  // steady_clock ns when last panel client disconnected (0 if visible)
   std::atomic<bool> panel_hidden;              // shared cancel flag for shell resume-warm threads
   std::atomic<uint32_t> panel_resume_gen;      // bumped and futex-woken on qualifying panel resume
+  std::atomic<pid_t> panel_resume_skip_pid;    // host PID already warming locally (avoid double warm)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -1266,11 +1267,16 @@ static void* resume_warm_main(void*) {
   pthread_setname_np(pthread_self(), "resume-warm");
   (void)setpriority(PRIO_PROCESS, 0, 2);
   if (!g) return nullptr;
+  const pid_t self_pid = getpid();
   uint32_t seen = g->panel_resume_gen.load(std::memory_order_acquire);
   for (;;) {
     shm::wait_raw(&g->panel_resume_gen, seen, -1);
-    seen = g->panel_resume_gen.load(std::memory_order_acquire);
-    if (g->panel_hidden.load(std::memory_order_acquire)) continue;
+    const uint32_t cur = g->panel_resume_gen.load(std::memory_order_acquire);
+    const bool hidden = g->panel_hidden.load(std::memory_order_acquire);
+    const pid_t skip = g->panel_resume_skip_pid.load(std::memory_order_acquire);
+    const uint32_t prev = seen;
+    seen = cur;
+    if (!should_run_shell_resume_warm(prev, cur, hidden, skip, self_pid)) continue;
     const auto t0 = std::chrono::steady_clock::now();
     idroid::swap_warm::Config cfg;
     cfg.max_warm_bytes = 128ULL << 20;
@@ -2163,10 +2169,19 @@ void set_panel_visible(bool visible) {
   }
 }
 
-void notify_panel_resume() {
+void notify_panel_resume(pid_t skip_host_pid) {
   if (!g) return;
+  g->panel_resume_skip_pid.store(skip_host_pid, std::memory_order_release);
   g->panel_resume_gen.fetch_add(1, std::memory_order_release);
   shm::futex_wake_all(&g->panel_resume_gen);
+}
+
+bool should_run_shell_resume_warm(uint32_t seen_gen, uint32_t cur_gen, bool hidden,
+                                  pid_t skip_host_pid, pid_t self_host_pid) {
+  if (cur_gen == seen_gen) return false;
+  if (hidden) return false;
+  if (skip_host_pid > 0 && skip_host_pid == self_host_pid) return false;
+  return true;
 }
 
 bool is_resume_warm_shell(const char* path) {

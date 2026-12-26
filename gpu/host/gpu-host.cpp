@@ -356,6 +356,7 @@ struct SurfaceBlock {
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // advances on CPU write locks and publications
   bool syncing = false;                 // a CPU lock of it is making its pages current
+  int warm_pins = 0;                    // active resume-warm scans deferring retirement/hole-punch
   bool written = false;                 // a command buffer wrote it since the pages were last made current
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
@@ -550,12 +551,19 @@ class Host {
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
     apply_placement();
-    warm_.set_surface_provider(
-        [](void* ctx, int* fd, uint64_t* base, uint64_t* size,
-           std::vector<idroid::swap_warm::MemfdRange>* out) {
-          return static_cast<Host*>(ctx)->snapshot_live_surfaces(fd, base, size, out);
-        },
-        this);
+    MemWarm::SurfaceProvider surface_provider{};
+    surface_provider.ctx = this;
+    surface_provider.snapshot = [](void* ctx, int* fd, uint64_t* base, uint64_t* size,
+                                   std::vector<idroid::swap_warm::MemfdRange>* out) {
+      return static_cast<Host*>(ctx)->snapshot_live_surfaces(fd, base, size, out);
+    };
+    surface_provider.pin = [](const idroid::swap_warm::MemfdRange& r, void* ctx) {
+      return static_cast<Host*>(ctx)->pin_surface_for_warm(r.id, r.serial);
+    };
+    surface_provider.unpin = [](const idroid::swap_warm::MemfdRange& r, void* ctx) {
+      static_cast<Host*>(ctx)->unpin_surface_for_warm(r.id, r.serial);
+    };
+    warm_.set_surface_provider(surface_provider);
     warm_.start();
     warm_.trigger_start();
     return true;
@@ -3505,8 +3513,8 @@ class Host {
     b.releasing = true;
     const uint32_t surface = b.surface;
     const uint64_t offset = b.offset;
-    // Wait for any in-flight CPU lock sync before releasing and reclaiming the block.
-    while (b.syncing) surface_changed_.wait(hold);
+    // Wait for any in-flight CPU lock sync or resume-warm pin before releasing and reclaiming.
+    while (b.syncing || b.warm_pins > 0) surface_changed_.wait(hold);
     hold.unlock();
     surface_release(c, surface, offset);
   }
@@ -3564,7 +3572,7 @@ class Host {
         ++it;
         continue;
       }
-      if (b.syncing) {  // (a CPU lock makes the pages current: after it)
+      if (b.syncing || b.warm_pins > 0) {  // (a CPU lock or resume-warm pin is using the pages: after it)
         ++surface_retire_waiters_;
         surface_changed_.wait(hold);
         --surface_retire_waiters_;
@@ -4228,8 +4236,30 @@ class Host {
     });
     out->clear();
     out->reserve(live.size());
-    for (const auto& e : live) out->push_back({e.off, e.len});
+    for (const auto& e : live) out->push_back({e.off, e.len, e.id, e.serial});
     return true;
+  }
+
+  bool pin_surface_for_warm(uint32_t id, uint64_t serial) {
+    std::lock_guard<std::mutex> hold(surface_lock_);
+    auto it = surfaces_.find(id);
+    if (it == surfaces_.end()) return false;
+    SurfaceBlock& b = it->second;
+    if (b.making || b.releasing || b.holds.empty() || b.serial != serial) return false;
+    ++b.warm_pins;
+    return true;
+  }
+
+  void unpin_surface_for_warm(uint32_t id, uint64_t serial) {
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      auto it = surfaces_.find(id);
+      if (it != surfaces_.end() && it->second.serial == serial && it->second.warm_pins > 0) {
+        if (--it->second.warm_pins == 0) notify = true;
+      }
+    }
+    if (notify) surface_changed_.notify_all();
   }
 
   int ram_fd_ = -1;        // the surface RAM's file

@@ -308,6 +308,92 @@ void test_warm_memfd_ranges() {
   const Stats mc_fail = warm_memfd_ranges(99, kBase, kPages * 4096, ranges, cfg, &cancel, seams);
   check(mc_fail.bytes_advised == 0 && m.advised.empty(), "warm_memfd_ranges skips populate when mincore fails");
 
+  // Lifetime pin around each surface range:
+  // 1. A surface retired before pin_range is skipped cleanly (its holes are never re-populated).
+  // 2. While a live surface is pinned during SEEK_DATA/mincore/populate, concurrent retirement
+  //    must wait until unpin_range runs (verified even when cancelled mid-range).
+  {
+    m.advised.clear();
+    m.fail_mincore = false;
+    struct PinState {
+      MockMemfd* memfd;
+      const MemfdSeams* base;
+      std::mutex mu;
+      std::condition_variable cv;
+      bool releasing_id1 = false;
+      int pins_id1 = 0;
+      bool retired_id1 = false;
+      bool retired_id2 = true;  // already retired before pin
+      int unpin_calls = 0;
+    } ps{&m, &seams};
+
+    MemfdSeams pin_seams = seams;
+    pin_seams.ctx = &ps;
+    pin_seams.seek_data = [](int fd, uint64_t off, void* raw) {
+      auto* p = static_cast<PinState*>(raw);
+      return p->base->seek_data(fd, off, p->memfd);
+    };
+    pin_seams.seek_hole = [](int fd, uint64_t off, void* raw) {
+      auto* p = static_cast<PinState*>(raw);
+      return p->base->seek_hole(fd, off, p->memfd);
+    };
+    pin_seams.mincore_fn = [](uint64_t addr, uint64_t len, uint8_t* vec, void* raw) {
+      auto* p = static_cast<PinState*>(raw);
+      // Confirm retirement did NOT complete while pinned between SEEK_HOLE and mincore.
+      std::lock_guard<std::mutex> hold(p->mu);
+      if (p->retired_id1) return -1;
+      return p->base->mincore_fn(addr, len, vec, p->memfd);
+    };
+    pin_seams.advise = [](uint64_t lo, uint64_t len, int advice, void* raw) {
+      auto* p = static_cast<PinState*>(raw);
+      std::lock_guard<std::mutex> hold(p->mu);
+      if (p->retired_id1) {
+        errno = EINVAL;
+        return -1;
+      }
+      return p->base->advise(lo, len, advice, p->memfd);
+    };
+    pin_seams.pin_range = [](const MemfdRange& r, void* raw) -> bool {
+      auto* p = static_cast<PinState*>(raw);
+      std::lock_guard<std::mutex> hold(p->mu);
+      if (r.id == 2 && p->retired_id2) return false;
+      if (r.id == 1 && !p->releasing_id1 && !p->retired_id1 && r.serial == 42) {
+        ++p->pins_id1;
+        p->cv.notify_all();
+        return true;
+      }
+      return false;
+    };
+    pin_seams.unpin_range = [](const MemfdRange& r, void* raw) {
+      auto* p = static_cast<PinState*>(raw);
+      std::lock_guard<std::mutex> hold(p->mu);
+      ++p->unpin_calls;
+      if (r.id == 1 && p->pins_id1 > 0) {
+        --p->pins_id1;
+        p->cv.notify_all();
+      }
+    };
+
+    // Simulate a retiring thread trying to retire id=1 as soon as it is pinned.
+    std::thread retiree([&] {
+      std::unique_lock<std::mutex> hold(ps.mu);
+      ps.cv.wait_for(hold, std::chrono::seconds(2), [&] { return ps.pins_id1 > 0; });
+      ps.releasing_id1 = true;
+      ps.cv.wait_for(hold, std::chrono::seconds(2), [&] { return ps.pins_id1 == 0; });
+      ps.retired_id1 = true;
+    });
+
+    std::vector<MemfdRange> pin_ranges = {
+        {0, 8 * 4096, 2, 10},  // already retired: pin_range returns false
+        {0, 8 * 4096, 1, 42},  // live: pinned during scan, retirement deferred until unpin
+    };
+    const Stats pst = warm_memfd_ranges(99, kBase, kPages * 4096, pin_ranges, cfg, &cancel, pin_seams);
+    retiree.join();
+    check(!pst.cancelled && !pst.unsupported && pst.vmas_scanned == 1 &&
+              pst.bytes_advised == 3 * 4096 && ps.unpin_calls == 1 && ps.retired_id1 && ps.pins_id1 == 0,
+          "lifetime pin skips retired surfaces and defers concurrent retirement until unpin");
+  }
+
   // Real kernel memfd smoke test: confirm sparse holes remain unallocated (st_blocks unchanged).
 #ifdef SYS_memfd_create
   const int mfd = static_cast<int>(syscall(SYS_memfd_create, "memwarmtest-surfaces", MFD_CLOEXEC));

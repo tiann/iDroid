@@ -71,7 +71,7 @@ void set_panel_visible(bool visible) {
   g_panel_visible_last.store(visible ? 1 : 0, std::memory_order_release);
   g_panel_visible_calls.fetch_add(1, std::memory_order_acq_rel);
 }
-void notify_panel_resume() {}
+void notify_panel_resume(pid_t) {}
 }  // namespace proc
 }  // namespace idroid
 
