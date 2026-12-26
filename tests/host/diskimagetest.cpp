@@ -48,6 +48,7 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/diskimage.h"
 #include "../../kernel/iokit.h"
+#include "../../kernel/kevent.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/sandbox.h"
@@ -1167,6 +1168,104 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+static void test_volumes_mount_and_ownership(const std::string& top) {
+  const std::string root = top + "/root";
+  const std::string volumes = root + "/Volumes";
+  const std::string vol = volumes + "/OwnerVol";
+  const bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  path::set_root(root.c_str());
+  trap::init_ino_cache();
+  if (mkdir(volumes.c_str(), 0755) && errno != EEXIST)
+    fatal("mkdir %s: %s", volumes.c_str(), strerror(errno));
+  chmod(volumes.c_str(), 0755);
+  if (mkdir(vol.c_str(), 0700) && errno != EEXIST)
+    fatal("mkdir %s: %s", vol.c_str(), strerror(errno));
+  chmod(vol.c_str(), 0700);
+  int32_t fsid = trap::add_volume("/Volumes/OwnerVol", "idroid-dmg:OwnerVol", "OwnerVol", 0x209019,
+                                  "/Users/u/OwnerVol.dmg", 1, 99, 1 << 20, 0);
+  check(fsid >= 0x1000010, "attached volume gets dynamic fsid");
+  check(trap::volume_dev(volumes.c_str()) == 0x1000001,
+        "/Volumes stays on root mount (0x1000001), not Data (0x1000002)");
+  check(trap::volume_dev(vol.c_str()) == fsid,
+        "attached disk image volume reports its own fsid");
+  struct stat st{};
+  check(stat(vol.c_str(), &st) == 0, "stat attached volume root");
+  darwin::apply_guest_mode(st, vol.c_str(), -1, true, true, true);
+  check(st.st_uid == 501 && st.st_gid == 20 && (st.st_mode & 0777) == 0700,
+        "macOS attached DMG root ignores ownership and defaults to darwin:staff (501:20)");
+  darwin::Owner vowner = darwin::default_owner(volumes.c_str(), -1);
+  check(vowner.uid == 0 && vowner.gid == 0, "/Volumes itself defaults to root:wheel");
+  trap::remove_volume("/Volumes/OwnerVol");
+  rmdir(vol.c_str());
+
+  // Unique monotonic fsid, RFC 4122 v4 UUID, disk slot reuse, FS event counters, and Preboot name.
+  kevent::FsEvents* fe = trap::fs_events();
+  check(fe != nullptr, "trap::fs_events() returns shared FS event counters");
+  const uint32_t mounts0 = fe ? fe->mounts.load(std::memory_order_acquire) : 0;
+  const uint32_t unmounts0 = fe ? fe->unmounts.load(std::memory_order_acquire) : 0;
+  const std::string vol_a = volumes + "/VolA";
+  const std::string vol_b = volumes + "/VolB";
+  if (mkdir(vol_a.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", vol_a.c_str(), strerror(errno));
+  if (mkdir(vol_b.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", vol_b.c_str(), strerror(errno));
+  auto read_vol_name_uuid = [](const char* guest, std::string* name_out, uint8_t uuid_out[16]) -> bool {
+    uint32_t al[6] = {5, 0, 0x42000u, 0, 0, 0};  // ATTR_VOL_NAME | ATTR_VOL_UUID
+    uint8_t buf[256] = {};
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al),
+                                         reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+    if (r.err) return false;
+    int32_t off = 0;
+    uint32_t len = 0;
+    memcpy(&off, buf + 4, 4);
+    memcpy(&len, buf + 8, 4);
+    if (off < 0 || 4 + off + len > sizeof buf || len == 0) return false;
+    name_out->assign(reinterpret_cast<const char*>(buf + 4 + off), len - 1);
+    memcpy(uuid_out, buf + 12, 16);
+    return true;
+  };
+  int32_t fsid_a = trap::add_volume("/Volumes/VolA", "idroid-dmg:VolA", "VolA", 0x209019,
+                                    "/Users/u/VolA.dmg", 1, 101, 1 << 20, 0);
+  std::string name_a;
+  uint8_t uuid_a[16] = {};
+  check(fsid_a >= 0x1000010, "VolA gets dynamic fsid");
+  check(fe && fe->mounts.load(std::memory_order_acquire) == mounts0 + 1, "add_volume bumps mounts");
+  check(read_vol_name_uuid("/Volumes/VolA", &name_a, uuid_a) && name_a == "VolA",
+        "VolA reports ATTR_VOL_NAME");
+  check((uuid_a[6] >> 4) == 4 && (uuid_a[8] & 0xc0) == 0x80, "VolA UUID is RFC 4122 v4");
+  trap::AttachedVolume listed[4];
+  int nl = trap::list_volumes(listed, 4);
+  check(nl == 1 && listed[0].disk == 4, "VolA uses disk4 (slot 0)");
+  check(trap::remove_volume("/Volumes/VolA"), "remove_volume VolA succeeds");
+  check(fe && fe->unmounts.load(std::memory_order_acquire) == unmounts0 + 1,
+        "remove_volume bumps unmounts");
+  int32_t fsid_b = trap::add_volume("/Volumes/VolB", "idroid-dmg:VolB", "VolB", 0x209019,
+                                    "/Users/u/VolB.dmg", 1, 102, 1 << 20, 0);
+  std::string name_b;
+  uint8_t uuid_b[16] = {};
+  check(fsid_b > fsid_a, "VolB gets strictly newer fsid than detached VolA");
+  check(fe && fe->mounts.load(std::memory_order_acquire) == mounts0 + 2, "VolB bumps mounts again");
+  nl = trap::list_volumes(listed, 4);
+  check(nl == 1 && listed[0].disk == 4, "VolB reuses disk4 (slot 0) despite higher fsid");
+  check(read_vol_name_uuid("/Volumes/VolB", &name_b, uuid_b) && name_b == "VolB" &&
+            memcmp(uuid_a, uuid_b, 16) != 0,
+        "VolB gets a distinct RFC 4122 v4 UUID");
+  trap::remove_volume("/Volumes/VolB");
+  rmdir(vol_a.c_str());
+  rmdir(vol_b.c_str());
+
+  const std::string sys_dir = root + "/System";
+  const std::string sys_vols = sys_dir + "/Volumes";
+  const std::string preboot = sys_vols + "/Preboot";
+  mkdir(sys_dir.c_str(), 0755);
+  mkdir(sys_vols.c_str(), 0755);
+  mkdir(preboot.c_str(), 0755);
+  std::string pb_name;
+  uint8_t pb_uuid[16] = {};
+  check(read_vol_name_uuid("/System/Volumes/Preboot", &pb_name, pb_uuid) && pb_name == "Preboot",
+        "macOS Preboot volume reports ATTR_VOL_NAME Preboot");
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1196,6 +1295,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_volumes_mount_and_ownership(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 
