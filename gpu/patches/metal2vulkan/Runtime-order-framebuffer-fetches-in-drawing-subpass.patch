@@ -26,7 +26,7 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  6 files changed, 430 insertions(+), 103 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6f85e337e59ff7aad3759ab831b31657edf546eb..2d7a874a1dbd8b5357282035e50e78e6856ef158 100644
+index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..47b4bf5cbbf96b8a865555b637672cd1b113d652 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -455,6 +455,9 @@ pub(crate) struct Core {
@@ -204,7 +204,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
              (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
          }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a2344449f200 100644
+index bd04e8d8d1d3ebd88b07740239a0fb8c04ede49f..54ea17d130011f4329a13e0a79f90ad73a817310 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1415,6 +1415,15 @@ impl Depths {
@@ -240,7 +240,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
              tables,
              memoryless: false,
              samples_away: false,
-@@ -4576,7 +4588,59 @@ impl RenderCommandEncoder {
+@@ -4584,7 +4596,59 @@ impl RenderCommandEncoder {
          self.order_draws(false)
      }
  
@@ -300,7 +300,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
          (self.drew, self.owed, self.pixel_owed) = (false, false, false);
          (self.read_alone, self.sampled_alone) = (0, 0);
          self.interrupt_rendering(false, before_fetch, |building, _, _| {
-@@ -6180,6 +6244,17 @@ impl RenderCommandEncoder {
+@@ -6188,6 +6252,17 @@ impl RenderCommandEncoder {
          {
              self.check_patched(binds);
          }
@@ -318,7 +318,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
          let Some(state) = &self.pipeline else {
              return Err(Error::Refused(Refusal::NoPipeline));
          };
-@@ -6374,6 +6449,18 @@ impl RenderCommandEncoder {
+@@ -6382,6 +6457,18 @@ impl RenderCommandEncoder {
                  made
              }
          };
@@ -337,7 +337,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
          let discards = compiled.discards();
          let writes_memory = draws.writes_memory;
          // Only extend the split run past ordinary colour draws. Other draws (including
-@@ -6480,6 +6567,11 @@ impl RenderCommandEncoder {
+@@ -6488,6 +6575,11 @@ impl RenderCommandEncoder {
              true => u8::MAX,
              false => compiled.written_colors(),
          };
@@ -349,7 +349,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
          if deferred && own_inputs {
              self.use_inputs(false)?;
          }
-@@ -6692,6 +6784,11 @@ impl RenderCommandEncoder {
+@@ -6700,6 +6792,11 @@ impl RenderCommandEncoder {
              self.fetch_colors = fetch_colors;
          }
          self.fetch_tail = separate_fetches && !split_piece;
@@ -361,7 +361,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
          let (bind, first) =
              building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
          // Set 2 before the first draw of the command buffer whose pipeline reads it.
-@@ -8513,7 +8610,7 @@ impl RenderCommandEncoder {
+@@ -8522,7 +8619,7 @@ impl RenderCommandEncoder {
              // are ready and no draw or interruption can follow this final begin.
              let mask = unsafe {
                  if let Some(objects) = &self.pass.objects {
@@ -370,7 +370,7 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
                  } else {
                      self.pass.begin_dynamic(
                          device,
-@@ -8591,7 +8688,10 @@ impl RenderCommandEncoder {
+@@ -8601,7 +8698,10 @@ impl RenderCommandEncoder {
              }
          };
          let secondary = self.command;
@@ -379,9 +379,9 @@ index ee666c9ff2876d1c4f31b358e09781fcb51c713c..026e13abf3cd57f275b55ee074b7a234
          let (primary, ready) = self.building().end_secondary(secondary);
 +        let ready = ready && !group.failed;
          self.command = primary;
+         self.count_rendering();
          let device = &self.core.device;
-         if ready {
-@@ -8601,10 +8701,17 @@ impl RenderCommandEncoder {
+@@ -8612,10 +8712,17 @@ impl RenderCommandEncoder {
                  crate::pass::DiscardMask::EMPTY
              };
              let discarded = if let Some(objects) = &self.pass.objects {
@@ -737,10 +737,10 @@ index 40b36d836f192dfe73497839e643047a2d6bbb20..8a8f33488b5c4819c6b73382ada5bf84
          BEGINS.with_borrow_mut(|begins| {
              if let Some(begins) = begins {
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a484899d2ed 100644
+index 25699f7dfe0309ab5e8459a233f3ca78cbc1c7cb..bb0655ff77386410887282c44d57ae96d421d38d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -3200,8 +3200,8 @@ mod on_device {
+@@ -3248,8 +3248,8 @@ mod on_device {
              descriptor, examples, floats, library, run, state, Buffers,
          };
          use crate::{
@@ -751,7 +751,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
          };
          use std::sync::atomic::Ordering;
          let fixtures = metal2vulkan_devtools::engine_dir();
-@@ -3266,12 +3266,18 @@ mod on_device {
+@@ -3314,12 +3314,18 @@ mod on_device {
              };
              let mut texels = vec![0; 256 * 128 * 16];
              // With no hint, the first restart also selects the input subpass.
@@ -775,7 +775,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
                  desc.prefer_own_inputs = prefer;
                  super::record().areas.entry(handle).or_default().clear();
                  crate::render_pass::log_begins();
-@@ -3291,9 +3297,8 @@ mod on_device {
+@@ -3339,9 +3345,8 @@ mod on_device {
                  enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 2, 0)
                      .unwrap();
                  enc.set_render_pipeline_state(&fold).unwrap();
@@ -787,7 +787,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
                  // The last read is outside the preceding rendering's aligned
                  // area and must still see the initial clear of colour 1.
                  for x in [77, 143, 16] {
-@@ -3312,12 +3317,12 @@ mod on_device {
+@@ -3360,12 +3365,12 @@ mod on_device {
                  enc.end_encoding();
                  assert_eq!(
                      crate::render_pass::STORE_SUBPASSES.get() - stores,
@@ -802,7 +802,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
                      "{name}: order the load and the added colour"
                  );
                  let final_begin = if fail {
-@@ -3327,17 +3332,19 @@ mod on_device {
+@@ -3375,17 +3380,19 @@ mod on_device {
                  } else {
                      "secondary load/store load/discard"
                  };
@@ -828,7 +828,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
                          1 => (68, 35, 104, 25),
                          2 if !fail => (16, 43, 146, 12),
                          _ => (0, 0, 256, 128),
-@@ -3371,6 +3378,94 @@ mod on_device {
+@@ -3419,6 +3426,94 @@ mod on_device {
                  assert_eq!(core.fail_secondary_begins.load(Ordering::Relaxed), 0);
              }
  
@@ -923,7 +923,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
              // The count draw only touches colour 0. LOAD + NONE must leave the
              // tag at 2 for the fold that adds it to three times the count (4).
              crate::render_pass::log_begins();
-@@ -3381,9 +3476,13 @@ mod on_device {
+@@ -3429,9 +3524,13 @@ mod on_device {
              enc.set_render_pipeline_state(&step).unwrap();
              enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 2, 0)
                  .unwrap();
@@ -937,7 +937,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
              enc.set_render_pipeline_state(&fold).unwrap();
              enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
                  .unwrap();
-@@ -3440,10 +3539,14 @@ mod on_device {
+@@ -3488,10 +3587,14 @@ mod on_device {
              let mut enc = cb.render_command_encoder(&idle).unwrap();
              enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
              enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
@@ -956,7 +956,7 @@ index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a48
              }
              enc.end_encoding();
              assert_eq!(
-@@ -3451,7 +3554,6 @@ mod on_device {
+@@ -3499,7 +3602,6 @@ mod on_device {
                  [
                      "secondary clear/store any/discard",
                      "secondary load/store any/discard",

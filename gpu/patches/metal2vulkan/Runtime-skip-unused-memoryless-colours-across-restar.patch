@@ -99,10 +99,10 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..dd75e44f5ebf11d6e1593186e3fc080f
      /// rule (the threads of the descriptor's required size, else its maximum, else the object
      /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7d33789eb0580106d5e1107c87911bfd760ceff7..ee666c9ff2876d1c4f31b358e09781fcb51c713c 100644
+index 4d7cf232768b48cd3c95dc5a74b51b8222f7bda9..bd04e8d8d1d3ebd88b07740239a0fb8c04ede49f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -8586,7 +8586,8 @@ impl RenderCommandEncoder {
+@@ -8596,7 +8596,8 @@ impl RenderCommandEncoder {
          let resumed = match recorded {
              Secondary::First => None,
              Secondary::Resumed { bounds, written } => {
@@ -153,10 +153,10 @@ index 8eb7c2f9439c7bf7e25cf53614c482187f6452da..40b36d836f192dfe73497839e643047a
      for t in &pass.planes {
          colors.push(Some(push(color(t))));
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 91b3e178292b96754c8fe1b367b649f2116a0671..db8c1ce785b07c390d3b82bef93c1f21517dd7e7 100644
+index dc1ad450188312f3237bff05433ff3d0278b931d..25699f7dfe0309ab5e8459a233f3ca78cbc1c7cb 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -3220,6 +3220,7 @@ mod on_device {
+@@ -3268,6 +3268,7 @@ mod on_device {
              d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
              d
          };
@@ -164,7 +164,7 @@ index 91b3e178292b96754c8fe1b367b649f2116a0671..db8c1ce785b07c390d3b82bef93c1f21
          let step = pipeline(step.function("mli_tag_step").unwrap());
          let fold = pipeline(fold.function("exf2_fetch_unwritten").unwrap());
          let count = pipeline(count.function("exf_fetch_count").unwrap());
-@@ -3406,6 +3407,63 @@ mod on_device {
+@@ -3454,6 +3455,63 @@ mod on_device {
              }
              drop(cb);
  

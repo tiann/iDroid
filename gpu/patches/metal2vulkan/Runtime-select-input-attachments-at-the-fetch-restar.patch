@@ -26,10 +26,10 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  3 files changed, 34 insertions(+), 12 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index f7eb5d0f01914277c4df45d539c20c380986d9ae..fd655ed46756af2fe63b47f7d56bf6b60787aa54 100644
+index a2c713fdad22e2d462e1357e039464c9093ff5b4..1e40962f30cd04cbdb7fecaa5750cd78859d5363 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -4452,7 +4452,21 @@ impl RenderCommandEncoder {
+@@ -4460,7 +4460,21 @@ impl RenderCommandEncoder {
              }
              return Ok(hazards);
          }
@@ -52,7 +52,7 @@ index f7eb5d0f01914277c4df45d539c20c380986d9ae..fd655ed46756af2fe63b47f7d56bf6b6
          Ok(0)
      }
  
-@@ -4535,7 +4549,7 @@ impl RenderCommandEncoder {
+@@ -4543,7 +4557,7 @@ impl RenderCommandEncoder {
      /// Changes to the own inputs form once, before the first draw that needs it. Where
      /// rendering has already begun, store and load across a global barrier. No attachment
      /// changes layout. Make the new objects first so a failure leaves the old ones usable.
@@ -61,7 +61,7 @@ index f7eb5d0f01914277c4df45d539c20c380986d9ae..fd655ed46756af2fe63b47f7d56bf6b6
          let objects = crate::render_pass::begun(&self.core, &self.pass, false)?;
          if self.begun {
              objects.resume(&self.core)?;
-@@ -4545,7 +4559,7 @@ impl RenderCommandEncoder {
+@@ -4553,7 +4567,7 @@ impl RenderCommandEncoder {
              self.pass.objects = Some(objects);
              return Ok(());
          }
@@ -70,7 +70,7 @@ index f7eb5d0f01914277c4df45d539c20c380986d9ae..fd655ed46756af2fe63b47f7d56bf6b6
              let command = building.ordered_command()?;
              building.barrier(command, Reach::Commands, Metric::OtherBarriers);
              pass.objects = Some(objects);
-@@ -6467,7 +6481,7 @@ impl RenderCommandEncoder {
+@@ -6475,7 +6489,7 @@ impl RenderCommandEncoder {
              false => compiled.written_colors(),
          };
          if deferred && own_inputs {
@@ -92,10 +92,10 @@ index 52f4d4e6d657a29cc4b3aee0a3ba932f03515205..b612ccd425ef0923c6a4b1bfe375c2b1
          };
          each_device_with(Label::FetchScissors, options, |name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index b113fe15829384202796a580b87980baa6cb9b2f..082b888f4627c08911bf3c77d452a80b5cd0325a 100644
+index 472513ce34bdff6c34cb3d106b76c2684f6c36ac..5c576aeb4e2da09061424ac56bfe6cec243d946c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -3250,10 +3250,7 @@ mod on_device {
+@@ -3298,10 +3298,7 @@ mod on_device {
              let output = device.new_texture_for_views(&td).unwrap();
              td.storage_mode = StorageMode::Memoryless;
              let scratch = device.new_texture_for_views(&td).unwrap();
@@ -107,7 +107,7 @@ index b113fe15829384202796a580b87980baa6cb9b2f..082b888f4627c08911bf3c77d452a80b
              desc.color_attachments[0].texture = Some(output.clone());
              desc.color_attachments[0].load_action = LoadAction::Clear;
              desc.color_attachments[0].clear_color = ClearColor::new(1.0, 2.0, 3.0, 4.0);
-@@ -3264,13 +3261,20 @@ mod on_device {
+@@ -3312,13 +3309,20 @@ mod on_device {
                  size: [256, 128, 1],
              };
              let mut texels = vec![0; 256 * 128 * 16];
@@ -130,7 +130,7 @@ index b113fe15829384202796a580b87980baa6cb9b2f..082b888f4627c08911bf3c77d452a80b
                  enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
                  enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
                  enc.set_render_pipeline_state(&step).unwrap();
-@@ -3302,7 +3306,10 @@ mod on_device {
+@@ -3350,7 +3354,10 @@ mod on_device {
                      enc.set_color_store_action(StoreAction::Store, 1).unwrap();
                  }
                  enc.end_encoding();
@@ -142,7 +142,7 @@ index b113fe15829384202796a580b87980baa6cb9b2f..082b888f4627c08911bf3c77d452a80b
                  let areas = super::record().areas[&handle].clone();
                  assert_eq!(
                      areas.len(),
-@@ -3323,7 +3330,7 @@ mod on_device {
+@@ -3371,7 +3378,7 @@ mod on_device {
                          "secondary load/store load/store",
                          final_begin,
                      ],

@@ -24,7 +24,7 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  2 files changed, 78 insertions(+), 17 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06..f7eb5d0f01914277c4df45d539c20c380986d9ae 100644
+index 4df67bef459319dcac9985cee8ed44ed03d042d0..a2c713fdad22e2d462e1357e039464c9093ff5b4 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1624,6 +1624,9 @@ pub struct RenderCommandEncoder {
@@ -45,7 +45,7 @@ index cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06..f7eb5d0f01914277c4df45d539c20c38
              fetch_colors: 0,
              fetch_tail: false,
              drew_here: false,
-@@ -4440,7 +4444,7 @@ impl RenderCommandEncoder {
+@@ -4448,7 +4452,7 @@ impl RenderCommandEncoder {
          }
          if self.drew_here
              && hazards != FETCH_RESTART
@@ -54,7 +54,7 @@ index cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06..f7eb5d0f01914277c4df45d539c20c38
          {
              self.pixel_owed = true;
              if let Some(building) = self.building.as_mut() {
-@@ -4452,9 +4456,12 @@ impl RenderCommandEncoder {
+@@ -4460,9 +4464,12 @@ impl RenderCommandEncoder {
          Ok(0)
      }
  
@@ -70,7 +70,7 @@ index cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06..f7eb5d0f01914277c4df45d539c20c38
      }
  
      /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
-@@ -7090,7 +7097,13 @@ impl RenderCommandEncoder {
+@@ -7098,7 +7105,13 @@ impl RenderCommandEncoder {
              building.count(Metric::LevelFieldCommands);
          }
          if ordinary {
@@ -85,7 +85,7 @@ index cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06..f7eb5d0f01914277c4df45d539c20c38
          }
          Ok(())
      }
-@@ -10015,6 +10028,11 @@ fn scissor_cells([width, height]: [u32; 2], [x, y]: [[u32; 2]; 2]) -> u32 {
+@@ -10029,6 +10042,11 @@ fn scissor_cells([width, height]: [u32; 2], [x, y]: [[u32; 2]; 2]) -> u32 {
      (y[0] / h..=(y[1] - 1) / h).fold(0, |mask, r| mask | (row << (4 * r)))
  }
  
@@ -97,7 +97,7 @@ index cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06..f7eb5d0f01914277c4df45d539c20c38
  /// Bounds of two half-open scissors, ignoring empty ones.
  fn scissor_union([x, y]: [[u32; 2]; 2], [nx, ny]: [[u32; 2]; 2]) -> [[u32; 2]; 2] {
      if nx[0] >= nx[1] || ny[0] >= ny[1] {
-@@ -10163,7 +10181,29 @@ pub(crate) fn shadow_clear_equivalent(
+@@ -10177,7 +10195,29 @@ pub(crate) fn shadow_clear_equivalent(
  
  #[cfg(test)]
  mod scissor_tests {

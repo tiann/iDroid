@@ -25,7 +25,8 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion, 8 location), u32 microseconds
+//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion,
+//     8 location: 0 off, 1 balanced, 2 high accuracy), u32 microseconds
 //     between the samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and,
 //     for the sensors that are on, to a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
@@ -98,6 +99,13 @@
 //   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
+//
+// A record neither end knows, from a newer peer: where its magic is a link's ('I', then
+// three of A-Z and 0-9: kernel/panel_reader.h's link_magic) it is passed over and the
+// connection stays, as 20 bytes from a client and as a 16-byte header from the server. So
+// a new record from a client is 20 bytes, and one from the server with bytes after its
+// header goes only to a client that asked for it. Bytes that are no record end the
+// connection.
 //
 // The speaker ends at a second socket: --audio-socket, and on TCP the port after the
 // panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes

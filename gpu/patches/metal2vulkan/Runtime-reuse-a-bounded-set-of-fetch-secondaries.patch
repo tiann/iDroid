@@ -24,7 +24,7 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  4 files changed, 89 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 89937cd5c7a2206a830d3d4496878a338ee02ee5..b5cd2f1e433bd8cf6cc767c9980c850b917dc96d 100644
+index b48f73eec5c33f9eeefa7bb3f545357783046c9c..8d3b5d981cdabf24be9ab97ce6b1a7fcf8658f90 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -2085,9 +2085,10 @@ impl Building {
@@ -40,7 +40,7 @@ index 89937cd5c7a2206a830d3d4496878a338ee02ee5..b5cd2f1e433bd8cf6cc767c9980c850b
                  self.forget_bindings();
                  Ok(Some(secondary))
 diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
-index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e942bb2351 100644
+index 31793859c83174df622b28bfb244ae3c0339540b..cb9f83236806cbec21281eaf47596d726e2d2d7c 100644
 --- a/crates/metal2vulkan-runtime/src/record.rs
 +++ b/crates/metal2vulkan-runtime/src/record.rs
 @@ -23,6 +23,11 @@ pub(crate) const IDLE_MAX: usize = 64;
@@ -55,7 +55,7 @@ index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e9
  /// The most command buffers a quiet device's idle recorders keep past the first of each pool,
  /// over all of them, in the recorders the next takes reach first; the driver's memory behind the
  /// rest goes back ([`Recorders::cut_idle`]). So the first frame after a quiet second makes none
-@@ -158,6 +163,8 @@ impl Buffers {
+@@ -176,6 +181,8 @@ impl Buffers {
  pub(crate) struct Recorder {
      primaries: Buffers,
      secondaries: Option<Box<Buffers>>,
@@ -64,7 +64,7 @@ index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e9
      pub(crate) hazards: Hazards,
  }
  
-@@ -240,12 +247,13 @@ pub(crate) fn end_own(core: &Core, command: vk::CommandBuffer) -> Result<(), vk:
+@@ -263,12 +270,13 @@ pub(crate) fn end_own(core: &Core, command: vk::CommandBuffer) -> Result<(), vk:
  }
  
  /// A secondary command buffer of `recorder` ([`Recorder::secondary`]), begun for a transient
@@ -79,7 +79,7 @@ index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e9
  ) -> Result<vk::CommandBuffer, Error> {
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      if fails(&core.fail_secondary_begins) {
-@@ -254,7 +262,9 @@ pub(crate) fn next_secondary(
+@@ -277,7 +285,9 @@ pub(crate) fn next_secondary(
              result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
          });
      }
@@ -90,7 +90,7 @@ index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e9
  }
  
  /// Ends `secondary`, recording ([`next_secondary`]). For the device tests, the end fails out of
-@@ -569,6 +579,7 @@ impl Recorders {
+@@ -597,6 +607,7 @@ impl Recorders {
          Ok(Recorder {
              primaries,
              secondaries: None,
@@ -98,10 +98,10 @@ index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e9
              hazards: Hazards::default(),
          })
      }
-@@ -599,22 +610,28 @@ impl Recorders {
+@@ -647,22 +658,28 @@ impl Recorders {
          };
          // SAFETY: no command buffer of the recorder is pending.
-         let mut reset = unsafe { recorder.primaries.reset(&core.device, flags) };
+         let mut reset = unsafe { recorder.primaries.reset(&core.device, primaries) };
 -        // The secondaries' pool where one was recorded, or where it is to release its memory.
          if let Some(secondaries) = &mut recorder.secondaries {
 +            // Follow the most recent recording's demand, even when it used
@@ -136,10 +136,10 @@ index 76997a2613e700c3067b1759f299ac1ae66cca7a..68a9f93e3b762cb7b97bf5d1183162e9
              // No write of the command buffers before is one of the next's.
              true => recorder.hazards.restart(true),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index fd655ed46756af2fe63b47f7d56bf6b60787aa54..2531eb2f38b807ece126315a7e31bb03c019812a 100644
+index 1e40962f30cd04cbdb7fecaa5750cd78859d5363..dbe6c156c6243eccc029331e3028fba8c6394641 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -6522,7 +6522,7 @@ impl RenderCommandEncoder {
+@@ -6530,7 +6530,7 @@ impl RenderCommandEncoder {
              self.flush_away();
              let secondary = if let Some(objects) = &self.pass.objects {
                  let inheritance = objects.inheritance();
@@ -148,7 +148,7 @@ index fd655ed46756af2fe63b47f7d56bf6b60787aa54..2531eb2f38b807ece126315a7e31bb03
              } else if self.core.secondary_in_dynamic_rendering {
                  let mut rendering = self.pass.inheritance_rendering();
                  let inheritance =
-@@ -6530,7 +6530,7 @@ impl RenderCommandEncoder {
+@@ -6538,7 +6538,7 @@ impl RenderCommandEncoder {
                  self.building
                      .as_deref_mut()
                      .expect("the encoder is recording")
@@ -157,7 +157,7 @@ index fd655ed46756af2fe63b47f7d56bf6b60787aa54..2531eb2f38b807ece126315a7e31bb03
              } else {
                  None
              };
-@@ -8716,7 +8716,7 @@ impl RenderCommandEncoder {
+@@ -8727,7 +8727,7 @@ impl RenderCommandEncoder {
              && !self.pass.resolving;
          let deferred = match &self.pass.objects {
              Some(objects) if defer && !objects.deferred_inputs => {
@@ -167,10 +167,10 @@ index fd655ed46756af2fe63b47f7d56bf6b60787aa54..2531eb2f38b807ece126315a7e31bb03
              _ => Ok(None),
          };
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 082b888f4627c08911bf3c77d452a80b5cd0325a..c44ec3290d20cf101f5969aaac70d45671ea2a8f 100644
+index 5c576aeb4e2da09061424ac56bfe6cec243d946c..03c753ac0315aace3da89d9c160ea178aad02d39 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -3366,6 +3366,63 @@ mod on_device {
+@@ -3414,6 +3414,63 @@ mod on_device {
                  }
                  assert_eq!(core.fail_secondary_begins.load(Ordering::Relaxed), 0);
              }

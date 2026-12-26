@@ -24,13 +24,13 @@ Upstream-Status: Pending
 Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/pass.rs       |   2 +-
- .../src/render_encoder.rs                     | 143 ++++++++++----
+ .../src/render_encoder.rs                     | 147 +++++++++++----
  .../metal2vulkan-runtime/src/render_pass.rs   |  97 ++++++----
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  .../metal2vulkan-runtime/src/tests/layouts.rs | 175 ++++++++++++++++++
  .../src/tests/pass_barriers.rs                |   6 +-
  .../src/tests/render_pass.rs                  |   9 +-
- 7 files changed, 355 insertions(+), 78 deletions(-)
+ 7 files changed, 357 insertions(+), 80 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
 index 1eeebb4a533ca430d19c61439d7d7cff06531823..e2c88a88fe928a17ae7af80419b1467776b5269d 100644
@@ -46,7 +46,7 @@ index 1eeebb4a533ca430d19c61439d7d7cff06531823..e2c88a88fe928a17ae7af80419b14677
  //! A texture of a format the device samples but does not render, whose word's integer format it
  //! renders (`metal::format::WordAttachment`: `RGB9E5Float`, a packed 16-bit format, or an 8-bit
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff41a3f3b06 100644
+index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..4df67bef459319dcac9985cee8ed44ed03d042d0 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1415,6 +1415,14 @@ impl Depths {
@@ -90,7 +90,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
              tables,
              memoryless: false,
              samples_away: false,
-@@ -4440,7 +4448,7 @@ impl RenderCommandEncoder {
+@@ -4448,7 +4456,7 @@ impl RenderCommandEncoder {
              }
              return Ok(hazards);
          }
@@ -99,7 +99,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
          Ok(0)
      }
  
-@@ -4544,9 +4552,13 @@ impl RenderCommandEncoder {
+@@ -4552,9 +4560,13 @@ impl RenderCommandEncoder {
      /// Ends the rendering, records one global memory barrier and begins the rendering again: the
      /// encoder's draws so far are ordered before its later ones.
      fn ordered(&mut self) -> Result<(), Error> {
@@ -114,7 +114,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
              let command = building.paying_command()?;
              if building.order(command, &[], Metric::OtherBarriers) {
                  building.reached();
-@@ -6503,7 +6515,7 @@ impl RenderCommandEncoder {
+@@ -6511,7 +6523,7 @@ impl RenderCommandEncoder {
              };
              if let Some(secondary) = secondary {
                  self.command = secondary;
@@ -123,7 +123,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
              }
          }
          self.rendering();
-@@ -8267,7 +8279,11 @@ impl RenderCommandEncoder {
+@@ -8275,7 +8287,11 @@ impl RenderCommandEncoder {
              let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
              if !hidden {
                  for (at, scissor) in scissors[..count].iter_mut().enumerate() {
@@ -136,7 +136,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
                  }
              }
              scissors
-@@ -8399,15 +8415,7 @@ impl RenderCommandEncoder {
+@@ -8407,15 +8423,7 @@ impl RenderCommandEncoder {
      fn drawn_over(&self, used: usize) -> [[u32; 2]; 2] {
          let mut through = (0..used).map(|at| self.drawn_through(at));
          let first = through.next().unwrap_or([[0, 0], [0, 0]]);
@@ -153,7 +153,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
      }
  
      /// The pass's first barrier, where it is still to come: every earlier command before the pass,
-@@ -8475,7 +8483,7 @@ impl RenderCommandEncoder {
+@@ -8484,7 +8492,7 @@ impl RenderCommandEncoder {
              // are ready and no draw or interruption can follow this final begin.
              let mask = unsafe {
                  if let Some(objects) = &self.pass.objects {
@@ -162,16 +162,16 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
                  } else {
                      self.pass.begin_dynamic(
                          device,
-@@ -8490,7 +8498,7 @@ impl RenderCommandEncoder {
+@@ -8499,7 +8507,7 @@ impl RenderCommandEncoder {
              if let Some(trace) = self.building().pass_trace() {
                  trace.discard(mask);
              }
 -        } else if !self.secondary {
 +        } else if self.secondary.is_none() {
+             self.count_rendering();
              // SAFETY: the command buffer records outside any rendering and keeps each texture
              // until it retires. The first barrier or a move to the feedback layout placed
-             // each attachment and stand-in in the layout the pass names.
-@@ -8531,7 +8539,7 @@ impl RenderCommandEncoder {
+@@ -8541,7 +8549,7 @@ impl RenderCommandEncoder {
  
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fn stores_deferred(&self) -> bool {
@@ -180,7 +180,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
      }
  
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -8539,16 +8547,19 @@ impl RenderCommandEncoder {
+@@ -8549,16 +8557,19 @@ impl RenderCommandEncoder {
          self.ordered()
      }
  
@@ -201,10 +201,10 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
          let (primary, ready) = self.building().end_secondary(secondary);
          self.command = primary;
 -        self.secondary = false;
+         self.count_rendering();
          let device = &self.core.device;
          if ready {
-             let mask = if finished {
-@@ -8559,7 +8570,9 @@ impl RenderCommandEncoder {
+@@ -8570,7 +8581,9 @@ impl RenderCommandEncoder {
              let discarded = if let Some(objects) = &self.pass.objects {
                  // SAFETY: the primary is outside rendering. The secondary inherited this pass
                  // and framebuffer. The command buffer keeps the objects until retirement.
@@ -215,7 +215,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
              } else {
                  // SAFETY: the primary is outside rendering. The ended secondary inherits the
                  // dynamic pass's attachment formats, view mask and sample count.
-@@ -8580,9 +8593,9 @@ impl RenderCommandEncoder {
+@@ -8591,9 +8604,9 @@ impl RenderCommandEncoder {
              }
          } else {
              // SAFETY: the same primary, recording inline. Commit will report the failed end.
@@ -227,7 +227,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
          self.inputs_bound = false;
          self.dirty = ALL;
          self.push_filled = false;
-@@ -8608,6 +8621,15 @@ impl RenderCommandEncoder {
+@@ -8619,6 +8632,15 @@ impl RenderCommandEncoder {
          &mut self,
          loaded: bool,
          record: impl FnOnce(&mut Building, &Core, &mut Pass) -> Result<(), Error>,
@@ -243,15 +243,12 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
      ) -> Result<(), Error> {
          if !self.begun && !loaded {
              let building = (self.building.as_deref_mut())
-@@ -8654,16 +8676,40 @@ impl RenderCommandEncoder {
+@@ -8665,19 +8687,43 @@ impl RenderCommandEncoder {
          }
          rendered(building, &self.pass, self.wrote);
          let recorded = record(building, core, &mut self.pass);
--        // SAFETY: the command buffer records outside any rendering and keeps each attachment's
--        // texture until it retires; each attachment stays in the layout the pass renders it in,
--        // and what `record` recorded orders itself after the rendering and before the next by
--        // barriers of its own.
--        unsafe { self.pass.begin(&core.device, self.command, true) };
+-        if self.pass.objects.is_none() {
+-            building.rendering();
 +        // The fetch workaround has to store and reload, but its last rendering
 +        // need not store memoryless colours yet again. Only colour draws can
 +        // affect this single-sample pass, within the scissors we record. The
@@ -277,10 +274,18 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
 +            self.dirty = ALL;
 +            self.push_filled = false;
 +        } else {
++            if self.pass.objects.is_none() {
++                building.rendering();
++            }
 +            // SAFETY: outside rendering, with the attachments and their layouts
 +            // kept and ordered as before. Even an error leaves a pass to end.
 +            unsafe { self.pass.begin(&core.device, self.command, true) };
-+        }
+         }
+-        // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+-        // texture until it retires; each attachment stays in the layout the pass renders it in,
+-        // and what `record` recorded orders itself after the rendering and before the next by
+-        // barriers of its own.
+-        unsafe { self.pass.begin(&core.device, self.command, true) };
          self.unflagged = 0;
          self.in_place_first_pending = true;
          self.wrote = false;
@@ -290,7 +295,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
      }
  
      /// For the device tests: the room of the lists its draws fill, the vertex buffers' and the push
-@@ -9969,6 +10015,20 @@ fn scissor_cells([width, height]: [u32; 2], [x, y]: [[u32; 2]; 2]) -> u32 {
+@@ -9983,6 +10029,20 @@ fn scissor_cells([width, height]: [u32; 2], [x, y]: [[u32; 2]; 2]) -> u32 {
      (y[0] / h..=(y[1] - 1) / h).fold(0, |mask, r| mask | (row << (4 * r)))
  }
  
@@ -311,7 +316,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cb69bc7ceafd9bf5341a4fe49c1bdff4
  /// The Vulkan rectangle of the pixels `[x, y]`, per axis `[first, end)`, which lie in Metal's
  /// render area and so fit an `i32`.
  fn rect([x, y]: [[u32; 2]; 2]) -> vk::Rect2D {
-@@ -10103,7 +10163,20 @@ pub(crate) fn shadow_clear_equivalent(
+@@ -10117,7 +10177,20 @@ pub(crate) fn shadow_clear_equivalent(
  
  #[cfg(test)]
  mod scissor_tests {
@@ -563,7 +568,7 @@ index 3e5c34bf994ea0d1efbb429274bb94d2967f2e73..d8a5338aaad356d89501e4be23cb6df0
              open: Mutex::new(None),
          }),
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index b825486d2714666779ab09be3f7b9c804ee290f6..66027a0e6db3845c6842c6aff731b5dcb0de42c3 100644
+index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..39b0ca7f8bfa69cb3005c87bc2301ce7ccead3cc 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -838,6 +838,7 @@ labels! {
@@ -572,13 +577,13 @@ index b825486d2714666779ab09be3f7b9c804ee290f6..66027a0e6db3845c6842c6aff731b5dc
      RenderAreaScratch = "render_area_scratch",
 +    ResumedFetchScratch = "resumed_fetch_scratch",
      RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
+     RenderingsRelease = "renderings_release",
      RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
-     Layouts = "layouts",
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 8b9438564b90bdc76307361d6c76aebba9751cbf..b113fe15829384202796a580b87980baa6cb9b2f 100644
+index 41c3d0f1f301fd1b073028719c206a05ea52a6ab..472513ce34bdff6c34cb3d106b76c2684f6c36ac 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -3187,6 +3187,181 @@ mod on_device {
+@@ -3235,6 +3235,181 @@ mod on_device {
          });
      }
  
