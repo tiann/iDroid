@@ -41,7 +41,9 @@
 #include "panel_reader.h"
 #include "pointer_pacer.h"
 #include "pidfd.h"
+#include "proc.h"
 #include "shm.h"
+#include "swap_warm.h"
 #include "torch.h"
 #include "wifi.h"
 
@@ -473,12 +475,64 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   return hash ? hash : 1;
 }
 
+// Warm backboardd's swapped-out pages when the panel reconnects after being away in the
+// background (>= 3 s), cancelling immediately if the panel disconnects again.
+uint32_t g_panel_clients = 0;
+uint64_t g_panel_idle_since_us = 0;
+uint64_t g_panel_last_warm_us = 0;
+std::atomic<bool> g_panel_warm_running{false};
+std::atomic<bool> g_panel_warm_cancel{false};
+
+void* panel_resume_warm_main(void*) {
+  (void)setpriority(PRIO_PROCESS, 0, 2);
+  const auto t0 = now_us();
+  idroid::swap_warm::Config cfg;
+  cfg.max_warm_bytes = 128ULL << 20;
+  const auto st = idroid::swap_warm::warm_swapped_pages(cfg, &g_panel_warm_cancel);
+  if (st.bytes_advised > 0) {
+    const uint64_t ms = (now_us() - t0) / 1000;
+    logf("ikernel: panel resume warm%s: %.1f MiB swapped in %llu ms",
+         st.cancelled ? " (cancelled)" : "",
+         static_cast<double>(st.bytes_advised) / (1024.0 * 1024.0),
+         static_cast<unsigned long long>(ms));
+  }
+  g_panel_warm_running.store(false, std::memory_order_release);
+  return nullptr;
+}
+
+bool panel_client_enter_locked() {
+  constexpr uint64_t kMinHiddenUs = 3000000ULL;
+  constexpr uint64_t kCooldownUs = 10000000ULL;
+  const uint64_t now = now_us();
+  const bool was_zero = (g_panel_clients == 0);
+  if (was_zero) proc::set_panel_visible(true);
+  if (g_panel_clients++ == 0 && g_panel_idle_since_us != 0 &&
+      now >= g_panel_idle_since_us && (now - g_panel_idle_since_us) >= kMinHiddenUs &&
+      (g_panel_last_warm_us == 0 || (now >= g_panel_last_warm_us && (now - g_panel_last_warm_us) >= kCooldownUs))) {
+    if (!g_panel_warm_running.exchange(true, std::memory_order_acq_rel)) {
+      g_panel_warm_cancel.store(false, std::memory_order_relaxed);
+      g_panel_last_warm_us = now;
+      return true;
+    }
+  }
+  return false;
+}
+
+void panel_client_leave() {
+  if (g_panel_clients > 0 && --g_panel_clients == 0) {
+    g_panel_idle_since_us = now_us();
+    g_panel_warm_cancel.store(true, std::memory_order_relaxed);
+    proc::set_panel_visible(false);
+  }
+}
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
   pthread_mutex_lock(&g_lock);
+  const bool should_warm = panel_client_enter_locked();
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
   auto changed_pad = [&]() {
@@ -489,11 +543,22 @@ void* serve_client(void* arg) {
     return kGamepads;
   };
   pthread_mutex_unlock(&g_lock);
+  if (should_warm) {
+    pthread_t warm_t;
+    if (create_host_thread(&warm_t, nullptr, panel_resume_warm_main, nullptr) == 0) {
+      pthread_detach(warm_t);
+    } else {
+      g_panel_warm_running.store(false, std::memory_order_release);
+    }
+  }
   pthread_t reader;
   const int err = create_host_thread(&reader, nullptr, touch_main, &client);
   if (err != 0) {
     // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
     logf("ikernel: panel link: cannot start input reader: errno %d", err);
+    pthread_mutex_lock(&g_lock);
+    panel_client_leave();
+    pthread_mutex_unlock(&g_lock);
     close(fd);
     return nullptr;
   }
@@ -669,6 +734,9 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  pthread_mutex_lock(&g_lock);
+  panel_client_leave();
+  pthread_mutex_unlock(&g_lock);
   close(fd);
   return nullptr;
 }

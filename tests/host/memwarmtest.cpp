@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Unit tests for kernel/swap_warm.h and gpu/host/mem_warm.hpp.
+#include "../../gpu/host/mem_warm.hpp"
+#include "../../kernel/swap_warm.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char* msg) {
+  if (!ok) {
+    fprintf(stderr, "FAIL: %s\n", msg);
+    ++failures;
+  }
+}
+
+void silent_say(const char*, ...) {}
+
+const char* kSampleSmaps =
+    "7935400000-7975400000 rw-s 00000000 00:01 4377905 /memfd:idroid-surfaces (deleted)\n"
+    "Size:            1048576 kB\n"
+    "Rss:               47292 kB\n"
+    "Swap:              38624 kB\n"
+    "78df442000-78e5b1e000 rw-s 00000000 00:13 1820 /dev/kgsl-3d0\n"
+    "Size:             105328 kB\n"
+    "Rss:               26332 kB\n"
+    "Swap:              12000 kB\n"
+    "7a1e004000-7a1f504000 rw-p 00000000 00:00 0 [anon:scudo:primary]\n"
+    "Size:              21504 kB\n"
+    "Rss:                1340 kB\n"
+    "Swap:              19348 kB\n"
+    "7b6e006000-7b6e9c6000 rw-p 00000000 00:00 0 [anon:scudo:primary]\n"
+    "Size:               9984 kB\n"
+    "Rss:                 980 kB\n"
+    "Swap:               3036 kB\n"
+    "7c10eb3000-7c12195000 r-xp 003db000 fe:38 2048632 /data/app/dev.idroid.panel/lib/arm64/libreims_vgpu.so\n"
+    "Size:              19336 kB\n"
+    "Rss:               15544 kB\n"
+    "Swap:                512 kB\n"
+    "7f00000000-7f00004000 ---p 00000000 00:00 0 [anon:guard]\n"
+    "Size:                 16 kB\n"
+    "Rss:                   0 kB\n"
+    "Swap:                 16 kB\n"
+    "7fff000000-7fff002000 r--p 00000000 00:00 0 [vvar]\n"
+    "Size:                  8 kB\n"
+    "Rss:                   8 kB\n"
+    "Swap:                128 kB\n"
+    "7a90000000-7a90010000 rw-p 00000000 00:00 0 [anon:tiny]\n"
+    "Size:                 64 kB\n"
+    "Rss:                  32 kB\n"
+    "Swap:                 32 kB\n";
+
+void test_parse_smaps() {
+  const auto vmas = idroid::swap_warm::parse_smaps(kSampleSmaps, 64);
+  check(vmas.size() == 4, "parse_smaps keeps 4 valid swapped VMAs (excludes /dev, guard, [vvar], <64kB)");
+  if (vmas.size() == 4) {
+    check(vmas[0].lo == 0x7935400000ULL && vmas[0].swap_kb == 38624 && vmas[0].shared && !vmas[0].file_backed,
+          "largest swapped VMA (/memfd:idroid-surfaces) sorted first as non-file shared");
+    check(vmas[1].lo == 0x7a1e004000ULL && vmas[1].swap_kb == 19348 && !vmas[1].shared && !vmas[1].file_backed,
+          "second largest VMA (dense scudo primary) sorted second");
+    check(vmas[2].lo == 0x7b6e006000ULL && vmas[2].swap_kb == 3036,
+          "third VMA (sparse scudo primary) sorted third");
+    check(vmas[3].lo == 0x7c10eb3000ULL && vmas[3].swap_kb == 512 && vmas[3].file_backed,
+          "file-backed shared library VMA identified as file_backed");
+  }
+}
+
+void test_collect_swap_runs() {
+  using namespace idroid::swap_warm;
+  const uint64_t entries[] = {
+      0,                // hole
+      kPmPresent,       // resident
+      kPmSwap,          // swapped page 2
+      kPmSwap,          // swapped page 3
+      kPmSwap,          // swapped page 4 (split at 8 KiB chunk)
+      kPmSwap | kPmPresent,  // present (must not be treated as swapped)
+      0,                // hole
+      kPmSwap,          // swapped page 7
+  };
+  std::vector<std::pair<uint64_t, uint64_t>> runs;
+  collect_swap_runs(0x10000, entries, 8, 4096, 8192, &runs);
+  check(runs.size() == 3, "collect_swap_runs produces 3 coalesced/split runs");
+  if (runs.size() == 3) {
+    check(runs[0].first == 0x12000 && runs[0].second == 0x14000, "first run spans pages 2-3 (8 KiB cap)");
+    check(runs[1].first == 0x14000 && runs[1].second == 0x15000, "second run is page 4 after chunk split");
+    check(runs[2].first == 0x17000 && runs[2].second == 0x18000, "third run is page 7");
+  }
+}
+
+struct MockWarmCtx {
+  std::string smaps;
+  bool allow_pagemap = true;
+  bool einval_populate = false;
+  std::vector<std::tuple<uint64_t, uint64_t, int>> advised;
+};
+
+void test_pagemap_and_fallback() {
+  using namespace idroid::swap_warm;
+  // 1. Pagemap path: sparse memfd with only 2 swapped pages + dense anon + file VMA.
+  MockWarmCtx ctx;
+  ctx.smaps =
+      "100000-108000 rw-s 00000000 00:01 1 /memfd:idroid-surfaces (deleted)\n"
+      "Size: 32 kB\nRss: 4 kB\nSwap: 8 kB\n"
+      "200000-204000 r-xp 00000000 fe:01 2 /lib/libtest.so\n"
+      "Size: 16 kB\nRss: 8 kB\nSwap: 8 kB\n";
+
+  static MockWarmCtx* active = nullptr;
+  active = &ctx;
+
+  Seams seams{};
+  seams.ctx = &ctx;
+  seams.read_smaps = []() -> std::string { return active->smaps; };
+  seams.read_pagemap = [](uint64_t va, uint64_t* out, size_t count, size_t page_size, void* raw) -> ssize_t {
+    auto* c = static_cast<MockWarmCtx*>(raw);
+    if (!c->allow_pagemap) {
+      errno = EACCES;
+      return -1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t p = va + i * page_size;
+      // Only pages 0x102000 and 0x103000 are swapped; others are holes or resident.
+      if (p == 0x102000 || p == 0x103000) out[i] = kPmSwap;
+      else if (p == 0x100000) out[i] = kPmPresent;
+      else out[i] = 0;
+    }
+    return static_cast<ssize_t>(count);
+  };
+  seams.advise = [](uint64_t lo, uint64_t len, int advice, void* raw) -> int {
+    auto* c = static_cast<MockWarmCtx*>(raw);
+    if (advice == kMadvPopulateRead && c->einval_populate) {
+      errno = EINVAL;
+      return -1;
+    }
+    c->advised.emplace_back(lo, len, advice);
+    return 0;
+  };
+  seams.yield_fn = [](void*) {};
+
+  Config cfg{};
+  cfg.min_vma_swap_kb = 4;
+  std::atomic<bool> cancel{false};
+  const Stats st = warm_swapped_pages(cfg, &cancel, seams);
+  check(st.used_pagemap && !st.cancelled && !st.unsupported, "pagemap path succeeds cleanly");
+  check(ctx.advised.size() == 2, "pagemap path advises exact swapped run + file VMA");
+  if (ctx.advised.size() == 2) {
+    check(ctx.advised[0] == std::make_tuple(0x102000ULL, 8192ULL, kMadvPopulateRead),
+          "memfd advises ONLY exact swapped pages [0x102000, +8KiB), skipping holes");
+    check(ctx.advised[1] == std::make_tuple(0x200000ULL, 16384ULL, MADV_WILLNEED),
+          "file-backed VMA uses MADV_WILLNEED");
+  }
+
+  // 2. Fallback path (pagemap EACCES): skips sparse memfd & low-density anon, warms dense anon only.
+  ctx.advised.clear();
+  ctx.allow_pagemap = false;
+  ctx.smaps = kSampleSmaps;
+  cfg.min_vma_swap_kb = 64;
+  cfg.max_chunk_bytes = 64ULL << 20;
+  const Stats fb = warm_swapped_pages(cfg, &cancel, seams);
+  check(!fb.used_pagemap, "fallback detects unreadable pagemap");
+  // Expected: 7a1e004000 (96% dense, 21504 kB <= 32 MiB) via MADV_POPULATE_READ,
+  //           7c10eb3000 (libreims_vgpu.so, file_backed) via MADV_WILLNEED.
+  // Excluded: 7935400000 (memfd shared) and 7b6e006000 (40% dense).
+  check(ctx.advised.size() == 2, "fallback skips sparse memfd and 40%-dense anon, warms dense anon + file");
+  if (ctx.advised.size() == 2) {
+    check(std::get<0>(ctx.advised[0]) == 0x7a1e004000ULL &&
+              std::get<2>(ctx.advised[0]) == kMadvPopulateRead,
+          "fallback warms dense scudo primary with MADV_POPULATE_READ");
+    check(std::get<0>(ctx.advised[1]) == 0x7c10eb3000ULL &&
+              std::get<2>(ctx.advised[1]) == MADV_WILLNEED,
+          "fallback warms file-backed library with MADV_WILLNEED");
+  }
+
+  // 3. EINVAL on older Linux (< 5.14) stops cleanly.
+  ctx.advised.clear();
+  ctx.einval_populate = true;
+  const Stats old = warm_swapped_pages(cfg, &cancel, seams);
+  check(old.unsupported && ctx.advised.empty(), "EINVAL on MADV_POPULATE_READ aborts cleanly");
+
+  // 4. Cancel stops immediately.
+  ctx.advised.clear();
+  ctx.einval_populate = false;
+  cancel.store(true);
+  const Stats cancelled = warm_swapped_pages(cfg, &cancel, seams);
+  check(cancelled.cancelled && ctx.advised.empty(), "cancelled flag prevents any advise calls");
+}
+
+void write_bytes(const std::string& path, size_t n) {
+  int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  check(fd >= 0, ("create " + path).c_str());
+  if (fd >= 0) {
+    std::string buf(n, 'x');
+    check(write(fd, buf.data(), buf.size()) == static_cast<ssize_t>(n), "write test cache file");
+    close(fd);
+  }
+}
+
+void test_cache_warm_and_visibility() {
+  char tmpl[] = "/data/local/tmp/memwarmtest-XXXXXX";
+  const char* tmpdir = getenv("TMPDIR");
+  std::string base = (tmpdir && *tmpdir ? std::string(tmpdir) : std::string("/tmp")) + "/memwarmtest-XXXXXX";
+  std::vector<char> pathbuf(base.begin(), base.end());
+  pathbuf.push_back('\0');
+  char* dir = mkdtemp(pathbuf.data());
+  if (!dir) dir = mkdtemp(tmpl);
+  check(dir != nullptr, "mkdtemp succeeds");
+  if (!dir) return;
+
+  const std::string root(dir);
+  const std::string answers = root + "/reims-vgpu-pipeline-answers";
+  const std::string rt = root + "/reims-vgpu-rt";
+  const std::string g1 = rt + "/g1";
+  const std::string g10 = rt + "/g10";
+  const std::string gbad = rt + "/gfoo";
+  mkdir(answers.c_str(), 0700);
+  mkdir(rt.c_str(), 0700);
+  mkdir(g1.c_str(), 0700);
+  mkdir((g1 + "/renders").c_str(), 0700);
+  mkdir(g10.c_str(), 0700);
+  mkdir((g10 + "/renders").c_str(), 0700);
+  mkdir((g10 + "/translations").c_str(), 0700);
+  mkdir(gbad.c_str(), 0700);
+
+  check(MemWarm::youngest_generation(rt) == "g10", "youngest_generation picks numeric g10 over g1 and ignores gfoo");
+
+  write_bytes(answers + "/ans1", 1024);
+  write_bytes(rt + "/pipelines-abcd", 4096);
+  write_bytes(rt + "/pipelines-abcd.tmp", 4096);  // skipped
+  write_bytes(rt + "/state", 40);                 // skipped (not pipelines-*)
+  write_bytes(g1 + "/renders/old", 512);          // skipped (old gen)
+  write_bytes(g10 + "/renders/r1", 256);
+  write_bytes(g10 + "/translations/t1", 2048);
+  (void)symlink((g10 + "/renders/r1").c_str(), (g10 + "/renders/link").c_str());  // skipped (O_NOFOLLOW)
+
+  MemWarm::Policy policy{};
+  std::atomic<bool> cancel{false};
+  const auto st = MemWarm::warm_cache_dir(root, policy, &cancel);
+  check(!st.cancelled && st.files == 4 && st.bytes == 1024 + 4096 + 256 + 2048,
+        "warm_cache_dir warms answers + pipelines-* + youngest renders/translations and skips .tmp/old/symlinks");
+
+  // Respect byte cap.
+  policy.max_cache_bytes = 2000;
+  const auto capped = MemWarm::warm_cache_dir(root, policy, &cancel);
+  check(capped.bytes == 2000, "warm_cache_dir enforces max_cache_bytes cap");
+
+  // Visibility policy: short hide ignored, >=3s triggers resume, 10s cooldown blocks repeat.
+  MemWarm warm(silent_say);
+  const auto t0 = MemWarm::Clock::now();
+  check(!warm.on_visibility(true, t0), "initial showing without prior hide does not trigger resume");
+  check(!warm.on_visibility(false, t0 + std::chrono::seconds(1)), "hiding never triggers warm");
+  check(!warm.on_visibility(true, t0 + std::chrono::seconds(2)), "1 s hide below 3 s threshold ignored");
+  check(!warm.on_visibility(false, t0 + std::chrono::seconds(5)), "second hide recorded");
+  check(warm.on_visibility(true, t0 + std::chrono::seconds(9)), "4 s hide triggers resume warm");
+  check(!warm.on_visibility(false, t0 + std::chrono::seconds(10)), "third hide recorded");
+  check(!warm.on_visibility(true, t0 + std::chrono::seconds(15)), "resume inside 10 s cooldown suppressed");
+  check(!warm.on_visibility(false, t0 + std::chrono::seconds(16)), "fourth hide recorded");
+  check(warm.on_visibility(true, t0 + std::chrono::seconds(20)), "resume after 10 s cooldown triggers again");
+
+  // Live self smoke test against real /proc/self/smaps & /proc/self/pagemap.
+  const auto live = idroid::swap_warm::warm_swapped_pages();
+  check(!live.cancelled && !live.unsupported, "live warm_swapped_pages runs cleanly on this kernel");
+
+  // Cleanup temp tree.
+  unlink((g10 + "/renders/link").c_str());
+  unlink((g10 + "/renders/r1").c_str());
+  unlink((g10 + "/translations/t1").c_str());
+  unlink((g1 + "/renders/old").c_str());
+  unlink((rt + "/pipelines-abcd").c_str());
+  unlink((rt + "/pipelines-abcd.tmp").c_str());
+  unlink((rt + "/state").c_str());
+  unlink((answers + "/ans1").c_str());
+  rmdir((g10 + "/renders").c_str());
+  rmdir((g10 + "/translations").c_str());
+  rmdir(g10.c_str());
+  rmdir((g1 + "/renders").c_str());
+  rmdir(g1.c_str());
+  rmdir(gbad.c_str());
+  rmdir(rt.c_str());
+  rmdir(answers.c_str());
+  rmdir(root.c_str());
+}
+
+}  // namespace
+
+int main() {
+  test_parse_smaps();
+  test_collect_swap_runs();
+  test_pagemap_and_fallback();
+  test_cache_warm_and_visibility();
+  printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
+  return failures != 0;
+}

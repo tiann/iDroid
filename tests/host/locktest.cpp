@@ -679,6 +679,75 @@ int main() {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
+    // P1: swap-pressure & background jetsam policy (protects core processes from OEM swapout).
+    {
+      constexpr int64_t kSec = 1000000000LL;
+      // Healthy foreground: 12 GB RAM, 30% avail, 15% swap used -> no swap shedding.
+      const auto calm = proc::swap_pressure_policy(11274928, 3400000, 12582908, 10900000, 0, false);
+      if (calm.keep_suspended_apps != -1 || calm.shed_idle_daemons || calm.swap_budget != 0 ||
+          calm.elevated_pressure) {
+        printf("swap_pressure_policy(calm): FAILED\n");
+        failures++;
+      }
+      // Pudding foreground high swap: 12 GB RAM, 19% avail, 60% swap used -> shed stale suspended
+      // apps (keep 3 most recent, >=60s), shed clean idle daemons, tighten early_appex_limit to 8,
+      // and report elevated pressure.
+      const auto fg_swap = proc::swap_pressure_policy(11274928, 2136556, 12582908, 5754272, 0, false, 235);
+      if (fg_swap.keep_suspended_apps != 3 || fg_swap.min_suspended_ns != 60 * kSec ||
+          !fg_swap.shed_idle_daemons || fg_swap.early_appex_limit != 8 ||
+          fg_swap.swap_budget != 4 || !fg_swap.elevated_pressure) {
+        printf("swap_pressure_policy(pudding fg high swap): FAILED\n");
+        failures++;
+      }
+      // Clean boot with system-wide swap used by other Android apps (26% avail, only 105 procs):
+      // do not shed idle daemons yet.
+      const auto boot_fg = proc::swap_pressure_policy(11274928, 2900000, 12582908, 5754272, 0, false, 105);
+      if (boot_fg.shed_idle_daemons || boot_fg.elevated_pressure) {
+        printf("swap_pressure_policy(clean boot): FAILED\n");
+        failures++;
+      }
+      // Backgrounded >=30s with moderate swap (30% used, 25% avail, 150 procs): keep 2 suspended
+      // apps (>=30s) and shed clean idle daemons to shrink footprint before mimd swaps core procs.
+      const auto bg = proc::swap_pressure_policy(11274928, 2800000, 12582908, 9200000, 35 * kSec, false, 150);
+      if (bg.keep_suspended_apps != 2 || bg.min_suspended_ns != 30 * kSec ||
+          !bg.shed_idle_daemons || bg.early_appex_limit != 8 || bg.swap_budget != 4) {
+        printf("swap_pressure_policy(background 35s): FAILED\n");
+        failures++;
+      }
+      if (!proc::is_protected_daemon("/usr/libexec/idroid-location") ||
+          !proc::is_protected_daemon("/usr/libexec/idroid-cellular")) {
+        printf("is_protected_daemon(idroid bridges): FAILED\n");
+        failures++;
+      }
+      // macOS never sheds suspended apps.
+      const auto mac_p = proc::swap_pressure_policy(11274928, 2136556, 12582908, 5754272, 60 * kSec, true);
+      if (mac_p.keep_suspended_apps != -1) {
+        printf("swap_pressure_policy(mac): FAILED\n");
+        failures++;
+      }
+      // is_sheddable_suspended_app: only pid_suspend'd user/system .app past min_suspended_ns,
+      // never active apps, never extensions, never CoreServices / PosterBoard / InputUI / Spotlight.
+      const int64_t t0 = 1000 * kSec;
+      const char* news = "/Applications/News.app/News";
+      const char* sileo = "/private/var/containers/Bundle/Application/UUID/Sileo.app/Sileo";
+      if (!proc::is_sheddable_suspended_app(news, true, t0 - 65 * kSec, t0, 60 * kSec) ||
+          !proc::is_sheddable_suspended_app(sileo, true, t0 - 60 * kSec, t0, 60 * kSec)) {
+        printf("is_sheddable_suspended_app(eligible): FAILED\n");
+        failures++;
+      }
+      if (proc::is_sheddable_suspended_app(news, false, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app(news, true, t0 - 59 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app(news, true, 0, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app("/System/Library/CoreServices/SpringBoard.app/SpringBoard", true, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app("/Applications/PosterBoard.app/PosterBoard", true, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app("/Applications/InputUI.app/InputUI", true, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app("/Applications/Spotlight.app/Spotlight", true, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app(widget, true, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_app(daemon, true, t0 - 120 * kSec, t0, 60 * kSec)) {
+        printf("is_sheddable_suspended_app(protected/ineligible): FAILED\n");
+        failures++;
+      }
+    }
     // A daemon at work stays below the severe level, and goes last once memory is critical;
     // nothing else is spared for being busy.
     const char* akd = "/System/Library/PrivateFrameworks/AuthKit.framework/akd";

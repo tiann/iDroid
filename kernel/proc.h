@@ -267,6 +267,27 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy = 
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex);
+// Policy derived from host ZRAM/swap pressure and panel background duration:
+// keeps memory footprint bounded before OEM reclaimers (e.g. HyperOS mimd) push core
+// processes (gpu-host, backboardd, SpringBoard) into swap.
+struct SwapPressurePolicy {
+  int keep_suspended_apps = -1;  // -1: do not shed suspended apps; >=0: keep N most-recent LRU
+  int64_t min_suspended_ns = 0;  // minimum continuous suspension age before shedding an app
+  bool shed_idle_daemons = false;  // shed clean non-core idle daemons even above severe_pct
+  int early_appex_limit = 16;      // tighter cap on early-shed extensions under swap/background pressure
+  int swap_budget = 0;             // per-tick cap for swap/background shedding
+  bool elevated_pressure = false;  // report vm.memory_pressure=1 so guest frameworks trim caches
+};
+SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_total_kb,
+                                        long swap_free_kb, int64_t hidden_for_ns, bool is_mac,
+                                        int live_procs = 0);
+// True when a process is a user/system .app suspended in the background via pid_suspend long
+// enough to be safely jetsam'd (never foreground/active apps, never SpringBoard/PosterBoard/
+// InputUI/Spotlight or CoreServices).
+bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
+                                int64_t now_ns, int64_t min_suspended_ns);
+// Notify jetsam whether the Android panel is currently attached/visible.
+void set_panel_visible(bool visible);
 // What was shed, by path, so that one iOS starts again at once is not killed in a loop. The
 // extension that draws the wallpaper is in use while it shows: shed, it comes straight back, and
 // killing it every 20 s for as long as memory stays low costs its whole launch each time and
