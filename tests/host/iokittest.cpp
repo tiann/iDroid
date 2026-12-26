@@ -99,6 +99,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }  // namespace trap
 
 static bool g_test_mac = false;
+static bool g_test_vision = false;
 static bool g_test_tv = false;
 static bool g_test_homeview = false;
 
@@ -108,6 +109,7 @@ static bool g_test_model_overridden = false;
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool vision() { return g_test_vision; }
 bool homeview() { return g_test_homeview; }
 bool tv() { return g_test_tv || homeview(); }
 bool phone() { return !g_test_mac && !tv(); }
@@ -280,6 +282,7 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_front_lock = lock;
   g_front_unlock = unlock;
 }
+void share_scanout(bool (*lock)(Picture*), void (*unlock)()) { set_scanout(lock, unlock); }
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {
   ++g_changed_calls;
@@ -935,6 +938,22 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+  const uint32_t before_hover = touch[2];
+  send(Input::kTouch, 3, 0, 4);
+  expect("iOS ignores hover from a new source", touch[2], before_hover);
+  g_test_vision = true;
+  send(Input::kTouch, 3, 0, 4);
+  const uint32_t hovered = touch[2];
+  expect("visionOS reports range with no contact", hovered != before_hover, 1);
+  send(Input::kTouch, 3, 0, 2);
+  expect("hover creates no active touch", touch[2], hovered);
+  send(Input::kTouch, 3, 0, 0);
+  const uint32_t pressed = touch[2];
+  send(Input::kTouch, 4, 0, 4);
+  expect("hover cannot steal a held finger", touch[2], pressed);
+  send(Input::kTouch, 3, 0, 2);
+  expect("original source releases after hover", pressed != hovered && touch[2] != pressed, 1);
+  g_test_vision = false;
   test_trackpad_scroll(pointer);
 
   const uint32_t saved = g_log_mask;

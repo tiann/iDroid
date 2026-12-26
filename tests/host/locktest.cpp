@@ -30,6 +30,8 @@
 #include "../../kernel/vm.h"
 
 static std::atomic<int> g_recoveries{0};
+static bool vision_guest;
+namespace idroid::identity { bool vision() { return vision_guest; } }
 
 namespace idroid {
 void logf(const char* fmt, ...) {
@@ -760,6 +762,14 @@ int main() {
         printf("is_protected_daemon(idroid bridges): FAILED\n");
         failures++;
       }
+      vision_guest = true;
+      if (!proc::is_protected_daemon("/System/Library/CoreServices/SurfBoard.app/SurfBoard") ||
+          !proc::is_protected_daemon("/usr/libexec/wakeboardd") ||
+          !proc::is_resume_warm_shell("/System/Library/CoreServices/SurfBoard.app/SurfBoard")) {
+        printf("visionOS shell protection: FAILED\n");
+        return 1;
+      }
+      vision_guest = false;
       if (!proc::is_resume_warm_shell("/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
           !proc::is_resume_warm_shell("/System/Library/CoreServices/Carousel.app/Carousel") ||
           !proc::is_resume_warm_shell("/Applications/PineBoard.app/PineBoard") ||

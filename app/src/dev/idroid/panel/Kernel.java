@@ -70,6 +70,9 @@ final class Kernel {
 
     /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
+    private static volatile boolean visionPrepFailed;
+
+    static boolean visionPreparationFailed() { return visionPrepFailed; }
 
     static boolean gpuRequired() {
         return gpuRequired;
@@ -143,6 +146,7 @@ final class Kernel {
             return State.RUNNING;
         }
         gpuRequired = false;
+        visionPrepFailed = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
@@ -213,14 +217,19 @@ final class Kernel {
         if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+        }
+        if (device.wifiBridge() || device == Device.VISION) {
             Keyboard.bootArguments(cmd);
-            MouseState.bootArguments(cmd, Mouse.devices());
-            Gamepad.bootArguments(cmd);
+            if (device != Device.VISION) {
+                MouseState.bootArguments(cmd, Mouse.devices());
+                Gamepad.bootArguments(cmd);
+            }
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean camera = device != Device.VISION
+                && (device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true));
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
@@ -257,12 +266,19 @@ final class Kernel {
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen);
+            if (device != Device.VISION)
+                GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
         java.util.List<String> gpu;
-        if (safe) {
+        if (device == Device.VISION && !GuestFiles.prepareVision(c, root)) {
+            visionPrepFailed = true;
+            synchronized (boot) { boot.failed = true; }
+            Log.e(TAG, "visionOS preparation failed (see " + home + "/fwprep-{job,registry}.log)");
+            return State.FAILED;
+        }
+        if (safe && device != Device.VISION) {
             guestPrep.run();
             gpu = java.util.Collections.emptyList();
         } else {
@@ -286,12 +302,14 @@ final class Kernel {
         if (device == Device.MAC) {
             cmd.add("--panel");
             cmd.add(macPanelSpec);
+        }
+        if (device == Device.MAC || device == Device.VISION) {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
-        if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
-                && !BootStats.requestsGpu(withProgram(extra))) {
+        if (cpuDisplay && program.isEmpty() && (device == Device.VISION
+                || (!safe && !Gpu.cpuAllowed(c, home) && !BootStats.requestsGpu(withProgram(extra))))) {
             // No boot drawn on the CPU that was not chosen (Gpu.cpuAllowed): the app says why
             // iOS did not start, and opens the guide's GPU step, where it can be. Not an
             // exit to report: nothing was started.
@@ -1182,6 +1200,7 @@ final class Kernel {
         if (persisted != null) return persisted;
         Device d = Device.current(c);
         if (d == Device.HOMEVIEW) return "H0MEV1EWJ490";
+        if (d == Device.VISION) return "F2LXJ0NNN301";
         if (d == Device.TV) return "F2LXJ0NNJ255";
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;

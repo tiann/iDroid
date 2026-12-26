@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:30:03 +0800
+Subject: [PATCH] Follow freeze in pointer aggregate member and provenance
+ walks
+
+Based on Dennis Aleynikov's visionOS work in tiann/iDroid#3576 (f04eb4f3473e2406811ff9dbfb326daaafacfa96).
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/arith/aggregate.rs | 10 ++++--
+ crates/metal2vulkan/src/memory/provenance.rs  | 36 +++++++++++--------
+ .../src/memory/provenance/cells.rs            | 15 +++++---
+ 4 files changed, 40 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0043d530c4c9cce444d78f2e888492f77833940a..c8327487e0f1349a4461cc9de66e4389e99da1ef 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2533;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index a533643c6b220ee0bda7ad3b0b7310bc5d876139..de1f03a3d0acdc6641a2014b87829d9394a07d7d 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -94,10 +94,12 @@ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{DemoteTy, Value as SValue};
+ 
+-/// Whether `inst` is an `insertvalue` or `extractvalue` on an aggregate that holds a pointer.
++/// Whether `inst` is an `insertvalue`, `freeze`, or `extractvalue` on an aggregate that holds a pointer.
+ pub fn involved(cx: &SelectCx<'_>, inst: &Inst) -> bool {
+     let agg = match &inst.kind {
+-        InstKind::InsertValue { agg, .. } | InstKind::ExtractValue { agg, .. } => *agg,
++        InstKind::InsertValue { agg, .. }
++        | InstKind::ExtractValue { agg, .. }
++        | InstKind::Freeze(agg) => *agg,
+         _ => return false,
+     };
+     cx.value_ty(agg)
+@@ -302,6 +304,9 @@ fn member(cx: &SelectCx<'_>, agg: Value, path: &[u32]) -> Result<Member, Error>
+                     path = full;
+                     agg = *inner;
+                 }
++                InstKind::Freeze(inner) => {
++                    agg = *inner;
++                }
+                 InstKind::Phi { .. } if is_member_phi(cx, id) => {
+                     return Ok(Member::Phi { phi: id, path })
+                 }
+@@ -354,7 +359,6 @@ fn joined() -> Error {
+ pub fn refuse_supplier(cx: &SelectCx<'_>, inst: &Inst) -> Result<(), Error> {
+     let cause = match inst.kind {
+         InstKind::Select { .. } => ArithCause::PointerAggregateSelect,
+-        InstKind::Freeze(_) => ArithCause::PointerAggregateOther,
+         _ => return Ok(()),
+     };
+     match pointer_aggregate(cx, inst.ty) {
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+index 8199a3eb319aba4d1d2e650908a75f45c8469ea3..45c6aafe40378b31715c8389a191818535b4b548 100644
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -1193,21 +1193,27 @@ impl Chains {
+             let mut v = Value::Inst(top);
+             let mut depth = 0u32;
+             while let Value::Inst(id) = v {
+-                let Some(InstKind::InsertValue { agg, val, indices }) =
+-                    body.insts.get(id).map(|i| &i.kind)
+-                else {
+-                    break;
+-                };
+-                m.tick(1)?;
+-                if !inserts.contains_key(&**indices) {
+-                    self.charge(
+-                        map_entry_bytes::<Box<[u32]>, (u32, Value)>() + path_bytes(indices.len()),
+-                        m,
+-                    )?;
+-                    inserts.insert(Box::<[u32]>::from(&**indices), (depth, *val));
+-                }
+-                depth = depth.saturating_add(1);
+-                v = *agg;
++                match body.insts.get(id).map(|i| &i.kind) {
++                    Some(InstKind::Freeze(inner)) => {
++                        m.tick(1)?;
++                        v = *inner;
++                        continue;
++                    }
++                    Some(InstKind::InsertValue { agg, val, indices }) => {
++                        m.tick(1)?;
++                        if !inserts.contains_key(&**indices) {
++                            self.charge(
++                                map_entry_bytes::<Box<[u32]>, (u32, Value)>()
++                                    + path_bytes(indices.len()),
++                                m,
++                            )?;
++                            inserts.insert(Box::<[u32]>::from(&**indices), (depth, *val));
++                        }
++                        depth = depth.saturating_add(1);
++                        v = *agg;
++                    }
++                    _ => break,
++                }
+             }
+             self.read.insert(top, Chain { inserts, base: v });
+         }
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+index 756dd92e7776dcd4faf1b33cb68edde831981d87..870bb118ed367f6080167bdcf1816a807e690e79 100644
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -969,10 +969,13 @@ fn pointer_bits(cx: &mut Cx<'_>, m: &mut Meter) -> Result<Bits, Error> {
+ /// that leaves; the set is charged to the ledger, which [`verify`] returns.
+ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<InstId>, Error> {
+     let types = cx.e.module.types();
+-    // An `insertvalue` or a `phi` of an aggregate that holds a pointer.
++    // An `insertvalue`, `freeze`, or `phi` of an aggregate that holds a pointer.
+     let builds = |v: Value| match v {
+         Value::Inst(c) => body.insts.get(c).is_some_and(|i| {
+-            matches!(i.kind, InstKind::InsertValue { .. } | InstKind::Phi { .. })
++            matches!(
++                i.kind,
++                InstKind::InsertValue { .. } | InstKind::Phi { .. } | InstKind::Freeze(_)
++            )
+                 && types.get(i.ty).is_some_and(Type::is_aggregate)
+                 && types.holds_pointer(i.ty)
+         }),
+@@ -985,7 +988,9 @@ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<I
+     for (_, inst) in body.insts.iter() {
+         m.tick(1)?;
+         let keeps = |v: Value| match &inst.kind {
+-            InstKind::ExtractValue { agg, .. } | InstKind::InsertValue { agg, .. } => *agg == v,
++            InstKind::ExtractValue { agg, .. }
++            | InstKind::InsertValue { agg, .. }
++            | InstKind::Freeze(agg) => *agg == v,
+             // A `phi` of an aggregate that holds a pointer is itself such an aggregate.
+             InstKind::Phi { .. } => true,
+             _ => false,
+@@ -1005,7 +1010,9 @@ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<I
+     while let Some(c) = work.pop() {
+         m.tick(1)?;
+         let (agg, incoming) = match body.insts.get(c).map(|i| &i.kind) {
+-            Some(InstKind::InsertValue { agg, .. }) => (Some(*agg), &[][..]),
++            Some(InstKind::InsertValue { agg, .. } | InstKind::Freeze(agg)) => {
++                (Some(*agg), &[][..])
++            }
+             Some(InstKind::Phi { incoming, .. }) => (None, &incoming[..]),
+             _ => (None, &[][..]),
+         };

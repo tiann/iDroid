@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:30:03 +0800
+Subject: [PATCH] Resolve GPU addresses of heaps and lazily backed buffers
+
+Based on Dennis Aleynikov's visionOS work in tiann/iDroid#3576 (f04eb4f3473e2406811ff9dbfb326daaafacfa96).
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ .../reims-vgpu/src/graphics/decode/surface_pages.rs  | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+index 9ddee3f7a80b212c0f6f5f01ff192ba746564471..dc004a0f478b53604b8d958ab9d207f42276bf8d 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+@@ -507,7 +507,7 @@ use reims_vgpu_vulkan::core::memory::mapping::Mapping;
+ use reims_vgpu_vulkan::core::num::{ToU64 as _, ToUsize as _};
+ use reims_vgpu_vulkan::core::platform::device::{GpuDevice as _, NoCopyDeallocator};
+ use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
+-use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _};
++use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _, MemoryFor};
+ use reims_vgpu_vulkan::core::platform::values::{
+     BufferDesc, HeapDesc, OptionSet, PagesAccess, PagesPlane, pages_why_as,
+ };
+@@ -3885,7 +3885,15 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+                 refused.used(m.obj_id);
+                 answer(RGFX_STATUS_REFUSED, 0)
+             }
+-            Some(super::ObjHandle::Buffer(buffer)) => answer(RGFX_STATUS_OK, buffer.gpu_address()),
++            Some(super::ObjHandle::Buffer(buffer)) => {
++                // The address may be the first use of a lazily backed resource.
++                if buffer.make_memory(MemoryFor::Command) {
++                    answer(RGFX_STATUS_OK, buffer.gpu_address())
++                } else {
++                    answer(RGFX_STATUS_REFUSED, 0)
++                }
++            }
++            Some(super::ObjHandle::Heap(heap)) => answer(RGFX_STATUS_OK, heap.gpu_address()),
+             _ => answer(RGFX_STATUS_NOT_FOUND, 0),
+         })
+     }

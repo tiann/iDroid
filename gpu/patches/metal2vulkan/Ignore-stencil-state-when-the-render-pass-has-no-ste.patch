@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:30:03 +0800
+Subject: [PATCH] Ignore stencil state when the render pass has no stencil
+ attachment
+
+Based on Dennis Aleynikov's visionOS work in tiann/iDroid#3576 (f04eb4f3473e2406811ff9dbfb326daaafacfa96).
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 5 ++++-
+ crates/metal2vulkan/src/cache/mod.rs              | 2 +-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..31c6d81b7b00972cdb8b46ad683d665053066d71 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3720,7 +3720,7 @@ impl RenderCommandEncoder {
+         &mut self,
+         state: Option<&DepthStencilState>,
+     ) -> Result<(), Error> {
+-        let tests = match state {
++        let mut tests = match state {
+             Some(state) => {
+                 if !state.is_of(self.building().device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+@@ -3729,6 +3729,9 @@ impl RenderCommandEncoder {
+             }
+             None => Tests::of(&DepthStencilDescriptor::default()),
+         };
++        if self.pass.stencil.is_none() {
++            tests.stencil = false;
++        }
+         if tests.depth() != self.tests.depth() {
+             self.dirty |= DEPTH;
+         }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ea157c169faf6c3ea61ee4613ac9788d04843482..0043d530c4c9cce444d78f2e888492f77833940a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2717;
++pub const RUNTIME_VERSION: u32 = 2718;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

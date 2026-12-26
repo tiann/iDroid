@@ -14,6 +14,7 @@
 static bool g_grant_memstat_entitlement = false;
 
 namespace idroid {
+namespace identity { bool vision() { return false; } }
 bool guest_signal_is_caught(int) { return false; }
 }  // namespace idroid
 

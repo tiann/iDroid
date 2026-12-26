@@ -1560,6 +1560,22 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
     log_program(base ? base + 1 : resolved);
     ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
+    // A simulated headset can present plain black frames for many seconds
+    // before Home exists. Tell the panel when these two system apps start.
+    // Neither marker implies that any window was actually drawn. The shm
+    // directory is reset at boot and separate for a --scratch run.
+    if (identity::vision()) {
+      const char* marker = nullptr;
+      if (!strcmp(resolved, "/Applications/RealityChrome.app/RealityChrome")) marker = "vision-chrome";
+      if (!strcmp(resolved, "/Applications/RealityLauncher.app/RealityLauncher")) marker = "vision-launcher";
+      if (marker) {
+        char file[path::kMax + 64];
+        snprintf(file, sizeof file, "%s/%s", path::shm_dir(), marker);
+        mkdir(path::shm_dir(), 0777);
+        int fd = open(file, O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+      }
+    }
   }
 
   trap::end_open_exec();
@@ -1987,6 +2003,13 @@ bool is_protected_daemon(const char* path) {
   // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
   const size_t slash = p.rfind('/');
   const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  if (identity::vision()) {
+    // The system UI is split across processes on visionOS. Shedding the
+    // compositor or shell leaves a running system with no visible display.
+    for (auto name : {"SurfBoard", "wakeboardd", "RealityLauncher", "RealityChrome", "RealityHUD",
+                      "RealityControlCenter", "RealityCoverSheet", "RealityEnvironment"})
+      if (base == name) return true;
+  }
   static constexpr std::string_view kCore[] = {
       "launchd",              "SpringBoard",         "backboardd",       "runningboardd",
       "configd",              "logd",                "tccd",             "securityd",
@@ -2414,6 +2437,7 @@ bool is_resume_warm_shell(const char* path) {
   return gp == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" ||
          gp == "/System/Library/CoreServices/Carousel.app/Carousel" ||
          gp == "/Applications/PineBoard.app/PineBoard" ||
+         (identity::vision() && gp.ends_with("/SurfBoard.app/SurfBoard")) ||
          gp == "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer";
 }
 

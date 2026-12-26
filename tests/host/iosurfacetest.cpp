@@ -146,7 +146,9 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
 }
 uint32_t g_legacy_busy = 0;
 std::atomic<unsigned> g_legacy_timeouts{0};
+std::atomic<uint32_t> last_gone{0};
 bool surface_gone(uint32_t id) {
+  last_gone = id;
   if (id != g_legacy_busy) return true;
   ++g_legacy_timeouts;
   return false;
@@ -1213,6 +1215,30 @@ int main() {
         return w;
       };
 
+      {
+        std::string create;
+        push_u32(create, 0xd3u);
+        push_u32(create, 0x81000001u);
+        push_str_tok(create, 8, false, "kMetalRegistryID");
+        push_u32(create, 0x84000040u);
+        push_u32(create, 0x1234u);
+        push_u32(create, 1u);
+        std::vector<uint8_t> data;
+        check(iosurface::method(0, {}, create, &p, out, data) == 0 && data.size() >= 0x1c,
+              "make shared texture token");
+        uint32_t token = 0;
+        if (data.size() >= 0x1c) memcpy(&token, data.data() + 0x18, 4);
+        check(kv_get(token, "CreationProperties", data) == 0 && data.size() == 12 + create.size() &&
+                  memcmp(data.data() + 12, create.data(), create.size()) == 0, "creation dictionary survives lookup");
+        check(kv_get(token, "kMetalRegistryID", data) == 0 && data.size() == 28, "64-bit registry ID survives lookup");
+        const bool retained = iosurface::retain_texture_token(token, true);
+        check(retained, "local texture token retained");
+        iosurface::unhold(token);
+        check(!iosurface::retain_texture_token(token, false), "texture token without a client is refused");
+        check(gpu::last_gone != token, "export holds token while reply is pending");
+        if (retained) iosurface::release_texture_token(token);
+        check(gpu::last_gone == token, "last export hold retires texture name");
+      }
       // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
       check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
       check(st_word(0x20) == 3 && st_word(0x28) == 8,

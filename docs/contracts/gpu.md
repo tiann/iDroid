@@ -44,6 +44,11 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
     IOSurface, in whole 16 KiB pages, so the GPU works on a surface's own pages in place.
 
   The GPU host and the guest processes must therefore be able to map the same memory.
+  A guest may also share a texture name through an IOSurface token when the host
+  advertises shared texture names. Selectors 23 and 24 travel through `kMethod`.
+  The calling process holds the token locally and the kernel pins it through the
+  reply. The last reference sends `kSurfaceGone` to retire the name, including a
+  token with no backing block in surface RAM.
 - **G5. Presentation has two paths.** With a presenter (`kPresent`, `kSwap`), the swap's
   picture goes to the screen from the GPU with no copy and the host reports when it was on
   the glass (`kShown`). Without one, the host answers `kIOReturnUnsupported` and `ikernel`

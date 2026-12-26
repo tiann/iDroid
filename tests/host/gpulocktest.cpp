@@ -66,6 +66,8 @@ void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr)
 }  // namespace vm
 namespace iosurface {
 std::atomic<uint64_t> unconfirmed{0};
+bool retain_texture_token(uint32_t, bool) { return false; }
+void release_texture_token(uint32_t) {}
 bool pages_for_gpu(uint32_t id, uint64_t, uint64_t, uint64_t* at, uint64_t* bytes) {
   *at = *bytes = 16384;
   return id == 11;

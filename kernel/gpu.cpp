@@ -45,6 +45,7 @@ constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xE00002BD);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xE00002BE);
 constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
+constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xE00002F0);
 constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xE00002C5);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
@@ -74,6 +75,9 @@ constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
 constexpr uint32_t kRgfxSelSurfaceBlock = 0x109;
 constexpr uint32_t kRgfxSelDeviceInfo = 0x10b;
+// RgfxUserClientABI.hpp: the last scalar names an IOSurface token.
+constexpr uint32_t kRgfxSelSharedTextureExport = 23;
+constexpr uint32_t kRgfxSelSharedTextureImport = 24;
 constexpr uint32_t kRgfxWireVersion = 3;
 constexpr uint64_t kRgfxAllocationsOffset = 4ull << 20;
 constexpr uint32_t kRgfxContextObjIdShift = 40;
@@ -660,11 +664,26 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
                         struct_in.size() > gpulink::kStructMax;
   const bool need_surface_prep =
       !bad_args && selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod;
-  if (require_open && (bad_args || need_surface_prep)) {
+  const bool texture = op == gpulink::kMethod &&
+      (selector == kRgfxSelSharedTextureExport || selector == kRgfxSelSharedTextureImport);
+  if (require_open && (bad_args || need_surface_prep || texture)) {
     std::lock_guard<std::mutex> hold(g_lock);
     if (g_opens == 0) return kIOReturnNotOpen;
   }
   if (bad_args) return kIOReturnBadArgument;
+  struct TokenHold {
+    uint32_t id = 0;
+    ~TokenHold() { if (id) iosurface::release_texture_token(id); }
+  } token;
+  if (texture) {
+    const bool exporting = selector == kRgfxSelSharedTextureExport;
+    if (in.size() != (exporting ? 3u : 4u) || out.size() != 1 || !struct_in.empty() ||
+        !in.back() || in.back() > UINT32_MAX)
+      return kIOReturnBadArgument;
+    const auto id = static_cast<uint32_t>(in.back());
+    if (!iosurface::retain_texture_token(id, exporting)) return kIOReturnNotFound;
+    token.id = id;
+  }
   if (need_surface_prep) {
     // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.

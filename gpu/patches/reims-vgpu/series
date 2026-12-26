@@ -53,3 +53,6 @@ guest-support-opaque-pointees-and-note-argument-bind.patch
 gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
 graphics-the-precompile-replay-s-marker-covers-its-l.patch
 guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
+Resolve-GPU-addresses-of-heaps-and-lazily-backed-buf.patch
+Use-linear-ten-bit-layers-for-the-mono-headset-displ.patch
+Limit-compiler-pressure-for-the-mono-compositor.patch

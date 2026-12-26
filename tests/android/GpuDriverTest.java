@@ -21,6 +21,13 @@ public class GpuDriverTest {
     private static void checkAttempts() {
         List<Gpu.Driver> system = Arrays.asList(Gpu.Driver.SYSTEM);
         List<Gpu.Driver> bundled = Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
+        // No compositor-less fallback on the virtual headset, even with
+        // apps-only and CPU preferences left over from another device.
+        List<Gpu.Attempt> vision = Gpu.attempts(Device.VISION, bundled, true, true, true);
+        checkAttempt(vision.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
+        for (Gpu.Attempt a : vision)
+            if (a.probe != Gpu.Probe.YES && a.probe != Gpu.Probe.EXPERIMENTAL)
+                throw new AssertionError("visionOS requires a hardware compositor");
         // All normal drivers, in the requested order, before any small-floor attempt.
         List<Gpu.Attempt> phone = Gpu.attempts(Device.PHONE, bundled, true, false);
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
