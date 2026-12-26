@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: R0nov4 <227006226+R0nov4@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:37:32 -0500
+Subject: [PATCH] Runtime: use render pass input attachments on Mesa PanVK
+
+On Mesa PanVK on a Mali-G68 (Galaxy A54, Exynos 1380, Mesa 27.0.0-devel,
+Android 16) the active Liquid Glass pill draws magenta (iDroid #3825).
+PanVK has no feedback loop support but exposes the tile-image extensions,
+so tile-image colour reads were on and passes used dynamic rendering with
+no render pass. The InputAttachmentReads second subpass never ran there.
+
+Add two DriverBug rows for MESA_PANVK, all versions:
+InputAttachmentReads (second input subpass) and TileImageColorRead
+(tile-image colour reads off, so passes take render pass input
+attachments). Only the two rows together were run on the phone; each
+alone is untested. The failure inside PanVK is not identified, and other
+Mali parts and PanVK versions are unmeasured.
+
+Bump RUNTIME_VERSION from 2717 to 2718. The runtime guard hash is
+unchanged because driver_bugs.rs is not among its inputs.
+
+Tested: driver_bugs unit tests (11 passed); on the phone, main 35c6edf2
+plus both rows draws the pill correctly.
+
+Upstream-Status: Pending
+Signed-off-by: R0nov4 <227006226+R0nov4@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  6 +++--
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 23 ++++++++++++++++
+ .../src/tests/driver_bugs.rs                  | 26 ++++++++++++++++---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 4 files changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 87bda7da2f0eed9528a864a737990e26849c8345..18983443b66901c1c089d16f71f65e675d9c968f 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8611,8 +8611,10 @@ cache is answered compile-required on both.
+   driver 0x8034a003 a single subpass can miss a write under a one-pixel scissor even with a
+   by-region barrier before every read. An Adreno 750 at 512.762.44 (0x802fa02c) showed
+   wrong composited content without the row and none with it. Older versions are unmeasured,
+-  and the row covers every version. Other passes keep one subpass, including every pass with
+-  a resolve.
++  and the row covers every version. On Mesa PanVK on a Mali-G68 (#3825) it applies together
++  with `TileImageColorRead`, which turns the tile-image colour reads off so that a pass takes
++  render pass input attachments. Only the two rows together were run on the phone. Other
++  passes keep one subpass, including every pass with a resolve.
+   To avoid the cost of the second subpass on passes that never read in place, a pass
+   without transient attachments, second planes or a visibility result buffer starts in
+   the no inputs form. It changes once, at a draw that needs inputs or an execution of
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 20fe17a140f65e0a558e73d778a66ca1b221d03f..60e06ea638629cbdc47632db57abee2ecae8fc47 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -267,6 +267,29 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
+     },
++    // Mesa PanVK on a Mali-G68 (Galaxy A54, Exynos 1380, Mesa 27.0.0-devel git-f43437501d, #3825):
++    // the active Liquid Glass pill (a pass of three colour attachments and thousands of in-place
++    // reads) draws magenta from a single subpass. A second subpass that references the inputs,
++    // as for Qualcomm's driver, draws it right, together with the `TileImageColorRead` row below.
++    // The failure inside PanVK is not identified. Other Mali parts and PanVK versions are
++    // unmeasured, so the row covers every version.
++    DriverBug {
++        bug: DriverBug::InputAttachmentReads,
++        driver: vk::DriverId::MESA_PANVK,
++        versions: 0..,
++        repro: "https://github.com/tiann/iDroid/issues/3825",
++    },
++    // Mesa PanVK on a Mali-G68 (Galaxy A54, #3825): with tile-image colour reads the pill draws
++    // magenta even with the `InputAttachmentReads` row above, which only a render pass uses.
++    // Without them a pass that reads its colours in place goes through render pass input
++    // attachments. Only the two rows together were run on the phone. The failure inside PanVK is
++    // not identified, and the row covers every version.
++    DriverBug {
++        bug: DriverBug::TileImageColorRead,
++        driver: vk::DriverId::MESA_PANVK,
++        versions: 0..,
++        repro: "https://github.com/tiann/iDroid/issues/3825",
++    },
+     // Qualcomm's driver: a rendering that loads the samples and ends
+     // without a draw leaves the resolve target unchanged. On an Adreno 840
+     // at 0x8034a003 all 4,096 texels kept the old magenta. A separate image
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 3f8c1f4608a85c5c76f6bdf84eede03b9bab0139..17e9021558da82cfeda6e1d22a0ff0065430036e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -107,7 +107,11 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+             DriverBug::CaptureReplay,
+         ],
+         MESA_KOSMICKRISP => &[DriverBug::IndirectPatchInstances],
+-        vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
++        vk::DriverId::MESA_PANVK => &[
++            DriverBug::InputAttachmentReads,
++            DriverBug::TileImageColorRead,
++            DriverBug::OptimalColorAfbc,
++        ],
+         vk::DriverId::IMAGINATION_PROPRIETARY if version == 0x006a_5136 => &[
+             DriverBug::MultisampleTileRead,
+             DriverBug::SecondaryInDynamicRendering,
+@@ -339,8 +343,6 @@ fn mali_r49p1_tile_image_color_read_bug_range() {
+         );
+     }
+     assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
+-    assert!(!applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b"")
+-        .contains(&DriverBug::TileImageColorRead));
+ }
+ 
+ /// `applying` reads `vulkan12.driver_info` as NUL-terminated bytes without requiring valid UTF-8,
+@@ -513,5 +515,21 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+ #[test]
+ fn panvk_optimal_color_afbc_bug() {
+     let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
+-    assert_eq!(bugs, vec![DriverBug::OptimalColorAfbc]);
++    assert!(bugs.contains(&DriverBug::OptimalColorAfbc));
++}
++
++/// PanVK's rows (#3825) apply to every driver version: the second input subpass and no
++/// tile-image colour reads, which together draw the Liquid Glass pill right on a Mali-G68.
++#[test]
++fn panvk_input_attachment_reads_without_tile_image_reads() {
++    for version in [0, 0x0686_3063] {
++        assert_eq!(
++            applying_to(vk::DriverId::MESA_PANVK, version, b""),
++            vec![
++                DriverBug::InputAttachmentReads,
++                DriverBug::TileImageColorRead,
++                DriverBug::OptimalColorAfbc,
++            ]
++        );
++    }
+ }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ea157c169faf6c3ea61ee4613ac9788d04843482..0043d530c4c9cce444d78f2e888492f77833940a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2717;
++pub const RUNTIME_VERSION: u32 = 2718;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
