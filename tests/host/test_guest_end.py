@@ -31,6 +31,7 @@ REAL = [
     "private static void watchReattached(",
     "private static final class Reattached ",
     "static void shown(",
+    "static void report(",
     "private static boolean runsWithoutHandle(",
     "private static void reattach(",
     "static synchronized void shutdown(",
@@ -173,6 +174,13 @@ final class Kernel {
     public static void main(String[] args) throws Exception {
         File marker = new File(args[0], "ikernel.reboot");
         Runnable nothing = () -> {};
+        int[] callbacks = {0};
+        report(generation, () -> {
+            check(Thread.holdsLock(bootLock), "boot can change during callback");
+            ++callbacks[0];
+        });
+        report(generation - 1, () -> ++callbacks[0]);
+        check(callbacks[0] == 1, "wrong generation received a HomeReady callback");
         EndListener activity = new EndListener() {
             @Override public void onEnd(boolean restart) { did.add(restart ? "restarted" : "off"); }
             @Override public void onFailure(boolean ran, boolean phantom, String why) {
@@ -265,7 +273,7 @@ class GuestEndTest(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-d", str(root / "classes")]
                            + [str(root / "src" / n) for n in files]
-                           + [str(PANEL / n) for n in ("BootStats.java", "BootWait.java")], check=True, timeout=60)
+                           + [str(PANEL / n) for n in ("BootStats.java", "BootWait.java", "BackupAccess.java")], check=True, timeout=60)
             subprocess.run(["java", "-cp", str(root / "classes"), "dev.idroid.panel.Kernel", d], check=True, timeout=60)
 
 

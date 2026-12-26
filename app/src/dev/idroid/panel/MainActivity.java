@@ -23,6 +23,11 @@ import android.window.OnBackInvokedDispatcher;
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public class MainActivity extends Activity {
+    static void relaunchForDevice(android.content.Context app) {
+        app.startActivity(new android.content.Intent(app, MainActivity.class)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+    }
+
     static final String ACTION_MAC_RESTARTED = "dev.idroid.panel.MAC_RESTARTED";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 500;
@@ -209,6 +214,13 @@ public class MainActivity extends Activity {
     /** The panel that is on screen or was last; null without one. */
     static MainActivity shown() {
         return visible == null ? null : visible.get();
+    }
+
+    /** A package restart can outlive the activity that observed the request. */
+    static void reconnectAfterPackageReboot() {
+        MainActivity panel = shown();
+        if (panel != null && panel.phone && !panel.isFinishing() && !panel.isDestroyed()
+                && Device.current(panel) == Device.PHONE) panel.recreate();
     }
 
     /** Whether it is the screen in use now, from where Android lets it open another. */
@@ -1514,15 +1526,25 @@ public class MainActivity extends Activity {
             if (Kernel.ended()) Kernel.awaitPhantomKill(Kernel.generation(), 1500);
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
+            final int boot;
             // The service follows the guest, not the Activity connection. Keep the
             // decision with boot so an old failure cannot stop a newer guest.
             synchronized (Kernel.class) {
                 if (bootAbandoned()) return;
-                if (Kernel.needsSetup(app)) {
+                Kernel.State state = Kernel.boot(app, true);
+                if (state == Kernel.State.BACKUP_BUSY) {
+                    // Leave the service to the job. A later launch can retry even after cancellation.
+                    runOnUiThread(() -> {
+                        if (!bootCallbackCurrent(startLink, generation)) return;
+                        android.widget.Toast.makeText(this, R.string.phone_backup_busy, android.widget.Toast.LENGTH_LONG).show();
+                        finish();
+                    });
+                    return;
+                }
+                if (state == Kernel.State.SETUP) {
                     runOnUiThread(() -> openSetup(startLink, generation));
                     return;
                 }
-                Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
                     BackgroundService.stop();
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
@@ -1530,6 +1552,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (bootAbandoned()) return;  // its stop is waiting for this lock
+                boot = Kernel.generation();
                 BackgroundService.start(app);
                 // Under the lock, as Kernel reports a failure: one of this boot's, however
                 // early, comes after this and stays.
@@ -1564,7 +1587,8 @@ public class MainActivity extends Activity {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
                 synchronized (homeReady) {
-                    if (!startLink.stopped() && !linkRetiring) homeReady.start();
+                    if (!startLink.stopped() && !linkRetiring)
+                        Kernel.report(boot, () -> homeReady.start(boot));
                 }
             }
         }, "boot").start();

@@ -34,7 +34,7 @@ public final class DownloadService extends Service {
     private static final String CHANNEL = "download";
     private static final int NOTIFICATION = 1;
 
-    private static FirmwareDownload running;  // main thread; also while the install runs
+    private static volatile FirmwareDownload running;  // main thread; also while the install runs
     private static volatile FirmwareInstall installing;
     private static volatile boolean localRun;
     private static volatile boolean cancelled;
@@ -60,14 +60,15 @@ public final class DownloadService extends Service {
     // Started from the guide on screen, so a plain start is allowed; the service then puts itself
     // in the foreground, and a phone that refuses that leaves no foreground owed (see onStartCommand).
     static void startLocal(Context c, Uri uri) {
-        c.startService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        c.startService(new Intent(c, DownloadService.class).setAction(START).putExtra("model", Device.current(c).model)
+                .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
     private final Handler main = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
 
     static void start(Context c) {
-        c.startService(new Intent(c, DownloadService.class).setAction(START));
+        c.startService(new Intent(c, DownloadService.class).setAction(START).putExtra("model", Device.current(c).model));
     }
 
     static void pause(Context c) {
@@ -76,6 +77,32 @@ public final class DownloadService extends Service {
 
     static boolean running() {
         return running != null;
+    }
+
+    // Like backup admission and onStartCommand, these run on the main thread.
+    // Reserve before dispatch, including time queued behind an installer task.
+    private static BackupAccess.Writer change;
+
+    static boolean blocked(Context c) {
+        if (change == null && !BackupAccess.phone.busy()) return false;
+        Toast.makeText(c, change != null ? R.string.settings_device_busy : R.string.phone_backup_busy,
+                Toast.LENGTH_LONG).show();
+        return true;
+    }
+
+    static boolean beginChange(Context c) {
+        if (blocked(c)) return false;
+        if (running()) {
+            Toast.makeText(c, R.string.settings_device_busy, Toast.LENGTH_LONG).show();
+            return false;
+        }
+        change = BackupAccess.phone.write();
+        return change != null;
+    }
+
+    static void endChange() {
+        change.close();
+        change = null;
     }
 
     static boolean installing() {
@@ -101,6 +128,11 @@ public final class DownloadService extends Service {
         final Uri local = intent == null ? null : intent.getData();
         final boolean cleanup = CLEAN.equals(action);
         if (cleanup) cleanupRequestedUntil = 0;
+        if (running == null && (blocked(this)
+                || START.equals(action) && !Device.current(this).model.equals(intent.getStringExtra("model")))) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         // The first foreground notification is built before the worker starts.
         if (running == null) {
             cleaning = cleanup;

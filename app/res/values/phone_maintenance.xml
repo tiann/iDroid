@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_backup_busy">Wait for the iPhone backup operation to finish.</string>
+    <string name="settings_delete_saved_phone_data">This also deletes the saved copy of your iPhone data. Exported backup files are kept.</string>
+</resources>

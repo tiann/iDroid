@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.FileObserver;
+import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 
@@ -18,6 +19,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -456,6 +458,62 @@ public final class AirDropProviderTest {
         GuestAirDrop.start(ctx);
         check("start after MOVE_SELF creates new observer",
                 FileObserver.CREATED.size() == 4 && FileObserver.CREATED.get(3).watching);
+
+        testDataExchange(ctx, airDir, FileObserver.CREATED.get(3));
+    }
+
+    private static void testDataExchange(Context ctx, File airDir, FileObserver liveObserver) throws Exception {
+        BackupAccess access = BackupAccess.phone;
+        MainActivity panel = new MainActivity();
+        MainActivity.current = panel;
+        check("admit verification", access.beginBackup(BackupAccess.Action.VERIFY));
+        File live = makeShare(airDir, "send-live");
+        Files.write(new File(live, "a.jpg").toPath(), new byte[] {1});
+        liveObserver.onEvent(FileObserver.MOVED_TO, "send-live");
+        check("the live guest can share during verification",
+                panel.started.size() == 1 && new File(airDir, "send-live.opened").exists());
+        access.endBackup();
+
+        File archived = makeShare(airDir, "send-archived");
+        Files.write(new File(archived, "b.jpg").toPath(), new byte[] {2});
+        check("admit restore", access.beginBackup(BackupAccess.Action.RESTORE));
+        liveObserver.onEvent(FileObserver.MOVED_TO, "send-archived");
+        GuestAirDrop.start(ctx);
+        check("offline restore leaves the queue alone", archived.isDirectory());
+        access.endBackup();
+        liveObserver.onEvent(FileObserver.MOVED_TO, "send-archived");
+        check("old observer cannot read replacement data", archived.isDirectory());
+        GuestAirDrop.start(ctx);
+        check("restored shares are never replayed", !archived.exists()
+                && !liveObserver.watching && panel.started.size() == 1);
+
+        // Change copies before launch, after a successful launch, and after
+        // a failed launch with its reply still queued.
+        for (int step = 1; step <= 3; step++) {
+            FileObserver observer = FileObserver.CREATED.get(FileObserver.CREATED.size() - 1);
+            String name = "send-delay-" + step;
+            File cached = new File(AirDropProvider.dir(ctx), name);
+            panel.onScreen = step != 3;
+            int launches = panel.started.size();
+            File incoming = makeShare(airDir, name);
+            Files.write(new File(incoming, "c.jpg").toPath(), new byte[] {3});
+            Handler.pending = new ArrayDeque<>();
+            observer.onEvent(FileObserver.MOVED_TO, name);
+            Handler.pending.remove().run();  // take the share
+            check("cache populated before launch", new File(cached, "c.jpg").isFile());
+            if (step != 1) Handler.pending.remove().run();  // UI
+            check("admit switch between callbacks", access.beginBackup(BackupAccess.Action.SWAP));
+            access.endBackup();
+            while (!Handler.pending.isEmpty()) Handler.pending.remove().run();
+            Handler.pending = null;
+            boolean opened = step == 2;
+            check("no late launch or reply after switch", panel.started.size() == launches + (opened ? 1 : 0)
+                    && !new File(airDir, name + ".opened").exists()
+                    && !new File(airDir, name + ".failed").exists());
+            check("keep only a successfully opened transfer",
+                    opened ? new File(cached, "c.jpg").isFile() : !cached.exists());
+            GuestAirDrop.start(ctx);
+        }
     }
 
     public static void main(String[] args) throws Exception {

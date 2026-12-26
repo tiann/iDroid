@@ -11,6 +11,14 @@ import java.util.Set;
 final class SendToAndroidState {
     private SendToAndroidState() {}
 
+    static final class DownloadKeys {
+        final String since, done;
+        DownloadKeys(String device, String suffix) {
+            since = "downloads-since:" + device + suffix;
+            done = "downloads-done:" + device + suffix;
+        }
+    }
+
     static boolean shouldUnwatch(boolean hasWatch, File lastStorage, File nextStorage) {
         if (!hasWatch) return false;
         return nextStorage == null || !nextStorage.equals(lastStorage);

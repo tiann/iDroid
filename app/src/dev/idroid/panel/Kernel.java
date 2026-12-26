@@ -66,7 +66,7 @@ final class Kernel {
     private static Reattached reattached;  // guarded by Kernel.class; of the past where its boot is not `generation`
     private static volatile int shownBoot = -1;  // the generation whose iOS the panel showed with no BootStats
 
-    enum State { NO_FIRMWARE, RUNNING, FAILED }
+    enum State { NO_FIRMWARE, RUNNING, FAILED, BACKUP_BUSY, SETUP }
 
     /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
@@ -88,16 +88,32 @@ final class Kernel {
     }
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
-    static synchronized State boot(Context c) {
+    static State boot(Context c) {
+        return boot(c, false);
+    }
+
+    static synchronized State boot(Context c, boolean checkSetup) {
         if (shuttingDown) return State.FAILED;
+        // Hold admission through guest preparation and launch. If a job ended
+        // between a refused admission and this check, retry from a fresh boot request.
+        try (BackupAccess.Writer writer = BackupAccess.phone.write()) {
+            BackupAccess.Action action = BackupAccess.phone.activeAction();
+            if (writer == null && (action == null || !action.leavesGuestRunning()))
+                return State.BACKUP_BUSY;
+            if (checkSetup && action == null && needsSetup(c)) return State.SETUP;
+            return startOrReconnect(c, action);
+        }
+    }
+
+    private static State startOrReconnect(Context c, BackupAccess.Action action) {
         if (WatchActivity.companion) {
             return WatchActivity.locked(c, () -> {
                 if (!WatchActivity.available(c) || !panelAnswers(new File(c.getFilesDir(), "panel.sock")))
                     return State.FAILED;
-                return boot(c, false);
+                return bootGuest(c, false, action);
             });
         }
-        return boot(c, false);
+        return bootGuest(c, false, action);
     }
 
     /**
@@ -105,7 +121,7 @@ final class Kernel {
      * (for example, after phantom-process recovery cleared a stale ADB confirmation).
      * Preserves reconnects to an already-running guest and returns false while shutting down.
      */
-    static synchronized boolean needsSetup(Context c) {
+    private static boolean needsSetup(Context c) {
         if (shuttingDown) return false;
         if (process != null && process.isAlive()) return false;
         if (!Setup.needed(c)) return false;
@@ -117,6 +133,13 @@ final class Kernel {
 
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
+        try (BackupAccess.Writer writer = BackupAccess.phone.write()) {
+            if (writer == null) throw new IOException(c.getString(R.string.phone_backup_busy));
+            return safeBootLocked(c);
+        }
+    }
+
+    private static State safeBootLocked(Context c) throws IOException {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
@@ -132,13 +155,17 @@ final class Kernel {
                         : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
         }
         offline(c);
-        return boot(c, true);
+        return bootGuest(c, true, null);
     }
 
-    private static State boot(Context c, boolean safe) {
+    private static State bootGuest(Context c, boolean safe, BackupAccess.Action action) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
+        boolean running = process != null && process.isAlive();
+        // A surviving child can still answer after launchd dies.
+        boolean canReattach = runsWithoutHandle(c);
+        if (!BackupAccess.Action.permitsBoot(action, running || canReattach)) return State.BACKUP_BUSY;
         if (Device.current(c) == Device.PHONE) GuestAirDrop.start(c);
-        if (process != null && process.isAlive()) {
+        if (running) {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
@@ -146,7 +173,7 @@ final class Kernel {
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
-        if (runsWithoutHandle(c)) {
+        if (canReattach) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
@@ -488,6 +515,13 @@ final class Kernel {
         return generation;
     }
 
+    /** A queued HomeReady callback must not consume a later boot's markers. */
+    static void report(int boot, Runnable callback) {
+        synchronized (bootLock) {
+            if (boot == generation) callback.run();
+        }
+    }
+
     // Consumed on the phone UI thread. Dismissing the watch must not reopen
     // it on the next focus change, Home Screen notification or recreation.
     /** In a device home: this boot loaded the native clock adapter ("alarms" when it syncs alarms too). */
@@ -621,6 +655,13 @@ final class Kernel {
     }
 
     static synchronized void offline(Context c) throws IOException {
+        if (shuttingDown || Device.current(c) != Device.PHONE || !hasFirmware(c))
+            throw new IOException(c.getString(R.string.safe_setup));
+        if (BackupAccess.phone.busy() && new InstallJobs(home(c)).guestBusy()) {
+            // The worker already stopped the folder listener. Leave a live installer alone.
+            AndroidFolder.start(c, Device.PHONE);
+            throw new IOException(c.getString(Installer.busyMessage()));
+        }
         switchTo(c, Device.PHONE);
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
@@ -672,15 +713,19 @@ final class Kernel {
         GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
         trash.mkdirs();
         boolean moved = true;
-        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "mac-apps.new"}) {
+        for (String name : new String[] {"root", "iphone-backup", "root.new", "firmware", "pending-shares", "mac-apps.new"}) {
+            if (d != Device.PHONE && name.equals("iphone-backup")) continue;
             if (d != Device.MAC && name.equals("mac-apps.new")) continue;
             File f = new File(home, name);
             if (!f.exists()) continue;
             File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
             if (!f.renameTo(to)) {
                 Log.w(TAG, "cannot move " + f + " aside");
+                // Never drop the grant record while its active root survives.
+                if (d == Device.PHONE && name.equals("root")) return false;
                 moved = false;
             } else if ((d == Device.PHONE || d == Device.WATCH) && name.equals("root")) {
+                if (d == Device.PHONE) BackupAccess.phone.dataChanged();
                 c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
                         .remove(WatchActivity.AUTO_FLOAT).remove(NativeAlarms.ENABLED).apply();
             } else if (d == Device.MAC && name.equals("root")) {
@@ -711,33 +756,36 @@ final class Kernel {
     }
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
-    static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
-        boot(c);
+    static synchronized boolean restartPhone(Context c) {
+        return restartPhoneIfCurrent(c, null);
     }
 
     /** Accept a delayed package reboot only while its original guest boot still owns it. */
-    static synchronized boolean restartPhoneIfCurrent(Context c, int expectedGeneration) {
-        synchronized (bootLock) {
-            if (generation != expectedGeneration || Device.current(c) != Device.PHONE
-                    || !hasFirmware(c)) return false;
-            ++generation;  // claim the request before an end watcher can advance this boot
+    static synchronized boolean restartPhoneIfCurrent(Context c, PackageReboot request) {
+        int expectedGeneration = generation;
+        try (BackupAccess.Writer writer = BackupAccess.phone.write()) {
+            if (writer == null || shuttingDown) return false;
+            synchronized (bootLock) {
+                if (generation != expectedGeneration || Device.current(c) != Device.PHONE
+                        || !hasFirmware(c)) return false;
+                if (request != null && !request.claim(generation)) return false;
+                ++generation;  // claim the request before an end watcher can advance this boot
+            }
+            switchTo(c, Device.PHONE);
+            boot(c);
+            return true;
         }
-        restartPhone(c);
-        return true;
     }
 
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
     static synchronized boolean restartWaitingPhone(Context c, BootStats expected) {
-        if (expected == null || expected != stats || process == null || process != expected.child
+        if (BackupAccess.phone.busy() || expected == null || expected != stats || process == null || process != expected.child
                 || Device.current(c) != Device.PHONE || !hasFirmware(c)) return false;
         String report = BootDiagnostics.summary(c, expected);
         if (expected.waiting(android.os.SystemClock.elapsedRealtime()) == null || HomeReady.isSince(c, 0))
             return false;
         BootDiagnostics.keepPrevious(c, report);
-        restartPhone(c);
-        return true;
+        return restartPhone(c);
     }
 
     /** Restarts macOS with freshly resolved panel geometry when desktop settings change. */
@@ -959,7 +1007,7 @@ final class Kernel {
             WifiLink.stop();
             return true;
         }
-        boolean restart = end == End.RESTART;
+        boolean restart = end == End.RESTART && !BackupAccess.phone.busy();  // a halt still needs cleanup
         Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
         shutdown(app);
         if (restart) awaitPanelGone(app);  // both boots below look for a running system first
@@ -1112,7 +1160,15 @@ final class Kernel {
     }
 
     /** Powers the current device off and waits for its panel link to go away so the next boot starts fresh. */
-    static synchronized void restart(Context c) {
+    static synchronized boolean restart(Context c) {
+        try (BackupAccess.Writer writer = BackupAccess.phone.write()) {
+            if (writer == null || shuttingDown) return false;
+            restartLocked(c);
+            return true;
+        }
+    }
+
+    private static void restartLocked(Context c) {
         synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
         shutdown(c);
         awaitPanelGone(c);
@@ -1199,6 +1255,7 @@ final class Kernel {
      * number, and clears MobileGestalt's on-disk cache so the new value is picked up on next boot.
      */
     static void setSerial(Context c, String value) throws IOException {
+        if (BackupAccess.phone.busy()) throw new IOException(c.getString(R.string.phone_backup_busy));
         String trimmed = value == null ? "" : value.trim().toUpperCase(java.util.Locale.US);
         File home = home(c);
         File f = new File(home, "serial");

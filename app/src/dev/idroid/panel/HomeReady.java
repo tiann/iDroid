@@ -15,7 +15,6 @@ import java.io.File;
  */
 final class HomeReady {
     private static final String NAME = "home-ready";
-    private static final String REBOOT_REQUEST = "reboot-request";
 
     private static File dir(Context c) {
         // Not /var/run: the boot makes that anew, and a watch on the one before sees nothing.
@@ -25,7 +24,7 @@ final class HomeReady {
     /** A new system is about to boot: what the last one said goes. */
     static void forget(Context c) {
         new File(dir(c), NAME).delete();
-        new File(dir(c), REBOOT_REQUEST).delete();
+        new File(dir(c), PackageReboot.NAME).delete();
     }
 
     /** Has the Home Screen of the system that runs been up for `ms`? */
@@ -41,6 +40,7 @@ final class HomeReady {
     private final Runnable onHomeReady;
     private final android.app.Activity activity;
     private FileObserver observer;
+    private PackageReboot reboot;
     private long lastNotifiedStamp = -1L;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
@@ -57,18 +57,25 @@ final class HomeReady {
 
     /** Tells the panel now, and when the file comes. */
     @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
-    synchronized void start() {
+    synchronized void start(int generation) {
         stop();
         dir.mkdirs();
+        reboot = new PackageReboot(dir, generation);
         observer = new FileObserver(dir.getPath(), FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE) {
             @Override
             public void onEvent(int event, String path) {
-                if (NAME.equals(path)) check();
-                else if (REBOOT_REQUEST.equals(path) && (event & FileObserver.MOVED_TO) != 0)
-                    checkRebootRequest();
-                else if (SafeModeNotice.NAME.equals(path)
-                        && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
-                    SafeModeNotice.checkAndShow(activity);
+                synchronized (HomeReady.this) {
+                    if (observer != this) return;
+                    // A queued event must not consume markers or create shares on a replaced volume.
+                    Kernel.report(generation, () -> {
+                        if (NAME.equals(path)) check();
+                        else if (PackageReboot.NAME.equals(path) && (event & FileObserver.MOVED_TO) != 0)
+                            checkRebootRequest();
+                        else if (SafeModeNotice.NAME.equals(path)
+                                && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
+                            SafeModeNotice.checkAndShow(activity);
+                    });
+                }
             }
         };
         observer.startWatching();
@@ -77,6 +84,8 @@ final class HomeReady {
     }
 
     synchronized void stop() {
+        if (reboot != null) reboot.retire();
+        reboot = null;
         share.stop();
         if (observer != null) observer.stopWatching();
         observer = null;
@@ -84,16 +93,22 @@ final class HomeReady {
 
     private synchronized void checkRebootRequest() {
         if (observer == null || activity == null || Device.current(activity) != Device.PHONE) return;
-        if (!new File(dir, REBOOT_REQUEST).delete()) return;
-        int boot = Kernel.generation();
+        PackageReboot request = reboot;
+        if (!request.pending()) return;
         Context app = activity.getApplicationContext();
         new Thread(() -> {
             // Let pkgd return the command result to Sileo before ending its guest process.
             android.os.SystemClock.sleep(250);
-            if (!Kernel.restartPhoneIfCurrent(app, boot)) return;
-            activity.runOnUiThread(() -> {
-                if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
-            });
+            // Verify and discard leave the requesting guest running. Wait off
+            // the UI thread, then let Kernel recheck which boot owns the request.
+            try (BackupAccess.Writer admission = BackupAccess.phone.awaitReboot()) {
+                if (admission == null || !Kernel.restartPhoneIfCurrent(app, request)) return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            // The activity can also change after the claim while iOS stops.
+            activity.runOnUiThread(MainActivity::reconnectAfterPackageReboot);
         }, "package guest reboot").start();
     }
 

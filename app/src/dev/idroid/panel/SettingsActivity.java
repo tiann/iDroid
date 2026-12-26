@@ -2408,7 +2408,7 @@ public final class SettingsActivity extends Activity {
                 .setPositiveButton(R.string.settings_serial_restart_now, (dialog, which) -> {
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
-                        Kernel.restart(app);
+                        if (!Kernel.restart(app)) return;
                         runOnUiThread(() -> {
                             startActivity(new android.content.Intent(app, MainActivity.class)
                                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
@@ -2439,7 +2439,8 @@ public final class SettingsActivity extends Activity {
     }
 
     private void shutdownAll() {
-        if (shuttingDown) return;
+        // The reservation lasts through the delayed killProcess, even on recreation.
+        if (shuttingDown || !DownloadService.beginChange(this)) return;
         shuttingDown = true;
         LocationLink.stop(this);
         new Thread(() -> {
@@ -2461,6 +2462,7 @@ public final class SettingsActivity extends Activity {
      * firmware is downloaded or installed: that is the current device's.
      */
     private void switchTo(Device d) {
+        if (DownloadService.blocked(this)) return;
         if (DownloadService.running()) {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
@@ -2471,14 +2473,14 @@ public final class SettingsActivity extends Activity {
                         : getString(R.string.settings_device_switch_detail, Device.current(this).name))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    if (!DownloadService.beginChange(this)) return;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
                         Kernel.switchTo(app, d);
                         runOnUiThread(() -> {
-                            startActivity(new android.content.Intent(app, MainActivity.class)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                            finish();
+                            DownloadService.endChange();
+                            MainActivity.relaunchForDevice(app);
+                            if (!isFinishing() && !isDestroyed()) finish();
                         });
                     }, "switch device").start();
                 })
@@ -2522,6 +2524,8 @@ public final class SettingsActivity extends Activity {
         Dialogs.danger(Dialogs.builder(this)
                 .setTitle(getString(R.string.settings_delete_system_confirm, d.system, d.name))
                 .setMessage(getString(R.string.settings_delete_system_confirm_detail, d.name)
+                        + (d == Device.PHONE && new java.io.File(getFilesDir(), "iphone-backup/saved").isDirectory()
+                            ? "\n\n" + getString(R.string.settings_delete_saved_phone_data) : "")
                         + (now ? "\n\n" + getString(R.string.settings_delete_system_running, d.name) : ""))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
@@ -2530,6 +2534,7 @@ public final class SettingsActivity extends Activity {
                         android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
+                    if (!DownloadService.beginChange(this)) return;
                     deleting = true;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
@@ -2544,6 +2549,7 @@ public final class SettingsActivity extends Activity {
                         }
                         final boolean all = moved;
                         runOnUiThread(() -> {
+                            DownloadService.endChange();
                             if (now) {
                                 // The app opens again at the guide's firmware step: this device went
                                 // through the steps before it already. A root that could not be moved

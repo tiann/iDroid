@@ -51,6 +51,7 @@ final class GuestAirDrop {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FileObserver watch;
     private Object watched;  // the directory that watch looks at: a new system has its own
+    private long generation = -1;
 
     private GuestAirDrop(Context c, File dir) {
         context = c;
@@ -66,11 +67,28 @@ final class GuestAirDrop {
             Context app = c.getApplicationContext();
             instance = new GuestAirDrop(app, new File(Device.PHONE.home(app),
                     "root/private/var/mobile/Library/Caches/dev.idroid.airdrop"));
-            instance.handler.post(() -> FirmwareInstall.deleteTree(instance.dir));  // what an earlier run left
         }
-        instance.handler.post(() -> {
-            instance.watch();
-            writeStrings(instance.context, instance.dir);
+        long current = BackupAccess.phone.generation();
+        instance.handler.post(() -> instance.attach(current));
+    }
+
+    private static void withGuest(long current, Runnable task) {
+        try (BackupAccess.Writer writer = BackupAccess.phone.writeForGuest(current)) {
+            if (writer != null) task.run();
+        }
+    }
+
+    private void attach(long current) {
+        withGuest(current, () -> {
+            if (generation != current) {
+                unwatch();
+                // Never replay a share left by an earlier run or restored from an archive.
+                FirmwareInstall.deleteTree(dir);
+                if (dir.exists()) return;
+                generation = current;
+            }
+            watch();
+            writeStrings(context, dir);
         });
     }
 
@@ -125,13 +143,17 @@ final class GuestAirDrop {
             Log.w(TAG, "no directory for AirDrop");
             return;
         }
+        long current = generation;
         watch = new FileObserver(dir.getPath(),
                 FileObserver.MOVED_TO | FileObserver.DELETE_SELF | FileObserver.MOVE_SELF) {
             @Override
             public void onEvent(int event, String path) {
                 if ((event & (FileObserver.DELETE_SELF | FileObserver.MOVE_SELF)) != 0)
                     handler.post(() -> gone(this));
-                else if (path != null && path.startsWith("send-")) handler.post(() -> send(path));
+                else if (path != null && path.startsWith("send-"))
+                    handler.post(() -> {
+                        if (watch == this) withGuest(current, () -> send(path));
+                    });
             }
         };
         watch.startWatching();
@@ -178,18 +200,27 @@ final class GuestAirDrop {
         }
         try {
             Intent intent = intent(share);
+            long current = generation;
             ui.post(() -> {
-                boolean opened = open(panel, intent);
-                handler.post(() -> answer(share, opened));
+                boolean opened;
+                try (BackupAccess.Writer writer = BackupAccess.phone.writeForGuest(current)) {
+                    opened = writer != null && open(panel, intent);
+                }
+                handler.post(() -> {
+                    // This cache belongs to Android, even if the guest changed
+                    // before launch or while the reply was queued.
+                    if (!opened) FirmwareInstall.deleteTree(share);
+                    withGuest(current, () -> answer(share, opened));
+                });
             });
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "AirDrop: " + e);
+            FirmwareInstall.deleteTree(share);
             answer(share, false);
         }
     }
 
     private void answer(File share, boolean opened) {
-        if (!opened) FirmwareInstall.deleteTree(share);
         try {
             new File(dir, share.getName() + (opened ? ".opened" : ".failed")).createNewFile();
         } catch (IOException e) {  // iOS stops waiting by itself

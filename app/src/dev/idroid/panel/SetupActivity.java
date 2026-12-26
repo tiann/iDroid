@@ -314,24 +314,18 @@ public final class SetupActivity extends Activity {
      * a firmware is downloaded or installed: that is the current device's.
      */
     private void choose(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (switching) return;
+        if (switching || !DownloadService.beginChange(this)) return;
         switching = true;
         render();  // Start and the rows wait
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
             Kernel.switchTo(app, d);
             runOnUiThread(() -> {
+                DownloadService.endChange();
                 switching = false;
-                if (isFinishing() || isDestroyed()) return;
-                if (!Setup.needed(app)) {  // set up already: the app opens as it
-                    startActivity(new Intent(app, MainActivity.class)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                } else {
+                if (!Setup.needed(app) || isChangingConfigurations()) {
+                    MainActivity.relaunchForDevice(app);
+                } else if (!isFinishing() && !isDestroyed()) {
                     render();
                 }
             });
@@ -802,7 +796,8 @@ public final class SetupActivity extends Activity {
                     main.postDelayed(this::render, 100);
                 });
                 button(body, getString(R.string.firmware_delete), v -> {
-                    if (!DownloadService.running()) FirmwareDownload.delete(this);
+                    if (device == Device.current(this) && !DownloadService.running() && !DownloadService.blocked(this))
+                        FirmwareDownload.delete(this);
                     render();
                 });
             }
@@ -852,12 +847,14 @@ public final class SetupActivity extends Activity {
      * so, and the download starts from nothing next time. Not while it runs: pause it first.
      */
     private void cancelDownload() {
+        Device device = Device.current(this);
         Dialogs.danger(Dialogs.builder(this)
                 .setTitle(getString(R.string.firmware_cancel))
                 .setMessage(getString(R.string.firmware_cancel_detail, Setup.bytes(FirmwareDownload.have(this))))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.firmware_cancel_confirm, (dialog, which) -> {
-                    if (!DownloadService.running()) FirmwareDownload.delete(this);
+                    if (device == Device.current(this) && !DownloadService.running() && !DownloadService.blocked(this))
+                        FirmwareDownload.delete(this);
                     render();
                 })
                 .show());

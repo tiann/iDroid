@@ -23,6 +23,19 @@ public final class SendToAndroidStateTest {
     }
 
     public static void main(String[] args) {
+        // Copy A still has a file settling at time 20. Advancing B to 80
+        // must not skip it, or lose A's already exported records on rollback.
+        SendToAndroidState.DownloadKeys first = new SendToAndroidState.DownloadKeys("PHONE", "");
+        SendToAndroidState.DownloadKeys next = new SendToAndroidState.DownloadKeys("PHONE", "@second");
+        java.util.Map<String, Object> prefs = new java.util.HashMap<>();
+        prefs.put(first.since, SendToAndroidState.downloadMark(10, 30, 20));
+        prefs.put(first.done, setOf("sent\n5 30"));
+        prefs.put(next.since, SendToAndroidState.downloadMark(40, 80, Long.MAX_VALUE));
+        prefs.put(next.done, Collections.emptySet());
+        SendToAndroidState.DownloadKeys back = new SendToAndroidState.DownloadKeys("PHONE", "");
+        check("legacy keys", "downloads-since:PHONE".equals(back.since) && "downloads-done:PHONE".equals(back.done));
+        check("rollback admits the settling file", Long.valueOf(19).equals(prefs.get(back.since)));
+        check("rollback retains completed files", setOf("sent\n5 30").equals(prefs.get(back.done)));
         File a = new File("/root/group-a/File Provider Storage");
         File b = new File("/root/group-b/File Provider Storage");
 

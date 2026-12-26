@@ -113,6 +113,12 @@ final class Installer {
         });
     }
 
+    private static boolean backupBusy(Context c, Device device) {
+        if (device != Device.PHONE || !BackupAccess.phone.busy()) return false;
+        toast(c, c.getString(R.string.phone_backup_busy));
+        return true;
+    }
+
     /** Serialize extraction and cleanup on the same worker, even for multi-file shares. */
     static void handle(Activity activity, Intent intent) {
         if (intent == null || !ACTION.equals(intent.getAction()) || intent.getClipData() == null) return;
@@ -120,6 +126,8 @@ final class Installer {
         // 固定选择时的系统目录。排队期间切换设备不会把安装包投递给另一个系统。
         Device device = Device.current(app);
         if (!device.supportsIpa()) return;
+        // A URI selected for this volume must not wait behind a restore and land in the next.
+        if (backupBusy(activity, device)) return;
         File home = device.home(app);
         ClipData clip = intent.getClipData();
         run(home, () -> {
@@ -223,6 +231,7 @@ final class Installer {
                             .setNegativeButton(android.R.string.cancel, null);
                     if (installed) {
                         dialog.setPositiveButton(R.string.helper_remove, (d, i) -> {
+                            if (backupBusy(activity, device)) return;
                             if (!signal(new File(new InstallJobs(home).inbox, ".wake"), (byte)'U'))
                                 toast(activity, activity.getString(R.string.helper_offline));
                         });
@@ -251,6 +260,7 @@ final class Installer {
 
     private static void installHelper(Context context, Device device) {
         Context c = context.getApplicationContext();
+        if (backupBusy(c, device)) return;
         run(device.home(c), () -> {
             File inbox = new InstallJobs(device.home(c)).inbox;
             // Use the IPA worker's staging names so recovery can reclaim interrupted copies.

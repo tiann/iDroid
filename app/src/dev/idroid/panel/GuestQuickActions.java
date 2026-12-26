@@ -235,9 +235,10 @@ final class GuestQuickActions {
         close();
         Context app = activity.getApplicationContext();
         new Thread(() -> {
-            Kernel.restartPhone(app);
+            boolean restarted = Kernel.restartPhone(app);
             activity.runOnUiThread(() -> {
-                if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+                restarting = false;
+                if (restarted && !activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
             });
         }, "restart guest").start();
     }

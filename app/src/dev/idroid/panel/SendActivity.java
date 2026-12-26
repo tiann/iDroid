@@ -6,8 +6,6 @@ import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.widget.Toast;
 
 import java.io.File;
@@ -48,27 +46,35 @@ public final class SendActivity extends Activity {
             finish();
             return;
         }
-        File storage = IosFiles.localStorage(this);
-        if (storage == null) {
-            Toast.makeText(this, R.string.send_no_files_app, Toast.LENGTH_LONG).show();
-            finish();
+        Device device = Device.current(this);
+        // Admit before dispatch so a delayed copy cannot land on a restored volume.
+        BackupAccess.Writer writer = device == Device.PHONE ? BackupAccess.phone.write() : null;
+        if (device == Device.PHONE && writer == null) {
+            done(getString(R.string.phone_backup_busy));
             return;
         }
-        // Read while this activity lives: the permission to read the files is its.
-        Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
-            File dir = new File(storage, getString(R.string.send_folder));
-            dir.mkdirs();
-            IosFiles.shared(dir);
-            int done = 0;
-            for (Uri u : files) if (copy(u, dir)) done++;
-            int n = done;
-            main.post(() -> {
-                Toast.makeText(this, getResources().getQuantityString(R.plurals.send_files_done, n, n, files.size()),
-                        Toast.LENGTH_LONG).show();
-                finish();
-            });
+            try (BackupAccess.Writer held = writer) {
+                File storage = IosFiles.localStorage(this, device);
+                if (storage == null) {
+                    done(getString(R.string.send_no_files_app));
+                    return;
+                }
+                File dir = new File(storage, getString(R.string.send_folder));
+                dir.mkdirs();
+                IosFiles.shared(dir);
+                int n = 0;
+                for (Uri u : files) if (copy(u, dir)) n++;
+                done(getResources().getQuantityString(R.plurals.send_files_done, n, n, files.size()));
+            }
         }, "send").start();
+    }
+
+    private void done(String message) {
+        runOnUiThread(() -> {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            finish();
+        });
     }
 
     private boolean copy(Uri u, File dir) {
