@@ -2873,15 +2873,46 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
+namespace {
+
+bool parse_uuid_36(const std::string& s, uint8_t out[16]) {
+  if (s.size() != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  size_t si = 0;
+  for (size_t i = 0; i < 16; ++i) {
+    if (s[si] == '-') ++si;
+    int hi = hex(s[si++]), lo = hex(s[si++]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool resolve_apfs_volume_uuid(const char* bsd, uint8_t out[16]) {
+  if (!bsd || !bsd[0]) return false;
+  std::string uuid_str;
+  if (!iokit::apfs_volume(bsd, nullptr, &uuid_str)) return false;
+  return parse_uuid_36(uuid_str, out);
+}
+
+}  // namespace
+
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  set_volume_uuid_resolver(resolve_apfs_volume_uuid);
 }
 
 void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
+  reset_volume_uuid_cache_after_fork();
   for (auto& s : g_ulock_stripes) {
     new (&s.lock) Lock();
     s.total.store(0, std::memory_order_relaxed);
@@ -4617,6 +4648,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                     return Sys::fail(d::ENOTSUP_);
                 }
               }
+            }
+          }
+        }
+        if (args[2]) {
+          // sandbox_query_approval_policy_for_path passes SYSCALL_CHECK_POLICY (call 2) with
+          // bit 28 set in args[5], an output buffer in args[8], and an in/out length pointer in
+          // args[9]. Report no approval category (*len = 0) so libsystem_sandbox yields NULL
+          // instead of strdup("") (which makes QuickLookSupport deny Finder thumbnails/previews).
+          uint64_t ext[5] = {};  // args[5..9]: {flags, ..., approval_buf, &approval_len}
+          if (copy_in(ext, a[2] + 5 * sizeof(uint64_t), sizeof ext) &&
+              (ext[0] & sandbox::kSandboxCheckApprovalPolicyFlag) != 0 && ext[3] && ext[4]) {
+            uint64_t cap = 0;
+            if (copy_in(&cap, ext[4], sizeof cap) &&
+                sandbox::is_approval_policy_query(ext[0], ext[3], ext[4], cap) &&
+                vm::range_in_guest(ext[3], cap)) {
+              uint8_t nul = 0;
+              uint64_t zero = 0;
+              if (!copy_out(ext[3], &nul, sizeof nul) || !copy_out(ext[4], &zero, sizeof zero))
+                return Sys::fail(d::EFAULT_);
             }
           }
         }
