@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/memfd.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -210,6 +212,131 @@ void test_pagemap_and_fallback() {
   check(cancelled.cancelled && ctx.advised.empty(), "cancelled flag prevents any advise calls");
 }
 
+void test_warm_memfd_ranges() {
+  using namespace idroid::swap_warm;
+  static constexpr size_t kPages = 16;
+  static constexpr uint64_t kBase = 0x50000000ULL;
+  struct MockMemfd {
+    // 16 pages (64 KiB) virtual memfd:
+    // page 0: hole
+    // page 1: resident (allocated, mincore=1)
+    // page 2, 3: swapped (allocated, mincore=0)
+    // page 4, 5: punched hole
+    // page 6: swapped (allocated, mincore=0)
+    // page 7..15: hole (outside or unallocated)
+    bool allocated[kPages] = {
+        false, true, true, true, false, false, true, false,
+        false, false, false, false, false, false, false, false,
+    };
+    uint8_t resident[kPages] = {
+        0, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    bool fail_mincore = false;
+    bool einval_populate = false;
+    std::vector<std::tuple<uint64_t, uint64_t, int>> advised;
+  } m;
+
+  MemfdSeams seams{};
+  seams.ctx = &m;
+  seams.seek_data = [](int, uint64_t off, void* raw) -> int64_t {
+    auto* c = static_cast<MockMemfd*>(raw);
+    for (size_t p = static_cast<size_t>(off / 4096); p < kPages; ++p) {
+      if (c->allocated[p]) return static_cast<int64_t>(p * 4096);
+    }
+    errno = ENXIO;
+    return -1;
+  };
+  seams.seek_hole = [](int, uint64_t off, void* raw) -> int64_t {
+    auto* c = static_cast<MockMemfd*>(raw);
+    for (size_t p = static_cast<size_t>(off / 4096); p < kPages; ++p) {
+      if (!c->allocated[p]) return static_cast<int64_t>(p * 4096);
+    }
+    return static_cast<int64_t>(kPages * 4096);
+  };
+  seams.mincore_fn = [](uint64_t addr, uint64_t len, uint8_t* vec, void* raw) -> int {
+    auto* c = static_cast<MockMemfd*>(raw);
+    if (c->fail_mincore) {
+      errno = ENOMEM;
+      return -1;
+    }
+    const size_t start = static_cast<size_t>((addr - kBase) / 4096);
+    const size_t n = static_cast<size_t>(len / 4096);
+    for (size_t i = 0; i < n; ++i) vec[i] = c->resident[start + i];
+    return 0;
+  };
+  seams.advise = [](uint64_t lo, uint64_t len, int advice, void* raw) -> int {
+    auto* c = static_cast<MockMemfd*>(raw);
+    if (advice == kMadvPopulateRead && c->einval_populate) {
+      errno = EINVAL;
+      return -1;
+    }
+    c->advised.emplace_back(lo, len, advice);
+    return 0;
+  };
+  seams.yield_fn = [](void*) {};
+
+  Config cfg{};
+  cfg.page_size = 4096;
+  cfg.max_warm_bytes = 64ULL << 10;
+  cfg.max_chunk_bytes = 64ULL << 10;
+  std::atomic<bool> cancel{false};
+
+  // Live surface spans pages 0..8 (32 KiB): must populate ONLY swapped pages 2..4 and 6..7,
+  // skipping page 0 (hole), page 1 (resident), pages 4..6 (punched hole), and page 7 (hole).
+  std::vector<MemfdRange> ranges = {{0, 8 * 4096}};
+  const Stats st = warm_memfd_ranges(99, kBase, kPages * 4096, ranges, cfg, &cancel, seams);
+  check(!st.cancelled && !st.unsupported && st.bytes_advised == 3 * 4096 && m.advised.size() == 2,
+        "warm_memfd_ranges populates ONLY allocated non-resident pages, skipping resident and sparse/punched holes");
+  if (m.advised.size() == 2) {
+    check(m.advised[0] == std::make_tuple(kBase + 2 * 4096, 2 * 4096ULL, kMadvPopulateRead),
+          "first memfd swap run covers pages 2-3");
+    check(m.advised[1] == std::make_tuple(kBase + 6 * 4096, 1 * 4096ULL, kMadvPopulateRead),
+          "second memfd swap run covers page 6 after punched hole");
+  }
+
+  // Respects max_warm_bytes cap.
+  m.advised.clear();
+  cfg.max_warm_bytes = 4096;
+  const Stats capped = warm_memfd_ranges(99, kBase, kPages * 4096, ranges, cfg, &cancel, seams);
+  check(capped.bytes_advised == 4096, "warm_memfd_ranges enforces max_warm_bytes cap");
+
+  // mincore failure never falls back to blind populate.
+  m.advised.clear();
+  cfg.max_warm_bytes = 64ULL << 10;
+  m.fail_mincore = true;
+  const Stats mc_fail = warm_memfd_ranges(99, kBase, kPages * 4096, ranges, cfg, &cancel, seams);
+  check(mc_fail.bytes_advised == 0 && m.advised.empty(), "warm_memfd_ranges skips populate when mincore fails");
+
+  // Real kernel memfd smoke test: confirm sparse holes remain unallocated (st_blocks unchanged).
+#ifdef SYS_memfd_create
+  const int mfd = static_cast<int>(syscall(SYS_memfd_create, "memwarmtest-surfaces", MFD_CLOEXEC));
+  if (mfd >= 0) {
+    const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    const uint64_t total = static_cast<uint64_t>(ps) * 64;
+    if (ftruncate(mfd, static_cast<off_t>(total)) == 0) {
+      void* map = mmap(nullptr, static_cast<size_t>(total), PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_NORESERVE, mfd, 0);
+      if (map != MAP_FAILED) {
+        // Touch only pages 4 and 5, leaving pages 0..3 and 6..63 as sparse holes.
+        static_cast<volatile uint8_t*>(map)[4 * ps] = 0x5a;
+        static_cast<volatile uint8_t*>(map)[5 * ps] = 0xa5;
+        struct stat st_before {};
+        struct stat st_after {};
+        check(fstat(mfd, &st_before) == 0, "fstat memfd before warm");
+        const std::vector<MemfdRange> live_ranges = {{0, total}};
+        const Stats live_st = warm_memfd_ranges(mfd, reinterpret_cast<uint64_t>(map), total, live_ranges);
+        check(fstat(mfd, &st_after) == 0, "fstat memfd after warm");
+        check(!live_st.cancelled && !live_st.unsupported && st_after.st_blocks == st_before.st_blocks,
+              "real kernel warm_memfd_ranges never materializes sparse memfd holes");
+        munmap(map, static_cast<size_t>(total));
+      }
+    }
+    close(mfd);
+  }
+#endif
+}
+
 void write_bytes(const std::string& path, size_t n) {
   int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   check(fd >= 0, ("create " + path).c_str());
@@ -278,6 +405,7 @@ void test_cache_warm_and_visibility() {
     bool block_swap_until_cancel = false;
     bool in_swap = false;
     int swap_calls = 0;
+    int surface_calls = 0;
     int cache_calls = 0;
     int done_count = 0;
     MemWarm::Reason last_reason = MemWarm::Reason::kStart;
@@ -326,6 +454,20 @@ void test_cache_warm_and_visibility() {
     }
     return s;
   };
+  hooks.warm_surfaces = [](const std::atomic<bool>* c, void* raw) {
+    auto* h = static_cast<WorkerHarness*>(raw);
+    idroid::swap_warm::Stats s{};
+    {
+      std::lock_guard<std::mutex> hold(h->mu);
+      ++h->surface_calls;
+    }
+    if (c && c->load(std::memory_order_relaxed)) {
+      s.cancelled = true;
+    } else {
+      s.bytes_advised = 8192;
+    }
+    return s;
+  };
   hooks.warm_cache = [](const std::string& d, const MemWarm::Policy& p,
                         const std::atomic<bool>* c, void* raw) {
     auto* h = static_cast<WorkerHarness*>(raw);
@@ -354,7 +496,7 @@ void test_cache_warm_and_visibility() {
     warm.trigger_start();
     check(harness.wait_done(1), "worker completed start warm pass");
     check(harness.last_reason == MemWarm::Reason::kStart && !harness.last_cancelled &&
-              harness.swap_calls == 0 && harness.cache_calls == 1,
+              harness.swap_calls == 0 && harness.surface_calls == 0 && harness.cache_calls == 1,
           "start pass warms cache only and completes cleanly");
 
     // 2. Short hide (< 3 s) ignored.
@@ -375,8 +517,8 @@ void test_cache_warm_and_visibility() {
     check(!warm.on_visibility(false, t0 + std::chrono::seconds(10)), "hide during resume cancels in-flight pass");
     check(harness.wait_done(2), "in-flight resume pass exited promptly on cancel");
     check(harness.last_reason == MemWarm::Reason::kResume && harness.last_cancelled &&
-              harness.swap_calls == 1 && harness.cache_calls == 1,
-          "cancelled resume pass skipped cache warm and reported cancelled");
+              harness.swap_calls == 1 && harness.surface_calls == 0 && harness.cache_calls == 1,
+          "cancelled resume pass skipped surface and cache warm and reported cancelled");
 
     // 4. Retry immediately after next >= 3 s hide (still inside 10 s window from t0+9s):
     //    must succeed because cancelled pass did not stamp cooldown.
@@ -389,8 +531,8 @@ void test_cache_warm_and_visibility() {
           "cancelled pass did not consume cooldown; retry triggers resume");
     check(harness.wait_done(3), "retry resume pass completed cleanly");
     check(harness.last_reason == MemWarm::Reason::kResume && !harness.last_cancelled &&
-              harness.swap_calls == 2 && harness.cache_calls == 2,
-          "completed resume pass ran both swap and cache warming");
+              harness.swap_calls == 2 && harness.surface_calls == 1 && harness.cache_calls == 2,
+          "completed resume pass ran swap, live-surface, and cache warming");
 
     // 5. Completed pass stamped cooldown at t0 + 14 s: another >= 3 s hide/show at t0 + 20 s
     //    must be suppressed, while t0 + 25 s (after 10 s cooldown) must trigger again.
@@ -405,8 +547,8 @@ void test_cache_warm_and_visibility() {
     check(warm.on_visibility(true, t0 + std::chrono::seconds(25)),
           "resume after 10 s cooldown triggers worker again");
     check(harness.wait_done(4), "post-cooldown resume pass completed");
-    check(harness.swap_calls == 3 && harness.cache_calls == 3,
-          "post-cooldown resume ran full swap + cache pass");
+    check(harness.swap_calls == 3 && harness.surface_calls == 2 && harness.cache_calls == 3,
+          "post-cooldown resume ran full swap + surface + cache pass");
     warm.stop();
   }
 
@@ -440,6 +582,7 @@ int main() {
   test_parse_smaps();
   test_collect_swap_runs();
   test_pagemap_and_fallback();
+  test_warm_memfd_ranges();
   test_cache_warm_and_visibility();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;

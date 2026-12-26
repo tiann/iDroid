@@ -16,8 +16,9 @@
 //   order (pipeline answers -> VkPipelineCache blob -> youngest g<N> renders -> translations);
 // - on foreground resume (after being hidden for >= kMinHiddenMs): cancels immediately if hidden
 //   again, otherwise warms gpu-host's private swapped-out pages (exact PM_SWAP runs via
-//   swap_warm.h; shared memfds are excluded because Linux clears shmem PTEs on swap) and
-//   re-warms the GPU disk cache files.
+//   swap_warm.h), swapped pages of live IOSurface blocks inside /memfd:idroid-surfaces (via
+//   SEEK_DATA/SEEK_HOLE + mincore so sparse holes are never zero-filled), and re-warms the GPU
+//   disk cache files.
 #pragma once
 
 #include <dirent.h>
@@ -59,13 +60,20 @@ class MemWarm {
     uint64_t max_cache_files = 8192;
     uint64_t max_cache_bytes = 128ULL << 20;
     uint64_t max_single_file_bytes = 64ULL << 20;
+    uint64_t max_surface_warm_bytes = 64ULL << 20;
   };
 
   using Clock = std::chrono::steady_clock;
 
+  // Snapshot callback supplied by Host: fills live surface [offset, length] ranges in priority
+  // order inside the owned surface-RAM memfd. Returns false when in-place surfaces are inactive.
+  using SurfaceProvider = bool (*)(void* ctx, int* fd, uint64_t* base, uint64_t* size,
+                                   std::vector<idroid::swap_warm::MemfdRange>* out);
+
   // Optional test hooks; null members fall back to production implementations.
   struct Hooks {
     idroid::swap_warm::Stats (*warm_swap)(const std::atomic<bool>* cancel, void* ctx) = nullptr;
+    idroid::swap_warm::Stats (*warm_surfaces)(const std::atomic<bool>* cancel, void* ctx) = nullptr;
     CacheStats (*warm_cache)(const std::string& cache_dir, const Policy& policy,
                              const std::atomic<bool>* cancel, void* ctx) = nullptr;
     Clock::time_point (*now_fn)(void* ctx) = nullptr;
@@ -77,6 +85,12 @@ class MemWarm {
   MemWarm(void (*say)(const char* fmt, ...), Policy policy) : say_(say), policy_(policy) {}
   MemWarm(void (*say)(const char* fmt, ...), Policy policy, Hooks hooks)
       : say_(say), policy_(policy), hooks_(hooks) {}
+
+  void set_surface_provider(SurfaceProvider provider, void* ctx) {
+    std::lock_guard<std::mutex> hold(lock_);
+    surface_provider_ = provider;
+    surface_provider_ctx_ = ctx;
+  }
 
   ~MemWarm() { stop(); }
 
@@ -288,11 +302,36 @@ class MemWarm {
 
       const auto t0 = now_time();
       idroid::swap_warm::Stats swap_stats{};
+      idroid::swap_warm::Stats surface_stats{};
       if (reason == Reason::kResume) {
         // Pull back gpu-host's own private swapped pages first so Vulkan/reims-vgpu hot
         // structures are resident before the user opens an app.
         swap_stats = hooks_.warm_swap ? hooks_.warm_swap(&cancel_, hooks_.ctx)
                                       : idroid::swap_warm::warm_swapped_pages({}, &cancel_);
+        if (!cancel_.load(std::memory_order_relaxed)) {
+          if (hooks_.warm_surfaces) {
+            surface_stats = hooks_.warm_surfaces(&cancel_, hooks_.ctx);
+          } else {
+            SurfaceProvider provider = nullptr;
+            void* pctx = nullptr;
+            {
+              std::lock_guard<std::mutex> hold(lock_);
+              provider = surface_provider_;
+              pctx = surface_provider_ctx_;
+            }
+            if (provider) {
+              int sfd = -1;
+              uint64_t sbase = 0, ssize = 0;
+              std::vector<idroid::swap_warm::MemfdRange> ranges;
+              if (provider(pctx, &sfd, &sbase, &ssize, &ranges) && !ranges.empty()) {
+                idroid::swap_warm::Config scfg;
+                scfg.max_warm_bytes = policy_.max_surface_warm_bytes;
+                surface_stats =
+                    idroid::swap_warm::warm_memfd_ranges(sfd, sbase, ssize, ranges, scfg, &cancel_);
+              }
+            }
+          }
+        }
       }
       CacheStats cache_stats{};
       if (!cancel_.load(std::memory_order_relaxed)) {
@@ -302,21 +341,23 @@ class MemWarm {
       const auto t1 = now_time();
       const auto elapsed_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-      const bool was_cancelled = swap_stats.cancelled || cache_stats.cancelled ||
-                                 cancel_.load(std::memory_order_relaxed);
+      const bool was_cancelled = swap_stats.cancelled || surface_stats.cancelled ||
+                                 cache_stats.cancelled || cancel_.load(std::memory_order_relaxed);
       if (reason == Reason::kResume && !was_cancelled) {
         std::lock_guard<std::mutex> hold(lock_);
         last_resume_ = t1;
         has_last_resume_ = true;
       }
 
-      if (say_ && (cache_stats.files > 0 || swap_stats.bytes_advised > 0)) {
-        say_("warm (%s%s): %llu cache files (%.1f MiB readahead), %.1f MiB swap populated in %lld ms",
+      if (say_ && (cache_stats.files > 0 || swap_stats.bytes_advised > 0 ||
+                   surface_stats.bytes_advised > 0)) {
+        say_("warm (%s%s): %llu cache files (%.1f MiB readahead), %.1f MiB swap + %.1f MiB surfaces populated in %lld ms",
              reason == Reason::kStart ? "start" : "resume",
              was_cancelled ? ", cancelled" : "",
              static_cast<unsigned long long>(cache_stats.files),
              static_cast<double>(cache_stats.bytes) / (1024.0 * 1024.0),
              static_cast<double>(swap_stats.bytes_advised) / (1024.0 * 1024.0),
+             static_cast<double>(surface_stats.bytes_advised) / (1024.0 * 1024.0),
              static_cast<long long>(elapsed_ms));
       }
       if (hooks_.on_pass_done) {
@@ -328,6 +369,8 @@ class MemWarm {
   void (*say_)(const char* fmt, ...) = nullptr;
   Policy policy_;
   Hooks hooks_{};
+  SurfaceProvider surface_provider_ = nullptr;
+  void* surface_provider_ctx_ = nullptr;
   std::string cache_dir_;
   std::mutex lock_;
   std::condition_variable cv_;

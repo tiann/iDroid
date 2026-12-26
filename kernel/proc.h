@@ -291,6 +291,11 @@ bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_
 bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns);
 // Notify jetsam whether the Android panel is currently attached/visible.
 void set_panel_visible(bool visible);
+// Notify resident shell UI processes (e.g. SpringBoard) that the display panel resumed after
+// being hidden in the background so they can asynchronously warm their swapped-out pages.
+void notify_panel_resume();
+// Whether `path` is a persistent system UI shell that runs a sleeping resume-warm watcher.
+bool is_resume_warm_shell(const char* path);
 // What was shed, by path, so that one iOS starts again at once is not killed in a loop. The
 // extension that draws the wallpaper is in use while it shows: shed, it comes straight back, and
 // killing it every 20 s for as long as memory stays low costs its whole launch each time and

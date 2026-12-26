@@ -56,6 +56,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
+#include "swap_warm.h"
 #include "sysv_sem.h"
 #include "sysv_shm.h"
 #include "threads.h"
@@ -271,6 +272,8 @@ struct Table {
   int32_t next_pid;
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
   std::atomic<int64_t> panel_hidden_since_ns;  // steady_clock ns when last panel client disconnected (0 if visible)
+  std::atomic<bool> panel_hidden;              // shared cancel flag for shell resume-warm threads
+  std::atomic<uint32_t> panel_resume_gen;      // bumped and futex-woken on qualifying panel resume
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -291,6 +294,7 @@ struct Table {
 
 static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
 static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
+static_assert(std::atomic<bool>::is_always_lock_free);
 Table* g;
 int g_self = 0;  // slot (== task) of this process
 
@@ -1258,6 +1262,33 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
   return request.error;
 }
 
+static void* resume_warm_main(void*) {
+  pthread_setname_np(pthread_self(), "resume-warm");
+  (void)setpriority(PRIO_PROCESS, 0, 2);
+  if (!g) return nullptr;
+  uint32_t seen = g->panel_resume_gen.load(std::memory_order_acquire);
+  for (;;) {
+    shm::wait_raw(&g->panel_resume_gen, seen, -1);
+    seen = g->panel_resume_gen.load(std::memory_order_acquire);
+    if (g->panel_hidden.load(std::memory_order_acquire)) continue;
+    const auto t0 = std::chrono::steady_clock::now();
+    idroid::swap_warm::Config cfg;
+    cfg.max_warm_bytes = 128ULL << 20;
+    const auto st = idroid::swap_warm::warm_swapped_pages(cfg, &g->panel_hidden);
+    const bool cancelled = st.cancelled || g->panel_hidden.load(std::memory_order_acquire);
+    if (st.bytes_advised > 0) {
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+      logf("ikernel: shell resume warm%s: %.1f MiB swap populated in %lld ms",
+           cancelled ? " (cancelled)" : "",
+           static_cast<double>(st.bytes_advised) / (1024.0 * 1024.0),
+           static_cast<long long>(ms));
+    }
+  }
+  return nullptr;
+}
+
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
   // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
@@ -1635,6 +1666,18 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
       home_cores::owner = placement;
       pthread_detach(thread);
       ILOG(kFrames, "home-cores: watching for the first swap after a touch");
+    }
+  }
+  if (g && is_resume_warm_shell(resolved)) {
+    static std::atomic<pid_t> resume_warm_pid{0};
+    const pid_t me = getpid();
+    if (resume_warm_pid.exchange(me, std::memory_order_acq_rel) != me) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, resume_warm_main, nullptr) == 0) {
+        pthread_detach(thread);
+      } else {
+        resume_warm_pid.store(0, std::memory_order_release);
+      }
     }
   }
 
@@ -2109,13 +2152,30 @@ bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_
 void set_panel_visible(bool visible) {
   if (!g) return;
   if (visible) {
+    g->panel_hidden.store(false, std::memory_order_release);
     g->panel_hidden_since_ns.store(0, std::memory_order_release);
   } else {
+    g->panel_hidden.store(true, std::memory_order_release);
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
     g->panel_hidden_since_ns.store(now > 0 ? now : 1, std::memory_order_release);
   }
+}
+
+void notify_panel_resume() {
+  if (!g) return;
+  g->panel_resume_gen.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&g->panel_resume_gen);
+}
+
+bool is_resume_warm_shell(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view gp(path);
+  return gp == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" ||
+         gp == "/System/Library/CoreServices/Carousel.app/Carousel" ||
+         gp == "/Applications/PineBoard.app/PineBoard" ||
+         gp == "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer";
 }
 
 uint64_t ShedHistory::hash(const char* path) {

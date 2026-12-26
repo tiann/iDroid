@@ -449,6 +449,7 @@ class Host {
         if (ram_fd_ >= 0) close(ram_fd_);
         ram_fd_ = -1;
       } else {
+        ram_base_ = at;
         ram_size_ = surface_ram_bytes;
         ram_range.physical_address = kSurfaceRamBase;
         ram_range.physical_length = surface_ram_bytes;
@@ -549,6 +550,12 @@ class Host {
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
     apply_placement();
+    warm_.set_surface_provider(
+        [](void* ctx, int* fd, uint64_t* base, uint64_t* size,
+           std::vector<idroid::swap_warm::MemfdRange>* out) {
+          return static_cast<Host*>(ctx)->snapshot_live_surfaces(fd, base, size, out);
+        },
+        this);
     warm_.start();
     warm_.trigger_start();
     return true;
@@ -4044,6 +4051,7 @@ class Host {
          0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
+    shown_surface_hint_.store(surface, std::memory_order_relaxed);
     shown_seqno_ = seqno;
     return seqno;
   }
@@ -4187,7 +4195,45 @@ class Host {
   std::atomic<uint64_t> display_complete_{0};  // its completion ring's offset, 0 for none
   uint64_t display_consumed_ = 0;              // the service thread's count of that ring
 
+  bool snapshot_live_surfaces(int* fd, uint64_t* base, uint64_t* size,
+                              std::vector<idroid::swap_warm::MemfdRange>* out) {
+    if (!surfaces_in_place_ || ram_fd_ < 0 || !ram_base_ || !ram_size_ || !out) return false;
+    *fd = ram_fd_;
+    *base = reinterpret_cast<uint64_t>(ram_base_);
+    *size = ram_size_;
+    const uint32_t shown = shown_surface_hint_.load(std::memory_order_relaxed);
+    struct Entry {
+      uint32_t id;
+      uint64_t serial;
+      uint64_t off;
+      uint64_t len;
+    };
+    std::vector<Entry> live;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      live.reserve(surfaces_.size());
+      for (const auto& [id, b] : surfaces_) {
+        if (b.making || b.releasing || b.holds.empty() || !b.length) continue;
+        if (b.ram_offset >= ram_size_ || b.length > ram_size_ - b.ram_offset) continue;
+        live.push_back({id, b.serial, b.ram_offset, b.length});
+      }
+    }
+    if (live.empty()) return false;
+    // Presented surface first, then most recently created live surfaces.
+    std::sort(live.begin(), live.end(), [shown](const Entry& a, const Entry& b) {
+      const bool a_shown = (a.id == shown);
+      const bool b_shown = (b.id == shown);
+      if (a_shown != b_shown) return a_shown;
+      return a.serial > b.serial;
+    });
+    out->clear();
+    out->reserve(live.size());
+    for (const auto& e : live) out->push_back({e.off, e.len});
+    return true;
+  }
+
   int ram_fd_ = -1;        // the surface RAM's file
+  void* ram_base_ = nullptr;  // its permanent mmap in gpu-host
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
@@ -4219,6 +4265,7 @@ class Host {
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
+  std::atomic<uint32_t> shown_surface_hint_{0};  // lock-free hint for MemWarm surface priority
   uint64_t shown_seqno_ = 0;
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;

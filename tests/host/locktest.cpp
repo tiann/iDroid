@@ -721,6 +721,16 @@ int main() {
         printf("is_protected_daemon(idroid bridges): FAILED\n");
         failures++;
       }
+      if (!proc::is_resume_warm_shell("/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
+          !proc::is_resume_warm_shell("/System/Library/CoreServices/Carousel.app/Carousel") ||
+          !proc::is_resume_warm_shell("/Applications/PineBoard.app/PineBoard") ||
+          !proc::is_resume_warm_shell("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer") ||
+          proc::is_resume_warm_shell("/usr/libexec/backboardd") ||
+          proc::is_resume_warm_shell("/Applications/MobileSafari.app/MobileSafari") ||
+          proc::is_resume_warm_shell(nullptr)) {
+        printf("is_resume_warm_shell: FAILED\n");
+        failures++;
+      }
       // is_early_shed_idle_daemon: requires established kTracked, not kLaunching, not dirty,
       // and past kIdleAfterNs so freshly spawned/exec'd daemons are never killed during launch.
       {

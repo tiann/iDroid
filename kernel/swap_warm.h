@@ -4,9 +4,11 @@
 // private VMAs (anonymous heaps and private file-backed CoW segments) with pages pushed to swap
 // (e.g. by Android/OEM memory reclaimers such as HyperOS mimd), then uses /proc/self/pagemap
 // (bit 62, PM_SWAP) to populate only the exact swapped pages via madvise(MADV_POPULATE_READ),
-// without faulting untouched holes in sparse arenas. MAP_SHARED mappings (such as sparse /memfd:*
-// surface arenas) are explicitly excluded because Linux clears process PTEs when swapping shmem
-// pages, leaving pagemap unable to distinguish swapped shmem pages from unallocated sparse holes.
+// without faulting untouched holes in sparse arenas. MAP_SHARED mappings are excluded from the
+// generic smaps/pagemap walk because Linux clears process PTEs when swapping shmem pages; for
+// owned sparse memfds (such as gpu-host's /memfd:idroid-surfaces), warm_memfd_ranges() intersects
+// caller-supplied live surface ranges with SEEK_DATA/SEEK_HOLE and mincore() so only allocated,
+// non-resident (swapped) pages are populated without ever materializing sparse holes.
 // Falls back safely to high-density private anonymous VMAs if /proc/self/pagemap is unreadable.
 #pragma once
 
@@ -390,6 +392,215 @@ inline Stats warm_swapped_pages(const Config& cfg = {}, const std::atomic<bool>*
   const long ps = sysconf(_SC_PAGESIZE);
   if (ps > 0) c.page_size = static_cast<size_t>(ps);
   return warm_swapped_pages(c, cancel, defaults);
+}
+
+struct MemfdRange {
+  uint64_t offset = 0;
+  uint64_t length = 0;
+};
+
+struct MemfdSeams {
+  // Returns next allocated data offset >= off in fd, or -1 (errno == ENXIO when none).
+  int64_t (*seek_data)(int fd, uint64_t off, void* ctx) = nullptr;
+  // Returns next hole offset >= off in fd, or -1 on error.
+  int64_t (*seek_hole)(int fd, uint64_t off, void* ctx) = nullptr;
+  // Fills vec (1 byte/page, bit 0 = resident) for [addr, addr + len). Returns 0 on success.
+  int (*mincore_fn)(uint64_t addr, uint64_t len, uint8_t* vec, void* ctx) = nullptr;
+  int (*advise)(uint64_t lo, uint64_t len, int advice, void* ctx) = nullptr;
+  void (*yield_fn)(void* ctx) = nullptr;
+  void* ctx = nullptr;
+};
+
+inline int64_t sys_seek_data(int fd, uint64_t off, void*) {
+#ifdef SEEK_DATA
+  if (fd < 0 || off > static_cast<uint64_t>(INT64_MAX)) {
+    errno = EINVAL;
+    return -1;
+  }
+  return static_cast<int64_t>(lseek(fd, static_cast<off_t>(off), SEEK_DATA));
+#else
+  (void)fd;
+  (void)off;
+  errno = EINVAL;
+  return -1;
+#endif
+}
+
+inline int64_t sys_seek_hole(int fd, uint64_t off, void*) {
+#ifdef SEEK_HOLE
+  if (fd < 0 || off > static_cast<uint64_t>(INT64_MAX)) {
+    errno = EINVAL;
+    return -1;
+  }
+  return static_cast<int64_t>(lseek(fd, static_cast<off_t>(off), SEEK_HOLE));
+#else
+  (void)fd;
+  (void)off;
+  errno = EINVAL;
+  return -1;
+#endif
+}
+
+inline int sys_mincore(uint64_t addr, uint64_t len, uint8_t* vec, void*) {
+  return mincore(reinterpret_cast<void*>(addr), static_cast<size_t>(len), vec);
+}
+
+// Coalesce contiguous non-resident pages ((vec[i] & 1) == 0) starting at `chunk_va` into byte
+// ranges [lo, hi), split so no single range exceeds max_chunk.
+inline void collect_nonresident_runs(uint64_t chunk_va, const uint8_t* vec, size_t count,
+                                     size_t page_size, uint64_t max_chunk,
+                                     std::vector<std::pair<uint64_t, uint64_t>>* runs) {
+  if (!vec || !count || !page_size || !runs) return;
+  const uint64_t cap = max_chunk >= page_size ? max_chunk : page_size;
+  uint64_t run_lo = 0;
+  uint64_t run_hi = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const bool non_resident = (vec[i] & 1u) == 0;
+    const uint64_t va = chunk_va + static_cast<uint64_t>(i) * page_size;
+    if (non_resident) {
+      if (run_hi == va && (run_hi - run_lo) + page_size <= cap) {
+        run_hi = va + page_size;
+      } else {
+        if (run_hi > run_lo) runs->emplace_back(run_lo, run_hi);
+        run_lo = va;
+        run_hi = va + page_size;
+      }
+    } else if (run_hi > run_lo) {
+      runs->emplace_back(run_lo, run_hi);
+      run_lo = run_hi = 0;
+    }
+  }
+  if (run_hi > run_lo) runs->emplace_back(run_lo, run_hi);
+}
+
+// Warm swapped-out pages inside explicit live ranges of an owned shared memfd without
+// materializing unallocated sparse holes:
+// 1. SEEK_DATA / SEEK_HOLE walks the shmem xarray to find strictly allocated spans (present or
+//    swapped), skipping sparse and punched holes even when process PTEs have been cleared.
+// 2. mincore() filters out pages already resident in RAM, leaving only swapped-out pages.
+// 3. madvise(MADV_POPULATE_READ) populates only those exact swapped-out runs in bounded chunks.
+inline Stats warm_memfd_ranges(int fd, uint64_t base, uint64_t mapping_size,
+                               const std::vector<MemfdRange>& ranges, const Config& cfg,
+                               const std::atomic<bool>* cancel, const MemfdSeams& seams) {
+  Stats stats{};
+  const size_t page_size = cfg.page_size ? cfg.page_size : 4096;
+  const uint64_t max_chunk = std::max<uint64_t>(cfg.max_chunk_bytes, page_size);
+  if (!base || !mapping_size || ranges.empty() || cfg.max_warm_bytes == 0) return stats;
+  if (cancel && cancel->load(std::memory_order_relaxed)) {
+    stats.cancelled = true;
+    return stats;
+  }
+
+  auto seek_data_fn = seams.seek_data ? seams.seek_data : sys_seek_data;
+  auto seek_hole_fn = seams.seek_hole ? seams.seek_hole : sys_seek_hole;
+  auto mincore_fn = seams.mincore_fn ? seams.mincore_fn : sys_mincore;
+  auto advise_fn = seams.advise ? seams.advise : sys_advise;
+  auto yield_fn = seams.yield_fn ? seams.yield_fn : sys_yield;
+
+  constexpr size_t kBatchPages = 512;  // 2 MiB per mincore batch at 4 KiB pages
+  std::vector<uint8_t> vec(kBatchPages);
+  std::vector<std::pair<uint64_t, uint64_t>> runs;
+
+  for (const MemfdRange& r : ranges) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) {
+      stats.cancelled = true;
+      break;
+    }
+    if (stats.bytes_advised >= cfg.max_warm_bytes || stats.unsupported) break;
+    if (!r.length || r.offset >= mapping_size) continue;
+    const uint64_t clamped_len = std::min<uint64_t>(r.length, mapping_size - r.offset);
+    const uint64_t lo = (r.offset / page_size) * page_size;
+    const uint64_t raw_hi = r.offset + clamped_len;
+    uint64_t hi = ((raw_hi + page_size - 1) / page_size) * page_size;
+    if (hi > mapping_size) hi = (mapping_size / page_size) * page_size;
+    if (hi <= lo) continue;
+    ++stats.vmas_scanned;
+
+    uint64_t cursor = lo;
+    while (cursor < hi) {
+      if (cancel && cancel->load(std::memory_order_relaxed)) {
+        stats.cancelled = true;
+        break;
+      }
+      if (stats.bytes_advised >= cfg.max_warm_bytes || stats.unsupported) break;
+      errno = 0;
+      const int64_t data_at = seek_data_fn(fd, cursor, seams.ctx);
+      if (data_at < 0) {
+        if (errno != ENXIO) stats.unsupported = true;
+        break;
+      }
+      uint64_t dlo = (static_cast<uint64_t>(data_at) / page_size) * page_size;
+      if (dlo < cursor) dlo = cursor;
+      if (dlo >= hi) break;
+
+      errno = 0;
+      const int64_t hole_at = seek_hole_fn(fd, dlo, seams.ctx);
+      if (hole_at < 0) {
+        stats.unsupported = true;
+        break;
+      }
+      uint64_t dhi = std::min<uint64_t>(hi, static_cast<uint64_t>(hole_at));
+      dhi = ((dhi + page_size - 1) / page_size) * page_size;
+      if (dhi > hi) dhi = hi;
+      if (dhi <= dlo) {
+        cursor = dlo + page_size;
+        continue;
+      }
+
+      for (uint64_t at = dlo; at < dhi;) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+          stats.cancelled = true;
+          break;
+        }
+        if (stats.bytes_advised >= cfg.max_warm_bytes || stats.unsupported) break;
+        const uint64_t rem_pages = (dhi - at) / page_size;
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(rem_pages, kBatchPages));
+        if (!want) break;
+        const uint64_t batch_bytes = static_cast<uint64_t>(want) * page_size;
+        if (mincore_fn(base + at, batch_bytes, vec.data(), seams.ctx) != 0) {
+          // Never populate without confirming non-resident pages via mincore.
+          break;
+        }
+        runs.clear();
+        collect_nonresident_runs(base + at, vec.data(), want, page_size, max_chunk, &runs);
+        for (const auto& [rlo, rhi] : runs) {
+          if (cancel && cancel->load(std::memory_order_relaxed)) {
+            stats.cancelled = true;
+            break;
+          }
+          if (stats.bytes_advised >= cfg.max_warm_bytes) break;
+          uint64_t len = rhi - rlo;
+          if (len > cfg.max_warm_bytes - stats.bytes_advised) {
+            len = ((cfg.max_warm_bytes - stats.bytes_advised) / page_size) * page_size;
+            if (!len) break;
+          }
+          errno = 0;
+          const int rc = advise_fn(rlo, len, kMadvPopulateRead, seams.ctx);
+          if (rc == 0) {
+            stats.bytes_advised += len;
+            ++stats.ranges_advised;
+          } else if (errno == EINVAL) {
+            stats.unsupported = true;
+            break;
+          }
+          if (yield_fn) yield_fn(seams.ctx);
+        }
+        at += batch_bytes;
+      }
+      cursor = dhi;
+    }
+  }
+  return stats;
+}
+
+inline Stats warm_memfd_ranges(int fd, uint64_t base, uint64_t mapping_size,
+                               const std::vector<MemfdRange>& ranges,
+                               const Config& cfg = {}, const std::atomic<bool>* cancel = nullptr) {
+  MemfdSeams defaults{};
+  Config c = cfg;
+  const long ps = sysconf(_SC_PAGESIZE);
+  if (ps > 0) c.page_size = static_cast<size_t>(ps);
+  return warm_memfd_ranges(fd, base, mapping_size, ranges, c, cancel, defaults);
 }
 
 }  // namespace idroid::swap_warm

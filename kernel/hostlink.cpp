@@ -522,6 +522,7 @@ void* panel_resume_warm_main(void*) {
 }
 
 void start_panel_resume_warm() {
+  proc::notify_panel_resume();
   pthread_t warm_t;
   if (create_host_thread(&warm_t, nullptr, panel_resume_warm_main, nullptr) == 0) {
     pthread_detach(warm_t);
