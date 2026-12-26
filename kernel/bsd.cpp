@@ -4442,6 +4442,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
         // process enters a sandbox.
         proc::set_sandboxed();
+        sandbox::activate_pending_profile();
         return Sys::ok();
       }
       if (strcmp(policy, "Sandbox") == 0 && call == 2) {
