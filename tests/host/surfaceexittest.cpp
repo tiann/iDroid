@@ -48,6 +48,10 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_bytes;
   return true;
 }
+int open_surface_ram_signal_safe(bool* close_fd_out) {
+  if (close_fd_out) *close_fd_out = false;
+  return g_ram;
+}
 bool surface_gone(uint32_t) { return true; }
 bool surface_client_gone(uint64_t) { return true; }
 uint32_t released_surfaces(std::span<const uint32_t> ids) {
@@ -349,6 +353,43 @@ void gpu_host() {
   puts("ok the GPU host's holds and requests, and the video decoder's");
 }
 
+// A process killed or exiting while holding a temporary VM_COPY snapshot pin (pin_local_range)
+// must still have its surface references and RAM reclaimed on process exit.
+void snapshot_pin() {
+  for (int mode = 0; mode < 2; ++mode) {
+    const bool exits = (mode == 1);
+    int32_t* ids = static_cast<int32_t*>(
+        mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    Process c = start([&] {
+      int32_t pinned = 0;
+      for (int k = 0; k < kRoom; ++k) {
+        const Made m = create();
+        ids[k] = static_cast<int32_t>(m.id);
+        uint32_t pid_out = 0;
+        if (in_ram(m) &&
+            ios::pin_local_range(reinterpret_cast<uint64_t>(m.pixels), idroid::vm::kPage, &pid_out) &&
+            pid_out == m.id) {
+          ++pinned;
+        }
+      }
+      return pinned;
+    }, exits);
+    check(c.said == kRoom, "child pinned all surfaces in surface RAM");
+    if (exits) reap(c);
+    else end(c);
+    for (int k = 0; k < kRoom; ++k)
+      check(ids[k] > 0 && !exists(static_cast<uint32_t>(ids[k])),
+            "snapshot-pinned surface reclaimed after process end");
+    Made fresh[kRoom];
+    int in_ram_count = 0;
+    for (auto& s : fresh) in_ram_count += in_ram(s = create());
+    check(in_ram_count == kRoom, "all surface RAM slots reusable after snapshot-pinned process end");
+    for (auto& s : fresh) release(s.id);
+    munmap(ids, 4096);
+  }
+  puts("ok temporary snapshot pins reclaimed on process exit and SIGKILL");
+}
+
 // SIGKILL at any instant of taking and returning references. At most what each thread was in the
 // middle of stays behind, and a surface of the living process's never goes.
 int g_kills = 200;
@@ -432,7 +473,8 @@ int main(int argc, char** argv) {
   if (argc > 2) g_kills = atoi(argv[2]);
   const struct { const char* name; void (*run)(); } tests[] = {
       {"ended", ended_processes}, {"shared", shared_surfaces}, {"slot", reused_slot}, {"port", port_in_flight},
-      {"exec", exec_image}, {"fork", forked_child}, {"gpu", gpu_host}, {"random", random_kills}};
+      {"exec", exec_image}, {"fork", forked_child}, {"gpu", gpu_host}, {"snapshot_pin", snapshot_pin},
+      {"random", random_kills}};
   int failed = 0;
   for (const auto& t : tests) {
     if (argc > 1 && strcmp(argv[1], t.name)) continue;

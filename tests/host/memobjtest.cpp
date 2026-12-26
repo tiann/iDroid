@@ -16,9 +16,15 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
@@ -101,6 +108,132 @@ namespace path {
 static char g_shm_dir[256];
 const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
+
+namespace iosurface {
+struct MockSurface {
+  uint32_t id = 0;
+  uint64_t addr = 0;
+  uint64_t len = 0;
+  bool in_ram = false;
+  uint64_t file_off = 0;
+  int fd = -1;
+  int lazy_fd_source = -1;  // if fd < 0 in signal-safe path, dup this fd with close_fd=true
+  uint64_t max_size = 0;
+  std::atomic<int> global_refs{0};
+  std::atomic<int> cpu_reads_calls{0};
+  std::atomic<int> local_pins{0};
+  std::atomic<bool> saw_pinned_cpu_reads{false};
+  std::atomic<int> open_signal_safe_delay_ms{0};
+  std::atomic<int> open_signal_safe_entered{0};
+  std::atomic<bool> open_signal_safe_hold{false};
+  void (*on_pin)(uint32_t) = nullptr;
+
+  void reset() {
+    id = 0;
+    addr = 0;
+    len = 0;
+    in_ram = false;
+    file_off = 0;
+    fd = -1;
+    lazy_fd_source = -1;
+    max_size = 0;
+    global_refs.store(0, std::memory_order_relaxed);
+    cpu_reads_calls.store(0, std::memory_order_relaxed);
+    local_pins.store(0, std::memory_order_relaxed);
+    saw_pinned_cpu_reads.store(false, std::memory_order_relaxed);
+    open_signal_safe_delay_ms.store(0, std::memory_order_relaxed);
+    open_signal_safe_entered.store(0, std::memory_order_relaxed);
+    open_signal_safe_hold.store(false, std::memory_order_relaxed);
+    on_pin = nullptr;
+  }
+};
+static MockSurface g_mock_surface{};
+
+bool lookup_local_range(uint64_t addr, uint64_t len, uint32_t* id_out, bool* in_ram_out,
+                        uint64_t* file_off_out) {
+  auto& m = g_mock_surface;
+  if (!m.id || !len || addr < m.addr || len > m.len || addr - m.addr > m.len - len) return false;
+  m.global_refs.fetch_add(1, std::memory_order_acq_rel);
+  if (id_out) *id_out = m.id;
+  if (in_ram_out) *in_ram_out = m.in_ram;
+  if (file_off_out) *file_off_out = m.file_off + (addr - m.addr);
+  return true;
+}
+
+bool pin_local_range(uint64_t addr, uint64_t len, uint32_t* id_out) {
+  auto& m = g_mock_surface;
+  if (!m.id || !len || addr < m.addr || len > m.len || addr - m.addr > m.len - len) return false;
+  m.global_refs.fetch_add(1, std::memory_order_acq_rel);
+  m.local_pins.fetch_add(1, std::memory_order_acq_rel);
+  if (id_out) *id_out = m.id;
+  if (m.on_pin) m.on_pin(m.id);
+  return true;
+}
+
+void unpin_local_range(uint32_t id) {
+  auto& m = g_mock_surface;
+  if (m.id != id) return;
+  if (m.local_pins.load(std::memory_order_acquire) > 0)
+    m.local_pins.fetch_sub(1, std::memory_order_acq_rel);
+  if (m.global_refs.load(std::memory_order_acquire) > 0)
+    m.global_refs.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void release_global(uint32_t id) {
+  auto& m = g_mock_surface;
+  if (m.id == id && m.global_refs.load(std::memory_order_acquire) > 0)
+    m.global_refs.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+int open_backing_fd(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out,
+                    uint64_t* max_size_out) {
+  auto& m = g_mock_surface;
+  if (m.id != id || m.in_ram != in_ram) return -1;
+  if (in_ram) {
+    if (m.fd < 0) return -1;
+    if (close_fd_out) *close_fd_out = false;
+    if (max_size_out) *max_size_out = m.max_size;
+    return m.fd;
+  }
+  char p[320];
+  snprintf(p, sizeof p, "%s/ios-%u", path::shm_dir(), id);
+  int fd = open(p, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+  if (fd < 0) return -1;
+  if (close_fd_out) *close_fd_out = true;
+  if (max_size_out) {
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+      close(fd);
+      return -1;
+    }
+    *max_size_out = static_cast<uint64_t>(st.st_size);
+  }
+  return fd;
+}
+
+int open_backing_fd_signal_safe(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out) {
+  auto& m = g_mock_surface;
+  if (in_ram && m.id == id && m.in_ram && m.fd < 0 && m.lazy_fd_source >= 0) {
+    m.open_signal_safe_entered.fetch_add(1, std::memory_order_release);
+    const int dms = m.open_signal_safe_delay_ms.load(std::memory_order_acquire);
+    if (dms > 0) usleep(static_cast<useconds_t>(dms) * 1000u);
+    while (m.open_signal_safe_hold.load(std::memory_order_acquire)) usleep(1000);
+    int duped = fcntl(m.lazy_fd_source, F_DUPFD_CLOEXEC, 0);
+    if (duped >= 0 && close_fd_out) *close_fd_out = true;
+    return duped;
+  }
+  return open_backing_fd(id, in_ram, rdonly, close_fd_out, nullptr);
+}
+
+void cpu_reads(uint32_t id) {
+  auto& m = g_mock_surface;
+  if (m.id == id) {
+    if (m.local_pins.load(std::memory_order_acquire) > 0)
+      m.saw_pinned_cpu_reads.store(true, std::memory_order_release);
+    m.cpu_reads_calls.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+}  // namespace iosurface
 
 namespace proc {
 static int (*g_host_pids_hook)(int32_t* out, int cap) = nullptr;
@@ -2957,6 +3090,314 @@ int main() {
     check(ok && held == vm::kPage && wrong == 0, "MADV_ZERO of shared anonymous memory gives its pages back");
     if (twice != MAP_FAILED) munmap(twice, kLen);
     if (m != MAP_FAILED) munmap(m, kLen);
+  }
+
+  // IOSurface-backed zero-copy memory entry sharing (SimRenderServer -> Simulator):
+  // make_entry(VM_SHARE) over an in-RAM IOSurface mapping (/memfd:idroid-surfaces) must
+  // share the original backing pages directly without copying, replacing the caller's VMA,
+  // or closing the borrowed surface RAM fd, and release its global surface ref once unmapped.
+  {
+    const int ram_fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
+    check(ram_fd >= 0 && ftruncate(ram_fd, static_cast<off_t>(8 * vm::kPage)) == 0,
+          "iosurface share: allocate mock surface RAM memfd");
+    if (ram_fd >= 0) {
+      const uint64_t surf_off = 2 * vm::kPage;
+      const uint64_t surf_len = 2 * vm::kPage;
+      const uint64_t producer = 0x400900000ull;
+      const uint64_t consumer = 0x400940000ull;
+      const uint64_t sub_consumer = 0x400980000ull;
+      void* pm = mmap(reinterpret_cast<void*>(producer), surf_len, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, ram_fd, static_cast<off_t>(surf_off));
+      check(pm != MAP_FAILED, "iosurface share: map mock surface in producer");
+      if (pm != MAP_FAILED) {
+        vm::mark(producer, surf_len, true);
+        memobj::bump_maps_gen(producer, producer + surf_len);
+        iosurface::g_mock_surface.reset();
+        iosurface::g_mock_surface.id = 77;
+        iosurface::g_mock_surface.addr = producer;
+        iosurface::g_mock_surface.len = surf_len;
+        iosurface::g_mock_surface.in_ram = true;
+        iosurface::g_mock_surface.file_off = surf_off;
+        iosurface::g_mock_surface.fd = ram_fd;
+        iosurface::g_mock_surface.max_size = 8 * vm::kPage;
+        iosurface::g_mock_surface.global_refs.store(1, std::memory_order_release);
+        auto* pbytes = reinterpret_cast<volatile uint8_t*>(producer);
+        pbytes[0] = 0x11;
+        pbytes[vm::kPage + 5] = 0x22;
+
+        uint64_t msz = surf_len;
+        uint32_t port1 = 0, port2 = 0, sub_port = 0;
+        check(memobj::make_entry(&msz, producer, PROT_READ | PROT_WRITE, 0, &port1) == 0 &&
+                  port1 != 0 && msz == surf_len &&
+                  iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 2,
+              "iosurface share: make_entry creates surface-backed entry and retains global ref");
+
+        // Second identical make_entry reuses the existing surface entry without extra global ref.
+        uint64_t msz2 = surf_len;
+        check(memobj::make_entry(&msz2, producer, PROT_READ | PROT_WRITE, 0, &port2) == 0 &&
+                  port2 != 0 &&
+                  iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 2,
+              "iosurface share: duplicate make_entry reuses existing surface entry");
+
+        // Sub-range make_entry over second page creates a view on the same surface entry.
+        uint64_t sub_sz = vm::kPage;
+        check(memobj::make_entry(&sub_sz, producer + vm::kPage, PROT_READ | PROT_WRITE, 0,
+                                 &sub_port) == 0 &&
+                  sub_port != 0 &&
+                  iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 2,
+              "iosurface share: sub-range make_entry reuses surface entry as view");
+
+        uint64_t eid1 = 0, sub_eid = 0;
+        check(ipc::kobject_of(port1, &eid1) == mig::Kobj::kMemEntry &&
+                  ipc::kobject_of(sub_port, &sub_eid) == mig::Kobj::kMemEntry,
+              "iosurface share: extract memobj entry ids");
+        eid1 = memobj::entry_index(eid1);
+        sub_eid = memobj::entry_index(sub_eid);
+
+        uint64_t cmap = consumer;
+        check(memobj::map_entry(eid1, &cmap, surf_len, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0 &&
+                  cmap == consumer,
+              "iosurface share: map_entry maps surface RAM directly into consumer");
+        uint64_t smap = sub_consumer;
+        check(memobj::map_entry(sub_eid, &smap, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0 &&
+                  smap == sub_consumer,
+              "iosurface share: sub-range map_entry maps second page of surface");
+
+        // Borrowed surface RAM fd must still be open after map_entry.
+        struct stat ram_st{};
+        check(fstat(ram_fd, &ram_st) == 0,
+              "iosurface share: map_entry does not close borrowed surface RAM fd");
+
+        auto* cbytes = reinterpret_cast<volatile uint8_t*>(consumer);
+        auto* sbytes = reinterpret_cast<volatile uint8_t*>(sub_consumer);
+        check(cbytes[0] == 0x11 && cbytes[vm::kPage + 5] == 0x22 && sbytes[5] == 0x22,
+              "iosurface share: consumer observes producer writes");
+        cbytes[0] = 0x77;
+        sbytes[5] = 0x88;
+        uint8_t backing_b0 = 0, backing_b1 = 0;
+        check(pbytes[0] == 0x77 && pbytes[vm::kPage + 5] == 0x88 &&
+                  pread(ram_fd, &backing_b0, 1, static_cast<off_t>(surf_off)) == 1 &&
+                  pread(ram_fd, &backing_b1, 1, static_cast<off_t>(surf_off + vm::kPage + 5)) == 1 &&
+                  backing_b0 == 0x77 && backing_b1 == 0x88,
+              "iosurface share: consumer writes propagate coherently to producer and surface RAM");
+
+        // Re-exporting a consumer alias after a writable protection change drops LocalMap
+        // must still recover the surface-backed entry via /proc/self/maps and stay coherent.
+        memobj::on_protect(consumer, surf_len, PROT_READ | PROT_WRITE);
+        uint64_t re_sz = surf_len;
+        uint32_t re_port = 0;
+        const uint64_t consumer2 = 0x4009c0000ull;
+        check(memobj::make_entry(&re_sz, consumer, PROT_READ | PROT_WRITE, 0, &re_port) == 0 &&
+                  re_port != 0 &&
+                  iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 2,
+              "iosurface share: re-export after writable mprotect reuses existing surface entry");
+        uint64_t re_eid = 0;
+        if (re_port && ipc::kobject_of(re_port, &re_eid) == mig::Kobj::kMemEntry) {
+          uint64_t c2map = consumer2;
+          check(memobj::map_entry(memobj::entry_index(re_eid), &c2map, surf_len, 0, 0, 0,
+                                  /*copy=*/false, PROT_READ | PROT_WRITE) == 0 &&
+                    c2map == consumer2,
+                "iosurface share: map re-exported consumer alias");
+          pbytes[1] = 0x5a;
+          auto* c2bytes = reinterpret_cast<volatile uint8_t*>(consumer2);
+          check(c2bytes[1] == 0x5a && cbytes[1] == 0x5a,
+                "iosurface share: re-exported consumer alias remains coherent with producer");
+          c2bytes[1] = 0x6b;
+          check(pbytes[1] == 0x6b && cbytes[1] == 0x6b,
+                "iosurface share: writes via re-exported alias propagate back to producer");
+          vm::release(consumer2, surf_len);
+        }
+        if (re_port) ipc::port_deallocate(re_port);
+
+        // Remote non-copy mapping into a peer process that has never opened surface RAM (fd == -1)
+        // must realize cleanly on its first fault via open_backing_fd_signal_safe.
+        {
+          uint64_t raddr = 0;
+          const int peer_task = 99;
+          check(memobj::map_entry_remote(peer_task, eid1, &raddr, surf_len, 0, 1, 0,
+                                         /*copy=*/false, PROT_READ | PROT_WRITE) == 0 &&
+                    raddr != 0,
+                "iosurface share: publish remote non-copy mapping to peer task");
+          pid_t peer = fork();
+          if (peer == 0) {
+            ipc::g_self_task.store(peer_task, std::memory_order_relaxed);
+            iosurface::g_mock_surface.fd = -1;            // peer has never opened surface RAM
+            iosurface::g_mock_surface.lazy_fd_source = ram_fd;
+            bool ok = memobj::on_remote_fault(raddr);
+            if (ok) {
+              auto* rbytes = reinterpret_cast<volatile uint8_t*>(raddr);
+              ok = (rbytes[0] == 0x77 && rbytes[1] == 0x6b);
+              rbytes[2] = 0x99;
+            }
+            _exit(ok ? 0 : 1);
+          }
+          int st = 0;
+          check(peer > 0 && waitpid(peer, &st, 0) == peer && WIFEXITED(st) &&
+                    WEXITSTATUS(st) == 0 && pbytes[2] == 0x99,
+                "iosurface share: remote peer with unopened surface RAM realizes and shares on first fault");
+
+          // Simultaneous first faults on two peer threads while open_backing_fd_signal_safe is
+          // delayed longer than wait_remote_slot (300 ms > 200 ms) must both succeed without
+          // returning an unhandled fault.
+          uint64_t raddr_slow = 0;
+          const int peer_task2 = 100;
+          check(memobj::map_entry_remote(peer_task2, eid1, &raddr_slow, surf_len, 0, 1, 0,
+                                         /*copy=*/false, PROT_READ | PROT_WRITE) == 0 &&
+                    raddr_slow != 0,
+                "iosurface share: publish remote mapping for delayed concurrent fault test");
+          pid_t peer2 = fork();
+          if (peer2 == 0) {
+            ipc::g_self_task.store(peer_task2, std::memory_order_relaxed);
+            iosurface::g_mock_surface.fd = -1;
+            iosurface::g_mock_surface.lazy_fd_source = ram_fd;
+            iosurface::g_mock_surface.open_signal_safe_delay_ms.store(300, std::memory_order_release);
+            struct FaultArg {
+              uint64_t addr;
+              std::atomic<int>* ready;
+              std::atomic<bool>* go;
+              bool ok = false;
+            };
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            auto fn = [](void* p) -> void* {
+              auto* a = static_cast<FaultArg*>(p);
+              a->ready->fetch_add(1, std::memory_order_release);
+              while (!a->go->load(std::memory_order_acquire)) {}
+              a->ok = memobj::on_remote_fault(a->addr);
+              return nullptr;
+            };
+            FaultArg a1{raddr_slow, &ready, &go}, a2{raddr_slow + vm::kPage, &ready, &go};
+            pthread_t t1{}, t2{};
+            pthread_create(&t1, nullptr, fn, &a1);
+            pthread_create(&t2, nullptr, fn, &a2);
+            while (ready.load(std::memory_order_acquire) < 2) usleep(100);
+            go.store(true, std::memory_order_release);
+            pthread_join(t1, nullptr);
+            pthread_join(t2, nullptr);
+            bool ok = a1.ok && a2.ok;
+            if (ok) {
+              auto* rb = reinterpret_cast<volatile uint8_t*>(raddr_slow);
+              ok = (rb[0] == 0x77 && rb[2] == 0x99);
+              rb[3] = 0xa5;
+            }
+            _exit(ok ? 0 : 1);
+          }
+          int st2 = 0;
+          check(peer2 > 0 && waitpid(peer2, &st2, 0) == peer2 && WIFEXITED(st2) &&
+                    WEXITSTATUS(st2) == 0 && pbytes[3] == 0xa5,
+                "iosurface share: concurrent first faults succeed across 300ms GPU fd delay");
+
+          // An overlapping unmap while a fault thread is blocked in open_backing_fd_signal_safe
+          // must proceed without waiting on GPU IPC, and the delayed fault must not overwrite
+          // the unmapped/reused address with a stale MAP_FIXED mapping.
+          uint64_t raddr_unmap = 0;
+          const int peer_task3 = 101;
+          check(memobj::map_entry_remote(peer_task3, eid1, &raddr_unmap, surf_len, 0, 1, 0,
+                                         /*copy=*/false, PROT_READ | PROT_WRITE) == 0 &&
+                    raddr_unmap != 0,
+                "iosurface share: publish remote mapping for delayed-fetch unmap race test");
+          pid_t peer3 = fork();
+          if (peer3 == 0) {
+            ipc::g_self_task.store(peer_task3, std::memory_order_relaxed);
+            iosurface::g_mock_surface.fd = -1;
+            iosurface::g_mock_surface.lazy_fd_source = ram_fd;
+            iosurface::g_mock_surface.open_signal_safe_delay_ms.store(0, std::memory_order_release);
+            iosurface::g_mock_surface.open_signal_safe_entered.store(0, std::memory_order_release);
+            iosurface::g_mock_surface.open_signal_safe_hold.store(true, std::memory_order_release);
+            struct UnmapRaceArg {
+              uint64_t addr;
+              bool ok = true;
+            } arg{raddr_unmap};
+            auto fn = [](void* p) -> void* {
+              auto* a = static_cast<UnmapRaceArg*>(p);
+              a->ok = memobj::on_remote_fault(a->addr);
+              return nullptr;
+            };
+            pthread_t t{};
+            pthread_create(&t, nullptr, fn, &arg);
+            while (iosurface::g_mock_surface.open_signal_safe_entered.load(std::memory_order_acquire) == 0)
+              usleep(1000);
+            struct timespec t0{}, t1{};
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            memobj::on_unmap(raddr_unmap, surf_len);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            const int64_t unmap_ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+                                     (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            // Install a fresh sentinel mapping at the unmapped address before releasing the waiter.
+            void* sentinel = mmap(reinterpret_cast<void*>(raddr_unmap), surf_len,
+                                  PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            bool ok = (sentinel != MAP_FAILED) && (unmap_ms < 100);
+            if (ok) *reinterpret_cast<volatile uint8_t*>(raddr_unmap) = 0xde;
+            iosurface::g_mock_surface.open_signal_safe_hold.store(false, std::memory_order_release);
+            pthread_join(t, nullptr);
+            ok = ok && !arg.ok && *reinterpret_cast<volatile uint8_t*>(raddr_unmap) == 0xde;
+            _exit(ok ? 0 : 1);
+          }
+          int st3 = 0;
+          check(peer3 > 0 && waitpid(peer3, &st3, 0) == peer3 && WIFEXITED(st3) &&
+                    WEXITSTATUS(st3) == 0,
+                "iosurface share: overlapping unmap during delayed GPU fd fetch cancels without stale MAP_FIXED");
+        }
+
+        // VM_COPY over an IOSurface pins the local mapping across cpu_reads and the snapshot.
+        uint64_t csz = vm::kPage;
+        uint32_t cport = 0;
+        check(memobj::make_entry(&csz, producer, PROT_READ | 0x200000u /*VM_COPY*/, 0, &cport) == 0 &&
+                  iosurface::g_mock_surface.cpu_reads_calls.load(std::memory_order_acquire) == 1 &&
+                  iosurface::g_mock_surface.saw_pinned_cpu_reads.load(std::memory_order_acquire) &&
+                  iosurface::g_mock_surface.local_pins.load(std::memory_order_acquire) == 0,
+              "iosurface share: VM_COPY pins local mapping through cpu_reads and releases on return");
+        if (cport) ipc::port_deallocate(cport);
+
+        // Dropping ports while still mapped must NOT prematurely release the global surface ref.
+        ipc::port_deallocate(port1);
+        ipc::port_deallocate(port2);
+        ipc::port_deallocate(sub_port);
+        memobj::start_collector();
+        uint32_t trigger_p = 0;
+        uint64_t trigger_sz = 33ull << 20;
+        if (memobj::make_entry(&trigger_sz, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p) == 0)
+          ipc::port_deallocate(trigger_p);
+        uint32_t trigger_p2 = 0;
+        uint64_t trigger_sz2 = vm::kPage;
+        if (memobj::make_entry(&trigger_sz2, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p2) == 0)
+          ipc::port_deallocate(trigger_p2);
+        for (int w = 0; w < 100; ++w) {
+          int32_t de = 0;
+          int64_t db = 0;
+          memobj::dead_counters(&de, &db);
+          if (db < static_cast<int64_t>(32ll << 20)) break;
+          usleep(5000);
+        }
+        check(iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 2,
+              "iosurface share: collector keeps surface ref while still mapped");
+
+        // Once all mappings of that surface RAM range are unmapped, collector releases the ref.
+        vm::release(producer, surf_len);
+        vm::release(consumer, surf_len);
+        vm::release(sub_consumer, vm::kPage);
+        uint32_t trigger_p3 = 0;
+        uint64_t trigger_sz3 = 33ull << 20;
+        if (memobj::make_entry(&trigger_sz3, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p3) == 0)
+          ipc::port_deallocate(trigger_p3);
+        uint32_t trigger_p4 = 0;
+        uint64_t trigger_sz4 = vm::kPage;
+        if (memobj::make_entry(&trigger_sz4, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p4) == 0)
+          ipc::port_deallocate(trigger_p4);
+        for (int w = 0; w < 200; ++w) {
+          if (iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 1) break;
+          usleep(5000);
+        }
+        memobj::stop_collector();
+        check(iosurface::g_mock_surface.global_refs.load(std::memory_order_acquire) == 1,
+              "iosurface share: collector releases global surface ref after all mappings unmap");
+        iosurface::g_mock_surface.reset();
+      }
+      close(ram_fd);
+    }
   }
 
   cleanup_dir(path::g_shm_dir);
