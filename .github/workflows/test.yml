@@ -224,6 +224,8 @@ jobs:
             app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
             app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
+            app/src/dev/idroid/panel/BackupInput.java tests/host/BackupInputTest.java \
+            app/src/dev/idroid/panel/BackupStorage.java tests/host/BackupStorageTest.java \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
             app/src/dev/idroid/panel/GamepadRumble.java tests/host/GamepadRumbleTest.java \
             app/src/dev/idroid/panel/GamepadTouch.java tests/host/GamepadTouchTest.java \
@@ -267,6 +269,7 @@ jobs:
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      GamepadRumbleTest GamepadTouchTest \
+                     BackupInputTest BackupStorageTest \
                      InstallJobsTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
                      VolumeKeysTest RimTouchTest TouchSlotsTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \

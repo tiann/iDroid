@@ -111,6 +111,7 @@ final class FirmwareInstall {
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
+        boolean reserved = false;
         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
         try (ParcelFileDescriptor fd = local == null ? null : context.getContentResolver().openFileDescriptor(local, "r")) {
             if (local != null && fd == null) throw new IOException("Cannot open local IPSW");
@@ -127,6 +128,16 @@ final class FirmwareInstall {
                 b.command().add("-local-ipsw");
                 b.command().add("-local-ipsw-socket");
                 b.command().add(socketPath.getAbsolutePath());
+            }
+            // fwprep removes the downloaded images before reporting completion.
+            // Reserve the phone now so a later Files query cannot abort publication.
+            if (device == Device.PHONE) {
+                reserved = BackupAccess.phone.beginInstall(5000);
+                if (!reserved) throw new IOException("iPhone files are in use");
+            }
+            if (stopped) {
+                status.phase = Phase.IDLE;
+                return false;
             }
             process = b.start();
             if (stopped) process.destroyForcibly();
@@ -160,6 +171,7 @@ final class FirmwareInstall {
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
             AndroidFolder.stop(device);
             GuestFiles.cancelAppCryptexBackfill(root);
+            if (reserved) BackupVolumes.prepareInstall(home, staging);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
             status.done = total();
@@ -173,6 +185,10 @@ final class FirmwareInstall {
             status.phase = stopped ? Phase.IDLE : Phase.FAILED;
             return false;
         } finally {
+            if (reserved) {
+                BackupAccess.phone.endBackup();
+                try { IosFiles.rootsChanged(context); } catch (RuntimeException ignored) { }
+            }
             Process p = process;
             if (p != null && p.isAlive()) {
                 p.destroyForcibly();

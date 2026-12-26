@@ -48,6 +48,18 @@ rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
 "$AAPT2" compile --dir app/res -o "$O/res.zip"
 "$AAPT2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
+# Keep partial builds usable as the archive, exchange, Files and guest lifecycle
+# changes land independently. A build without Go omits the native worker too.
+BACKUP=false
+if command -v go >/dev/null && [ -f tools/fwprep/backup.go ] && [ -f tools/fwprep/exchange_linux.go ] &&
+   [ -f app/src/dev/idroid/panel/DocumentWriter.java ] && [ -f app/src/dev/idroid/panel/PackageReboot.java ]; then
+  BACKUP=true
+fi
+cat > "$O/gen/BackupBuild.java" <<EOF
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.idroid.panel;
+final class BackupBuild { static final boolean ENABLED = $BACKUP; }
+EOF
 if [ -d app/hidden-api ]; then
   javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
 fi

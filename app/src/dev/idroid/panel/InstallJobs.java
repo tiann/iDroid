@@ -69,6 +69,17 @@ final class InstallJobs {
         return lower.endsWith(".ipa") || lower.endsWith(".tipa");
     }
 
+    // Claimed shares live outside Data. Check on the installer worker before switching trees.
+    boolean hasPendingShares() {
+        Path dir = pendingShares.toPath();
+        if (Files.notExists(dir, LinkOption.NOFOLLOW_LINKS)) return false;
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return true;
+        String[] names = pendingShares.list();
+        if (names == null) return true;
+        for (String name : names) if (validShareKey(name)) return true;
+        return false;
+    }
+
     // Keep the original request outside the guest root until extraction has a durable outcome.
     // Assistant 11 sent a single install-UUID-filename file instead of a directory.
     File claimShare(String key) throws IOException {

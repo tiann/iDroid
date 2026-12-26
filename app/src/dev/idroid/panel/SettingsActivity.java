@@ -46,8 +46,9 @@ import java.util.List;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICE, BACKUP, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
 
+    private final BackupSettings backup = new BackupSettings(this, this::render);
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
     static final String SITE = "https://idroid.run";
@@ -175,6 +176,13 @@ public final class SettingsActivity extends Activity {
             else recreate();
             return;
         }
+        if (resumedOnce && page == Page.BACKUP) {
+            if (!available(page)) {
+                finish();
+                return;
+            }
+            render();
+        }
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
@@ -225,6 +233,7 @@ public final class SettingsActivity extends Activity {
     @Override protected void onStop() {
         HostPrivilege.removeListener(privilegeListener);
         KeyboardCapture.removeStatusListener(privilegeChanged);
+        backup.leave();
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
@@ -304,6 +313,7 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (page == Page.BACKUP && available(page)) backup.picked(request, result, data);
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
     }
@@ -502,6 +512,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void render() {
+        backup.leave();
         if (isFinishing() || isDestroyed()) return;  // a preference change can outlive the page
         clearRevealHighlight();
         body.removeAllViews();
@@ -524,6 +535,10 @@ public final class SettingsActivity extends Activity {
         switch (page) {
             case MAIN: main(); break;
             case DEVICE: device(); break;
+            case BACKUP:
+                title.setText(R.string.backup_title);
+                backup.show(ui, body);
+                break;
             case DISPLAY: display(); break;
             case CONTROLS: controls(); break;
             case APPS: apps(); break;
@@ -572,6 +587,7 @@ public final class SettingsActivity extends Activity {
     private boolean available(Page p) {
         Device current = Device.current(this);
         switch (p) {
+            case BACKUP: return BackupBuild.ENABLED && current == Device.PHONE && current.installed(this);
             case CONTROLS: return current.ios() || current == Device.MAC;
             case APPS: return current.supportsIpa() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
@@ -859,6 +875,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
         else if (titleRes == R.string.settings_lock_screen) summaryRes = R.string.settings_lock_screen_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
+        else if (titleRes == R.string.backup_title) summaryRes = R.string.backup_summary;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
         else if (titleRes == R.string.settings_sileo) summaryRes = R.string.settings_sileo_detail;
@@ -921,6 +938,10 @@ public final class SettingsActivity extends Activity {
                     Page.DEVICE, R.drawable.ic_ui_home_device, grey));
         }
         if (phone && current.installed(this)) {
+            if (BackupBuild.ENABLED)
+                indexSetting(R.string.backup_title,
+                        "export import archive verify switch data delete saved data 备份 验证 恢复", Page.DEVICE,
+                        R.drawable.ic_ui_home_device, grey);
             indexSetting(R.string.safe_start,
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
@@ -1453,8 +1474,11 @@ public final class SettingsActivity extends Activity {
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
         if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
-        if (current == Device.PHONE && current.installed(this))
+        if (current == Device.PHONE && current.installed(this)) {
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
+            if (BackupBuild.ENABLED)
+                row(g, getString(R.string.backup_title), getString(R.string.backup_summary), v -> go(Page.BACKUP));
+        }
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);

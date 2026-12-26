@@ -24,6 +24,7 @@ public final class InstallJobsTest {
         write(new File(preview, name), "preview");
         write(legacyPreview, "old");
         write(new File(new File(store.shares, key), name), "confirmed");
+        check(!store.hasPendingShares());
         store.discardPreviews();
         check(!preview.exists() && !legacyPreview.exists());
 
@@ -61,9 +62,11 @@ public final class InstallJobsTest {
             threwSymlink = expected.getMessage() != null && expected.getMessage().contains("real directory");
         }
         check(threwSymlink);
+        check(linkStore.hasPendingShares());
 
         check(store.claimShare(key).isFile());
         store = new InstallJobs(home); // killed before the first job write
+        check(store.hasPendingShares());
         File file = store.claimShare(key);
         InstallJobs.Job job = store.resumeShare(key, file);
         check(job.name.equals(name) && job.id.endsWith(uuid));
@@ -93,6 +96,7 @@ public final class InstallJobsTest {
         File saved = new File(home, "saved-shares");
         Files.move(store.pendingShares.toPath(), saved.toPath());
         write(store.pendingShares, "unavailable");
+        check(store.hasPendingShares());
         store.recover();
         check(receipt.isFile() && store.list().size() == 35);
         Files.delete(store.pendingShares.toPath());
@@ -105,7 +109,11 @@ public final class InstallJobsTest {
         check(store.resumeShare(old, store.claimShare(old)) == null);
         check(receipt.isFile() && store.list().size() == 34);
         InstallJobs.deletePart(new File(store.pendingShares, key));
+        check(store.hasPendingShares()); // legacy single-file claim
         InstallJobs.deletePart(new File(store.pendingShares, old));
+        write(new File(store.pendingShares, "unrelated"), "ignored");
+        write(new File(store.pendingShares, key + "-bad\\name.ipa"), "invalid");
+        check(!store.hasPendingShares());
         store.recover();
         check(!receipt.exists() && store.list().size() == 32);
     }
