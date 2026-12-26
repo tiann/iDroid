@@ -178,7 +178,10 @@ public final class SettingsActivity extends Activity {
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
+            if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
+            render();
+        }
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
