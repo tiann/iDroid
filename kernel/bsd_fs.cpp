@@ -2644,6 +2644,22 @@ int sem_host_path(const char* nm, char* hp, size_t cap) {
 }
 }  // namespace
 
+// freadlink: the target of the link an O_SYMLINK descriptor holds. Validate the open
+// descriptor with fstat first so non-link descriptors return EINVAL (Linux readlinkat
+// with an empty path returns ENOENT on regular files) and read directly from the fd.
+Sys freadlink(int fd, uint64_t buf, size_t cap) {
+  if (cap == 0) return Sys::fail(d::EINVAL_);
+  struct stat fd_st{};
+  if (fstat(fd, &fd_st) != 0) return Sys::fail(d::err(errno));
+  if (!S_ISLNK(fd_st.st_mode)) return Sys::fail(d::EINVAL_);
+  char target[path::kMax];
+  ssize_t n = readlinkat(fd, "", target, sizeof target);
+  if (n < 0) return Sys::fail(d::err(errno));
+  const size_t take = std::min(cap, static_cast<size_t>(n));
+  if (take && !copy_out(buf, target, take)) return Sys::fail(d::EFAULT_);
+  return Sys::ok(take);
+}
+
 Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
   char hp[path::kMax];
   if (int e = sem_host_path(nm, hp, sizeof hp)) return Sys::fail(e);

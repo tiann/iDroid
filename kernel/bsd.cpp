@@ -3319,6 +3319,7 @@ static bool takes_fd(int n) {
     case B_bind: case B_listen: case B_connect: case B_connect_nocancel:
     case B_accept: case B_accept_nocancel: case B_flock:
     case B_fstat: case B_fstat64: case B_fstat_extended: case B_fstat64_extended:
+    case B_freadlink:
     case B_close: case B_close_nocancel: case B_guarded_close_np:
     case B_guarded_write_np: case B_guarded_writev_np:
       return true;
@@ -3891,6 +3892,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
+    case B_freadlink:
+      return freadlink(static_cast<int>(a[0]), a[1], static_cast<size_t>(a[2]));
     case B_readlink: case B_readlinkat: {
       char hp[path::kMax];
       int e;
