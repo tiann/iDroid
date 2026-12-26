@@ -72,6 +72,8 @@ final class CameraLink implements Closeable {
         final boolean front;
         /** The back camera at its widest zoom ratio, the guest's "Back Ultra Wide Camera". */
         final boolean wide;
+        /** Whether the guest opened the -cal device and expects 12-byte (focalMm, physW, physH). */
+        final boolean sendCalibration;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         final CameraMetering.Point point = new CameraMetering.Point();
         int bias;
@@ -87,9 +89,10 @@ final class CameraLink implements Closeable {
         // Set by camera-peer when the guest opts in to tag-2 scene metadata packets.
         volatile boolean sceneMetaEnabled;
         boolean asked; // UI thread only, once per guest connection
-        // The guest reads the frame sizes once, at the start of its connection: what it was
-        // told, as the streams deliver them (before rotation), for every camera opened after.
+        // The guest reads the frame sizes and calibration once, at the start of its connection:
+        // pin both the camera ID and the lens request (zoom choice) across pause/resume.
         String sentCameraId;
+        Request sentRequest;
         Size sentPreview, sentStill;
         Boolean sentStillJpeg;
         Float userGuestZoom;
@@ -98,11 +101,12 @@ final class CameraLink implements Closeable {
         volatile FpsRequest requestedFps;
         // Written only by camera handler after validating the live Camera2 source and preview size.
         volatile boolean supportsHighFps;
-        Client(LocalSocket socket, int peerPid, boolean front, boolean wide) {
+        Client(LocalSocket socket, int peerPid, boolean front, boolean wide, boolean sendCalibration) {
             this.socket = socket;
             this.peerPid = peerPid;
             this.front = front;
             this.wide = wide;
+            this.sendCalibration = sendCalibration;
         }
     }
 
@@ -318,9 +322,12 @@ final class CameraLink implements Closeable {
                 }
                 return;
             }
-            if (mode != 5 && mode != 6 && mode != 7) return;
+            // Modes 5-7: legacy streams; 8-9, 11: VideoEncoderLink (11 = CarPlay AVC); 10: zoom.
+            boolean sendCal = (mode == 12 || mode == 13 || mode == 14);
+            int baseMode = sendCal ? mode - 7 : mode;
+            if (baseMode != 5 && baseMode != 6 && baseMode != 7) return;
             socket.setSoTimeout(0);
-            client = new Client(socket, peerPid, mode == 7, mode == 6);
+            client = new Client(socket, peerPid, baseMode == 7, baseMode == 6, sendCal);
             Client previous;
             List<LocalSocket> staleZoomPeers = null;
             synchronized (this) {
@@ -435,8 +442,7 @@ final class CameraLink implements Closeable {
         try {
             boolean preferWide = !client.front && Device.current(activity) == Device.PHONE
                     && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
-            Request request = client.front ? Request.FRONT : client.wide ? Request.WIDE
-                    : preferWide ? Request.PREFER_WIDE : Request.BACK;
+            Request request = CameraSelection.resolveRequest(client.front, client.wide, preferWide, client.sentRequest);
             Source source = sources(activity, manager, request, client.sentCameraId).selected();
             if (source != null) {
                 CameraCharacteristics info = source.info;
@@ -478,7 +484,7 @@ final class CameraLink implements Closeable {
                         if (guestZoom != null && zoomRatio != null) client.userGuestZoom = guestZoom;
                         targetFpsRange = null;
                         copyRotation = softwareRotation;
-                        startPreview(client, source);
+                        startPreview(client, source, request, degrees);
                     }
                     @Override public void onDisconnected(CameraDevice device) {
                         if (opened != generation) { device.close(); return; }
@@ -900,8 +906,11 @@ final class CameraLink implements Closeable {
         try {
             boolean preferWide = Device.current(activity) == Device.PHONE
                     && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
-            Request req = (owner != null && !owner.front && owner.wide) ? Request.WIDE
-                    : preferWide ? Request.PREFER_WIDE : Request.BACK;
+            Request req = CameraSelection.resolveRequest(
+                    owner != null && owner.front,
+                    owner != null && owner.wide,
+                    preferWide,
+                    owner != null ? owner.sentRequest : null);
             Source source = sources(activity, manager, req, owner != null ? owner.sentCameraId : null).selected();
             float max = sourceMaxGuestZoom(source);
             if (owner != null && !owner.front && owner.maxGuestZoom <= 0f) owner.maxGuestZoom = max;
@@ -1096,7 +1105,53 @@ final class CameraLink implements Closeable {
         return builder;
     }
 
-    private void startPreview(Client client, Source source) {
+    static float[] activeCalibration(CameraManager manager, Source source, int rotationDegrees) {
+        return activeCalibration(manager, source, rotationDegrees, source != null ? source.zoom : null);
+    }
+
+    static float[] activeCalibration(CameraManager manager, Source source,
+                                     int rotationDegrees, Float activeZoom) {
+        if (source == null) return new float[]{0f, 0f, 0f};
+        CameraCharacteristics info = source.info;
+        float zoom = (activeZoom != null && Float.isFinite(activeZoom) && activeZoom > 0f)
+                ? activeZoom : 1.0f;
+        if (source.zoom != null && zoom < 1.0f) {
+            CameraCharacteristics ultra = manager == null ? null : widestPhysical(manager, info);
+            if (ultra != null) {
+                float[] uFocal = ultra.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                SizeF uPhysical = ultra.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                Size uArray = ultra.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+                float scaledFocal = (uFocal != null && uFocal.length > 0)
+                        ? CameraSelection.scaleFocalMm(uFocal[0], source.zoom, activeZoom) : 0f;
+                if (scaledFocal > 0f && uPhysical != null
+                        && uPhysical.getWidth() > 0f && uPhysical.getHeight() > 0f) {
+                    float[] oriented = CameraSelection.orientedPhysicalSize(
+                            uPhysical.getWidth(), uPhysical.getHeight(),
+                            uArray != null ? uArray.getWidth() : 0,
+                            uArray != null ? uArray.getHeight() : 0,
+                            rotationDegrees);
+                    return new float[]{scaledFocal, oriented[0], oriented[1]};
+                }
+            }
+        }
+        float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        Size array = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        float scaledFocal = (focal != null && focal.length > 0)
+                ? CameraSelection.scaleFocalMm(focal[0], null, activeZoom) : 0f;
+        if (scaledFocal > 0f && physical != null
+                && physical.getWidth() > 0f && physical.getHeight() > 0f) {
+            float[] oriented = CameraSelection.orientedPhysicalSize(
+                    physical.getWidth(), physical.getHeight(),
+                    array != null ? array.getWidth() : 0,
+                    array != null ? array.getHeight() : 0,
+                    rotationDegrees);
+            return new float[]{scaledFocal, oriented[0], oriented[1]};
+        }
+        return new float[]{0f, 0f, 0f};
+    }
+
+    private void startPreview(Client client, Source source, Request request, int rotationDegrees) {
         try {
             OutputStream out = client.socket.getOutputStream();
             // A display mode that changed meanwhile would choose other sizes than the guest has.
@@ -1118,7 +1173,7 @@ final class CameraLink implements Closeable {
                     stillReader = makeReader(client, out, still, 1);
                 }
             }
-            configureSessionOrRetry(client);
+            configureSessionOrRetry(client, source, request, rotationDegrees);
         } catch (IOException | CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Preview configuration failed", e);
             // The camera went while it was being set up, or the guest's end failed.
@@ -1127,10 +1182,11 @@ final class CameraLink implements Closeable {
         }
     }
 
-    private void configureSessionOrRetry(Client client) throws CameraAccessException, IOException {
+    private void configureSessionOrRetry(Client client, Source source, Request request, int rotationDegrees)
+            throws CameraAccessException, IOException {
         while (true) {
             try {
-                configureSession(client);
+                configureSession(client, source, request, rotationDegrees);
                 return;
             } catch (IllegalArgumentException e) {
                 if (!stepDownConfiguration(client)) {
@@ -1141,7 +1197,8 @@ final class CameraLink implements Closeable {
         }
     }
 
-    private void configureSession(Client client) throws CameraAccessException {
+    private void configureSession(Client client, Source source, Request request, int rotationDegrees)
+            throws CameraAccessException {
         List<Surface> targets = new ArrayList<>();
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
@@ -1173,12 +1230,24 @@ final class CameraLink implements Closeable {
                             cameraInfo, previewSize, pairedStill, stillReaderIsJpeg, client.requestedFps);
                     ImageReader still = stillReader != null ? stillReader : reader;
                     boolean swap = copyRotation == 90 || copyRotation == 270;
-                    ByteBuffer dimensions = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+                    ByteBuffer dimensions = ByteBuffer.allocate(client.sendCalibration ? 28 : 16)
+                            .order(ByteOrder.LITTLE_ENDIAN);
                     for (ImageReader src : new ImageReader[]{reader, still})
                         dimensions.putInt(swap ? src.getHeight() : src.getWidth()).putInt(swap ? src.getWidth() : src.getHeight());
+                    if (client.sendCalibration) {
+                        Float effectiveZoom = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? zoomRatio : null;
+                        float[] cal = client.sentPreview == null
+                                ? activeCalibration(activity.getSystemService(CameraManager.class), source,
+                                        rotationDegrees, effectiveZoom)
+                                : null;
+                        dimensions.putFloat(cal != null && cal.length >= 3 ? cal[0] : 0f);
+                        dimensions.putFloat(cal != null && cal.length >= 3 ? cal[1] : 0f);
+                        dimensions.putFloat(cal != null && cal.length >= 3 ? cal[2] : 0f);
+                    }
                     if (client.sentPreview == null) {
                         client.socket.getOutputStream().write(dimensions.array());
                         client.sentCameraId = camera.getId();
+                        client.sentRequest = request;
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                         client.sentStillJpeg = stillReader != null && stillReaderIsJpeg;
@@ -1207,7 +1276,7 @@ final class CameraLink implements Closeable {
                         disconnect(client.socket);
                         return;
                     }
-                    configureSessionOrRetry(client);
+                    configureSessionOrRetry(client, source, request, rotationDegrees);
                 }
                 catch (IOException | CameraAccessException | IllegalStateException | IllegalArgumentException e) { disconnect(client.socket); }
             }
