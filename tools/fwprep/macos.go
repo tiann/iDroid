@@ -897,6 +897,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.managedcorespotlightd":                        true,
 	"com.apple.spotlightknowledged.importer":                 true,
 	"com.apple.spotlightknowledged.updater":                  true,
+	"com.apple.metadata.mdwrite":                             true,
 	"com.apple.findmy.findmylocateagent":                     true,
 	"com.apple.findmymacmessenger":                           true,
 	"com.apple.ScreenTimeSettingsAgent":                      true,
