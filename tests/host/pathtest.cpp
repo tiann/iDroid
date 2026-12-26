@@ -940,6 +940,154 @@ int main() {
     }
   }
 
+  // A hard link inside one app's own data container: SELinux never allows link on app_data_file,
+  // so an app that publishes a staged file into its own media directory fails (#4336, WhatsApp
+  // sending a photo). The copy gives the second name the file and its metadata and leaves the
+  // original name alone; another container, an existing name, a symlink, a second link, a
+  // directory, the container itself, a name that is not a container and an app group keep the
+  // original error.
+  {
+    static constexpr char kAppData[] = "/private/var/mobile/Containers/Data/Application";
+    static constexpr char kGroup[] = "/private/var/mobile/Containers/Shared/AppGroup";
+    const std::string mobile = std::string(root) + "/private/var/mobile";
+    const std::string app_a = mobile + "/Containers/Data/Application"
+        "/5B2C9F1E-1111-4A2B-9C3D-1A2B3C4D5E6F";
+    const std::string app_b = mobile + "/Containers/Data/Application"
+        "/7E4D0A2F-2222-4B3C-8D4E-2B3C4D5E6F70";
+    const std::string group_a = mobile + "/Containers/Shared/AppGroup"
+        "/3A1B2C3D-4444-4E5F-8A9B-0C1D2E3F4A5B";
+    auto make = [](const std::string& dir) {
+      return mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
+    };
+    bool made = make(std::string(root) + "/private") &&
+                make(std::string(root) + "/private/var") && make(mobile) &&
+                make(mobile + "/Containers") && make(mobile + "/Containers/Data") &&
+                make(mobile + "/Containers/Shared") && make(std::string(root) + kAppData) &&
+                make(std::string(root) + kGroup) && make(app_a) && make(app_a + "/tmp") &&
+                make(app_a + "/Library") && make(app_a + "/Library/Media") &&
+                make(app_a + "/Documents") && make(app_b) &&
+                make(app_b + "/tmp") && make(app_b + "/Library") &&
+                make(app_b + "/Library/Media") && make(group_a) && make(group_a + "/tmp") &&
+                make(group_a + "/Library");
+    auto write_at = [](const std::string& path, const char* data, size_t len) {
+      int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd < 0) return false;
+      bool ok = write(fd, data, len) == static_cast<ssize_t>(len);
+      return close(fd) == 0 && ok;
+    };
+    auto read_at = [](const std::string& path, std::string& out) {
+      int fd = open(path.c_str(), O_RDONLY);
+      if (fd < 0) return false;
+      char buf[64];
+      ssize_t n = read(fd, buf, sizeof buf);
+      close(fd);
+      if (n < 0) return false;
+      out.assign(buf, static_cast<size_t>(n));
+      return true;
+    };
+    // What WhatsApp does: the JPEG is written under the container's tmp/ and published into
+    // the media library with a hard link.
+    const std::string staged = app_a + "/tmp/9E6834DB-72C6-4F44-91D0-71F975AA18D9.jpg";
+    const std::string published =
+        app_a + "/Library/Media/9E6834DB-72C6-4F44-91D0-71F975AA18D9.jpg";
+    bool ok_app = made && write_at(staged, "jpeg-bytes", 10);
+    if (ok_app) (void)darwin::set_guest_mode(staged.c_str(), -1, 0640);
+    int r = ok_app ? path::link_fallback(staged.c_str(), published.c_str(), EACCES) : -1;
+    int r_dup = ok_app ? path::link_fallback(staged.c_str(), published.c_str(), EACCES) : -1;
+    struct stat src_st{}, dst_st{};
+    std::string body;
+    ok_app = ok_app && r == 0 && r_dup == EEXIST && lstat(staged.c_str(), &src_st) == 0 &&
+             src_st.st_nlink == 1 && stat(published.c_str(), &dst_st) == 0 &&
+             S_ISREG(dst_st.st_mode) && read_at(published, body) && body == "jpeg-bytes";
+    if (ok_app) {
+      darwin::apply_guest_mode(dst_st, published.c_str(), -1);
+      ok_app = (dst_st.st_mode & 07777) == 0640;
+    }
+    // Another container, a destination outside the containers, and a name that is not one.
+    int r_other = ok_app ? path::link_fallback(staged.c_str(),
+        (app_b + "/Library/Media/published.jpg").c_str(), EACCES) : -1;
+    int r_outside = ok_app ? path::link_fallback(staged.c_str(),
+        (mobile + "/Media/DCIM/published.jpg").c_str(), EACCES) : -1;
+    int r_not_container = ok_app ? path::link_fallback(
+        (std::string(root) + kAppData + "/not-a-uuid/tmp/a.jpg").c_str(),
+        (std::string(root) + kAppData + "/not-a-uuid/Library/a.jpg").c_str(),
+        EACCES) : -1;
+    int r_itself = ok_app ? path::link_fallback(app_a.c_str(),
+        (app_a + "/tmp/copy").c_str(), EACCES) : -1;
+    ok_app = ok_app && r_other == EACCES && r_outside == EACCES &&
+             r_not_container == EACCES && r_itself == EACCES;
+    // A symlink, a second link and a directory are not published as a copy.
+    const std::string sym = app_a + "/tmp/sym.jpg";
+    int r_sym = ok_app && symlink("9E6834DB-72C6-4F44-91D0-71F975AA18D9.jpg", sym.c_str()) == 0
+        ? path::link_fallback(sym.c_str(), (app_a + "/Library/Media/sym.jpg").c_str(), EACCES)
+        : -1;
+    const std::string two = app_a + "/tmp/two.jpg";
+    const std::string two_alias = app_a + "/tmp/two-alias.jpg";
+    int r_two = -1;
+    if (write_at(two, "x", 1) && link(two.c_str(), two_alias.c_str()) == 0) {
+      r_two = path::link_fallback(two.c_str(), (app_a + "/Library/Media/two.jpg").c_str(), EACCES);
+    } else {
+      r_two = EACCES;  // A host that refuses hard links cannot set the case up.
+    }
+    const std::string sub = app_a + "/tmp/sub";
+    int r_dir = mkdir(sub.c_str(), 0755) == 0
+        ? path::link_fallback(sub.c_str(), (app_a + "/Library/Media/sub").c_str(), EACCES)
+        : -1;
+    // An app group is shared between apps: left to the original error.
+    const std::string grp = group_a + "/tmp/a.jpg";
+    int r_group = write_at(grp, "y", 1)
+        ? path::link_fallback(grp.c_str(), (group_a + "/Library/a.jpg").c_str(), EACCES)
+        : -1;
+    // Only a publication out of tmp/ copies. Two ordinary names in the same container, two names
+    // inside tmp/, and a source outside tmp/ are ordinary hard links and keep the error: the
+    // copy publishes a second inode, which is what an app that keeps both names would notice.
+    const std::string doc_a = app_a + "/Documents/a.txt";
+    const std::string doc_b = app_a + "/Documents/b.txt";
+    int r_doc = write_at(doc_a, "doc", 3)
+        ? path::link_fallback(doc_a.c_str(), doc_b.c_str(), EACCES)
+        : -1;
+    const std::string tmp_a = app_a + "/tmp/one.jpg";
+    const std::string tmp_b = app_a + "/tmp/two.jpg";
+    int r_tmp = write_at(tmp_a, "t", 1)
+        ? path::link_fallback(tmp_a.c_str(), tmp_b.c_str(), EACCES)
+        : -1;
+    const std::string doc_c = app_a + "/Documents/c.txt";
+    int r_out_of_tmp = write_at(doc_c, "c", 1)
+        ? path::link_fallback(doc_c.c_str(), (app_a + "/Library/c.txt").c_str(), EACCES)
+        : -1;
+    ok_app = ok_app && r_sym == EACCES && r_two == EACCES && r_dir == EPERM && r_group == EACCES &&
+             r_doc == EACCES && r_tmp == EACCES && r_out_of_tmp == EACCES;
+    unlink(staged.c_str()); unlink(published.c_str()); unlink(sym.c_str());
+    unlink(two.c_str()); unlink(two_alias.c_str()); unlink(grp.c_str());
+    unlink(doc_a.c_str()); unlink(tmp_a.c_str()); unlink(doc_c.c_str());
+    rmdir(sub.c_str());
+    rmdir((app_a + "/Documents").c_str());
+    rmdir((app_a + "/Library/Media").c_str()); rmdir((app_a + "/Library").c_str());
+    rmdir((app_a + "/tmp").c_str()); rmdir(app_a.c_str());
+    rmdir((app_b + "/Library/Media").c_str()); rmdir((app_b + "/Library").c_str());
+    rmdir((app_b + "/tmp").c_str()); rmdir(app_b.c_str());
+    rmdir((group_a + "/Library").c_str()); rmdir((group_a + "/tmp").c_str());
+    rmdir(group_a.c_str());
+    rmdir((std::string(root) + kGroup).c_str());
+    rmdir((std::string(root) + kAppData).c_str());
+    rmdir((mobile + "/Containers/Data").c_str());
+    rmdir((mobile + "/Containers/Shared").c_str());
+    rmdir((mobile + "/Containers").c_str());
+    rmdir(mobile.c_str());
+    rmdir((std::string(root) + "/private/var").c_str());
+    rmdir((std::string(root) + "/private").c_str());
+    if (!ok_app) {
+      fprintf(stderr, "FAIL app container link_fallback (r=%d r_dup=%d r_other=%d r_outside=%d "
+              "r_not_container=%d r_itself=%d r_sym=%d r_two=%d r_dir=%d r_group=%d "
+              "r_doc=%d r_tmp=%d r_out_of_tmp=%d made=%d)\n",
+              r, r_dup, r_other, r_outside, r_not_container, r_itself, r_sym, r_two, r_dir,
+              r_group, r_doc, r_tmp, r_out_of_tmp, static_cast<int>(made));
+      ++failures;
+    } else {
+      printf("ok app container link_fallback\n");
+    }
+  }
+
   // macOS BOMCopier SELinux linkat(2) fallback: same-directory ".BC.*" staged symlinks and
   // single-link regular files only; arbitrary hard links, cross-directory links, and out-of-root
   // destinations still return the original error.

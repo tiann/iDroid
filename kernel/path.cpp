@@ -525,6 +525,46 @@ bool is_uuid_suffix(std::string_view s) {
   return true;
 }
 
+// Where a guest path sits in one of the guest's app data containers:
+// /private/var/mobile/Containers/Data/{Application,PluginKitPlugin}/<uuid>/... Returns the
+// path past the container's name, or null when it is not inside one.
+const char* app_container_path(const char* p) {
+  if (!in_guest_root(p)) return nullptr;
+  const char* rel = p + g_root_len;
+  static constexpr char kData[] = "/private/var/mobile/Containers/Data/";
+  if (strncmp(rel, kData, sizeof kData - 1) != 0) return nullptr;
+  const char* kind = rel + sizeof kData - 1;
+  const char* uuid;
+  if (strncmp(kind, "Application/", 12) == 0) {
+    uuid = kind + 12;
+  } else if (strncmp(kind, "PluginKitPlugin/", 16) == 0) {
+    uuid = kind + 16;
+  } else {
+    return nullptr;
+  }
+  if (!is_uuid_suffix(std::string_view(uuid, 36))) return nullptr;
+  const char* rest = uuid + 36;
+  return *rest == '/' ? rest : nullptr;
+}
+
+// A hard link the guest asks for inside one app's own data container, from the container's
+// tmp/ to a name outside it: the shape of a publication. Android's SELinux policy never allows
+// link on app_data_file, so an iOS app that stages a file in its container's tmp/ and publishes
+// it into its library with a link gets EACCES and stops (#4336: WhatsApp, and the apps that
+// share its media path, cannot send a photo or a video). Only that shape: a link between two
+// containers, one inside tmp/ itself, or one whose source is outside tmp/, keeps the error,
+// because nothing there says the source is a finished file the guest means to dispose of.
+bool app_container_link(const char* src, const char* dst) {
+  const char* s = app_container_path(src);
+  const char* d = app_container_path(dst);
+  if (!s || !d) return false;
+  const size_t prefix = static_cast<size_t>(s - src);
+  if (static_cast<size_t>(d - dst) != prefix || memcmp(src, dst, prefix) != 0) return false;
+  static constexpr char kTmp[] = "/tmp/";
+  if (strncmp(s, kTmp, sizeof kTmp - 1) != 0) return false;  // the source is staged in tmp/
+  return strncmp(d, kTmp, sizeof kTmp - 1) != 0;             // and published outside it
+}
+
 // Matches target-derived sibling temp filenames used for atomic no-clobber publication
 // (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, `.<dst>.<suffix>.tmp`, or `<dst>.<uuid>` -> `<dst>`).
 bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_name) {
@@ -657,7 +697,8 @@ int copy_guest_xattrs(int in, int out) {
 
 // Android SELinux denies file:link / lnk_file:link on app_data_file (EACCES), which breaks
 // dpkg's status-old and .dpkg-tmp backup hard links under /private/var/jb, same-directory
-// staged `.tmp` atomic publication, and macOS BOMCopier `.BC.*` symlink/file publication.
+// staged `.tmp` atomic publication, an app publishing a staged file inside its own data
+// container, and macOS BOMCopier `.BC.*` symlink/file publication.
 // Materialize an atomic sibling copy (or symlink) with preserved guest metadata/xattrs
 // and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
 int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool single_link_only,
@@ -828,6 +869,9 @@ int link_fallback(const char* src, const char* dst, int error) {
   }
   if (macos_bomcopier_link(src, dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/true, error);
+  }
+  if (app_container_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   return error;
 }
