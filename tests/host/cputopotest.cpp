@@ -4,6 +4,7 @@
 //   scripts/test-host.sh
 #include <cstdio>
 #include <initializer_list>
+#include <thread>
 
 #include "../../kernel/cpu_topo.h"
 #include "../../kernel/home_cores.h"
@@ -481,6 +482,179 @@ int main() {
     uint32_t cpus = 0;
     for (uint32_t n = 13; n < 21; ++n) cpus |= 1u << cpu_topo::thread_cpu(hom, n);
     check(cpus == 0xFF && cpu_topo::thread_cpu(het, UINT32_MAX) < 8, "one cluster: every CPU in turn");
+  }
+
+  // 11. 3-cluster host topology (xring_o3_asic, SM8735, Exynos 2400e, 2-cluster fallback,
+  //     near-tier collapse, vanished offline CPU, and 2 guest-visible perflevels).
+  {
+    const cpu_topo::Policy xring[] = {
+        make_policy(3148800, "0-3"),
+        make_policy(3686400, "4-7"),
+        make_policy(4358400, "8-9"),
+    };
+    const cpu_topo::Info t3 = cpu_topo::classify(10, xring, 3);
+    check(t3.heterogeneous && t3.three_cluster && t3.e_cpus == 4 && t3.mid_p_cpus == 4 &&
+              t3.prime_cpus == 2 && t3.p_cpus == 6,
+          "xring_o3_asic classifies 4E + 4 Mid-P + 2 Prime (6 total P)");
+    check(has_exact_cpus(t3.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(t3.mid_p_mask, {4, 5, 6, 7}) &&
+              has_exact_cpus(t3.prime_mask, {8, 9}) &&
+              has_exact_cpus(t3.p_mask, {4, 5, 6, 7, 8, 9}),
+          "xring_o3_asic masks match 0-3, 4-7, 8-9, and p_mask 4-9");
+    uint8_t map[256];
+    memset(map, 0xFF, sizeof map);
+    cpu_topo::fill_cpu_to_cluster(t3, map, sizeof map);
+    bool two_guest = cpu_topo::cluster_count(t3) == 2;
+    for (int c = 0; c < 10; ++c) {
+      if (map[c] != (c >= 4 ? 1 : 0)) two_guest = false;
+    }
+    check(two_guest && cpu_topo::qos_max_parallelism(t3, 2, 0x1) == 4 &&
+              cpu_topo::qos_max_parallelism(t3, 0, 0x3) == 6 &&
+              cpu_topo::qos_max_parallelism(t3, 4, 0x1) == 10,
+          "xring_o3_asic keeps 2 guest-visible perflevels (E=4, P=6, total=10)");
+
+    cpu_set_t mask{};
+    check(cpu_topo::resolve_tier_mask(t3, cpu_topo::Tier::kE, t3.all_mask, &mask) &&
+              has_exact_cpus(mask, {0, 1, 2, 3}),
+          "Tier::kE resolves to 0-3");
+    check(cpu_topo::resolve_tier_mask(t3, cpu_topo::Tier::kEMidP, t3.all_mask, &mask) &&
+              has_exact_cpus(mask, {0, 1, 2, 3, 4, 5, 6, 7}),
+          "Tier::kEMidP resolves to 0-7 (zero Prime)");
+    check(cpu_topo::resolve_tier_mask(t3, cpu_topo::Tier::kMidP, t3.all_mask, &mask) &&
+              has_exact_cpus(mask, {4, 5, 6, 7}),
+          "Tier::kMidP resolves to 4-7 (zero Prime)");
+    check(cpu_topo::resolve_tier_mask(t3, cpu_topo::Tier::kP, t3.all_mask, &mask) &&
+              has_exact_cpus(mask, {4, 5, 6, 7, 8, 9}),
+          "Tier::kP resolves to 4-9");
+    cpu_set_t single{};
+    CPU_SET(4, &single);
+    check(!cpu_topo::resolve_tier_mask(t3, cpu_topo::Tier::kMidP, single, &mask),
+          "resolve_tier_mask refuses single-CPU pin");
+
+    // 4-policy SM8735 and Exynos 2400e.
+    const cpu_topo::Policy sm[] = {
+        make_policy(2020000, "0-1"),
+        make_policy(2800000, "2-3"),
+        make_policy(3000000, "4-6"),
+        make_policy(3210000, "7"),
+    };
+    const cpu_topo::Info tsm = cpu_topo::classify(8, sm, 4);
+    check(tsm.three_cluster && has_exact_cpus(tsm.e_mask, {0, 1}) &&
+              has_exact_cpus(tsm.mid_p_mask, {2, 3, 4, 5, 6}) &&
+              has_exact_cpus(tsm.prime_mask, {7}),
+          "SM8735 splits into 2E + 5 Mid-P + 1 Prime");
+
+    // 2-cluster fallback: three_cluster=false, mid_p_mask=p_mask, prime_mask empty.
+    const cpu_topo::Policy two[] = {
+        make_policy(1800000, "0-3"),
+        make_policy(3200000, "4-7"),
+    };
+    const cpu_topo::Info t2 = cpu_topo::classify(8, two, 2);
+    check(t2.heterogeneous && !t2.three_cluster && t2.mid_p_cpus == 4 && t2.prime_cpus == 0 &&
+              has_exact_cpus(t2.mid_p_mask, {4, 5, 6, 7}) && CPU_COUNT(&t2.prime_mask) == 0,
+          "2-cluster SoC keeps three_cluster=false with empty prime_mask");
+
+    // Near-tier collapse (within 5% of max_khz) collapses cleanly to 2 tiers.
+    const cpu_topo::Policy near[] = {
+        make_policy(1800000, "0-3"),
+        make_policy(2600000, "4-6"),
+        make_policy(2700000, "7"),
+    };
+    const cpu_topo::Info tn = cpu_topo::classify(8, near, 3);
+    check(tn.heterogeneous && !tn.three_cluster && tn.prime_cpus == 0 &&
+              has_exact_cpus(tn.p_mask, {4, 5, 6, 7}),
+          "Mid-P within 5% of max_khz collapses cleanly to 2 tiers");
+
+    // Vanished offline core goes into prime_mask (never e_mask or verified mid_p_mask).
+    const cpu_topo::Policy xring_off[] = {
+        make_policy(3148800, "0-3"),
+        make_policy(3686400, "4-7"),
+        make_policy(4358400, "8"),
+    };
+    cpu_set_t online{};
+    for (int c = 0; c <= 8; ++c) CPU_SET(c, &online);
+    const cpu_topo::Info toff = cpu_topo::classify(10, xring_off, 3, &online);
+    check(toff.three_cluster && has_exact_cpus(toff.mid_p_mask, {4, 5, 6, 7}) &&
+              has_exact_cpus(toff.prime_mask, {8, 9}) && has_exact_cpus(toff.e_mask, {0, 1, 2, 3}),
+          "vanished offline CPU 9 stays out of e_mask and verified mid_p_mask");
+
+    // Safe Home touch burst with separate allowed, resting, and burst masks.
+    cpu_set_t burst{}, rest_07{}, rest_47{}, rest_49{}, rest_89{}, allowed_08{};
+    CPU_ZERO(&rest_07); for (int c = 0; c <= 7; ++c) CPU_SET(c, &rest_07);
+    CPU_ZERO(&rest_47); for (int c = 4; c <= 7; ++c) CPU_SET(c, &rest_47);
+    CPU_ZERO(&rest_49); for (int c = 4; c <= 9; ++c) CPU_SET(c, &rest_49);
+    CPU_ZERO(&rest_89); for (int c = 8; c <= 9; ++c) CPU_SET(c, &rest_89);
+    CPU_ZERO(&allowed_08); for (int c = 0; c <= 8; ++c) CPU_SET(c, &allowed_08);
+
+    check(home_cores::choose_burst(t3, t3.all_mask, rest_07, &burst) &&
+              has_exact_cpus(burst, {8, 9}),
+          "Home burst from resting 0-7 targets Prime 8-9");
+    check(home_cores::choose_burst(t3, t3.all_mask, rest_47, &burst) &&
+              has_exact_cpus(burst, {8, 9}),
+          "Home burst from resting 4-7 targets Prime 8-9");
+    check(home_cores::choose_burst(t3, t3.all_mask, rest_49, &burst) &&
+              has_exact_cpus(burst, {8, 9}),
+          "Home burst from resting 4-9 targets Prime 8-9");
+    check(!home_cores::choose_burst(t3, t3.all_mask, rest_89, &burst),
+          "Home burst does not widen when already resting on Prime 8-9");
+    check(home_cores::choose_burst(t3, allowed_08, rest_07, &burst) &&
+              has_exact_cpus(burst, {4, 5, 6, 7, 8}),
+          "Home burst falls back from single Prime core 8 to allowed P 4-8");
+    check(home_cores::choose_burst(t3, allowed_08, rest_47, &burst) &&
+              has_exact_cpus(burst, {4, 5, 6, 7, 8}),
+          "Home burst from 4-7 with 0-8 allowed uses 4-8");
+
+    // Helper reset mask slot works independently of setpriority.
+    home_cores::clear_helper_reset_mask();
+    check(!home_cores::has_helper_reset(), "helper reset disabled when cleared");
+    home_cores::set_helper_reset_mask(rest_07);
+    check(home_cores::has_helper_reset(), "helper reset enabled once set");
+    home_cores::clear_helper_reset_mask();
+
+    // MaskSlot store/clear/load correctness and concurrent stress (no torn masks across words).
+    home_cores::MaskSlot slot;
+    cpu_set_t mask_a{}, mask_b{}, out_mask{};
+    CPU_ZERO(&mask_a);
+    CPU_ZERO(&mask_b);
+    for (int c : {0, 1, 2, 3, 64, 65, 126, 127}) {
+      if (c < CPU_SETSIZE) CPU_SET(c, &mask_a);
+    }
+    for (int c : {4, 5, 6, 7, 68, 69, 120, 121}) {
+      if (c < CPU_SETSIZE) CPU_SET(c, &mask_b);
+    }
+    check(!slot.load(&out_mask), "MaskSlot initially empty");
+    slot.store(mask_a);
+    check(slot.load(&out_mask) && CPU_EQUAL(&out_mask, &mask_a), "MaskSlot round-trips multi-word mask A");
+    slot.store(mask_b);
+    check(slot.load(&out_mask) && CPU_EQUAL(&out_mask, &mask_b), "MaskSlot overwrites with multi-word mask B");
+    slot.clear();
+    check(!slot.load(&out_mask), "MaskSlot clear resets valid flag");
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad_reads{0};
+    auto writer = [&](const cpu_set_t& m, int iters) {
+      for (int i = 0; i < iters; ++i) {
+        slot.store(m);
+        if ((i & 3) == 0) slot.clear();
+      }
+    };
+    auto reader = [&] {
+      cpu_set_t cur{};
+      while (!stop.load(std::memory_order_acquire)) {
+        if (slot.load(&cur) && !CPU_EQUAL(&cur, &mask_a) && !CPU_EQUAL(&cur, &mask_b))
+          bad_reads.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    std::thread r1(reader), r2(reader);
+    std::thread w1(writer, mask_a, 20000);
+    std::thread w2(writer, mask_b, 20000);
+    w1.join();
+    w2.join();
+    stop.store(true, std::memory_order_release);
+    r1.join();
+    r2.join();
+    check(bad_reads.load() == 0 && (slot.seq.load() & 1u) == 0,
+          "MaskSlot concurrent multi-writer/reader stress yields zero torn masks and even final seq");
   }
 
   printf("cputopotest: %s\n", failures == 0 ? "PASS" : "FAIL");

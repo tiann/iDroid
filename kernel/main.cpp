@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
     }
   }
   cpu_topo::init();
+  home_cores::capture_original_allowed();
   shm::init();
   path::init_root_cache_gen(shm::make<std::atomic<uint32_t>>());
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)

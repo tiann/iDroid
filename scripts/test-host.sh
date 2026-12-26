@@ -566,7 +566,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/memwarmtest ]; then
     tests/host/memwarmtest.cpp -o build/host/memwarmtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/cputopotest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti \
     tests/host/cputopotest.cpp -o build/host/cputopotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then

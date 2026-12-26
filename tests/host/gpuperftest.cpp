@@ -44,6 +44,7 @@ struct Fake {
   std::vector<std::pair<int32_t, int>> nices;               // each set_nice's thread and value
   std::vector<std::pair<int32_t, std::vector<int>>> pins;    // each set_cpus' thread and CPUs
   std::unordered_map<int32_t, std::vector<int>> affinities;  // current simulated affinity per tid
+  std::unordered_map<int32_t, int> current_nice;             // optional simulated nice per tid
   std::vector<std::string> log;
 };
 
@@ -61,6 +62,13 @@ int seam_set_nice(int32_t tid, int nice_val) {
     errno = EPERM;
     return -1;
   }
+  g->current_nice[tid] = nice_val;
+  return 0;
+}
+int seam_get_nice(int32_t tid, int* nice_val) {
+  auto it = g->current_nice.find(tid);
+  if (it == g->current_nice.end()) return -1;
+  *nice_val = it->second;
   return 0;
 }
 int seam_set_cpus(int32_t tid, const std::vector<int>& cpus) {
@@ -95,6 +103,7 @@ GpuPerf::Seams test_seams() {
   seams.allowed = seam_allowed;
   seams.threads = seam_threads;
   seams.set_nice = seam_set_nice;
+  seams.get_nice = seam_get_nice;
   seams.set_cpus = seam_set_cpus;
   seams.get_cpus = seam_get_cpus;
   seams.now = seam_now;
@@ -323,9 +332,10 @@ void test_late_frame_workers() {
   check(fake.scans == 1, "the present thread does not scan");
   perf.apply_placement();
   check(fake.scans == 2 && fake.nices.size() == 4 && fake.pins.size() == 3 &&
-            fake.nices[1] == std::make_pair(102, -8) && fake.nices[2] == std::make_pair(103, -8) &&
-            fake.nices[3] == std::make_pair(104, GpuPerf::kCompileNice),
-        "late ring and lane workers get render priority, the compiler gets background priority unpinned");
+            fake.nices[1] == std::make_pair(102, -8) && fake.nices[2] == std::make_pair(103, -4) &&
+            fake.nices[3] == std::make_pair(104, GpuPerf::kCompileNice) &&
+            GpuPerf::kCompileNice == 0,
+        "late ring gets -8, lane gets secondary -4, compiler gets nice 0 unpinned");
 
   fake.threads[1] = {105, "rvg-ring0-0"};
   requests = 0;
@@ -367,7 +377,7 @@ void test_slow_frame_workers() {
     check(requests == 1, "a sustained slow animation requests a background scan");
     if (requests) perf.apply_placement();
     check(!fake.nices.empty() && !fake.pins.empty() &&
-              fake.nices.back() == std::make_pair(fake.threads[0].tid, -8) &&
+              fake.nices.back() == std::make_pair(fake.threads[0].tid, -4) &&
               fake.pins.back().first == fake.threads[0].tid,
           "the listener places the replacement lane during slow rendering");
   }
@@ -654,8 +664,8 @@ void test_dynamic_replan_and_cpuset_reset() {
   check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7,8,9",
         "dynamic replan enables P-core placement on foreground resume");
   check(fake.pins.size() == 2 && joined(fake.pins[0].second) == "4,5,6,7,8,9" &&
-            joined(fake.pins[1].second) == "4,5,6,7,8,9",
-        "cleared boosted_ state re-pins all frame threads onto 4-9");
+            joined(fake.pins[1].second) == "4,5,6,7,8",
+        "cleared boosted_ state re-pins wind onto 4-9 and gpu-client-0 onto Mid-P 4-8");
 
   // Unobserved background-to-foreground round trip between scans: allowed stays 4-9, but the
   // kernel reset thread 101's affinity mask to all 10 cores.
@@ -699,8 +709,8 @@ void test_deferred_scan_after_throttle() {
   check(fake.scans == 2 && !perf.has_pending_scan(),
         "deferred scan completes after 500 ms and clears pending flag");
   check(fake.pins.size() == 2 && fake.pins.back().first == 102 &&
-            joined(fake.pins.back().second) == "4,5,6,7,8,9",
-        "burst thread is pinned once the deferred scan runs");
+            joined(fake.pins.back().second) == "4,5,6,7,8",
+        "burst gpu-client-0 thread is pinned onto Mid-P 4-8 once the deferred scan runs");
 }
 
 // The policies of a MediaTek Dimensity 9400 (MT6991): 4x A720 at 2.400 GHz, 3x X4 at 3.300 and
@@ -743,8 +753,8 @@ void test_mt6991_cpuset_and_hotplug() {
     perf.apply_placement();
     check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
           "MT6991 starts pinned to 4-7 with all cores online");
-    check(joined(fake.affinities[101]) == "4,5,6,7" && joined(fake.affinities[102]) == "4,5,6,7",
-          "initial scan pins both frame threads to 4-7");
+    check(joined(fake.affinities[101]) == "4,5,6,7" && joined(fake.affinities[102]) == "4,5,6",
+          "initial scan pins critical reims-vgpu.wind to 4-7 and secondary gpu-client-0 to Mid-P 4-6");
 
     // Hotplug cpu7 offline: policy7 disappears from sysfs_policies().
     fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
@@ -781,9 +791,9 @@ void test_mt6991_cpuset_and_hotplug() {
     check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
           "restoring 0-7 re-enables full 4-7 P-core pinning");
     check(joined(fake.affinities[101]) == "4,5,6,7" &&
-              joined(fake.affinities[102]) == "4,5,6,7" &&
+              joined(fake.affinities[102]) == "4,5,6" &&
               joined(fake.affinities[103]) == "4,5,6,7",
-          "all frame threads are pinned onto 4-7 once restored");
+          "critical threads pin onto 4-7 and secondary gpu-client-0 onto Mid-P 4-6 once restored");
   }
 
   // A prime policy already offline before startup cannot be observed from sysfs, so startup
@@ -1248,8 +1258,8 @@ void test_compile_thread_deprioritized() {
   fake.threads[3].comm = "rvg-lane-0";
   fake.now += std::chrono::milliseconds(500);
   perf.apply_placement();
-  check(fake.nices.size() == 4 && fake.nices.back() == std::make_pair(204, -8),
-        "renamed rvg-lane-0 gets render priority and unchanged compile threads are not re-niced");
+  check(fake.nices.size() == 4 && fake.nices.back() == std::make_pair(204, -4),
+        "renamed rvg-lane-0 gets secondary priority (-4) and unchanged compile threads are not re-niced");
 }
 
 void test_compile_thread_refusal() {
@@ -1697,24 +1707,29 @@ void test_mt6899_no_import_worker_placement() {
       if (id == tid) last = val;
     return last;
   };
-  for (int32_t tid : {101, 102, 103, 104}) {
-    check(nice_of(tid) == -8 && joined(fake.affinities[tid]) == "4,5,6",
-          "MT6899 restricted 0-6 cpuset boosts and pins completion-handoff, staged-copy, and views workers onto 4-6");
+  check(nice_of(101) == -8 && joined(fake.affinities[101]) == "4,5,6",
+        "MT6899 restricted 0-6 cpuset boosts critical reims-vgpu.rt-h to -8 on 4-6");
+  for (int32_t tid : {102, 103, 104}) {
+    check(nice_of(tid) == -4 && joined(fake.affinities[tid]) == "4,5,6",
+          "MT6899 restricted 0-6 cpuset places secondary staged-copy and views workers at -4 on 4-6");
   }
   for (int32_t tid : {105, 106, 107}) {
     check(nice_of(tid) == 0 && joined(fake.affinities[tid]) == "0,1,2,3,4,5,6",
           "background views-age, views-let-go, and reims-vgpu.pres stay unboosted and unpinned");
   }
-  check(nice_of(108) == GpuPerf::kCompileNice && joined(fake.affinities[108]) == "0,1,2,3,4,5,6",
-        "rvg-compile-0 stays at nice +4 without P-core pin");
+  check(nice_of(108) == GpuPerf::kCompileNice && GpuPerf::kCompileNice == 0 &&
+            joined(fake.affinities[108]) == "0,1,2,3,4,5,6",
+        "rvg-compile-0 stays at nice 0 without P-core pin");
 
-  // Widening to 0-7 repairs affinity on all four workers onto 4-7.
+  // Widening to 0-7 exposes prime core 7: critical rt-h expands to 4-7 while secondary stays on Mid-P 4-6.
   fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
   fake.now += std::chrono::seconds(1);
   perf.apply_placement();
-  for (int32_t tid : {101, 102, 103, 104}) {
-    check(joined(fake.affinities[tid]) == "4,5,6,7",
-          "MT6899 full 0-7 cpuset repairs completion-handoff, staged-copy, and views workers onto 4-7");
+  check(joined(fake.affinities[101]) == "4,5,6,7",
+        "MT6899 full 0-7 cpuset widens critical reims-vgpu.rt-h onto 4-7");
+  for (int32_t tid : {102, 103, 104}) {
+    check(joined(fake.affinities[tid]) == "4,5,6",
+          "MT6899 full 0-7 cpuset keeps secondary workers on Mid-P 4-6, sparing prime core 7");
   }
 }
 
@@ -1752,6 +1767,99 @@ int main() {
   test_restricted_cpuset_burst_caches_allowed();
   test_live_default_seams_placement();
   test_mt6899_no_import_worker_placement();
+  // 3-cluster xring_o3_asic tiering, leak resets, #5129 compile/precompile, queue activity, immediate client boost.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = {{3148800, {0, 1, 2, 3}}, {3686400, {4, 5, 6, 7}}, {4358400, {8, 9}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    fake.threads = {
+        {1, "reims-vgpu.wind"},
+        {2, "m2v-submit"},
+        {3, "rvg-control"},
+        {4, "rvg-ring0-0"},
+        {5, "reims-vgpu.rt-h"},
+        {6, "rvg-lane-0"},
+        {7, "rvg-helper"},
+        {8, "rvg-into-pages-"},
+        {9, "ImageReader-11"},
+        {10, "rvg-compile-0"},
+        {11, "reims-vgpu.prec"},
+        {12, "mali-compiler"},
+        {13, "FS_Watcher"},
+        {14, "rvg-views-let-g"},
+        {15, "rvg-let-go-0"},
+        {16, "rvg-event-waits"},
+        {17, "rvg-queue-0", 10},
+    };
+    const std::vector<int> p49 = {4, 5, 6, 7, 8, 9};
+    const std::vector<int> all09 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    for (const auto& t : fake.threads) {
+      fake.affinities[t.tid] = all09;
+      fake.current_nice[t.tid] = 0;
+    }
+    for (int32_t tid : {10, 11, 12, 13, 17}) {
+      fake.current_nice[tid] = -8;
+      fake.affinities[tid] = p49;
+    }
+    for (int32_t tid : {14, 15, 16}) {
+      fake.affinities[tid] = p49;
+    }
+    fake.threads.push_back({18, "mali-mem-purge"});
+    fake.current_nice[18] = 10;
+    fake.affinities[18] = all09;
+
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    check(perf.has_p_cores() && perf.three_cluster() &&
+              joined(perf.p_cpus()) == "4,5,6,7,8,9" &&
+              joined(perf.mid_p_cpus()) == "4,5,6,7",
+          "xring_o3_asic GPU plan exposes 4-9 P and 4-7 Mid-P");
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(10));
+    perf.apply_placement();
+
+    for (int32_t tid : {1, 2, 3, 4, 5}) {
+      check(fake.current_nice[tid] == -8 && joined(fake.affinities[tid]) == "4,5,6,7,8,9",
+            "critical GPU thread gets nice -8 on 4-9");
+    }
+    for (int32_t tid : {6, 7, 8, 9}) {
+      check(fake.current_nice[tid] == -4 && joined(fake.affinities[tid]) == "4,5,6,7",
+            "secondary GPU worker gets nice -4 on Mid-P 4-7");
+    }
+    check(fake.current_nice[10] == 0 && joined(fake.affinities[10]) == "0,1,2,3,4,5,6,7,8,9",
+          "rvg-compile-0 resets leaked -8/4-9 to nice 0 unpinned (#5129)");
+    check(fake.current_nice[11] == 10 && joined(fake.affinities[11]) == "0,1,2,3,4,5,6,7,8,9",
+          "reims-vgpu.prec resets leaked -8/4-9 to nice +10 unpinned");
+    for (int32_t tid : {12, 13, 14, 15, 16, 17}) {
+      check(fake.current_nice[tid] == 0 && joined(fake.affinities[tid]) == "0,1,2,3,4,5,6,7,8,9",
+            "non-frame / idle rvg-queue-* resets leaked -8/4-9 to nice 0 unpinned");
+    }
+    check(fake.current_nice[18] == 10 && joined(fake.affinities[18]) == "0,1,2,3,4,5,6,7,8,9",
+          "legitimate positive-nice host helper thread is untouched");
+
+    fake.threads.push_back({19, "gpu-client-7"});
+    fake.current_nice[19] = 0;
+    fake.affinities[19] = all09;
+    fake.now += std::chrono::milliseconds(10);
+    check(perf.place_thread(19, "gpu-client-7") &&
+              fake.current_nice[19] == -4 && joined(fake.affinities[19]) == "4,5,6,7",
+          "immediate gpu-client-* place_thread puts client at -4 on Mid-P 4-7");
+
+    fake.threads.back().comm = "display-link-rx";
+    check(perf.boost_tid(19, -8, true) &&
+              fake.current_nice[19] == -8 && joined(fake.affinities[19]) == "4,5,6,7,8,9",
+          "display-link-rx escalation promotes to -8 on 4-9");
+
+    fake.threads[16].ticks = 15;
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.current_nice[17] == -4 && joined(fake.affinities[17]) == "4,5,6,7",
+          "active rvg-queue-0 promotes to -4 on Mid-P 4-7");
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.current_nice[17] == 0 && joined(fake.affinities[17]) == "0,1,2,3,4,5,6,7,8,9",
+          "rvg-queue-0 returning idle resets to nice 0 unpinned");
+  }
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

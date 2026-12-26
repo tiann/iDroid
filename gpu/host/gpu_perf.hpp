@@ -64,7 +64,12 @@ struct GpuPolicy {
 // saying how they were read, for the log.
 struct GpuPlan {
   bool has_p_cores = false;
-  std::vector<int> cpus;
+  bool three_cluster = false;
+  std::vector<int> cpus;            // full P set (mid_p | prime), e.g. 4-9 on xring_o3_asic
+  std::vector<int> mid_p_cpus;      // Mid-P tier (e.g. 4-7); equals cpus when !three_cluster
+  std::vector<int> prime_cpus;      // Prime tier (e.g. 8-9); empty when !three_cluster
+  std::vector<int> e_cpus;          // Efficiency tier (e.g. 0-3)
+  std::vector<int> non_prime_cpus;  // e_cpus | mid_p_cpus (e.g. 0-7)
   long min_khz = 0;
   long max_khz = 0;
   std::string why;
@@ -217,6 +222,46 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
   }
   plan.cpus.assign(p_set.begin(), p_set.end());
   std::sort(plan.cpus.begin(), plan.cpus.end());
+  std::unordered_set<int> e_set, mid_p_set, prime_set;
+  for (const GpuPolicy& p : valid) {
+    if (p.max_khz <= hw_min_khz + hw_min_khz / 20) {
+      for (int c : p.cpus)
+        if (may_run.count(c)) e_set.insert(c);
+      continue;
+    }
+    const bool is_prime =
+        static_cast<uint64_t>(hw_max_khz - p.max_khz) * 20 <= static_cast<uint64_t>(hw_max_khz);
+    for (int c : p.cpus) {
+      if (!may_run.count(c)) continue;
+      if (is_prime)
+        prime_set.insert(c);
+      else
+        mid_p_set.insert(c);
+    }
+  }
+  plan.e_cpus.assign(e_set.begin(), e_set.end());
+  std::sort(plan.e_cpus.begin(), plan.e_cpus.end());
+  // Only split Mid-P vs Prime when at least 3 live Mid-P cores and >=1 live Prime core exist,
+  // avoiding oversubscription of secondary workers on narrow cpusets or hotplugged chips.
+  if (mid_p_set.size() >= 3 && !prime_set.empty()) {
+    plan.three_cluster = true;
+    plan.mid_p_cpus.assign(mid_p_set.begin(), mid_p_set.end());
+    plan.prime_cpus.assign(prime_set.begin(), prime_set.end());
+    std::sort(plan.mid_p_cpus.begin(), plan.mid_p_cpus.end());
+    std::sort(plan.prime_cpus.begin(), plan.prime_cpus.end());
+    plan.non_prime_cpus = plan.e_cpus;
+    plan.non_prime_cpus.insert(plan.non_prime_cpus.end(), plan.mid_p_cpus.begin(),
+                               plan.mid_p_cpus.end());
+    std::sort(plan.non_prime_cpus.begin(), plan.non_prime_cpus.end());
+  } else {
+    plan.three_cluster = false;
+    plan.mid_p_cpus = plan.cpus;
+    plan.prime_cpus.clear();
+    plan.non_prime_cpus = allowed;
+    std::sort(plan.non_prime_cpus.begin(), plan.non_prime_cpus.end());
+    plan.non_prime_cpus.erase(std::unique(plan.non_prime_cpus.begin(), plan.non_prime_cpus.end()),
+                              plan.non_prime_cpus.end());
+  }
   plan.has_p_cores = true;
   snprintf(line, sizeof line, "the P set is %zu of the %zu CPUs that may run (%ld to %ld MHz)",
            plan.cpus.size(), total, hw_min_khz / 1000, hw_max_khz / 1000);
@@ -242,6 +287,7 @@ class GpuPerf {
     std::vector<int> (*status_cpus)() = nullptr;
     std::vector<Thread> (*threads)() = nullptr;
     int (*set_nice)(int32_t tid, int nice_val) = nullptr;                  // 0 and its errno follow a success
+    int (*get_nice)(int32_t tid, int* nice_val) = nullptr;                 // optional: 0 on success
     int (*set_cpus)(int32_t tid, const std::vector<int>& cpus) = nullptr;  // the same
     int (*get_cpus)(int32_t tid, std::vector<int>* cpus) = nullptr;        // optional: 0 on success
     std::chrono::steady_clock::time_point (*now)() = nullptr;
@@ -260,7 +306,9 @@ class GpuPerf {
 
   // Whether a placement is planned at all.
   bool has_p_cores() const { return plan_.has_p_cores; }
+  bool three_cluster() const { return plan_.three_cluster; }
   const std::vector<int>& p_cpus() const { return plan_.cpus; }
+  const std::vector<int>& mid_p_cpus() const { return plan_.mid_p_cpus; }
   const std::vector<int>& allowed_cpus() const { return last_allowed_; }
   bool has_pending_scan() const { return pending_scan_.load(std::memory_order_relaxed); }
   // Which of a placement's two calls a thread refused, and with what errno.
@@ -276,7 +324,7 @@ class GpuPerf {
   bool boost_tid(int32_t tid, int nice_val, bool pin_p, Refusal* refused = nullptr) {
     std::lock_guard<std::mutex> hold(lock_);
     plan_locked(allowed_cache_fresh_locked());
-    return boost_tid_locked(tid, nice_val, pin_p, refused, nullptr);
+    return boost_tid_locked(tid, nice_val, pin_p, plan_.cpus, refused, nullptr);
   }
 
   // A queue can outlive several generations of ring and lane workers. Ask the listener
@@ -325,26 +373,58 @@ class GpuPerf {
     auto threads = seams_.threads();
     for (const Thread& t : threads) {
       live.insert(t.tid);
-      if (is_frame_thread(t.comm)) {
+      bool queue_active = false;
+      if (FrameHint::classify_vgpu_role(t.comm.c_str()) == FrameHint::VgpuRole::kQueue &&
+          t.has_ticks) {
+        auto qit = last_queue_ticks_.find(t.tid);
+        if (qit != last_queue_ticks_.end() && qit->second.comm == t.comm &&
+            t.ticks > qit->second.ticks) {
+          queue_active = true;
+        }
+        last_queue_ticks_[t.tid] = {t.comm, t.ticks};
+      } else {
+        last_queue_ticks_.erase(t.tid);
+      }
+
+      const PlacementClass cls = classify_placement(t.comm, queue_active);
+      if (cls == PlacementClass::kCritical || cls == PlacementClass::kSecondary) {
         background_.erase(t.tid);
         bg_refused_.erase(t.tid);
         reconcile_managed_comm_locked(t.tid, t.comm);
+        const int target_nice = target_nice_for(cls);
+        const std::vector<int>& target_cpus = target_cpus_for(cls);
         auto it = boosted_.find(t.tid);
-        if (it != boosted_.end() && it->second == t.comm && affinity_intact_locked(t.tid)) continue;
+        if (it != boosted_.end() && it->second.comm == t.comm &&
+            it->second.nice_val == target_nice && it->second.cpus == target_cpus &&
+            affinity_intact_locked(t.tid, target_cpus)) {
+          continue;
+        }
         Refusal refused;
-        if (boost_tid_locked(t.tid, -8, true, &refused, &t.comm)) {
-          boosted_[t.tid] = t.comm;
+        if (boost_tid_locked(t.tid, target_nice, true, target_cpus, &refused, &t.comm)) {
+          boosted_[t.tid] = {t.comm, target_nice, plan_.has_p_cores ? target_cpus : std::vector<int>{}};
         } else if (refused.refused) {
           note_refusal(t.tid, t.comm, refused);
         }
       } else {
-        boosted_.erase(t.tid);
-        managed_affinity_.erase(t.tid);
-        if (is_compile_thread(t.comm)) {
+        const bool was_boosted = boosted_.erase(t.tid) != 0;
+        if (cls == PlacementClass::kCompile || cls == PlacementClass::kPrecompile) {
+          const int target_nice =
+              (cls == PlacementClass::kCompile) ? kCompileNice : kPrecompileNice;
+          reset_leaked_affinity_locked(t.tid);
+          int cur_nice = 0;
+          const bool have_nice = seams_.get_nice && seams_.get_nice(t.tid, &cur_nice) == 0;
           auto it = background_.find(t.tid);
-          if (it != background_.end() && it->second == t.comm) continue;
-          if (seams_.set_nice(t.tid, kCompileNice) == 0) {
-            background_[t.tid] = t.comm;
+          if (it != background_.end() && it->second.comm == t.comm &&
+              it->second.nice_val == target_nice && (!have_nice || cur_nice == target_nice)) {
+            continue;
+          }
+          if (have_nice && cur_nice == target_nice) {
+            background_[t.tid] = {t.comm, target_nice};
+            bg_refused_.erase(t.tid);
+            continue;
+          }
+          if (seams_.set_nice(t.tid, target_nice) == 0) {
+            background_[t.tid] = {t.comm, target_nice};
             bg_refused_.erase(t.tid);
           } else {
             int err = errno;
@@ -359,6 +439,10 @@ class GpuPerf {
         } else {
           background_.erase(t.tid);
           bg_refused_.erase(t.tid);
+          // Clear leaked -8/-4 nice (inherited by mali-compiler, FS_Watcher, or an idled
+          // rvg-queue-*) back to 0 without disturbing threads intentionally at positive nice.
+          reset_leaked_nice_locked(t.tid, was_boosted);
+          reset_leaked_affinity_locked(t.tid);
         }
       }
     }
@@ -370,36 +454,81 @@ class GpuPerf {
       if (live.count(it->first)) ++it; else it = background_.erase(it);
     for (auto it = bg_refused_.begin(); it != bg_refused_.end();)
       if (live.count(it->first)) ++it; else it = bg_refused_.erase(it);
+    for (auto it = last_queue_ticks_.begin(); it != last_queue_ticks_.end();)
+      if (live.count(it->first)) ++it; else it = last_queue_ticks_.erase(it);
     if (hint) hint->offer_threads(std::move(threads));
   }
 
-  // Places one named frame thread now and records it as apply_placement() does, independent of
-  // the full scan's 500 ms wait. gpu-service calls this once it has its name: a startup scan
-  // that raced with that rename may have skipped it and spent the scan window, and a later
-  // QueueCreate would otherwise be the next chance to place it.
+  // Places one named frame/client thread immediately, independent of the full scan's 500 ms wait.
   bool place_thread(int32_t tid, const std::string& comm) {
     std::lock_guard<std::mutex> hold(lock_);
     plan_locked(allowed_cache_fresh_locked());
+    const PlacementClass cls = classify_placement(comm, false);
+    if (cls != PlacementClass::kCritical && cls != PlacementClass::kSecondary) return false;
     background_.erase(tid);
     bg_refused_.erase(tid);
     reconcile_managed_comm_locked(tid, comm);
+    const int target_nice = target_nice_for(cls);
+    const std::vector<int>& target_cpus = target_cpus_for(cls);
     auto it = boosted_.find(tid);
-    if (it != boosted_.end() && it->second == comm && affinity_intact_locked(tid)) return true;
+    if (it != boosted_.end() && it->second.comm == comm &&
+        it->second.nice_val == target_nice && it->second.cpus == target_cpus &&
+        affinity_intact_locked(tid, target_cpus)) {
+      return true;
+    }
     Refusal refused;
-    if (boost_tid_locked(tid, -8, true, &refused, &comm)) {
-      boosted_[tid] = comm;
+    if (boost_tid_locked(tid, target_nice, true, target_cpus, &refused, &comm)) {
+      boosted_[tid] = {comm, target_nice, plan_.has_p_cores ? target_cpus : std::vector<int>{}};
       return true;
     }
     if (refused.refused) note_refusal(tid, comm, refused);
     return false;
   }
 
+  enum class PlacementClass : uint8_t {
+    kNone = 0,
+    kCompile,     // synchronous shader compile (rvg-compile-*): nice 0, unpinned (#5129)
+    kPrecompile,  // background precompile (reims-vgpu.prec): nice +10, unpinned
+    kSecondary,   // secondary vGPU & gpu-client-* & active rvg-queue-*: nice -4, Mid-P
+    kCritical,    // core frame/window/display/control/ring0/rt-h: nice -8, P+Prime
+  };
+
+  static constexpr int kCriticalNice = -8;
+  static constexpr int kSecondaryNice = -4;
   // On-demand shader compile workers (rvg-compile-*) answer synchronous pipeline-create calls
   // that block foreground iOS app main threads on cold start and app launch. Keep them at normal
   // priority (nice 0, unpinned) so frame threads (-8) and guest UI threads (-4) still take
   // precedence, while background daemons (nice 0) and WALT do not starve synchronous compiles.
   // True background precompile (reims-vgpu.precompile) lowers itself to nice +10 separately.
   static constexpr int kCompileNice = 0;
+  static constexpr int kPrecompileNice = 10;
+
+  static int target_nice_for(PlacementClass cls) {
+    switch (cls) {
+      case PlacementClass::kCritical: return kCriticalNice;
+      case PlacementClass::kSecondary: return kSecondaryNice;
+      case PlacementClass::kCompile: return kCompileNice;
+      case PlacementClass::kPrecompile: return kPrecompileNice;
+      default: return 0;
+    }
+  }
+
+  static PlacementClass classify_placement(const std::string& comm, bool queue_active) {
+    if (is_compile_thread(comm)) return PlacementClass::kCompile;
+    if (is_precompile_thread(comm)) return PlacementClass::kPrecompile;
+    const auto kind = FrameHint::classify_comm(comm.c_str());
+    if (kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame)
+      return PlacementClass::kCritical;
+    if (kind == FrameHint::ThreadKind::kVgpu) {
+      const auto role = FrameHint::classify_vgpu_role(comm.c_str());
+      if (role == FrameHint::VgpuRole::kControl) return PlacementClass::kCritical;
+      if (role == FrameHint::VgpuRole::kQueue)
+        return queue_active ? PlacementClass::kSecondary : PlacementClass::kNone;
+      return PlacementClass::kSecondary;
+    }
+    if (comm.compare(0, 11, "gpu-client-") == 0) return PlacementClass::kSecondary;
+    return PlacementClass::kNone;
+  }
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.
@@ -416,6 +545,12 @@ class GpuPerf {
   // workers (control, ring, queue, lane, surface) before their `rvg-*` rename and stays untouched.
   static bool is_compile_thread(const std::string& comm) {
     return comm.compare(0, 12, "rvg-compile-") == 0;
+  }
+
+  // Whether `comm` is the background precompile thread (`reims-vgpu.precompile`, truncated by
+  // Linux to 15 bytes as `reims-vgpu.prec`): nice +10, unpinned. Does not match `reims-vgpu.pres`.
+  static bool is_precompile_thread(const std::string& comm) {
+    return comm.compare(0, 15, "reims-vgpu.prec") == 0;
   }
 
   const GpuPlan& plan() const { return plan_; }
@@ -515,18 +650,56 @@ class GpuPerf {
     if (it->second.comm != comm) managed_affinity_.erase(it);
   }
 
-  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, Refusal* refused,
-                        const std::string* comm) {
-    const bool pin = pin_p && plan_.has_p_cores;
-    const bool restore =
-        pin_p && !plan_.has_p_cores && !last_allowed_.empty() && !affinity_intact_locked(tid);
+  const std::vector<int>& target_cpus_for(PlacementClass cls) const {
+    if (cls == PlacementClass::kSecondary && plan_.three_cluster) return plan_.mid_p_cpus;
+    return plan_.cpus;
+  }
+
+  void reset_leaked_nice_locked(int32_t tid, bool was_boosted) {
+    int cur_nice = 0;
+    if (seams_.get_nice && seams_.get_nice(tid, &cur_nice) == 0) {
+      if (cur_nice < 0) (void)seams_.set_nice(tid, 0);
+      return;
+    }
+    if (was_boosted) (void)seams_.set_nice(tid, 0);
+  }
+
+  void reset_leaked_affinity_locked(int32_t tid) {
+    const bool managed = managed_affinity_.count(tid) != 0;
+    if (last_allowed_.empty()) {
+      if (managed) managed_affinity_.erase(tid);
+      return;
+    }
+    bool need_reset = false;
+    if (seams_.get_cpus) {
+      std::vector<int> current;
+      if (seams_.get_cpus(tid, &current) == 0) {
+        normalize_cpus(current);
+        if (current != last_allowed_ &&
+            (managed || (plan_.has_p_cores && current == plan_.cpus) ||
+             (plan_.three_cluster && current == plan_.mid_p_cpus))) {
+          need_reset = true;
+        }
+      }
+    } else if (managed) {
+      need_reset = true;
+    }
+    if (need_reset) (void)seams_.set_cpus(tid, last_allowed_);
+    if (managed) managed_affinity_.erase(tid);
+  }
+
+  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, const std::vector<int>& target_cpus,
+                        Refusal* refused, const std::string* comm) {
+    const bool pin = pin_p && plan_.has_p_cores && !target_cpus.empty();
+    const bool restore = pin_p && !plan_.has_p_cores && !last_allowed_.empty() &&
+                         !affinity_intact_locked(tid, target_cpus);
     Refusal r;
     if (seams_.set_nice(tid, nice_val) != 0) {
       r.refused = true;
       r.error = errno;
     }
     if (pin || restore) {
-      const std::vector<int>& cpus = pin ? plan_.cpus : last_allowed_;
+      const std::vector<int>& cpus = pin ? target_cpus : last_allowed_;
       if (seams_.set_cpus(tid, cpus) != 0) {
         // Both refused: the affinity is the one worth naming.
         r.refused = true;
@@ -544,7 +717,7 @@ class GpuPerf {
 
   // Whether a thread already holds the target affinity mask, or has never had its affinity
   // narrowed by GpuPerf when placement is disabled.
-  bool affinity_intact_locked(int32_t tid) const {
+  bool affinity_intact_locked(int32_t tid, const std::vector<int>& target_cpus) const {
     if (!plan_.has_p_cores) {
       auto it = managed_affinity_.find(tid);
       if (it == managed_affinity_.end() || last_allowed_.empty()) return true;
@@ -557,12 +730,12 @@ class GpuPerf {
     }
     if (!seams_.get_cpus) {
       auto it = managed_affinity_.find(tid);
-      return it != managed_affinity_.end() && it->second.cpus == plan_.cpus;
+      return it != managed_affinity_.end() && it->second.cpus == target_cpus;
     }
     std::vector<int> current;
     if (seams_.get_cpus(tid, &current) != 0) return false;
     normalize_cpus(current);
-    return current == plan_.cpus;
+    return current == target_cpus;
   }
 
   // Retain hardware cpufreq policies observed while their CPUs were online. Linux returns -EBUSY
@@ -740,11 +913,18 @@ class GpuPerf {
     merge_policies_locked(seams_.policies());
     GpuPlan next = gpu_plan(observed_policies_, last_allowed_);
     const bool changed = !was_planned || next.has_p_cores != plan_.has_p_cores ||
+                         next.three_cluster != plan_.three_cluster ||
+                         next.mid_p_cpus != plan_.mid_p_cpus ||
                          next.cpus != plan_.cpus || next.why != plan_.why;
     plan_ = std::move(next);
     if (changed) {
       if (!plan_.has_p_cores) {
         say_("the CPU placement: %s", plan_.why.c_str());
+      } else if (plan_.three_cluster) {
+        std::string crit = format_cpus(plan_.cpus);
+        std::string sec = format_cpus(plan_.mid_p_cpus);
+        say_("the CPU placement: %s; critical threads get nice -8 on cpu %s, secondary nice -4 on cpu %s",
+             plan_.why.c_str(), crit.c_str(), sec.c_str());
       } else {
         std::string cpus = format_cpus(plan_.cpus);
         say_("the CPU placement: %s; the frame threads get nice -8 on cpu %s", plan_.why.c_str(),
@@ -761,6 +941,7 @@ class GpuPerf {
     seams_.status_cpus = &GpuPerf::read_status_cpus;
     seams_.threads = &GpuPerf::self_threads;
     seams_.set_nice = &GpuPerf::sys_set_nice;
+    seams_.get_nice = &GpuPerf::sys_get_nice;
     seams_.set_cpus = &GpuPerf::sys_set_cpus;
     seams_.get_cpus = &GpuPerf::sys_get_cpus;
     seams_.now = &GpuPerf::steady_now;
@@ -892,6 +1073,14 @@ class GpuPerf {
     return setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
   }
 
+  static int sys_get_nice(int32_t tid, int* nice_val) {
+    errno = 0;
+    const int v = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+    if (v == -1 && errno != 0) return -1;
+    *nice_val = v;
+    return 0;
+  }
+
   static int sys_set_cpus(int32_t tid, const std::vector<int>& cpus) {
     cpu_set_t mask;
     CPU_ZERO(&mask);
@@ -944,11 +1133,26 @@ class GpuPerf {
   int affinity_refusals_ = 0;
   // Under lock: each thread already given render priority, by the name it had: a thread whose TID
   // the kernel gives to another is not mistaken for the one that had it.
-  std::unordered_map<int32_t, std::string> boosted_;
-  // Under lock: each background compile thread already given kCompileNice, by name.
-  std::unordered_map<int32_t, std::string> background_;
-  // Under lock: each background compile thread whose refusal has already been logged, by name.
+  struct BoostedState {
+    std::string comm;
+    int nice_val = 0;
+    std::vector<int> cpus;
+  };
+  std::unordered_map<int32_t, BoostedState> boosted_;
+  struct BackgroundState {
+    std::string comm;
+    int nice_val = 0;
+  };
+  // Under lock: each compile/precompile thread already placed, by name and nice.
+  std::unordered_map<int32_t, BackgroundState> background_;
+  // Under lock: each compile/precompile thread whose refusal has already been logged, by name.
   std::unordered_map<int32_t, std::string> bg_refused_;
+  struct QueueTickState {
+    std::string comm;
+    uint64_t ticks = 0;
+  };
+  // Under lock: last observed CPU ticks for rvg-queue-* workers to separate idle vs active.
+  std::unordered_map<int32_t, QueueTickState> last_queue_ticks_;
   struct ManagedAffinity {
     std::vector<int> cpus;
     std::string comm;
