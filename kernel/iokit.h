@@ -62,6 +62,8 @@ void init();
 
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
 void reset_after_fork();
+// Whether fd is a host descriptor owned by an IOKit package daemon connection.
+bool is_internal_fd(int fd);
 
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();

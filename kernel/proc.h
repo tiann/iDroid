@@ -146,6 +146,10 @@ bool may_signal(int32_t pid, int dsig);
 // memorystatus clean-process path) and wake its parent's child-event waiters.
 // Returns 0 or a Darwin errno.
 int terminate_process(int32_t pid);
+// Send a Darwin signal (0..31) to a single guest process (used by proc_info
+// PROC_INFO_CALL_SIGNAL_AUDITTOKEN / PROC_INFO_CALL_SIGNAL_DELEGATE and kill()).
+// Returns 0 or a Darwin errno.
+int signal_process(int32_t gpid, int dsig);
 // What a process says of its work through proc_info(PROC_INFO_CALL_DIRTYCONTROL), libproc's
 // proc_track_dirty and proc_set_dirty: libxpc marks a daemon dirty while it has a transaction
 // open (a request it has not answered) and clean after, so that jetsam takes idle daemons
@@ -522,6 +526,13 @@ uint32_t persona_of_pid(int32_t pid);
 int32_t asid();
 void set_asid(int32_t id);
 int32_t asid_of_pid(int32_t pid);
+// Process responsibility tracking (libquarantine responsibility_{get,set}_*).
+// Returns 0 when `pid` does not exist; falls back to `pid` when unset or exited.
+int32_t responsible_pid_of(int32_t pid);
+// Sets `target_pid`'s responsible pid (0 or target_pid resets to self).
+bool set_responsible_pid(int32_t target_pid, int32_t responsible_pid);
+// Responsible pid inherited by a newly spawned/forked child of the current process.
+int32_t inherited_responsible_pid();
 // A process member or a live session port (including a right in transit).
 bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).

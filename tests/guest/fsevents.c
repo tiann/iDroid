@@ -277,6 +277,26 @@ static void check_spawned_device(void) {
   CHECK(!(status = spawned(&a, POSIX_SPAWN_CLOEXEC_DEFAULT, "device", device)), "the device closed by default: %#x", status);
   MUST(!posix_spawn_file_actions_init(&a) && !posix_spawn_file_actions_adddup2(&a, device, 40));
   CHECK((status = spawned(&a, 0, "device", 40)) == 3 << 8, "a duplicate an action made is the device: %#x", status);
+  int clo = fcntl(device, F_DUPFD_CLOEXEC, 41);
+  MUST(clo >= 41);
+  MUST(!posix_spawn_file_actions_init(&a));
+  CHECK(!(status = spawned(&a, 0, "device", clo)), "an FD_CLOEXEC device is forgotten across spawn: %#x", status);
+  close(clo);
+  int hi_clo = fcntl(null, F_DUPFD_CLOEXEC, 2050);
+  MUST(hi_clo >= 2050);
+  MUST(!posix_spawn_file_actions_init(&a));
+  CHECK((status = spawned(&a, 0, "device", hi_clo)) == 5 << 8, "a high-numbered FD_CLOEXEC file closes across spawn: %#x", status);
+  pid_t ep = fork();
+  MUST(ep >= 0);
+  if (!ep) {
+    char num[16];
+    snprintf(num, sizeof num, "%d", hi_clo);
+    execl(self, self, "device", num, NULL);
+    _exit(9);
+  }
+  MUST(waitpid(ep, &status, 0) == ep);
+  CHECK(status == 5 << 8, "a high-numbered FD_CLOEXEC file closes across execve: %#x", status);
+  close(hi_clo);
   close(null);
 }
 

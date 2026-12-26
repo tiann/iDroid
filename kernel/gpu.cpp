@@ -820,6 +820,25 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
   return true;
 }
 bool is_host_pidfd(int fd) { return fd >= 0 && fd == g_host_pidfd; }
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  if (fd == g_host_pidfd || fd == g_ram_fd || fd == g_region_fd || fd == g_display_fd) return true;
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    for (int f : g_plain_all)
+      if (f == fd) return true;
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_lock);
+    for (int f : g_idle)
+      if (f == fd) return true;
+    for (int f : g_busy)
+      if (f == fd) return true;
+    for (int f : g_connecting)
+      if (f == fd) return true;
+  }
+  return false;
+}
 bool has_host() {
   if (!g_present || g_host.empty() || g_host_pid <= 0) return false;
   if (g_host_pidfd < 0) return kill(g_host_pid, 0) == 0 || errno == EPERM;

@@ -19,8 +19,10 @@
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/fileport.h"
+#include "../../kernel/fsevents.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/iokit.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/loader.h"
 #include "../../kernel/log.h"
@@ -46,6 +48,7 @@ static int32_t g_self_pid = 100;
 static bool g_fail_copy_out = false;
 static bool g_may_signal = true;
 static int g_terminated_pid = 0;
+static int g_signaled_pid = 0, g_signaled_sig = 0;
 static int g_dirty_pid = 0, g_dirty_flavor = 0;
 static uint32_t g_dirty_arg = 0;
 static uint64_t g_dyld_addr = 0;
@@ -74,7 +77,12 @@ void sealed_volume_times(const char*, struct stat&) {}
 
 namespace gpu {
 bool is_host_pidfd(int) { return false; }
+bool is_internal_fd(int) { return false; }
 }  // namespace gpu
+
+namespace iokit {
+bool is_internal_fd(int) { return false; }
+}  // namespace iokit
 
 static int g_internal_fd = -1;
 
@@ -84,6 +92,7 @@ bool is_internal_fd(int fd) { return fd >= 0 && fd == g_internal_fd; }
 
 namespace kevent {
 bool is_internal_fd(int fd) { return fd == 901; }
+void fd_gone(int) {}
 }  // namespace kevent
 
 namespace wifi {
@@ -193,6 +202,11 @@ int terminate_process(int32_t pid) {
   g_terminated_pid = pid;
   return 0;
 }
+int signal_process(int32_t pid, int sig) {
+  g_signaled_pid = pid;
+  g_signaled_sig = sig;
+  return 0;
+}
 trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
   g_dirty_pid = pid;
   g_dirty_flavor = flavor;
@@ -214,6 +228,14 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 int32_t volume_dev(const char*, bool*) { return -1; }
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+void net_fd_closed(int) {}
+int close_guest_slot(int fd) { return close(fd); }
+void close_cloexec_fds();
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!src) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
+}
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (g_fail_copy_out || !dst) return false;
   memcpy(reinterpret_cast<void*>(dst), src, n);
@@ -440,6 +462,46 @@ void test_rusage_coalitions_and_misc() {
   g_may_signal = true;
   auto term = call_proc(7, 200, 0, 0, nullptr, 0);
   check(!term.err && term.v0 == SIGKILL && g_terminated_pid == 200, "TERMINATE returns SIGKILL and terminates");
+
+  // AUDITTOKEN signal and terminate validate tok[7] (pidversion == 1).
+  uint32_t tok[8] = {0, 501, 501, 501, 501, 200, 100000, 2};
+  g_signaled_pid = 0;
+  g_signaled_sig = 0;
+  check(call_proc(17, 0, SIGTERM, 0, tok, sizeof tok).err == d::ESRCH_ && g_signaled_pid == 0,
+        "SIGNAL_AUDITTOKEN rejects mismatched pidversion with ESRCH");
+  g_terminated_pid = 0;
+  check(call_proc(18, 0, 0, 0, tok, sizeof tok).err == d::ESRCH_ && g_terminated_pid == 0,
+        "TERMINATE_AUDITTOKEN rejects mismatched pidversion with ESRCH");
+  tok[7] = 1;
+  auto asig = call_proc(17, 0, SIGTERM, 0, tok, sizeof tok);
+  check(!asig.err && g_signaled_pid == 200 && g_signaled_sig == SIGTERM,
+        "SIGNAL_AUDITTOKEN delivers signal when pidversion matches");
+  auto aterm = call_proc(18, 0, 0, 0, tok, sizeof tok);
+  check(!aterm.err && aterm.v0 == SIGKILL && g_terminated_pid == 200,
+        "TERMINATE_AUDITTOKEN terminates target when pidversion matches");
+
+  // close_cloexec_fds closes guest CLOEXEC fds even >= fileport::kPrivate, forgets /dev/fsevents
+  // registrations, and keeps ikernel internal descriptors open.
+  int base_fd = open("/dev/null", O_RDONLY);
+  int hi_guest = base_fd >= 0 ? fcntl(base_fd, F_DUPFD_CLOEXEC, fileport::kPrivate + 25) : -1;
+  int hi_internal = base_fd >= 0 ? fcntl(base_fd, F_DUPFD_CLOEXEC, fileport::kPrivate + 26) : -1;
+  int fsev_fd = base_fd >= 0 ? fcntl(base_fd, F_DUPFD_CLOEXEC, 0) : -1;
+  check(base_fd >= 0 && hi_guest >= fileport::kPrivate && hi_internal >= fileport::kPrivate && fsev_fd >= 0,
+        "setup descriptors for close_cloexec_fds");
+  if (hi_internal >= 0) g_internal_fd = hi_internal;
+  if (fsev_fd >= 0) fsevents::note(fsev_fd);
+  trap::close_cloexec_fds();
+  check(hi_guest >= 0 && fcntl(hi_guest, F_GETFD) < 0 && errno == EBADF,
+        "close_cloexec_fds closes guest CLOEXEC fd above fileport::kPrivate");
+  check(hi_internal >= 0 && fcntl(hi_internal, F_GETFD) >= 0,
+        "close_cloexec_fds preserves ikernel internal fd above fileport::kPrivate");
+  check(fsev_fd >= 0 && fcntl(fsev_fd, F_GETFD) < 0 && !fsevents::is_device(fsev_fd),
+        "close_cloexec_fds closes CLOEXEC /dev/fsevents and clears its registration");
+  check(base_fd >= 0 && fcntl(base_fd, F_GETFD) >= 0,
+        "close_cloexec_fds leaves non-CLOEXEC guest fd open");
+  g_internal_fd = -1;
+  if (hi_internal >= 0) close(hi_internal);
+  if (base_fd >= 0) close(base_fd);
 
   // DIRTYCONTROL & SET_DYLD_IMAGES
   auto dc = call_proc(8, 100, 2, 1, nullptr, 0);

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ucontext.h>
+#include <vector>
 
 #include "fsevents.h"
 
@@ -81,6 +82,18 @@ void necp_reset(NecpReset how);
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
 // Every string of a string or list-of-strings entitlement, each ending in NUL in out: how many.
 int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap);
+// Code-signature metadata and raw XML entitlements (without the 8-byte 0xfade7171 blob
+// header) for Quarantine call 182 (responsibility_get_attribution_for_audittoken).
+struct ResponsibilityCodeInfo {
+  char ident[256];
+  char team[64];
+  uint32_t platform;
+  uint32_t sdk;
+  uint32_t csflags;
+  bool is_platform;
+  std::vector<uint8_t> entitlements_xml;
+};
+bool responsibility_code_info(int32_t pid, ResponsibilityCodeInfo* out);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 

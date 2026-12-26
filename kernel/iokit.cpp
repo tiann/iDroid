@@ -3511,6 +3511,14 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
 
 namespace { void reset_hid_after_fork(); }
 
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) {
+    if (c->package_fd == fd) return true;
+  }
+  return false;
+}
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();

@@ -211,6 +211,7 @@ struct Proc {
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   int32_t asid;                   // audit session id (default 100000, inherited)
+  int32_t responsible_pid;        // libquarantine responsible pid (0 = self, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
@@ -890,7 +891,7 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
-  shared_slot("audit", 16 * 1024);
+  shared_slot("audit", 32 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
@@ -3126,6 +3127,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool have_persona = false;
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
+  bool spawn_disclaim = false;
   char spawn_container[512] = {};
   if (a[2]) {
     if (desc[8] >= 48 && desc[9]) {
@@ -3135,7 +3137,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&spawn_coal[0], ci, 8);
       memcpy(&spawn_coal[1], ci + 24, 8);
     }
-    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
+    if (desc[6] >= 8 && desc[7]) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
@@ -3149,7 +3151,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         uint8_t ent[144];
         if (!trap::copy_in(ent, desc[7] + 8 + static_cast<uint64_t>(i) * 144ull, sizeof ent))
           return trap::Sys::fail(d::EFAULT_);
-        if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
+        if (!identity::mac() && !strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
           spawn_sandbox = true;
           uint64_t sdata = 0, slen = 0;
           memcpy(&sdata, ent + 128, 8);
@@ -3182,6 +3184,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                 spawn_container[got] = 0;
               }
             }
+          }
+        } else if (!strncmp(reinterpret_cast<const char*>(ent), "Quarantine", 128)) {
+          // responsibility_spawnattrs_setdisclaim (libquarantine): 0x18-byte struct,
+          // bit 0 of uint32_t flags at +0x08 is the disclaim flag.
+          uint64_t qdata = 0, qlen = 0;
+          memcpy(&qdata, ent + 128, 8);
+          memcpy(&qlen, ent + 136, 8);
+          if (qdata && qlen >= 12) {
+            uint32_t qflags = 0;
+            if (!trap::copy_in(&qflags, qdata + 8, sizeof qflags))
+              return trap::Sys::fail(d::EFAULT_);
+            if (qflags & 1u) spawn_disclaim = true;
           }
         }
       }
@@ -3296,6 +3310,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
+    if (spawn_disclaim) {
+      shm::Hold h(g->lock);
+      self().responsible_pid = 0;
+    }
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       shm::Hold ch(self().container_lock);
@@ -3325,6 +3343,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = spawn_disclaim ? 0 : inherited_responsible_pid();
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
@@ -3589,6 +3608,7 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = inherited_responsible_pid();
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
@@ -3918,6 +3938,38 @@ int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+int32_t inherited_responsible_pid() {
+  if (self().pid == 1) return 0;
+  return self().responsible_pid ? self().responsible_pid : self().pid;
+}
+
+int32_t responsible_pid_of(int32_t pid) {
+  if (pid <= 0) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return 0;
+  int32_t rpid = p->responsible_pid;
+  if (rpid <= 0 || rpid == pid) return pid;
+  Proc* rp = by_pid(rpid);
+  if (!rp || rp->exited) return pid;
+  return rpid;
+}
+
+bool set_responsible_pid(int32_t target_pid, int32_t responsible_pid) {
+  if (target_pid <= 0) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(target_pid);
+  if (!p || p->exited) return false;
+  if (responsible_pid <= 0 || responsible_pid == target_pid) {
+    p->responsible_pid = 0;
+    return true;
+  }
+  Proc* rp = by_pid(responsible_pid);
+  if (!rp || rp->exited) return false;
+  p->responsible_pid = responsible_pid;
+  return true;
 }
 
 bool audit_session_in_use(int32_t asid) {
@@ -4735,6 +4787,37 @@ int terminate_process(int32_t gpid) {
   return 0;
 }
 
+int signal_process(int32_t gpid, int dsig) {
+  if (gpid <= 0 || dsig < 0 || dsig >= 32) return d::EINVAL_;
+  const int sig = dsig ? darwin_signal_to_linux(dsig) : 0;
+  if (dsig && sig < 0) return d::EINVAL_;
+  pid_t hpid = 0;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (!p) return d::ESRCH_;
+    if (p->exited) return 0;
+    if (!may_signal_locked(*p, cred(), dsig)) return d::EPERM_;
+    if (sig == 0) return 0;
+    hpid = p->host_pid;
+    if (hpid <= 0) return d::ESRCH_;
+    if (sig == SIGCONT && p->suspend_count > 0) {
+      __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
+      shm::wake_all(&p->suspend_seq);
+    }
+  }
+  post_signal(gpid, dsig);
+  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
+      !guest_signal_is_caught(dsig)) {
+    ILOG(kMissing, "kill(self, %d): guest signal has no handler", dsig);
+    return 0;
+  }
+  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
+    return d::err(errno);
+  if (sig == SIGKILL) wake_after_kill(gpid, hpid);
+  return 0;
+}
+
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -4805,38 +4888,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     if (sent == 0 && last_err) return trap::Sys::fail(d::err(last_err));
     return trap::Sys::ok();
   }
-  pid_t hpid;
-  {
-    shm::Hold h(g->lock);
-    Proc* p = by_pid(gpid);
-    if (!p) return trap::Sys::fail(d::ESRCH_);
-    // XNU answers success for an unreaped exited process without asking who sends, and sends
-    // nothing. Its host pid may no longer be its own.
-    if (p->exited) return trap::Sys::ok();
-    if (!may_signal_locked(*p, cred(), dsig)) return trap::Sys::fail(d::EPERM_);
-    if (sig == 0) return trap::Sys::ok();
-    // A fork/spawn reservation has a guest PID before it has a host PID.
-    // Passing zero to Linux kill would signal the caller's entire process group.
-    hpid = p->host_pid;
-    if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
-    if (sig == SIGCONT && p->suspend_count > 0) {
-      // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-      __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
-      shm::wake_all(&p->suspend_seq);
-    }
-  }
-  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
-  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
-  post_signal(gpid, dsig);
-  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-      !guest_signal_is_caught(static_cast<int>(a[1]))) {
-    ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
-    return trap::Sys::ok();
-  }
-  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
-    return trap::Sys::fail(d::err(errno));
-  if (sig == SIGKILL) wake_after_kill(gpid, hpid);
-  return trap::Sys::ok();
+  int error = signal_process(gpid, dsig);
+  return error ? trap::Sys::fail(error) : trap::Sys::ok();
 }
 
 bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
