@@ -197,6 +197,11 @@ int main() {
     check(!home_cores::remaining(0, UINT32_MAX) && !home_cores::remaining(4, 5) &&
               !home_cores::remaining(5, 5) && home_cores::remaining(5, UINT32_MAX) == 6,
           "Home placement deadline handles cancellation, expiration and wrap");
+    check(home_cores::touch_starts(0) && !home_cores::touch_cancels(0) &&
+              !home_cores::touch_starts(1) && !home_cores::touch_cancels(1) &&
+              home_cores::touch_starts(2) && !home_cores::touch_cancels(2) &&
+              !home_cores::touch_starts(3) && home_cores::touch_cancels(3),
+          "Home touch phase starts/refreshes on down and lift, cancels only on cancel");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x3) == 2,
           "het 2P+6E realtime returns p_cpus");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x2) == 2,

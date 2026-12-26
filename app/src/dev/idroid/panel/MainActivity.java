@@ -164,12 +164,31 @@ public class MainActivity extends Activity {
         syncDisplayRefreshRate(currentDisplay());
     }
 
+    /**
+     * Returns the refresh-rate ceiling for the active display mode group. Non-ARR multi-mode LTPO
+     * panels switch `Display.getMode()` itself down to 90/60 Hz while idle; using the highest
+     * seamless alternative rate in the mode group lets native code distinguish idle drops from
+     * sustained thermal/power caps.
+     */
+    static float displayModeCeilingHz(float modeHz, float[] alternativeRates) {
+        float best = Float.isFinite(modeHz) && modeHz > 0f ? modeHz : 0f;
+        if (alternativeRates != null) {
+            for (float alt : alternativeRates) {
+                if (Float.isFinite(alt) && alt > best) best = alt;
+            }
+        }
+        return best;
+    }
+
     private void syncDisplayRefreshRate(android.view.Display d) {
         if (d == null) return;
-        // Pass both active mode and live render rate so native code can accept skin-temperature or
-        // vendor thermal caps while ignoring idle LTPO dips when frames are not flowing.
+        // Pass both active mode-group ceiling and live render rate so native code can accept
+        // skin-temperature or vendor thermal caps while ignoring idle LTPO/VRR mode dips when
+        // frames are not flowing.
         android.view.Display.Mode mode = d.getMode();
-        float modeHz = mode != null ? mode.getRefreshRate() : 0f;
+        float[] altRates = (mode != null && Build.VERSION.SDK_INT >= 31)
+                ? mode.getAlternativeRefreshRates() : null;
+        float modeHz = mode != null ? displayModeCeilingHz(mode.getRefreshRate(), altRates) : 0f;
         float liveHz = d.getRefreshRate();
         if (!(modeHz > 0f || liveHz > 0f)) return;
         int displayId = d.getDisplayId();

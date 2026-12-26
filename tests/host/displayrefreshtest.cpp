@@ -3,6 +3,8 @@
 // Host test of live display refresh rate selection, wire encoding, validation, clamping,
 // and DisplayPace release pacing.
 //   scripts/test-host.sh
+#include <sys/socket.h>
+#include <unistd.h>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -547,6 +549,168 @@ void test_display_pace() {
   }
 }
 
+void test_late_frame_and_throttle_helpers() {
+  constexpr int64_t k120Hz = 8333333;
+  constexpr int64_t k90Hz = 11111111;
+  constexpr int64_t k60Hz = 16666666;
+  check(!display_rate_is_throttled(0, k60Hz), "unset guest period is not throttled");
+  check(!display_rate_is_throttled(k120Hz, 0), "unset live period is not throttled");
+  check(!display_rate_is_throttled(k120Hz, k120Hz), "matching 120 Hz is not throttled");
+  check(!display_rate_is_throttled(k120Hz, k120Hz + k120Hz / 16), "minor jitter is not throttled");
+  check(display_rate_is_throttled(k120Hz, k90Hz), "120 -> 90 Hz is throttled");
+  check(display_rate_is_throttled(k120Hz, k60Hz), "120 -> 60 Hz is throttled");
+  check(!display_rate_is_throttled(k60Hz, k120Hz), "faster display than guest is not throttled");
+
+  check(!display_should_skip_late_frame(0, 1000, 1), "untimed frame is not skipped by late-frame helper");
+  check(!display_should_skip_late_frame(2000, 1000, 1), "future paced frame is not skipped");
+  check(!display_should_skip_late_frame(1000, 1500, 0), "last/only late frame is never skipped");
+  check(display_should_skip_late_frame(1000, 1000, 1), "late frame at floor with newer queued frame is skipped");
+  check(display_should_skip_late_frame(1000, 1500, 1), "late frame past floor with newer queued frame is skipped");
+
+  // Battery saver caps layer vote to 60 Hz while nominal guest cadence remains 120 Hz.
+  check(display_rate_is_throttled(display_refresh_period_ns(120.0f), display_refresh_period_ns(60.0f)),
+        "120 Hz nominal guest vs 60 Hz physical panel stays throttled under 60 Hz saver vote");
+
+  // Socket-level coalescing across consecutive IDTM + IDFR pairs without dropping on IDTM alone.
+  int sv[2] = {-1, -1};
+  check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0, "create SEQPACKET pair for IDTM/IDFR test");
+  if (sv[0] >= 0) {
+    auto peek_pair = [](int fd, uint32_t* tseq, int64_t* tns) -> int {
+      DisplayPacket next{};
+      if (recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) != static_cast<ssize_t>(sizeof next))
+        return 0;
+      const int kind = display_next_packet_kind(next.magic);
+      if (kind == 1) return 1;
+      if (kind == 2) {
+        if (recv(fd, &next, sizeof next, MSG_DONTWAIT) == static_cast<ssize_t>(sizeof next) &&
+            next.magic == kDisplayFrameTime) {
+          *tseq = next.a;
+          *tns = static_cast<int64_t>(static_cast<uint64_t>(next.c) << 32 | next.b);
+          DisplayPacket after{};
+          return recv(fd, &after, sizeof after, MSG_PEEK | MSG_DONTWAIT) ==
+                     static_cast<ssize_t>(sizeof after) &&
+                 after.magic == kDisplayFrame;
+        }
+      }
+      return 0;
+    };
+    const uint64_t ts = 9876543210ULL;
+    DisplayPacket tm = {kDisplayFrameTime, 42, static_cast<uint32_t>(ts),
+                        static_cast<uint32_t>(ts >> 32), 0};
+    DisplayPacket fr = {kDisplayFrame, 1, 0, 42, 0};
+    // Case 1: IDTM alone never drops the current frame, and preserves its timestamp.
+    check(send(sv[1], &tm, sizeof tm, 0) == static_cast<ssize_t>(sizeof tm), "send lone IDTM");
+    uint32_t tseq = 0;
+    int64_t tns = 0;
+    check(peek_pair(sv[0], &tseq, &tns) == 0 && tseq == 42 && tns == static_cast<int64_t>(ts),
+          "lone IDTM does not drop current frame and preserves timestamp");
+    // Case 2: IDTM followed by IDFR detects the queued newer frame without consuming IDFR.
+    check(send(sv[1], &tm, sizeof tm, 0) == static_cast<ssize_t>(sizeof tm) &&
+              send(sv[1], &fr, sizeof fr, 0) == static_cast<ssize_t>(sizeof fr),
+          "send IDTM + IDFR pair");
+    tseq = 0;
+    tns = 0;
+    check(peek_pair(sv[0], &tseq, &tns) == 1 && tseq == 42 && tns == static_cast<int64_t>(ts),
+          "IDTM + IDFR pair detects queued frame and saves timing header");
+    DisplayPacket got{};
+    check(recv(sv[0], &got, sizeof got, MSG_DONTWAIT) == static_cast<ssize_t>(sizeof got) &&
+              got.magic == kDisplayFrame && got.c == 42,
+          "queued IDFR remains intact on socket for next iteration");
+    close(sv[0]);
+    close(sv[1]);
+  }
+}
+
+void test_display_refresh_filter() {
+  constexpr int64_t kMs = 1000000LL;
+  constexpr int64_t k120Hz = 8333333;
+  constexpr int64_t k90Hz = 11111111;
+  constexpr int64_t k60Hz = 16666666;
+  DisplayRefreshFilter filter;
+  bool deferred = false;
+
+  // Initial refresh applies immediately even before any frames flow.
+  check(filter.on_refresh(k120Hz, 1000 * kMs, &deferred) && !deferred &&
+            filter.active_period_ns() == k120Hz,
+        "initial 120 Hz refresh applies immediately");
+
+  // Idle downward LTPO drops (90 Hz, 60 Hz) are deferred rather than throttling ADPF/DisplayPace.
+  check(!filter.on_refresh(k90Hz, 2000 * kMs, &deferred) && deferred &&
+            filter.active_period_ns() == k120Hz && filter.pending_period_ns() == k90Hz,
+        "idle 120 -> 90 Hz drop is deferred");
+  check(!filter.on_refresh(k60Hz, 3000 * kMs, &deferred) && deferred &&
+            filter.active_period_ns() == k120Hz && filter.pending_period_ns() == k60Hz,
+        "idle 90 -> 60 Hz drop updates pending period while keeping 120 Hz active");
+
+  // Upward recovery back to 120 Hz clears pending without changing active.
+  check(!filter.on_refresh(k120Hz, 3500 * kMs, &deferred) && !deferred &&
+            filter.active_period_ns() == k120Hz && filter.pending_period_ns() == 0,
+        "recovery to 120 Hz clears deferred drop silently");
+
+  // Sustained cap started while idle promotes once 6 frames flow at >= 40 fps.
+  check(!filter.on_refresh(k60Hz, 4000 * kMs, &deferred) && deferred,
+        "idle 60 Hz drop deferred again");
+  int64_t t = 5000 * kMs;
+  for (int i = 0; i < kDisplayFlowFrames - 1; ++i) {
+    check(!filter.on_frame(t), "fewer than kDisplayFlowFrames frames do not promote deferred cap");
+    t += 16 * kMs;
+  }
+  check(filter.on_frame(t) && filter.active_period_ns() == k60Hz && filter.pending_period_ns() == 0,
+        "flowing 60 fps stream promotes deferred 60 Hz cap");
+
+  // Upward partial/full recovery applies immediately even while idle.
+  t += 500 * kMs;
+  check(filter.on_refresh(k90Hz, t, &deferred) && !deferred && filter.active_period_ns() == k90Hz,
+        "idle upward recovery 60 -> 90 Hz applies immediately");
+  check(filter.on_refresh(k120Hz, t + 100 * kMs, &deferred) && !deferred &&
+            filter.active_period_ns() == k120Hz,
+        "idle upward recovery 90 -> 120 Hz applies immediately");
+
+  // Downward step while frames are already flowing applies immediately.
+  t += 1000 * kMs;
+  for (int i = 0; i < kDisplayFlowFrames; ++i) {
+    filter.on_frame(t);
+    t += 16 * kMs;
+  }
+  check(filter.on_refresh(k60Hz, t, &deferred) && !deferred && filter.active_period_ns() == k60Hz,
+        "active-stream 120 -> 60 Hz cap applies immediately");
+
+  // Visibility hide/show clears stale pre-hide frame timestamps so an idle 90 Hz drop
+  // arriving right after resume is deferred while keeping 120 Hz active.
+  check(filter.on_refresh(k120Hz, t + 100 * kMs, &deferred) &&
+            filter.active_period_ns() == k120Hz,
+        "restored 120 Hz before hide/show");
+  for (int i = 0; i < kDisplayFlowFrames; ++i) {
+    filter.on_frame(t + 200 * kMs + i * 16 * kMs);
+  }
+  filter.clear_flow();
+  check(!filter.on_refresh(k90Hz, t + 200 * kMs + kDisplayFlowFrames * 16 * kMs, &deferred) &&
+            deferred && filter.active_period_ns() == k120Hz &&
+            filter.pending_period_ns() == k90Hz,
+        "clear_flow defers idle 90 Hz drop after hide/show despite recent pre-hide frames");
+
+  // A sustained cap received while hidden survives a subsequent clear_flow() on show and
+  // promotes once kDisplayFlowFrames active frames flow without another refresh packet.
+  int64_t show_t = t + 2000 * kMs;
+  check(!filter.on_refresh(k60Hz, show_t, &deferred) && deferred &&
+            filter.pending_period_ns() == k60Hz,
+        "60 Hz cap received while hidden is held pending");
+  filter.clear_flow();
+  check(filter.pending_period_ns() == k60Hz, "clear_flow preserves pending cap across show");
+  for (int i = 0; i < kDisplayFlowFrames - 1; ++i) {
+    check(!filter.on_frame(show_t + (i + 1) * 16 * kMs),
+          "fewer than kDisplayFlowFrames after show do not promote yet");
+  }
+  check(filter.on_frame(show_t + kDisplayFlowFrames * 16 * kMs) &&
+            filter.active_period_ns() == k60Hz && filter.pending_period_ns() == 0,
+        "6 active frames after show promote hidden 60 Hz cap without another refresh packet");
+
+  // Reset clears active, pending, and frame flow history on disconnect.
+  filter.reset();
+  check(filter.active_period_ns() == 0 && filter.pending_period_ns() == 0,
+        "reset clears filter state");
+}
+
 }  // namespace
 
 int main() {
@@ -557,6 +721,8 @@ int main() {
   test_packet_encoding_and_validation();
   test_period_clamping();
   test_display_pace();
+  test_late_frame_and_throttle_helpers();
+  test_display_refresh_filter();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

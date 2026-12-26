@@ -1225,7 +1225,7 @@ void test_compile_thread_deprioritized() {
   Fake fake;
   g = &fake;
   // Two-prime-core SoC (e.g. SM8750: 6x 3.53 GHz + 2x 4.47 GHz): no P-core pinning, but frame
-  // threads still get nice -8 and compile workers get nice +4 without pinning.
+  // threads still get nice -8 and compile workers get kCompileNice without pinning.
   fake.policies = {{3532800, {0, 1, 2, 3, 4, 5}}, {4473600, {6, 7}}};
   fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
   fake.threads = {{201, "m2v-submit"}, {202, "rvg-compile-0"}, {203, "rvg-compile-5"},
@@ -1241,7 +1241,7 @@ void test_compile_thread_deprioritized() {
                           {202, GpuPerf::kCompileNice},
                           {203, GpuPerf::kCompileNice},
                       }),
-        "rvg-compile-* get nice +4, frame threads get nice -8, ambiguous reims-vgpu.grap and age timers stay untouched");
+        "rvg-compile-* get kCompileNice, frame threads get nice -8, ambiguous reims-vgpu.grap and age timers stay untouched");
   // Next scan does not re-apply nice to unchanged compile threads, and a worker initially seen as
   // ambiguous reims-vgpu.grap gets render priority once renamed to rvg-lane-0.
   fake.threads[3].comm = "rvg-lane-0";
@@ -1705,7 +1705,7 @@ void test_mt6899_no_import_worker_placement() {
           "background views-age, views-let-go, and reims-vgpu.pres stay unboosted and unpinned");
   }
   check(nice_of(108) == GpuPerf::kCompileNice && joined(fake.affinities[108]) == "0,1,2,3,4,5,6",
-        "rvg-compile-0 stays at nice +4 without P-core pin");
+        "rvg-compile-0 stays at kCompileNice without P-core pin");
 
   // Widening to 0-7 repairs affinity on all four workers onto 4-7.
   fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};

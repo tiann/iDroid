@@ -288,6 +288,20 @@ class FrameHint {
     pending_.swap(threads);
   }
 
+  // Signals Android 16+ PowerHAL ahead of the first frame after an idle pause so CPU/GPU DVFS
+  // ramp up before the swap renders instead of only after frame #1 finishes. Safe to call on
+  // every present: does nothing while active and fires at most once per idle resume window.
+  void notify_resume() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || (!session_ && !guest_session_) || !seams_.notify_workload_increase) return;
+    const int64_t now = seams_.now();
+    if (last_report_at_ < 0 || now - last_report_at_ <= kIdleGapNs) return;
+    if (resume_notified_at_ >= last_report_at_ && now - resume_notified_at_ <= kIdleGapNs) return;
+    if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-resume");
+    if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
+    resume_notified_at_ = now;
+  }
+
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
@@ -356,11 +370,13 @@ class FrameHint {
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
+    const bool pre_notified = last_report_at_ >= 0 && resume_notified_at_ >= last_report_at_ &&
+                              now - resume_notified_at_ <= kIdleGapNs;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
     auto send = [&](void* session, int64_t duration) {
       if (!session) return 0;
-      if (resume && seams_.notify_workload_increase)
+      if (resume && !pre_notified && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
       return seams_.report(session, duration);
     };
@@ -1106,6 +1122,7 @@ class FrameHint {
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t resume_notified_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;

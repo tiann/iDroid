@@ -196,3 +196,25 @@ static inline int64_t display_clamp_period_ns(int64_t guest_period_ns, int64_t d
   if (guest_period_ns <= 0) return guest_period_ns;
   return display_period_ns > guest_period_ns ? display_period_ns : guest_period_ns;
 }
+
+// True when the physical display's live period is meaningfully slower than the guest's nominal
+// refresh period (>12.5%, e.g. 120 -> 90/60 Hz, matching DisplayPace::is_throttled).
+static inline int display_rate_is_throttled(int64_t guest_period_ns, int64_t live_period_ns) {
+  return guest_period_ns > 0 && live_period_ns > guest_period_ns + guest_period_ns / 8;
+}
+
+// True when a frame with a desired presentation floor is already past that floor and a newer
+// frame is already queued behind it on the socket; dropping it avoids stuffing stale frames.
+static inline int display_should_skip_late_frame(int64_t not_before_ns, int64_t now_ns,
+                                                 int next_queued) {
+  return not_before_ns > 0 && now_ns >= not_before_ns && next_queued != 0;
+}
+
+// Classifies a peeked display-link packet for frame coalescing:
+// 1 = kDisplayFrame ready, 2 = kDisplayFrameTime ahead of a frame (fd-less; consume and re-peek),
+// 0 = neither (buffer registration or no packet).
+static inline int display_next_packet_kind(uint32_t magic) {
+  if (magic == kDisplayFrame) return 1;
+  if (magic == kDisplayFrameTime) return 2;
+  return 0;
+}

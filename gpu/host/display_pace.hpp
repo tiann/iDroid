@@ -19,6 +19,8 @@
 #include <thread>
 #include <vector>
 
+#include "../../kernel/display_link.h"
+
 class DisplayPace {
  public:
   using ReleaseFn = void (*)(void* ctx, uint64_t name, uint64_t value);
@@ -260,4 +262,81 @@ class DisplayPace {
   Clock::time_point last_release_{};
   std::deque<Item> pending_;
   std::thread worker_;
+};
+
+// Guards DisplayOut against idle downward refresh-rate drops (e.g. LTPO panels switching
+// their active display mode from 120 to 90/60 Hz while nothing is moving) while still
+// adopting sustained caps (thermal, power-save, or slower external displays) once frames
+// flow. Initial connection, upward recovery, and active-stream caps apply immediately.
+class DisplayRefreshFilter {
+ public:
+  void reset() {
+    active_ns_ = 0;
+    pending_ns_ = 0;
+    clear_flow();
+  }
+
+  // Drops pre-hide frame timestamps on display visibility transitions while keeping
+  // active_ns_ and any pending downward refresh cap intact (the app suppresses duplicate
+  // refresh packets when the cap has not changed across hide/show).
+  void clear_flow() {
+    frame_count_ = 0;
+    frame_next_ = 0;
+    for (int64_t& t : frame_ns_) t = 0;
+  }
+
+  int64_t active_period_ns() const { return active_ns_; }
+  int64_t pending_period_ns() const { return pending_ns_; }
+
+  // Handles a validated kDisplayRefresh period in nanoseconds at `now_ns`.
+  // Returns true when active_period_ns() changed. Sets *deferred to true when a new
+  // downward step was held pending because frames are not currently flowing.
+  bool on_refresh(int64_t period_ns, int64_t now_ns, bool* deferred = nullptr) {
+    if (deferred) *deferred = false;
+    if (period_ns <= 0) return false;
+    if (active_ns_ == 0 || period_ns <= active_ns_) {
+      pending_ns_ = 0;
+      if (period_ns == active_ns_) return false;
+      active_ns_ = period_ns;
+      return true;
+    }
+    if (frames_flowing(now_ns)) {
+      pending_ns_ = 0;
+      active_ns_ = period_ns;
+      return true;
+    }
+    if (deferred && pending_ns_ != period_ns) *deferred = true;
+    pending_ns_ = period_ns;
+    return false;
+  }
+
+  // Records a presented frame at `now_ns`. Promotes a deferred downward refresh step once
+  // frames are actively flowing without an intervening upward recovery.
+  // Returns true when active_period_ns() changed.
+  bool on_frame(int64_t now_ns) {
+    if (now_ns <= 0) return false;
+    frame_ns_[frame_next_] = now_ns;
+    frame_next_ = (frame_next_ + 1) % kDisplayFlowFrames;
+    if (frame_count_ < kDisplayFlowFrames) ++frame_count_;
+    if (pending_ns_ > active_ns_ && frames_flowing(now_ns)) {
+      active_ns_ = pending_ns_;
+      pending_ns_ = 0;
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  bool frames_flowing(int64_t now_ns) const {
+    if (frame_count_ < kDisplayFlowFrames) return false;
+    const int64_t oldest = frame_ns_[frame_next_];
+    const int64_t newest = frame_ns_[(frame_next_ + kDisplayFlowFrames - 1) % kDisplayFlowFrames];
+    return display_frames_flowing(oldest, newest, now_ns) != 0;
+  }
+
+  int64_t active_ns_ = 0;
+  int64_t pending_ns_ = 0;
+  int64_t frame_ns_[kDisplayFlowFrames] = {};
+  int frame_count_ = 0;
+  int frame_next_ = 0;
 };

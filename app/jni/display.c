@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,10 +142,13 @@ static APerformanceHintManager* (*g_hint_mgr)(void);
 static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static int (*g_hint_notify_workload)(APerformanceHintSession*, bool, bool, const char*);
 static APerformanceHintSession* g_hint_session;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
+static int64_t g_guest_period_ns;             // nominal guest boot cadence, unaffected by battery saver (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
+static const int64_t kHintIdleGapNs = 250000000LL;  // 250 ms: matches FrameHint::kIdleGapNs
 
 static int64_t mono_ns(void) {
   struct timespec ts;
@@ -163,6 +167,8 @@ static void hint_init_for_tid(int32_t tid) {
         dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
     g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
         dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+    g_hint_notify_workload = (int (*)(APerformanceHintSession*, bool, bool, const char*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadIncrease");
   }
   if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
   APerformanceHintManager* mgr = g_hint_mgr();
@@ -183,11 +189,11 @@ static void hint_init_for_tid(int32_t tid) {
   }
 }
 
-// This revision uses the Android 13+ work-duration session API and omits the
-// Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
-// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
-// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy with FIXED_SOURCE
+// compatibility when requesting a positive rate so non-ARR/LTPO refresh selectors keep the
+// guest's cadence (e.g. 120 Hz) instead of dropping to divisors (60 Hz) or 90 Hz mid-motion;
+// fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
@@ -200,12 +206,14 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
+  const int8_t compat = g_rate > 0.0f ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
+                                      : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+    set_strategy(t, g_layer->control, g_rate, compat,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
     g_rate_set = g_rate;
   } else if (set_compat) {
-    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    set_compat(t, g_layer->control, g_rate, compat);
     g_rate_set = g_rate;
   }
 }
@@ -787,6 +795,25 @@ static int next_is_frame(int fd) {
          next.magic == kDisplayFrame;
 }
 
+// Checks whether a newer kDisplayFrame is already queued, even when preceded by its fd-less
+// kDisplayFrameTime header. Consumes only the timing packet (preserving it for the next loop
+// iteration) and never drops the current frame on a timing header alone.
+static int peek_next_frame(int fd, uint32_t* timed_seq, int64_t* timed_ns) {
+  struct DisplayPacket next;
+  if (recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) != (ssize_t)sizeof next) return 0;
+  const int kind = display_next_packet_kind(next.magic);
+  if (kind == 1) return 1;
+  if (kind == 2) {
+    if (recv(fd, &next, sizeof next, MSG_DONTWAIT) == (ssize_t)sizeof next &&
+        next.magic == kDisplayFrameTime) {
+      *timed_seq = next.a;
+      *timed_ns = (int64_t)((uint64_t)next.c << 32 | next.b);
+      return next_is_frame(fd);
+    }
+  }
+  return 0;
+}
+
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
 static int superseded(int fd) {
   pthread_mutex_lock(&g_pace);
@@ -1077,6 +1104,7 @@ static void serve(int fd) {
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
   int64_t timed_ns = 0;
+  int64_t last_frame_ns = 0;
   for (;;) {
     struct DisplayPacket p;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
@@ -1153,10 +1181,28 @@ static void serve(int fd) {
       // Its time, where one came ahead of it that the screen can still keep it to: one long
       // past or far off is no refresh's.
       int64_t t0 = mono_ns();
+      if (g_hint_session && g_hint_notify_workload && last_frame_ns > 0 &&
+          t0 - last_frame_ns > kHintIdleGapNs) {
+        g_hint_notify_workload(g_hint_session, true, false, "idroid-display-resume");
+      }
+      last_frame_ns = t0;
       int64_t not_before_ns = id && timed_ns && timed_seq == p.c ? timed_ns : 0;
       if (not_before_ns < t0 - 1000000000LL || not_before_ns > t0 + 250000000LL) not_before_ns = 0;
       timed_ns = 0;
-      int skip = not_before_ns ? 0 : superseded(fd);
+      // If the physical display is genuinely capped slower than the guest's nominal cadence
+      // (e.g. 60 Hz thermal/power cap on a 120 Hz guest), holding frames to 120 Hz desired
+      // present times creates queue buildup; let SurfaceFlinger present ASAP with coalescing.
+      const int64_t live_period_ns =
+          display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed));
+      pthread_mutex_lock(&g_lock);
+      const int64_t guest_period_ns = g_guest_period_ns > 0 ? g_guest_period_ns
+                                                            : (g_rate > 10.0f ? g_hint_target_ns : 0);
+      pthread_mutex_unlock(&g_lock);
+      if (not_before_ns && display_rate_is_throttled(guest_period_ns, live_period_ns)) not_before_ns = 0;
+      int skip = not_before_ns
+                     ? display_should_skip_late_frame(not_before_ns, t0,
+                                                      peek_next_frame(fd, &timed_seq, &timed_ns))
+                     : superseded(fd);
       t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
@@ -1301,6 +1347,7 @@ static void pin_to_perf_cores(void) {
 
 static void* listen_main(void* arg) {
   const char* name = arg;
+  pthread_setname_np(pthread_self(), "display-link");
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
@@ -1491,8 +1538,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, 
   if (g_on_commit) pace(period_ns, duration_ns, drag);
 }
 
-// How many pictures a second the host sends at most.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
+// How many pictures a second the layer asks for (`hz`, possibly capped by battery saver) and
+// the guest's nominal boot cadence (`guest_hz`).
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(
+    JNIEnv* env, jclass cls, jfloat hz, jfloat guest_hz) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -1500,6 +1549,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
   if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
+  const float nominal = guest_hz > 10.0f ? guest_hz : hz;
+  if (nominal > 10.0f) g_guest_period_ns = (int64_t)(1000000000.0 / nominal);
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);

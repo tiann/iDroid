@@ -40,6 +40,17 @@ inline void end() {
   if (until && until->load() && until->exchange(0)) shm::futex_wake_all(until);
 }
 
+inline constexpr bool touch_starts(uint32_t phase) { return phase == 0 || phase == 2; }
+inline constexpr bool touch_cancels(uint32_t phase) { return phase == 3; }
+
+// Finger down (0) starts the bounded P-core window for SpringBoard's touch handling, and
+// finger lift (2) refreshes it so tap recognition, App launch, and fling start stay on P-cores
+// until the first SwapBegin clears it. Cancel (3) ends the window immediately.
+inline void on_touch_phase(uint32_t phase) {
+  if (touch_starts(phase)) begin();
+  else if (touch_cancels(phase)) end();
+}
+
 inline bool choose(const cpu_topo::Info& info, const cpu_set_t& allowed, cpu_set_t* fast) {
   if (!info.heterogeneous) return false;
   CPU_AND(fast, &allowed, &info.p_mask);

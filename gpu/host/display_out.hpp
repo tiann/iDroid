@@ -104,11 +104,19 @@ class DisplayOut {
   void note_presented(uint32_t swap, uint64_t not_before_ns = 0) {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
+    const int64_t now_ns = mono_ns();
+    if (refresh_filter_.on_frame(now_ns)) {
+      const int64_t period_ns = refresh_filter_.active_period_ns();
+      display_period_ns_.store(period_ns, std::memory_order_relaxed);
+      pace_.set_period(period_ns);
+      say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(period_ns),
+           static_cast<long long>(period_ns));
+    }
     if (hidden_) {
       hidden_ = false;
       sync_gate_locked();
     }
-    if (swap) presents_.posted(swap, mono_ns(), not_before_ns);
+    if (swap) presents_.posted(swap, now_ns, not_before_ns);
   }
 
   // The present of `swap` makes no frame (the device refused it).
@@ -592,7 +600,10 @@ class DisplayOut {
           // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
           const bool compatible = p.c == kDisplayVersion;
           const bool showing = compatible && p.a != 0;
-          if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
+          if (showing != showing_) {
+            say_("the display: the app %s", showing ? "shows it" : "has no surface");
+            refresh_filter_.clear_flow();
+          }
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
           tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
@@ -604,11 +615,20 @@ class DisplayOut {
           sync_gate_locked();
         } else if (p.magic == kDisplayRefresh) {
           int64_t period_ns = 0;
-          if (display_parse_refresh_packet(&p, &period_ns) &&
-              display_period_ns_.exchange(period_ns, std::memory_order_relaxed) != period_ns) {
-            pace_.set_period(period_ns);
-            say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(period_ns),
-                 static_cast<long long>(period_ns));
+          if (display_parse_refresh_packet(&p, &period_ns)) {
+            bool deferred = false;
+            if (refresh_filter_.on_refresh(period_ns, mono_ns(), &deferred)) {
+              const int64_t active_ns = refresh_filter_.active_period_ns();
+              display_period_ns_.store(active_ns, std::memory_order_relaxed);
+              pace_.set_period(active_ns);
+              say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(active_ns),
+                   static_cast<long long>(active_ns));
+            } else if (deferred) {
+              const int64_t active_ns = refresh_filter_.active_period_ns();
+              say_("the display: live refresh %.1f Hz (%lld ns) deferred while idle (keeping %.1f Hz)",
+                   1e9 / static_cast<double>(period_ns), static_cast<long long>(period_ns),
+                   1e9 / static_cast<double>(active_ns));
+            }
           }
         }
         if (fence >= 0) close(fence);
@@ -624,6 +644,7 @@ class DisplayOut {
         showing_ = false;
         hidden_by_app_ = false;
         release_fences_ = false;
+        refresh_filter_.reset();
         display_period_ns_.store(0, std::memory_order_relaxed);
         pace_.set_period(0);
         budget_ = ready_age_ = 0;
@@ -658,6 +679,7 @@ class DisplayOut {
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
 
   std::mutex lock_;  // all below
+  DisplayRefreshFilter refresh_filter_;
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;

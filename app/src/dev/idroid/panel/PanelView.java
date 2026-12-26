@@ -1848,8 +1848,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
-        DisplayLink.frameRate(this, hz);
+        DisplayLink.frameRate(this, hz, requestedHz > 0 ? requestedHz : hz);
         post(() -> {
+            // On Android 15+, align ViewRootImpl's frame-rate vote with the GPU layer using an
+            // explicit numeric Hz rather than CATEGORY_HIGH (which OEM selectors can map to 90 Hz).
+            if (Build.VERSION.SDK_INT >= 35) setRequestedFrameRate((float) hz);
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
