@@ -164,17 +164,62 @@ void port_gone(uint32_t) { ++port_gone_calls; }
 }
 namespace mig {
 constexpr uint32_t kTestRequest = 0x7373;
+constexpr uint32_t kTestComplexReply = 0x7374;
+constexpr uint32_t kTestNoReply = 0x7375;
+constexpr uint32_t kTestDestroyReply = 0x7376;
 constexpr uint32_t kTestSize = 4096 + 512;
-bool parse(Request& rq) { return rq.id == kTestRequest; }
+int serve_calls = 0;
+uint32_t test_wake_port = 0;
+uint64_t last_notifier = 0;
+bool parse(Request& rq) {
+  return rq.id == kTestRequest || rq.id == kTestComplexReply || rq.id == kTestNoReply ||
+         rq.id == kTestDestroyReply;
+}
 uint64_t serve(trap::Ctx&, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap, uint32_t* out_size,
                uint64_t* reply_notifier) {
   *out_size = 0;
   *reply_notifier = 0;
-  if (kind == Kobj::kIoObject && rq.kobj_data == 42 && cap >= kTestSize) {
+  ++serve_calls;
+  if (kind == Kobj::kIoObject && rq.id == kTestRequest && rq.kobj_data == 42 && cap >= kTestSize) {
     uint32_t header[6] = {0, kTestSize, 0, 0, 0, rq.id + 100};
     memcpy(out, header, sizeof header);
     memset(out + sizeof header, 0x12, kTestSize - sizeof header);
     *out_size = kTestSize;
+  } else if (kind == Kobj::kIoObject &&
+             (rq.id == kTestComplexReply || rq.id == kTestDestroyReply) && cap >= 24 + 4 + 12 + 16) {
+    uint32_t sem = ipc::semaphore_create(1);
+    uint64_t ool = 0;
+    const bool with_ool = rq.kobj_data == 88;
+    if (with_ool) vm::map_anon(&ool, 64, 0, 0, 0);
+    if (rq.id == kTestDestroyReply && rq.local) ipc::port_destroy(ipc::current_task(), rq.local);
+    const uint32_t ndesc = with_ool ? 2u : 1u;
+    const uint32_t sz = 24u + 4u + 12u + (with_ool ? 16u : 0u);
+    uint32_t header[6] = {0x80000000u | (18u << 8), sz, 0, rq.local, 0, rq.id + 100};
+    memcpy(out, header, sizeof header);
+    memcpy(out + 24, &ndesc, 4);
+    memset(out + 28, 0, 12);
+    memcpy(out + 28, &sem, 4);
+    out[28 + 10] = 17;  // MACH_MSG_TYPE_MOVE_SEND
+    out[28 + 11] = 0;   // MACH_MSG_PORT_DESCRIPTOR
+    if (with_ool) {
+      memset(out + 40, 0, 16);
+      memcpy(out + 40, &ool, 8);
+      out[40 + 8] = 1;  // deallocate
+      out[40 + 9] = 1;  // virtual copy
+      out[40 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+      uint32_t olen = 64;
+      memcpy(out + 40 + 12, &olen, 4);
+    }
+    *out_size = sz;
+    if (test_wake_port) {
+      last_notifier = ipc::io_interest_create(test_wake_port, rq.kobj_data);
+      *reply_notifier = last_notifier;
+    }
+  } else if (kind == Kobj::kIoObject && rq.id == kTestNoReply) {
+    if (test_wake_port) {
+      last_notifier = ipc::io_interest_create(test_wake_port, rq.kobj_data);
+      *reply_notifier = last_notifier;
+    }
   }
   return 0;
 }
@@ -5054,6 +5099,142 @@ int main(int argc, char** argv) {
 
       munmap(mem, 3 * pg);
     }
+  }
+
+  // Kobject replies must never leak carried port rights, OOL buffers, or IO notifiers when
+  // the reply port is null, invalid, dead, destroyed mid-call, or omitted (rsize == 0).
+  {
+    const int self = ipc::current_task();
+    uint32_t kobj = ipc::kobject_port(mig::Kobj::kIoObject, 88);
+    uint32_t wake = ipc::port_allocate(1);
+    check(kobj != 0 && wake != 0, "kobj reply cleanup: allocate fixtures");
+    mig::test_wake_port = wake;
+    auto send_kobj = [&](uint32_t id, uint32_t local, uint32_t local_disp, uint32_t voucher = 0,
+                         uint32_t vdisp = 0) -> uint64_t {
+      uint8_t buf[64] = {};
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 1;  // MACH_SEND_MSG
+      a.bits = 19u /*COPY_SEND*/ | (local_disp << 8) | (vdisp << 16);
+      a.send_size = 24;
+      a.remote = kobj;
+      a.local = local;
+      a.voucher = voucher;
+      a.id = id;
+      a.buf = reinterpret_cast<uint64_t>(buf);
+      return ipc::mach_msg(ctx, a);
+    };
+
+    uint32_t tsz = 0, names0 = 0, names1 = 0;
+    check(ipc::port_space_basic_info(self, tsz, names0), "kobj reply cleanup: baseline names");
+    const int deallocs0 = vm::g_test_deallocs;
+
+    // 1. Null reply port (both disp=0 and MAKE_SEND_ONCE) discards complex reply rights,
+    // OOL dealloc buffers, and any reply_notifier.
+    mig::last_notifier = 0;
+    check(send_kobj(mig::kTestComplexReply, 0, 0) == ipc::MACH_MSG_SUCCESS &&
+              mig::last_notifier != 0 && !ipc::io_interest_alive(mig::last_notifier),
+          "kobj reply cleanup: null reply (disp=0) drops notifier");
+    mig::last_notifier = 0;
+    check(send_kobj(mig::kTestComplexReply, 0, 21 /*MAKE_SEND_ONCE*/) == ipc::MACH_MSG_SUCCESS &&
+              mig::last_notifier != 0 && !ipc::io_interest_alive(mig::last_notifier),
+          "kobj reply cleanup: null reply (MAKE_SEND_ONCE) drops notifier");
+    check(ipc::port_space_basic_info(self, tsz, names1) && names1 == names0 &&
+              vm::g_test_deallocs == deallocs0 + 2,
+          "kobj reply cleanup: null replies leak no port names and run OOL deallocs");
+
+    // 2. Invalid or dead reply port returns MACH_SEND_INVALID_REPLY before mig::serve runs,
+    // preserving caller dead-name and MOVE_SEND voucher refs.
+    uint32_t v = ipc::kobject_port(mig::Kobj::kVoucher, 2001);
+    uint32_t vrefs = 0;
+    int before_calls = mig::serve_calls;
+    check(send_kobj(mig::kTestComplexReply, 0xdead0003u, 21, v, 17 /*MOVE_SEND*/) == 0x10000009ull &&
+              mig::serve_calls == before_calls &&
+              ipc::port_get_refs(self, v, 0 /*SEND*/, &vrefs) == 0 && vrefs == 1,
+          "kobj reply cleanup: invalid reply skips serve and keeps voucher");
+    uint32_t dead_port = ipc::port_allocate(1);
+    check(dead_port != 0 && ipc::port_insert_right(dead_port, dead_port, 20) == 0 &&
+              ipc::port_mod_refs(dead_port, 1 /*RECEIVE*/, -1) == 0,
+          "kobj reply cleanup: construct dead name");
+    uint32_t drefs = 0;
+    before_calls = mig::serve_calls;
+    check(send_kobj(mig::kTestComplexReply, dead_port, 17 /*MOVE_SEND*/, v, 17) == 0x10000009ull &&
+              mig::serve_calls == before_calls &&
+              ipc::port_get_refs(self, dead_port, 4 /*DEAD_NAME*/, &drefs) == 0 && drefs == 1 &&
+              ipc::port_get_refs(self, v, 0 /*SEND*/, &vrefs) == 0 && vrefs == 1,
+          "kobj reply cleanup: dead reply skips serve and keeps dead-name and voucher refs");
+    check(ipc::port_deallocate(dead_port) == 0 && ipc::port_deallocate(v) == 0 &&
+              ipc::port_space_basic_info(self, tsz, names1) && names1 == names0,
+          "kobj reply cleanup: invalid/dead reply leaks no names");
+
+    // 3. Valid reply port destroyed during mig::serve drops complex reply rights and OOL.
+    uint32_t doomed = ipc::port_allocate(1);
+    const int deallocs_mid = vm::g_test_deallocs;
+    mig::last_notifier = 0;
+    check(doomed != 0 &&
+              send_kobj(mig::kTestDestroyReply, doomed, 21 /*MAKE_SEND_ONCE*/) == 0x10000009ull &&
+              mig::last_notifier != 0 && !ipc::io_interest_alive(mig::last_notifier) &&
+              vm::g_test_deallocs == deallocs_mid + 1 &&
+              ipc::port_space_basic_info(self, tsz, names1) && names1 == names0,
+          "kobj reply cleanup: mid-call destroyed reply drops complex rights, OOL and notifier");
+
+    // 4. Simpleroutine (rsize == 0) with valid MAKE_SEND_ONCE reply port releases the reply
+    // right (delivering MACH_NOTIFY_SEND_ONCE) and drops any reply_notifier.
+    uint32_t nrport = ipc::port_allocate(1);
+    mig::last_notifier = 0;
+    check(nrport != 0 &&
+              send_kobj(mig::kTestNoReply, nrport, 21 /*MAKE_SEND_ONCE*/) == ipc::MACH_MSG_SUCCESS &&
+              mig::last_notifier != 0 && !ipc::io_interest_alive(mig::last_notifier),
+          "kobj reply cleanup: simpleroutine drops notifier");
+    uint8_t nbuf[64] = {};
+    uint32_t ngot = 0, nid = 0;
+    check(ipc::receive_into(nrport, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &ngot) ==
+              ipc::MACH_MSG_SUCCESS,
+          "kobj reply cleanup: simpleroutine releases send-once reply right");
+    memcpy(&nid, nbuf + 20, 4);
+    check(nid == 71 /*MACH_NOTIFY_SEND_ONCE*/ && ipc::port_destroy(self, nrport) == 0,
+          "kobj reply cleanup: send-once notification delivered and cleaned up");
+
+    // 5. Direct failing kernel_send() drops carried MOVE_SEND port right and notifier.
+    uint32_t leaked_sem = ipc::semaphore_create(1);
+    uint64_t ks_notif = ipc::io_interest_create(wake, 88);
+    uint8_t kreply[24 + 4 + 12] = {};
+    uint32_t kbits = 0x80000000u, ksize = sizeof kreply, kndesc = 1;
+    memcpy(kreply, &kbits, 4);
+    memcpy(kreply + 4, &ksize, 4);
+    memcpy(kreply + 24, &kndesc, 4);
+    memcpy(kreply + 28, &leaked_sem, 4);
+    kreply[28 + 10] = 17;  // MACH_MSG_TYPE_MOVE_SEND
+    kreply[28 + 11] = 0;   // MACH_MSG_PORT_DESCRIPTOR
+    check(leaked_sem != 0 && ks_notif != 0 &&
+              ipc::kernel_send(0xdead0003u, 21, kreply, sizeof kreply, ks_notif) ==
+                  ipc::MACH_SEND_INVALID_DEST &&
+              !ipc::io_interest_alive(ks_notif) &&
+              ipc::port_space_basic_info(self, tsz, names1) && names1 == names0,
+          "kobj reply cleanup: failing kernel_send drops carried port right and notifier");
+
+    // 6. Valid reply port still delivers complex reply normally.
+    mig::test_wake_port = 0;
+    uint32_t rport = ipc::port_allocate(1);
+    check(rport != 0 &&
+              send_kobj(mig::kTestComplexReply, rport, 21 /*MAKE_SEND_ONCE*/) ==
+                  ipc::MACH_MSG_SUCCESS,
+          "kobj reply cleanup: valid reply delivers complex reply");
+    uint8_t rcv[128] = {};
+    uint32_t got = 0, got_sem = 0;
+    check(ipc::receive_into(rport, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got) ==
+              ipc::MACH_MSG_SUCCESS,
+          "kobj reply cleanup: receive complex reply");
+    memcpy(&got_sem, rcv + 28, 4);
+    uint64_t got_ool = 0;
+    memcpy(&got_ool, rcv + 40, 8);
+    if (got_ool) vm::deallocate(got_ool, 64);
+    check(got_sem != 0 && ipc::port_deallocate(got_sem) == 0 && ipc::port_destroy(self, rport) == 0 &&
+              ipc::port_space_basic_info(self, tsz, names1) && names1 == names0,
+          "kobj reply cleanup: valid complex reply cleaned up with zero leaks");
+
+    ipc::port_deallocate(kobj);
+    ipc::port_destroy(self, wake);
   }
 
   if (failures) {

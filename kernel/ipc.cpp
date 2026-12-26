@@ -4488,22 +4488,43 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   return true;
 }
 
-uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
-                     uint64_t reply_notifier) {
-  IpcHold h;
+namespace {
+
+// Consumes and drops any carried port rights / OOL mappings placed into a kernel MIG reply
+// buffer when that reply is not delivered (e.g. null, dead, or invalid reply port).
+// Caller must hold IpcHold; caller runs `deallocs->run()` after releasing IpcHold.
+void discard_kernel_reply_locked(const uint8_t* msg, uint32_t size, DeallocList* deallocs) {
+  if (!msg || size < 24) return;
+  uint32_t bits = 0, id = 0;
+  memcpy(&bits, msg, 4);
+  if (!(bits & 0x80000000u)) return;
+  memcpy(&id, msg + 20, 4);
+  Msg* m = nullptr;
+  if (copyin_msg(msg, size, bits & ~0x1F1F1Fu, 0, 0, id, Sender::kKernel, &m, deallocs) ==
+      MACH_MSG_SUCCESS) {
+    destroy_msg(m);
+  }
+}
+
+uint64_t kernel_send_locked(uint32_t dest_id, uint32_t dest_gen, uint8_t right, const uint8_t* msg,
+                            uint32_t size, uint64_t reply_notifier, DeallocList* deallocs) {
   const uint32_t notifier = port_for_key(reply_notifier);
-  uint32_t dest_id = 0;
-  uint32_t dest_gen = 0;
-  uint8_t right = R_NONE;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &dest_gen, &right) || !dest_id || dest_id == kDead) {
+  if (!dest_id || dest_id == kDead || !port_alive(dest_id, dest_gen)) {
+    release_right(dest_id, dest_gen, right);
     drop_send(notifier);
+    discard_kernel_reply_locked(msg, size, deallocs);
     return MACH_SEND_INVALID_DEST;
+  }
+  if (!msg || size < 24) {
+    release_right(dest_id, dest_gen, right);
+    drop_send(notifier);
+    return MACH_SEND_INVALID_DATA;
   }
   uint32_t bits, id;
   memcpy(&bits, msg, 4);
   memcpy(&id, msg + 20, 4);
   Msg* m;
-  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1F1Fu, 0, 0, id, Sender::kKernel, &m);
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1F1Fu, 0, 0, id, Sender::kKernel, &m, deallocs);
   if (r) {
     release_right(dest_id, dest_gen, right);
     drop_send(notifier);
@@ -4514,13 +4535,38 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
     m->dest_send_port = dest_id;
     m->dest_send_gen = dest_gen;
   }
-  if (notifier) {
+  if (notifier && m->ndesc > 0) {
     m->descs[0].port = notifier;
     m->descs[0].port_gen = g->ports[notifier].gen;
     m->starts_io_interest = true;
+  } else {
+    drop_send(notifier);
   }
   enqueue(dest_id, m);
   return MACH_MSG_SUCCESS;
+}
+
+}  // namespace
+
+uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
+                     uint64_t reply_notifier) {
+  DeallocList deallocs;
+  uint64_t r = MACH_MSG_SUCCESS;
+  {
+    IpcHold h;
+    uint32_t dest_id = 0;
+    uint32_t dest_gen = 0;
+    uint8_t right = R_NONE;
+    if (!copyin(dest_name, dest_disposition, &dest_id, &dest_gen, &right) || !dest_id || dest_id == kDead) {
+      drop_send(port_for_key(reply_notifier));
+      discard_kernel_reply_locked(msg, size, &deallocs);
+      r = MACH_SEND_INVALID_DEST;
+    } else {
+      r = kernel_send_locked(dest_id, dest_gen, right, msg, size, reply_notifier, &deallocs);
+    }
+  }
+  deallocs.run();
+  return r;
 }
 
 static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, const MsgArgs& a,
@@ -4530,18 +4576,53 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   rq.kobj_data = kdata;
   rq.kobj_pid = kpid;
   if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
+  const uint32_t local_disp = (a.bits >> 8) & 0x1F;
+  uint32_t reply_id = 0, reply_gen = 0;
+  uint8_t reply_right = R_NONE;
+  const bool drop_voucher = (((a.bits >> 16) & 0x1F) == 17) && a.voucher != 0;
+  if (a.local || drop_voucher) {
+    IpcHold h;
+    if (a.local) {
+      Entry* le = entry(a.local);
+      if (!le || le->dead_urefs || le->port == kDead || !port_alive(le->port, le->port_gen) ||
+          !copyin(a.local, local_disp, &reply_id, &reply_gen, &reply_right) ||
+          !reply_id || reply_id == kDead) {
+        return 0x10000009;  // MACH_SEND_INVALID_REPLY
+      }
+    }
+    if (drop_voucher) {
+      uint32_t vp = 0, vgen = 0;
+      uint8_t vr = R_NONE;
+      if (copyin(a.voucher, 17, &vp, &vgen, &vr)) drop_send(vp);
+    }
+  }
   uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
   uint32_t rsize = 0;
   uint64_t reply_notifier = 0;
   mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
   ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
-  uint32_t local_disp = (a.bits >> 8) & 0x1F;
-  if ((a.local && rsize) || reply_notifier) {
-    uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
-    if (r && a.local && rsize) {
+  DeallocList deallocs;
+  if (reply_id && rsize) {
+    uint64_t r = MACH_MSG_SUCCESS;
+    {
+      IpcHold h;
+      r = kernel_send_locked(reply_id, reply_gen, reply_right, reply, rsize, reply_notifier, &deallocs);
+    }
+    deallocs.run();
+    if (r) {
       logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
       return 0x10000009;  // MACH_SEND_INVALID_REPLY
     }
+    return MACH_MSG_SUCCESS;
+  }
+  if (reply_id || reply_notifier || rsize >= 24) {
+    {
+      IpcHold h;
+      release_right(reply_id, reply_gen, reply_right);
+      drop_send(port_for_key(reply_notifier));
+      discard_kernel_reply_locked(reply, rsize, &deallocs);
+    }
+    deallocs.run();
   }
   return MACH_MSG_SUCCESS;
 }
@@ -4627,12 +4708,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           if (kind == mig::Kobj::kTask || kind == mig::Kobj::kTaskName) {
             int slot = static_cast<int>(kdata);
             if (slot >= 0 && slot < kMaxTasks && g->tasks[slot].used) kpid = g->tasks[slot].pid;
-          }
-          // XNU consumes a MOVE_SEND voucher right even when the destination is a kernel object.
-          if (((a.bits >> 16) & 0x1F) == 17 && a.voucher) {
-            uint32_t vp = 0, vgen = 0;
-            uint8_t vr = R_NONE;
-            if (copyin(a.voucher, 17, &vp, &vgen, &vr)) drop_send(vp);
           }
         } else {
           // Send-once rights always bypass qlimit on XNU; regular send dispositions wait or time out.
