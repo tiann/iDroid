@@ -136,6 +136,7 @@ HOST_TESTS="
   displaysockettest
   regiontest
   akstest
+  akscryptotest
   acmtest
   commpagetest
   countertest
@@ -332,6 +333,7 @@ if [ -x "$CXX" ]; then
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
   link_test akstest        tests/host/akstest.cpp
+  link_test akscryptotest  tests/host/akscryptotest.cpp
   link_test acmtest        tests/host/acmtest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
   link_test countertest    tests/host/countertest.cpp "$OBJ/counter.o"
@@ -610,6 +612,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/akstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/akstest.cpp -o build/host/akstest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/akscryptotest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/akscryptotest.cpp -o build/host/akscryptotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/acmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
