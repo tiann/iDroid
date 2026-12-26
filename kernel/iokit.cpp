@@ -2923,22 +2923,32 @@ struct PictureRows {
   bool xr = false;
 };
 
+bool plane_fits(uint64_t offset, uint64_t stride, uint32_t h, uint64_t row_bytes, uint64_t alloc_size) {
+  uint64_t tail_rows = 0;
+  return stride >= row_bytes && !__builtin_mul_overflow(uint64_t{h - 1}, stride, &tail_rows) &&
+         offset <= alloc_size && tail_rows <= alloc_size - offset &&
+         row_bytes <= alloc_size - offset - tail_rows;
+}
+
 bool picture_rows(const iosurface::Props& lay, PictureRows* rows) {
   const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  if (!w || !h || w > 8192 || h > 8192 || lay.element_width != 1 || lay.element_height != 1)
+    return false;
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
   const iosurface::Plane& colour = lay.planes[0];
-  const bool xr = lay.plane_count == 2 && colour.bytes_per_element == 4 && colour.element_width == 1 &&
-                  colour.element_height == 1 && colour.width >= w && colour.height >= h;
+  const iosurface::Plane& alpha = lay.planes[1];
+  const bool xr = lay.pixel_format == 0x62336138 && lay.plane_count == 2 &&  // b3a8 (RGB10A8_2P_XR10)
+                  colour.bytes_per_element == 4 && colour.element_width == 1 &&
+                  colour.element_height == 1 && colour.width >= w && colour.height >= h &&
+                  alpha.bytes_per_element == 1 && alpha.element_width == 1 &&
+                  alpha.element_height == 1 && alpha.width >= w && alpha.height >= h &&
+                  plane_fits(alpha.offset, alpha.bytes_per_row, h, uint64_t{w}, lay.alloc_size);
   const uint64_t first = xr ? colour.offset : lay.offset;
   const uint64_t stride = xr ? colour.bytes_per_row : lay.bytes_per_row;
   const uint64_t bpp = rgba16f ? 8 : 4;
   const uint64_t row_bytes = uint64_t{w} * bpp;
-  uint64_t tail_rows = 0;
-  if (!(w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        (lay.plane_count == 0 || xr) && (xr || lay.offset == 0) && lay.element_width == 1 &&
-        lay.element_height == 1 && stride >= row_bytes &&
-        !__builtin_mul_overflow(uint64_t{h - 1}, stride, &tail_rows) && first <= lay.alloc_size &&
-        tail_rows <= lay.alloc_size - first && row_bytes <= lay.alloc_size - first - tail_rows))
+  if (!((rgba16f || lay.bytes_per_element == 4) && (lay.plane_count == 0 || xr) &&
+        (xr || lay.offset == 0) && plane_fits(first, stride, h, row_bytes, lay.alloc_size)))
     return false;
   *rows = {first, stride, xr};
   return true;

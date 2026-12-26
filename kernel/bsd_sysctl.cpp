@@ -382,10 +382,12 @@ constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
+constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
+constexpr char kCellularName[] = "net.idroid.cellular";
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
@@ -400,25 +402,25 @@ constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's s
 bool grades_cputype() { return identity::get().cpu_subtype == 12; }
 
 Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
-  if (!newp || newlen < 8) return Sys::fail(d::EINVAL_);
+  if (!newp || newlen < sizeof(int32_t) * 2) return Sys::fail(d::EINVAL_);
   int32_t pair[2];
-  memcpy(pair, reinterpret_cast<const void*>(newp), sizeof pair);
+  if (!copy_in(pair, newp, sizeof pair)) return Sys::fail(d::EFAULT_);
   const uint32_t subtype = static_cast<uint32_t>(pair[1]) & 0x00ffffffu;  // less CPU_SUBTYPE_MASK
   int32_t grade = 0;
   if (pair[0] == 0x0100000C) {  // CPU_TYPE_ARM64
     if (subtype == 0 || subtype == 1) grade = 1;      // arm64, arm64v8
     else if (subtype == 2) grade = 2;                 // arm64e
-    else if (subtype == 12) grade = 3;  // arm64e_x1
+    else if (subtype == 12) grade = 3;                // arm64e_x1
   }
-  if (!oldlenp) return Sys::ok();
-  uint64_t cap;
-  memcpy(&cap, reinterpret_cast<const void*>(oldlenp), 8);
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t cap = 0;
+  if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
   if (oldp) {
     if (cap < sizeof grade) return Sys::fail(d::ENOMEM_);
-    memcpy(reinterpret_cast<void*>(oldp), &grade, sizeof grade);
+    if (!copy_out(oldp, &grade, sizeof grade)) return Sys::fail(d::EFAULT_);
   }
-  uint64_t l = sizeof grade;
-  memcpy(reinterpret_cast<void*>(oldlenp), &l, 8);
+  const uint64_t l = sizeof grade;
+  if (!copy_out(oldlenp, &l, sizeof l)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -440,8 +442,9 @@ constexpr int kMotionOid = 0x1ffb;
 // others' too (net.idroid.dns4's took kern.grade_cputype's, and apps on an arm64e_x1 firmware all
 // "needed to be updated").
 constexpr bool distinct_oids() {
-  constexpr int oids[] = {kLocationDemandOid, kLocationWaitOid, kLocationOid, kResolve4Oid,
-                          kProcCpuType,       kGradeCpuType,    kDns4Oid,     kMotionOid};
+  constexpr int oids[] = {kCellularOid, kLocationDemandOid, kLocationWaitOid, kLocationOid,
+                          kResolve4Oid, kProcCpuType,       kGradeCpuType,    kDns4Oid,
+                          kMotionOid};
   for (size_t i = 0; i < sizeof(oids) / sizeof(oids[0]); ++i)
     for (size_t j = i + 1; j < sizeof(oids) / sizeof(oids[0]); ++j)
       if (oids[i] == oids[j]) return false;
@@ -475,9 +478,6 @@ Sys motion_value(const uint64_t* a) {
   if (!ok) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], sample, sizeof sample) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
-
-constexpr char kCellularName[] = "net.idroid.cellular";
-constexpr int kCellularOid = 0x1ff8;
 
 // net.idroid.cellular: the phone's SIM cards (kernel/cellular.h) for guest/cellular, on an
 // iPhone and for root only. The new value is the number of the report the caller has (u32,

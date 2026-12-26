@@ -141,7 +141,7 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	// display pipe, none of which is here, so SpringBoard's first commit throws "Invalid
 	// indicator name Camera". The firmware's own switch for it, CAEnableMedina in
 	// com.apple.coreanimation, keeps them Core Animation's; a chip without Medina has none to turn off.
-	if err := writePlist(filepath.Join(managed, "com.apple.coreanimation.plist"), map[string]any{"CAEnableMedina": false}); err != nil {
+	if err := mergePlist(filepath.Join(managed, "com.apple.coreanimation.plist"), map[string]any{"CAEnableMedina": false}); err != nil {
 		return err
 	}
 	if err := stageSystemApps(root); err != nil {

@@ -1603,3 +1603,84 @@ func TestLegacyAppRequiresMatchingInstalledBundle(t *testing.T) {
 		t.Errorf("installed app after retry: %q, %v", got, err)
 	}
 }
+
+func TestPrepareDataPreservesCoreAnimationPrefs(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	disks := filepath.Join(base, "disks")
+	if err := os.MkdirAll(disks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), testDiskHeader(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	if err := os.MkdirAll(filepath.Dir(sysVer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(sysVer, map[string]any{"ProductBuildVersion": "24B156"}); err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.coreanimation.plist")
+	if err := os.MkdirAll(filepath.Dir(caPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(caPath, map[string]any{
+		"ExistingPreference": "keep-me",
+		"CAEnableMedina":     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(caPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantXattrs := map[string][]byte{
+		"user.idroid.mode":  binary.LittleEndian.AppendUint16(nil, 0o444),
+		"user.idroid.owner": binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, 501), 501),
+	}
+	hasXattrs := true
+	for key, value := range wantXattrs {
+		if err := unix.Setxattr(caPath, key, value, 0); err != nil {
+			if err == unix.ENOTSUP || err == unix.EOPNOTSUPP || err == unix.ENOSYS {
+				hasXattrs = false
+				break
+			}
+			t.Fatal(err)
+		}
+	}
+
+	if err := prepareData(root, "", false, "no"); err != nil {
+		t.Fatalf("prepareData: %v", err)
+	}
+
+	raw, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read com.apple.coreanimation.plist: %v", err)
+	}
+	var got map[string]any
+	if _, err := plist.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal com.apple.coreanimation.plist: %v", err)
+	}
+	if got["CAEnableMedina"] != false {
+		t.Fatalf("CAEnableMedina = %#v, want false", got["CAEnableMedina"])
+	}
+	if got["ExistingPreference"] != "keep-me" {
+		t.Fatalf("ExistingPreference = %#v, want %q", got["ExistingPreference"], "keep-me")
+	}
+	f, err := os.Open(caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("host mode changed: %v, %v", st, err)
+	}
+	if hasXattrs {
+		gotXattrs := readGuestMetaXattrs(int(f.Fd()))
+		for key, value := range wantXattrs {
+			if !bytes.Equal(gotXattrs[key], value) {
+				t.Errorf("%s: got %x want %x", key, gotXattrs[key], value)
+			}
+		}
+	}
+}
