@@ -512,6 +512,25 @@ func stageSystemApps(root string) error {
 	return indexErr
 }
 
+// firmwareBuild reads the build of the installed System volume, which can
+// differ from the build the installer would download today.
+func firmwareBuild(root fs.FS) (string, error) {
+	b, err := fs.ReadFile(root, "System/Library/CoreServices/SystemVersion.plist")
+	if err != nil {
+		return "", fmt.Errorf("read SystemVersion.plist: %w", err)
+	}
+	var sv struct {
+		ProductBuildVersion string `plist:"ProductBuildVersion"`
+	}
+	if _, err := plist.Unmarshal(b, &sv); err != nil {
+		return "", fmt.Errorf("parse SystemVersion.plist: %w", err)
+	}
+	if sv.ProductBuildVersion == "" {
+		return "", fmt.Errorf("SystemVersion.plist: missing ProductBuildVersion")
+	}
+	return sv.ProductBuildVersion, nil
+}
+
 // markMigrated records the current firmware build as already migrated when no migration
 // record exists yet. On a fresh install there is no prior user data to migrate; skipping
 // DataMigrator avoids both SystemAppMigrator (the apps are already in /Applications) and
@@ -522,21 +541,10 @@ func markMigrated(root, v string) error {
 	if _, err := os.Lstat(path); err == nil {
 		return nil
 	}
-	sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
-	b, err := os.ReadFile(sysVer)
+	build, err := firmwareBuild(os.DirFS(root))
 	if err != nil {
-		return fmt.Errorf("read SystemVersion.plist: %w", err)
+		return err
 	}
-	var sv struct {
-		ProductBuildVersion string `plist:"ProductBuildVersion"`
-	}
-	if _, err := plist.Unmarshal(b, &sv); err != nil {
-		return fmt.Errorf("parse SystemVersion.plist: %w", err)
-	}
-	if sv.ProductBuildVersion == "" {
-		return fmt.Errorf("SystemVersion.plist: missing ProductBuildVersion")
-	}
-	build := sv.ProductBuildVersion
 	return writePlist(path, map[string]any{
 		"DMLastMigrationResults": map[string]any{
 			"buildVersion": build,

@@ -3,6 +3,7 @@ module idroid/tools/fwprep
 go 1.26.0
 
 require (
+	filippo.io/age v1.3.1
 	github.com/blacktop/go-apfs v1.0.34
 	github.com/blacktop/go-plist v1.0.2
 	github.com/blacktop/lzfse-cgo v1.3.0
@@ -11,9 +12,11 @@ require (
 	github.com/ulikunitz/xz v0.5.17
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
 )
 
 require (
+	filippo.io/hpke v0.4.0 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/acarl005/stripansi v0.0.0-20180116102854-5a71ef0e047d // indirect
 	github.com/apex/log v1.9.0 // indirect
@@ -25,5 +28,4 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/vbauerster/mpb/v7 v7.5.3 // indirect
-	golang.org/x/sys v0.50.0 // indirect
 )

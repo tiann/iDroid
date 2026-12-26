@@ -22,6 +22,7 @@
 //	fwprep tv-binary IOS.bin TV.bin                          an iOS binary retargeted for tvOS (tvgraphics.go)
 //	fwprep dmg IMAGE DEST                                    a disk image's volume, for the
 //	                                                         guest to mount (hfs.go)
+//	fwprep backup export|verify|stage -root DIR -archive FILE    an offline Data volume (backup.go)
 //	fwprep mac-apps HOME NAME.dmg                            expand Mac apps in Downloads
 //
 // Progress goes to stdout, one line at a time, for the app to show:
@@ -55,6 +56,12 @@ func main() {
 		err = tvBinaryCmd(os.Args[2:])
 	case "dmg":
 		err = dmgCmd(os.Args[2:])
+	case "backup":
+		// With -archive -, stdout carries the encrypted stream, never diagnostics.
+		if err := backupCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "fwprep:", err)
+			os.Exit(backupExitCode(err))
+		}
 	case "mac-apps":
 		err = macAppsCmd(os.Args[2:])
 	case "cache":
@@ -95,6 +102,10 @@ func usage() {
        fwprep tv-graphics WATCH.bundle TV.bundle
        fwprep tv-binary IOS.bin TV.bin
        fwprep dmg IMAGE DEST
+       fwprep backup export -root DIR -archive NEW_FILE
+       fwprep backup verify -root DIR -archive FILE -max-bytes N
+       fwprep backup stage -root DIR -archive FILE -max-bytes N -parent DIR
+         (offline only, passphrase line on stdin, -archive - for a pipe)
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
