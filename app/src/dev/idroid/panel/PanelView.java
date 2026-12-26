@@ -2328,8 +2328,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             tvPress(TvRemote.HOME);
             return;
         }
-        link.key(PanelLink.USAGE_HOME, true);
-        link.key(PanelLink.USAGE_HOME, false);
+        if (!mac && !watch && DisplayLink.LOADED && Build.VERSION.SDK_INT >= 31) {
+            DisplayLink.press(this, !saverOn && hasWindowFocus() ? requestedHz : 0);
+        }
+        link.keyPair(PanelLink.PAGE_CONSUMER, PanelLink.USAGE_HOME, true, PanelLink.USAGE_HOME, false);
     }
 
     /** iOS is on the panel, to take a back gesture. */
