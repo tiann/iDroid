@@ -241,6 +241,7 @@ void* touch_main(void* arg) {
   };
   uint64_t at = 0;  // when the client's touches happened, as it last said
   float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
+  bool skipped = false;  // an unknown record was passed over
   while (const uint8_t* pkt = reader.next(receive)) {
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
@@ -383,6 +384,12 @@ void* touch_main(void* arg) {
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       if (should_warm) start_panel_resume_warm();
+      continue;
+    } else if (link_magic(magic)) {
+      // A record of a newer client's. Said once a connection: a client that sends one sends many.
+      if (!skipped) logf("ikernel: panel link: skipping records this ikernel does not know (%.4s)",
+                         reinterpret_cast<const char*>(pkt));
+      skipped = true;
       continue;
     } else {
       break;

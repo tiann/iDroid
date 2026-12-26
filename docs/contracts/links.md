@@ -61,8 +61,9 @@ These are facts about the present, and the reason for the planned work below.
   (`IDSH`). The GPU link tells an older host by the error it answers and asks again in the
   older form (`ask_swap`, `read_shown`). The panel link uses opt-in records (`IDCU`,
   `IDCO`, `IDNP`). The battery link has none.
-- **An unknown record is handled differently.** On the battery link `ikernel` ends the
-  connection; on the display link an older host ignores the packet.
+- **An unknown record is handled differently.** On the panel link both ends pass over it
+  (L10). On the battery link `ikernel` ends the connection; on the display link an older
+  host ignores the packet.
 - **Magics are unique per link, not across links.** `IDTS` is a clock sample on the panel
   link and a status record on the torch link; `IDPT` is a pointer event on the panel link
   and an on-glass time on the display link.
@@ -77,6 +78,19 @@ These are facts about the present, and the reason for the planned work below.
   surface RAM, the display link's buffer handles and fences. These cannot cross a virtual
   machine or a browser boundary as they are.
 - **The battery link carries three unrelated things** (battery, location, cellular).
+
+### Unknown records
+
+- **L10. On the panel link, a record a peer does not know is passed over** and the
+  connection stays: 20 bytes from a client, a 16-byte header from `ikernel`
+  (`link_magic` in `kernel/panel_reader.h`, `PanelLink.java`, `tools/panel.py`). It is
+  taken for a record where its magic is a link's: `I`, then three of `A`-`Z` and `0`-`9`.
+  Bytes that are no record end the connection. Two rules follow for new records: one from
+  a client is 20 bytes, and one from `ikernel` with a payload after its header is sent only
+  to a client that asked for it.
+- **A peer from before this ends the connection on an unknown record**, in both
+  directions. A record that such a peer must not see is therefore sent only once the peer
+  has shown it is newer. This is what a hello (L9) has to work around.
 
 ### The registry of numbers
 
@@ -105,13 +119,15 @@ reference host for them.
 Compatibility rule for all of it: a host or an `ikernel` that predates a change keeps
 working with one that has it. New behaviour is negotiated, never assumed.
 
-- **L9. Hello.** The first record on every link, from each side: the link's name, a
-  protocol version, and a word of capability bits. A peer that sends no hello is treated as
-  version 0, which is today's behaviour. Capabilities replace the opt-in records and the
-  ask-again probes over time.
-- **L10. Unknown records are skipped.** New records carry their length, so a peer that
-  does not know a magic passes over it. Ending the connection is reserved for a malformed
-  stream.
+- **L9. Hello.** A record from the client, first on the connection: a protocol version
+  and a word of capability bits. `ikernel` answers with its own, and only to a client that
+  sent one, so a client that sends none sees today's behaviour. A server from before L10
+  ends the connection on the hello; the client then connects again without it and treats
+  the server as version 0, as the GPU link asks an older host again in the older form.
+  Capabilities replace the opt-in records and the ask-again probes over time.
+- **L10 on the other links.** The battery, torch and Wi-Fi links skip unknown records as
+  the panel link does. New records carry their length, so that one with a payload can be
+  passed over too.
 - **Generated constants.** The C++, Java, JavaScript and Python constants are generated
   from the registry (L11), in place of being written by hand and checked against it. The
   registry also takes capability bits (L9) and record lengths (L10) as those arrive.
