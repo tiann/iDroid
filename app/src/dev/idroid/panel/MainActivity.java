@@ -1303,7 +1303,7 @@ public class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
-        if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
+        if (mic != null) mic.focus(!small && resumed);
         bluetooth.focus(resumed && hasWindowFocus() && !small);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
@@ -1416,7 +1416,7 @@ public class MainActivity extends Activity {
         syncGuestDisplay();
         syncDisplayRefreshRate();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
-        if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
+        if (mic != null) mic.focus(!isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
         if (mac) requestMetaKeys();
         if (mac && macControls != null) {
@@ -1484,7 +1484,9 @@ public class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
-        if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
+        // The microphone follows the activity being in front, not this window having focus: the
+        // notification shade and system dialogs take focus without pausing us, and iOS keeps
+        // recording through them. onResume, onPause and picture-in-picture own it.
         bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         inputFocus(panelHasFocus() && resumed && !isInPictureInPictureMode());
@@ -1587,7 +1589,7 @@ public class MainActivity extends Activity {
                     // this boot thread (same link kept up for a settling lock).
                     if (!bootCallbackCurrent(startLink, generation)) return;
                     mic = new MicLink(this);
-                    mic.focus(resumed && hasWindowFocus() && !isInPictureInPictureMode());
+                    mic.focus(resumed && !isInPictureInPictureMode());
                 });
             }
             BootStats current = Kernel.stats;

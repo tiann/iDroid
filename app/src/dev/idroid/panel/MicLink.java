@@ -105,9 +105,9 @@ final class MicLink {
         return prepared(c.getFilesDir());
     }
 
-    void focus(boolean focused) {
+    void focus(boolean active) {
         synchronized (gate) {
-            if (!focused || !enabled(panel) || Device.current(panel) != Device.PHONE) {
+            if (!active || !enabled(panel) || Device.current(panel) != Device.PHONE) {
                 Thread old = worker;
                 worker = null;
                 if (old != null) old.interrupt();
@@ -155,7 +155,7 @@ final class MicLink {
         }
     }
 
-    // 只有前台窗口读请求，录音设备随客体的输入周期启停。
+    // 只在前台时读请求，录音设备随客体的输入周期启停。
     private synchronized void serve() {
         Thread current = Thread.currentThread();
         try {
