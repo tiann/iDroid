@@ -1683,4 +1683,66 @@ func TestPrepareDataPreservesCoreAnimationPrefs(t *testing.T) {
 			}
 		}
 	}
+
+	setupRoot := func(t *testing.T) (string, string) {
+		t.Helper()
+		b := t.TempDir()
+		r := filepath.Join(b, "root")
+		d := filepath.Join(b, "disks")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "disk0s1"), testDiskHeader(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sv := filepath.Join(r, "System/Library/CoreServices/SystemVersion.plist")
+		if err := os.MkdirAll(filepath.Dir(sv), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(sv, map[string]any{"ProductBuildVersion": "24B156"}); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(r, "private/var/Managed Preferences/mobile/com.apple.coreanimation.plist")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return r, p
+	}
+
+	// Malformed or non-dictionary Core Animation preferences must be preserved and must not
+	// block prepareData from completing migration and launchd setup.
+	for _, bad := range [][]byte{
+		[]byte("not a plist"),
+		[]byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`),
+	} {
+		badRoot, badPath := setupRoot(t)
+		if err := os.WriteFile(badPath, bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareData(badRoot, "", false, "no"); err != nil {
+			t.Fatalf("prepareData failed on malformed Core Animation prefs %q: %v", bad, err)
+		}
+		if gotRaw, err := os.ReadFile(badPath); err != nil || string(gotRaw) != string(bad) {
+			t.Fatalf("malformed Core Animation prefs %q were modified: %q (%v)", bad, gotRaw, err)
+		}
+		for _, want := range []string{
+			"private/var/mobile/Library/Preferences/com.apple.migration.plist",
+			"private/var/db/com.apple.xpc.launchd/disabled.plist",
+		} {
+			if _, err := os.Stat(filepath.Join(badRoot, want)); err != nil {
+				t.Fatalf("prepareData did not finish (%s missing): %v", want, err)
+			}
+		}
+	}
+
+	// Genuine filesystem errors on the preferences path must still fail prepareData.
+	ioRoot, ioPath := setupRoot(t)
+	if err := os.Mkdir(ioPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareData(ioRoot, "", false, "no"); err == nil {
+		t.Fatal("prepareData succeeded when com.apple.coreanimation.plist is a directory")
+	} else if errors.Is(err, errMalformedManagedCoreAnimationPrefs) {
+		t.Fatalf("I/O error was misclassified as malformed: %v", err)
+	}
 }

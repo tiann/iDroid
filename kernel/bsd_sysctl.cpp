@@ -876,13 +876,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return reply_oid(&kProcCpuType, sizeof kProcCpuType);
     }
     if (grades_cputype() && nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl)) {
-      if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
-      uint64_t len = sizeof kGradeCpuType, cap = 0;
-      if (a[2] && !copy_in(&cap, a[3], 8)) return Sys::fail(d::EFAULT_);
-      if (!copy_out(a[3], &len, 8)) return Sys::fail(d::EFAULT_);
-      if (!a[2]) return Sys::ok();
-      if (cap < len) return Sys::fail(d::ENOMEM_);
-      return copy_out(a[2], &kGradeCpuType, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return reply_oid(&kGradeCpuType, sizeof kGradeCpuType);
     }
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
       return reply_oid(kIfCountOid, sizeof kIfCountOid);
