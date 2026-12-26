@@ -6,13 +6,26 @@
 
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 #include <new>
 
+static bool g_grant_memstat_entitlement = false;
+
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
+}  // namespace idroid
+
+namespace idroid::trap {
+bool entitlement(const char*, const char* key, char*, size_t) {
+  return g_grant_memstat_entitlement && key && !strcmp(key, "com.apple.private.memorystatus");
 }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace idroid::trap
 
 namespace p = idroid::proc;
 static int calls;
@@ -193,8 +206,11 @@ int main() {
     child.dirty.clean_at_ns = 1000;  // past aging window
     ok &= p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3 &&
           child.killed_by == p::kKilledByJetsam;
-    // Proactive kIdleExit reaping requires kIdleExit, !kLaunching, !dirty, and min_idle_ns.
+    // Proactive kIdleExit reaping requires kIdleExit, !kLaunching, !dirty, min_idle_ns, and no
+    // RunningBoard assertion / elevated inactive / MED+HIGH relaunch behavior.
+    using M = p::MemoryStatus;
     child.killed_by = 0;
+    child.memstat = {};
     child.dirty = {};
     child.dirty.track(D::kTracked, 1000);  // no kIdleExit
     ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
@@ -203,8 +219,77 @@ int main() {
     child.dirty.set(true, true, 1000);  // dirty
     ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
     child.dirty.set(true, false, 1000);  // clean since 1000 ns (long past 60 s)
-    ok &= p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 4 &&
-          child.killed_by == p::kKilledByJetsam;
+    // memorystatus_control: assertion on unmanaged proc -> EPERM; manage -> set assertion -> spared.
+    struct Mpp {
+      int32_t priority;
+      uint32_t pad;
+      uint64_t user_data;
+    };
+    struct Grp {
+      int32_t version;
+      int32_t pid;
+      int32_t priority;
+      int32_t use_probability;
+      uint64_t user_data;
+      int32_t limit;
+      uint32_t state;
+      char proc_name[17];
+      char pad1[3];
+    };
+    auto chk = [&](const char* what, bool cond) {
+      if (!cond) fprintf(stderr, "jetsam/memstat check failed: %s (calls=%d)\n", what, calls);
+      ok &= cond;
+    };
+    Mpp mpp = {100, 0, 0x1234};
+    chk("managed initially 0", p::memorystatus_control(M::kCmdGetProcessIsManaged, 2, 0, 0, 0).v0 == 0);
+    chk("assertion on unmanaged -> EPERM",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == idroid::darwin::EPERM_);
+    chk("set managed 1", p::memorystatus_control(M::kCmdSetProcessIsManaged, 2, 1, 0, 0).err == 0);
+    chk("managed now 1", p::memorystatus_control(M::kCmdGetProcessIsManaged, 2, 0, 0, 0).v0 == 1);
+    chk("set priority on pid 1 -> EPERM",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 1, 0,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == idroid::darwin::EPERM_);
+    chk("set assertion 100",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0);
+    chk("assertion spares idle-exit", !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3);
+    chk("assertion spares early swap shed", !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3);
+    // Relinquishing assertion (priority 0) makes it reapable again, unless elevated-inactive is set.
+    mpp.priority = 0;
+    chk("clear assertion",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0);
+    chk("enable elevated inactive", p::memorystatus_control(M::kCmdElevatedInactiveEnable, 2, 0, 0, 0).err == 0);
+    chk("elevated inactive spares idle-exit",
+        !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3);
+    chk("disable elevated inactive", p::memorystatus_control(M::kCmdElevatedInactiveDisable, 2, 0, 0, 0).err == 0);
+    // Non-root without entitlement gets EPERM; with com.apple.private.memorystatus succeeds.
+    p::self().cred.euid = 501;
+    chk("non-root without entitlement -> EPERM",
+        p::memorystatus_control(M::kCmdSetProcessIsManaged, 2, 0, 0, 0).err ==
+            idroid::darwin::EPERM_);
+    g_grant_memstat_entitlement = true;
+    chk("non-root with entitlement -> ok",
+        p::memorystatus_control(M::kCmdGetProcessIsManaged, 2, 0, 0, 0).v0 == 1);
+    g_grant_memstat_entitlement = false;
+    p::self().cred.euid = 0;
+    // Group priority update sets requested priority.
+    Grp grp = {1, 2, 90, 0, 0x99, 0, 0, "adid", {}};
+    chk("grp set priority",
+        p::memorystatus_control(M::kCmdGrpSetProperties, 0, M::kFlagGrpSetPriority,
+                                reinterpret_cast<uint64_t>(&grp), sizeof grp)
+                .err == 0 &&
+            child.memstat.effective_requested_priority() == 90);
+    // Now clean, no assertion, no elevated inactive -> reaped.
+    chk("reaped after clearing protections",
+        p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 4 &&
+            child.killed_by == p::kKilledByJetsam);
+    child.memstat = {};
     child.dirty = dirty_before;
     child.killed_by = 0;
     child.path[0] = 0;

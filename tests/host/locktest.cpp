@@ -769,53 +769,90 @@ int main() {
           failures++;
         }
       }
-      // Proactive kIdleExit policy & eligibility:
+      // Proactive kIdleExit policy, XNU MemoryStatus signals, and eligibility:
       {
         using D = proc::DirtyState;
+        using M = proc::MemoryStatus;
         const int64_t now = 500 * kSec;
+        // macOS disables proactive idle-exit (matching XNU MEMORYSTATUS_REAPER_ENABLED_DEFAULT=FALSE).
+        const auto mac_iep = proc::idle_exit_policy(200 * kSec, 30 * kSec, 150, true);
         // Boot grace (< 90 s): never reaps.
         const auto boot_iep = proc::idle_exit_policy(60 * kSec, 30 * kSec, 150, false);
         // Lean process count (<= 65): never reaps.
         const auto lean_iep = proc::idle_exit_policy(120 * kSec, 30 * kSec, 65, false);
-        // Foreground with > 80 procs: 60 s clean window, budget 2.
+        // Foreground with > 80 procs: 120 s clean window, budget 2.
         const auto fg_iep = proc::idle_exit_policy(120 * kSec, 0, 120, false);
-        // Background >= 15 s with > 65 procs: 20 s clean window, budget 3.
+        // Background >= 15 s with > 65 procs: 30 s clean window, budget 3.
         const auto bg_iep = proc::idle_exit_policy(120 * kSec, 20 * kSec, 90, false);
-        if (boot_iep.budget != 0 || lean_iep.budget != 0 ||
-            fg_iep.budget != 2 || fg_iep.min_idle_ns != 60 * kSec ||
-            bg_iep.budget != 3 || bg_iep.min_idle_ns != 20 * kSec) {
+        if (mac_iep.budget != 0 || boot_iep.budget != 0 || lean_iep.budget != 0 ||
+            fg_iep.budget != 2 || fg_iep.min_idle_ns != 120 * kSec ||
+            bg_iep.budget != 3 || bg_iep.min_idle_ns != 30 * kSec) {
           printf("idle_exit_policy: FAILED\n");
+          failures++;
+        }
+        // MemoryStatus spawn & priority normalization semantics.
+        M ms_default{};
+        M ms_low{};
+        ms_low.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchLow, 40, 0);
+        M ms_med{};
+        ms_med.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchMed, 90, 0);
+        M ms_high{};
+        ms_high.apply_spawn(M::kSpawnJetsamSet | M::kSpawnRelaunchHigh, -1, 0);
+        M ms_assert{};
+        ms_assert.set_managed(true);
+        ms_assert.set_priority(100, 0x42, /*is_assertion=*/true);
+        M ms_assert_relinquished = ms_assert;
+        ms_assert_relinquished.set_priority(M::kPrioIdle, 0, /*is_assertion=*/true);
+        M ms_elev{};
+        ms_elev.set_elevated_inactive(true);
+        M ms_driver{};
+        ms_driver.apply_spawn(M::kSpawnJetsamSet, 30, 0x0700);
+        if (ms_default.effective_requested_priority() != M::kPrioDefault ||
+            ms_low.effective_requested_priority() != 40 || !ms_low.relaunch_reapable() ||
+            ms_med.relaunch_reapable() || ms_high.relaunch_reapable() ||
+            ms_high.effective_requested_priority() != M::kPrioDefault ||
+            !ms_assert.has_assertion() || ms_assert.assertion_priority != 100 ||
+            ms_assert_relinquished.has_assertion() || !ms_elev.elevated_inactive() ||
+            ms_driver.effective_requested_priority() != M::kPrioDriverApple) {
+          printf("MemoryStatus: FAILED\n");
           failures++;
         }
         D no_idle_exit{};
         no_idle_exit.track(D::kTracked, 10 * kSec);  // tracked, but no kIdleExit opt-in
         D deferred{};
-        deferred.track(D::kTracked | D::kIdleExit | D::kDefer, now - 80 * kSec);  // needs 2*60s=120s
+        deferred.track(D::kTracked | D::kIdleExit | D::kDefer, now - 150 * kSec);  // needs 2*120s=240s
         D deferred_old{};
-        deferred_old.track(D::kTracked | D::kIdleExit | D::kDefer, now - 130 * kSec);
+        deferred_old.track(D::kTracked | D::kIdleExit | D::kDefer, now - 250 * kSec);
         D launching_ie{};
         launching_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, 10 * kSec);
         D ready_ie{};
-        ready_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, now - 70 * kSec);
+        ready_ie.track(D::kTracked | D::kIdleExit | D::kLaunching, now - 130 * kSec);
         ready_ie.clear(D::kLaunching);
-        if (proc::is_reapable_idle_exit("/usr/libexec/passd", no_idle_exit, now, 60 * kSec) ||
-            proc::is_reapable_idle_exit("/usr/libexec/passd", deferred, now, 60 * kSec) ||
-            !proc::is_reapable_idle_exit("/usr/libexec/passd", deferred_old, now, 60 * kSec) ||
-            proc::is_reapable_idle_exit("/usr/libexec/passd", launching_ie, now, 60 * kSec) ||
-            proc::is_reapable_idle_exit("/usr/libexec/idroid-dns", ready_ie, now, 60 * kSec) ||
-            proc::is_reapable_idle_exit("/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
-                                        ready_ie, now, 60 * kSec) ||
-            proc::is_reapable_idle_exit("/usr/libexec/usernotificationsd", ready_ie, now, 60 * kSec) ||
-            proc::is_reapable_idle_exit("/Applications/Photos.app/Photos", ready_ie, now, 60 * kSec) ||
+        if (proc::is_reapable_idle_exit("/usr/libexec/passd", no_idle_exit, ms_default, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/passd", deferred, ms_default, now, 120 * kSec) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", deferred_old, ms_default, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/passd", launching_ie, ms_default, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/idroid-dns", ready_ie, ms_default, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_assert, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_elev, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_med, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/usr/libexec/chronod", ready_ie, ms_high, now, 120 * kSec) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_assert_relinquished, now,
+                                         120 * kSec) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_low, now, 120 * kSec) ||
+            proc::is_reapable_idle_exit("/Applications/Photos.app/Photos", ready_ie, ms_default, now,
+                                        120 * kSec) ||
             proc::is_reapable_idle_exit("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share",
-                                        ready_ie, now, 60 * kSec) ||
+                                        ready_ie, ms_default, now, 120 * kSec) ||
             proc::is_reapable_idle_exit(
                 "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
-                ready_ie, now, 60 * kSec, /*allow_early_appex=*/false) ||
+                ready_ie, ms_default, now, 120 * kSec, /*allow_early_appex=*/false) ||
             !proc::is_reapable_idle_exit(
                 "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
-                ready_ie, now, 60 * kSec, /*allow_early_appex=*/true) ||
-            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, now, 60 * kSec)) {
+                ready_ie, ms_default, now, 120 * kSec, /*allow_early_appex=*/true) ||
+            !proc::is_reapable_idle_exit("/usr/libexec/passd", ready_ie, ms_default, now, 120 * kSec) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", ready_ie, now, ms_assert) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", ready_ie, now, ms_elev)) {
           printf("is_reapable_idle_exit: FAILED\n");
           failures++;
         }
