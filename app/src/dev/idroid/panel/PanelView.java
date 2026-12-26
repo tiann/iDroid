@@ -614,23 +614,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
+    @SuppressWarnings("deprecation")  // getRealSize: the display's own size, not the window's
     private int displayQuarterTurns(int width, int height) {
         int q = 0;
+        Display d = getDisplay();
+        int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
+        int displayWidth = 0, displayHeight = 0;
+        if (d != null) {
+            // Local to this call: the link's frame thread lays the panel out too, and a shared
+            // Point could be written by one thread's rotation while the other reads it.
+            android.graphics.Point size = new android.graphics.Point();
+            d.getRealSize(size);
+            displayWidth = size.x;
+            displayHeight = size.y;
+        }
+        // The sensor frame is the panel's as well (MotionSensors), so it takes the same flag:
+        // a frame that disagreed with the picture would tilt the guest against its own UI.
+        boolean naturalLandscape = PhoneDisplay.naturalLandscape(rot, displayWidth, displayHeight, width, height);
+        PanelLink target;
+        synchronized (lock) { target = link; }
+        if (target != null) target.setPanelLandscape(naturalLandscape);
         if (!watch && !mac && !homeView && remote == null && !portraitLocked) {
-            Display d = getDisplay();
-            int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
             q = rot & 3;
-            boolean naturalLandscape = false;
-            if (d != null) {
-                Display.Mode mode = d.getMode();
-                if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
-                    naturalLandscape = mode.getPhysicalWidth() > mode.getPhysicalHeight();
-                } else if (width > 0 && height > 0) {
-                    naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
-                            ? (width > height)
-                            : (height > width);
-                }
-            }
             if (naturalLandscape) q = (q + 1) & 3;
         }
         return q;

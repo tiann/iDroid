@@ -155,6 +155,32 @@ final class PhoneDisplay {
         return view > 0 && surface > 0 && view != surface ? (float) surface / view : 1f;
     }
 
+    /**
+     * Whether the panel is made landscape, which is worth one more quarter turn than the
+     * display's rotation says: the guest's panel is portrait (an iPhone's, an iPad's), so a
+     * landscape host turns it a quarter to fill the window.
+     *
+     * <p>The panel's shape is the display's own size at its natural rotation, and the rotation
+     * says how to read that size now: at ROTATION_0 and ROTATION_180 it is the panel's, at
+     * ROTATION_90 and ROTATION_270 it is the panel's turned a quarter. The active
+     * {@code Display.Mode}'s physical size cannot stand in for it, because some vendors report
+     * it in the current orientation: a landscape tablet (Huawei MatePad Pro, HarmonyOS 4.2)
+     * reports a portrait mode in both orientations, the quarter turn is dropped, and iPadOS
+     * ends up laid out 90 degrees from the host (#4769).
+     */
+    static boolean naturalLandscape(int displayRotation, int displayWidth, int displayHeight,
+                                    int viewWidth, int viewHeight) {
+        int rot = displayRotation & 3;
+        boolean natural = rot == 0 || rot == 2;
+        if (displayWidth > 0 && displayHeight > 0) {
+            return natural ? displayWidth > displayHeight : displayHeight > displayWidth;
+        }
+        if (viewWidth > 0 && viewHeight > 0) {
+            return natural ? viewWidth > viewHeight : viewHeight > viewWidth;
+        }
+        return false;
+    }
+
     /** Snap an initial contact at the host rim to the corresponding edge of a 1:1 frame. */
     static float snapToHostRim(float y, int hostHeight, float top, float bottom, float band) {
         if (y >= hostHeight - band) return bottom;
