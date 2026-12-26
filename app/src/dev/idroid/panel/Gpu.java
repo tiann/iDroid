@@ -768,29 +768,61 @@ final class Gpu {
         return w > 0 && h > 0 ? new int[]{w, h} : null;
     }
 
+    /**
+     * The probe log's first 64 KB, where the host's start and any refusal are: what the GPU step
+     * reads, both for the detail it shows and for the reason DeviceCheck says.
+     */
+    static String probeHead(Context c) {
+        File log = new File(Kernel.home(c), "gpu-probe.log");
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            byte[] b = new byte[(int) Math.min(r.length(), 65536)];
+            r.readFully(b);
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // A missing or unreadable log is a finding too, not another probe.
+            return "";
+        }
+    }
+
+    /** {@link #probeHead}'s lines. */
+    static List<String> probeLines(Context c) {
+        return java.util.Arrays.asList(probeHead(c).split("\n"));
+    }
+
+    /**
+     * The whole probe log, when it can be read in one piece, or nothing: every attempt writes its
+     * own window, so a refusal can sit anywhere in the log, and a reason that read only the start
+     * would speak for attempts it never saw.
+     */
+    static List<String> probeLog(Context c) {
+        File log = new File(Kernel.home(c), "gpu-probe.log");
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            long length = r.length();
+            if (length > 1 << 20) return java.util.Collections.emptyList();
+            byte[] b = new byte[(int) length];
+            r.readFully(b);
+            return java.util.Arrays.asList(new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n"));
+        } catch (IOException e) {
+            return java.util.Collections.emptyList();
+        }
+    }
+
     /** The probe's own log, kept short enough to read and paste from the setup screen. */
     static String probeDetail(Context c, Probe outcome) {
         StringBuilder detail = new StringBuilder();
         // NO_HOST did not run the host or replace a log left by an earlier probe.
         if (outcome != Probe.NO_HOST) {
-            File log = new File(Kernel.home(c), "gpu-probe.log");
-            try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-                byte[] b = new byte[(int) Math.min(r.length(), 65536)];
-                r.readFully(b);
-                for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
-                    line = line.trim();
-                    if (!line.contains(FLOOR) && !line.contains(FLOOR_ALT)
-                            && !line.startsWith("gpu-host:")
-                            && !line.startsWith("vulkan_adapt:")
-                            && !line.startsWith("libidroid_vulkan:")) continue;
-                    int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
-                    if (limit < 2) break;
-                    if (detail.length() > 0) detail.append('\n');
-                    detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
-                    if (detail.length() >= 4096) break;
-                }
-            } catch (IOException e) {
-                // A missing or unreadable log is a finding too, not another probe.
+            for (String line : probeLines(c)) {
+                line = line.trim();
+                if (!line.contains(FLOOR) && !line.contains(FLOOR_ALT)
+                        && !line.startsWith("gpu-host:")
+                        && !line.startsWith("vulkan_adapt:")
+                        && !line.startsWith("libidroid_vulkan:")) continue;
+                int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
+                if (limit < 2) break;
+                if (detail.length() > 0) detail.append('\n');
+                detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
+                if (detail.length() >= 4096) break;
             }
         }
         return outcome.name() + "\n" + (detail.length() == 0

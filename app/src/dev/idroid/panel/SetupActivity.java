@@ -604,6 +604,12 @@ public final class SetupActivity extends Activity {
         boolean unsupported = blocked && gpu != Gpu.Probe.FAILED;
         if (unsupported) sayWhatChanged();
         if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED || gpu == Gpu.Probe.FAILED) {
+            // Why, in words, before the log it came from: the runtime's own refusal names what
+            // this device's driver does not report (DeviceCheck).
+            DeviceCheck.Missing missing = gpu == Gpu.Probe.REFUSED
+                    ? DeviceCheck.missing(Gpu.probeLog(this)) : null;
+            String reason = missing == null ? null : reason(missing);
+            if (reason != null) text(body, reason, 15, WHITE);
             if (unsupported) text(body, getString(R.string.gpu_required_report), 14, GREY);
             else if (allowed && Device.current(this) == Device.PHONE)
                 text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
@@ -639,6 +645,42 @@ public final class SetupActivity extends Activity {
             });
             // The check runs without a display. Keep a way out if full boots keep failing.
             if (!allowed) offerCpu();
+        }
+    }
+
+    /**
+     * Why the GPU check refused this device, in words: what its driver does not report first,
+     * then the rest of the runtime's names, so that nothing it found goes unsaid.
+     */
+    private String reason(DeviceCheck.Missing missing) {
+        int at = 0;
+        for (int i = 0; i < missing.names.size(); i++)
+            if (DeviceCheck.is(missing.primary, missing.names.get(i))) {
+                at = i;
+                break;
+            }
+        String said = missing.primary == DeviceCheck.Need.OTHER
+                ? getString(R.string.gpu_reason_other, missing.names.get(at))
+                : getString(reasonText(missing.primary));
+        StringBuilder rest = new StringBuilder();
+        for (int i = 0; i < missing.names.size(); i++) {
+            if (i == at) continue;
+            if (rest.length() > 0) rest.append(", ");
+            rest.append(missing.names.get(i));
+        }
+        if (rest.length() > 0) said += "\n" + getString(R.string.gpu_reason_more, rest.toString());
+        return said;
+    }
+
+    private static int reasonText(DeviceCheck.Need need) {
+        switch (need) {
+            case SHADER_INT64: return R.string.gpu_reason_shader_int64;
+            case OUTPUT_LAYER: return R.string.gpu_reason_output_layer;
+            case VIEWPORT_INDEX: return R.string.gpu_reason_viewport_index;
+            case GEOMETRY_POINT_SIZE: return R.string.gpu_reason_point_size;
+            case STORAGE_BUFFER_8BIT: return R.string.gpu_reason_storage_8bit;
+            case NULL_DESCRIPTOR: return R.string.gpu_reason_null_descriptor;
+            default: return R.string.gpu_reason_other;
         }
     }
 
