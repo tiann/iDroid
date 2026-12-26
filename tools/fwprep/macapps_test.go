@@ -3,6 +3,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -441,5 +442,81 @@ func TestMacAppsHdiutil(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestMacAppsZip(t *testing.T) {
+	home, dir := appDownloads(t)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	addZipEntry := func(name string, mode os.FileMode, body []byte) {
+		h := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		h.SetMode(mode)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addZipEntry("__MACOSX/._Xcode.app", 0o644, []byte("ignore"))
+	addZipEntry("README.txt", 0o644, []byte("ignore"))
+	addZipEntry("Xcode.app/Contents/Info.plist", 0o644, []byte("<plist/>"))
+	addZipEntry("Xcode.app/Contents/MacOS/Xcode", 0o755, []byte("binary"))
+	addZipEntry("Xcode.app/Contents/Alias", os.ModeSymlink|0o777, []byte("MacOS/Xcode"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/Xcode.zip", buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackMacApps(home, "Xcode.zip"); err != nil {
+		t.Fatal(err)
+	}
+	bin := dir + "/Xcode/Xcode.app/Contents/MacOS/Xcode"
+	st, err := os.Stat(bin)
+	if err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("Xcode binary stat = %v, %v", st, err)
+	}
+	if got, err := os.Readlink(dir + "/Xcode/Xcode.app/Contents/Alias"); err != nil || got != "MacOS/Xcode" {
+		t.Fatalf("Xcode symlink = %q, %v", got, err)
+	}
+
+	// Stored ZIP entry whose payload was corrupted without updating its CRC-32 must fail
+	// and never publish the extracted application.
+	var stored bytes.Buffer
+	sw := zip.NewWriter(&stored)
+	addStored := func(name string, mode os.FileMode, body []byte) {
+		h := &zip.FileHeader{Name: name, Method: zip.Store}
+		h.SetMode(mode)
+		w, err := sw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := []byte("STORED-PAYLOAD-CRC-CHECK")
+	addStored("Broken.app/Contents/Info.plist", 0o644, []byte("<plist/>"))
+	addStored("Broken.app/Contents/MacOS/Broken", 0o755, payload)
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := append([]byte(nil), stored.Bytes()...)
+	idx := bytes.Index(corrupt, payload)
+	if idx < 0 {
+		t.Fatal("stored payload not found in zip bytes")
+	}
+	corrupt[idx] ^= 0xff
+	if err := os.WriteFile(dir+"/Broken.zip", corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackMacApps(home, "Broken.zip"); err == nil {
+		t.Fatal("corrupted stored ZIP entry was published without CRC error")
+	}
+	if _, err := os.Stat(dir + "/Broken"); !os.IsNotExist(err) {
+		t.Fatalf("failed ZIP extraction left output dir behind: %v", err)
 	}
 }

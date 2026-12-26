@@ -3799,10 +3799,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(n);
       return true;
     }
-    case B_getlogin:
-      if (a[0] && a[1] >= 5 && !copy_out(a[0], "root", 5)) { *out = Sys::fail(d::EFAULT_); return true; }
+    case B_getlogin: {
+      const auto cr = proc::cred();
+      const char* login = (d::g_macos_ssv && (cr.euid == 501 || cr.ruid == 501)) ? "darwin" : "root";
+      const size_t need = strlen(login) + 1;
+      if (a[0] && a[1] >= need && !copy_out(a[0], login, need)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
+    }
     case B_getpriority:
       *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
       return true;

@@ -804,6 +804,37 @@ void add_virtual_services() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+  if (g_dt_root >= 0 && identity::mac()) {
+    auto data_cstr = [](const char* s) {
+      Value v;
+      v.t = Value::kData;
+      v.s.assign(s, strlen(s) + 1);
+      return v;
+    };
+    int rom_idx = -1;
+    for (int c : g_nodes[g_dt_root].children) {
+      if ((g_nodes[c].planes & 2) && (g_nodes[c].name == "rom" || g_nodes[c].name.rfind("rom@", 0) == 0)) {
+        rom_idx = c;
+        break;
+      }
+    }
+    if (rom_idx < 0) {
+      Node rom;
+      rom.name = "rom";
+      rom.cls = "IOPlatformDevice";
+      rom.chain = {"IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+      rom.id = ++top;
+      rom.planes = 2;
+      rom.props.t = Value::kDict;
+      rom.props.dict = {{"name", data_cstr("rom")}, {"version", data_cstr("iBoot-13822.81.2")}};
+      rom.parent = g_dt_root;
+      g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
+      g_nodes.push_back(std::move(rom));
+    } else if (!g_nodes[rom_idx].props.get("version")) {
+      g_nodes[rom_idx].props.t = Value::kDict;
+      g_nodes[rom_idx].props.dict.emplace_back("version", data_cstr("iBoot-13822.81.2"));
+    }
+  }
   auto publish = [&](Node n) {
     n.id = ++top;
     n.planes = 1;
@@ -2402,9 +2433,13 @@ std::mutex g_user_device_lock;
 
 // One request at a time on a connection to a package's daemon, whichever thread asks.
 std::mutex g_package_locks[16];
+// Short-lived lock protecting package_fd publication, inspection (is_internal_fd), and closure
+// without blocking on in-flight daemon socket exchanges held under g_package_locks.
+std::mutex g_package_fd_lock;
 std::mutex& package_lock(uint64_t connection) { return g_package_locks[connection % 16]; }
 
 void close_package(Connection& c) {
+  std::lock_guard<std::mutex> hold(g_package_fd_lock);
   if (c.package_fd >= 0) close(c.package_fd);
   c.package_fd = -1;
 }
@@ -3513,6 +3548,7 @@ namespace { void reset_hid_after_fork(); }
 
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
+  std::lock_guard<std::mutex> hold(g_package_fd_lock);
   for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) {
     if (c->package_fd == fd) return true;
   }
@@ -3526,6 +3562,7 @@ void reset_after_fork() {
   // A child has none of its parent's connections (its ports are not the child's): what it
   // would send to a package's daemon would mix with the parent's.
   for (std::mutex& m : g_package_locks) new (&m) std::mutex();
+  new (&g_package_fd_lock) std::mutex();
   for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) close_package(*c);
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
@@ -6756,7 +6793,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       }
       const uint64_t opened = g_conns.add(node, type, generation);
-      g_conns.at(opened)->package_fd = package_fd;
+      if (package_fd >= 0) {
+        Connection* conn = g_conns.at(opened);
+        std::lock_guard<std::mutex> hold(g_package_fd_lock);
+        if (conn) conn->package_fd = package_fd;
+      }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kCompassMotion)) {
@@ -6977,9 +7018,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         {
           std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
           Connection* live = g_conns.at(rq.kobj_data);
-          if (!live || live->package_fd < 0) { out.ret = iokit_package::kNotAttached; return true; }
+          int pfd = -1;
+          if (live) {
+            std::lock_guard<std::mutex> fd_hold(g_package_fd_lock);
+            pfd = live->package_fd;
+          }
+          if (!live || pfd < 0) { out.ret = iokit_package::kNotAttached; return true; }
           bool broken = false;
-          out.ret = iokit_package::exchange(live->package_fd, iokit_package::kMethod,
+          out.ret = iokit_package::exchange(pfd, iokit_package::kMethod,
                                             static_cast<uint32_t>(proc::self_pid()), selector, scalars, inband,
                                             scalar_out, ool ? static_cast<uint32_t>(std::min<uint64_t>(ool_out, iokit_package::kMaxBytes)) : inband_out,
                                             &oscal, &so, &broken);
