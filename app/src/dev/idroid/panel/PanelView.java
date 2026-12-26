@@ -200,6 +200,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int layoutWidth, layoutHeight;  // guarded by lock
     private boolean surfaceCleared;    // guarded by lock
     private int settleFrames;          // guarded by lock; frames a resized surface is still redrawn on
+    private boolean settleRetried;     // guarded by lock; one retry if the last clear failed
     private boolean trackpadDrawn;     // guarded by lock
     private volatile boolean panelOn = true;
     private BootStats stats;
@@ -793,6 +794,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             surfaceWidth = width;
             surfaceHeight = height;
             settleFrames = hasExternal ? 0 : SETTLE_FRAMES;
+            settleRetried = false;
             if (hasExternal) trackpadDrawn = false;
         }
         if (!hasExternal) {
@@ -818,6 +820,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             more = --settleFrames > 0;
         }
         draw();
+        // An idle GPU panel has no more canvas draws coming. If the last lock
+        // or post failed, or the canvas still had the old size, give the new
+        // surface one more frame. Never spin on an unavailable surface.
+        if (!more) {
+            synchronized (lock) {
+                if (!settleRetried && surfaceReady && externalHolder == null && !watch && !mac
+                        && !surfaceCleared && frame == null && !failed && splashStart == 0) {
+                    settleRetried = true;
+                    settleFrames = 1;
+                    more = true;
+                }
+            }
+        }
         if (more) postOnAnimation(settle);
     }
 
