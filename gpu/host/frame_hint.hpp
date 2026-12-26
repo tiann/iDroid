@@ -321,21 +321,29 @@ class FrameHint {
         ids.reserve(pending_.size());
         for (const Thread& t : pending_) ids.push_back(t.tid);
         update_threads(now, std::move(ids), pending_.empty() ? nullptr : pending_.data());
+        host_pruned_at_ = now;
+      } else if (session_ && seams_.thread_alive &&
+                 (host_pruned_at_ < 0 || now - host_pruned_at_ >= kThreadRefreshNs)) {
+        // No fresh placement snapshot arrived: evict dead host TIDs via tgkill without /proc I/O.
+        host_pruned_at_ = now;
+        prune_dead_host_tids();
       }
     }
     if (unsupported_) return;
     // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
     // for a placement scan's snapshot, and theirs are not read again at each of those frames.
+    auto sync_guest_work_members = [&] {
+      if (!seams_.guest_runtime) return;
+      std::vector<int32_t> apps;
+      for (const auto& g : guests_)
+        if (!g.compositor && !is_shell_guest(g.comm) &&
+            std::binary_search(guest_tids_.begin(), guest_tids_.end(), g.tid))
+          apps.push_back(g.tid);
+      guest_work_.members(apps);
+    };
     if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) {
       update_guests(now);
-      if (seams_.guest_runtime) {
-        std::vector<int32_t> apps;
-        for (const auto& g : guests_)
-          if (!g.compositor && !is_shell_guest(g.comm) &&
-              std::binary_search(guest_tids_.begin(), guest_tids_.end(), g.tid))
-            apps.push_back(g.tid);
-        guest_work_.members(apps);
-      }
+      sync_guest_work_members();
     }
     if (!session_ && !guest_session_) return;
     if (session_ && effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
@@ -366,7 +374,15 @@ class FrameHint {
     };
     int64_t guest_ns = reported_ns;
     if (guest_session_ && seams_.guest_runtime) {
-      const int64_t cpu = guest_work_.sample(now, period_ns, seams_.guest_runtime);
+      int32_t dead_tid = 0;
+      const int64_t cpu = guest_work_.sample(now, period_ns, seams_.guest_runtime, &dead_tid);
+      if (dead_tid != 0 && seams_.guest_comm) {
+        char comm[64] = {};
+        if (!seams_.guest_comm(dead_tid, comm)) {
+          update_guests(now);
+          sync_guest_work_members();
+        }
+      }
       if (drawn && !resume && cpu > 0) {
         guest_ns = std::max(guest_ns, cpu);
         ++guest_samples_;
@@ -911,6 +927,34 @@ class FrameHint {
 
   // Forgets the threads iOS named that are gone: one whose name changed is gone, its id perhaps
   // another thread's.
+  // Removes exited TIDs from the active host session using thread_alive (tgkill), leaving
+  // threads_at_ unchanged so the next placement scan snapshot still replaces the session.
+  void prune_dead_host_tids() {
+    if (!session_ || !seams_.thread_alive || tids_.empty()) return;
+    const int32_t self = seams_.self();
+    std::vector<int32_t> alive;
+    alive.reserve(tids_.size());
+    for (int32_t tid : tids_) {
+      if (tid == self || seams_.thread_alive(tid))
+        alive.push_back(tid);
+      else
+        vgpu_ticks_.erase(tid);
+    }
+    if (alive.size() == tids_.size() || alive.empty()) return;
+    if (seams_.set_threads) {
+      if (seams_.set_threads(session_, alive.data(), alive.size()) == 0)
+        tids_ = std::move(alive);
+    } else {
+      const int64_t target = target_ns_ ? target_ns_ : (initial_target_ns_ ? initial_target_ns_ : kSecondNs / 60);
+      void* next = seams_.create(manager_, alive.data(), alive.size(), target);
+      if (next) {
+        seams_.close(session_);
+        session_ = next;
+        tids_ = std::move(alive);
+      }
+    }
+  }
+
   void prune_guests() {
     for (auto it = guests_.begin(); it != guests_.end();) {
       char comm[64] = {};
@@ -1105,6 +1149,7 @@ class FrameHint {
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
+  int64_t host_pruned_at_ = -1; // last tgkill prune attempt while pending_ is stale
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;

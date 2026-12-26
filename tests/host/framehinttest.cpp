@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -2329,6 +2330,64 @@ int main() {
   test_guest_reprunes_on_transient_exit();
   test_live_proc_drops_vanished_host_tid();
   test_no_import_workers_and_fresh_other_priority();
+  // Dead guest TID detected by GuestWork::sample() is pruned immediately without waiting 2 s.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11};
+    fake.guests = {{500, "backboardd"}, {501, "Photos"}, {502, "AppStore"}};
+    fake.runtime = {{501, 1000000}, {502, 5000000}};
+    auto seams = test_seams();
+    seams.guest_runtime = seam_runtime;
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500, true);
+    hint.add_guest(501, false);
+    hint.add_guest(502, false);
+    hint.report(4000000, 8000000, true, false);
+    check(fake.made.size() == 2 && fake.made[1].size() == 3,
+          "guest session starts with compositor and 2 apps");
+    // Advance so AppStore (502) gets sampled twice and selected as active.
+    fake.now += 600000000;
+    fake.runtime[502] = 200000000;
+    hint.report(4000000, 8000000, true, false);
+    fake.now += 600000000;
+    fake.runtime[502] = 400000000;
+    hint.report(4000000, 8000000, true, false);
+    fake.now += 600000000;
+    fake.runtime[502] = 600000000;
+    hint.report(4000000, 8000000, true, false);
+    // Now kill AppStore (502) and report 8 ms later (well under 2 s refresh window).
+    fake.guests.erase(502);
+    fake.runtime.erase(502);
+    fake.now += 8000000;
+    const size_t sets_before = fake.set_to.size();
+    hint.report(4000000, 8000000, true, false);
+    check(fake.set_to.size() == sets_before + 1 &&
+              fake.set_to.back() == std::vector<int32_t>({500, 501}),
+          "dead active guest TID is evicted immediately via GuestWork failure");
+  }
+  // Dead host TIDs are pruned via thread_alive when pending_ snapshot is stale during placement scans.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11, 12};
+    static std::set<int32_t> alive_set;
+    alive_set = {10, 11, 12};
+    auto seams = test_seams();
+    seams.thread_alive = [](int32_t tid) { return alive_set.count(tid) != 0; };
+    FrameHint hint(seam_say, seams, &fake);
+    hint.report(4000000, 8000000, true, true);
+    check(fake.made.size() == 1 && fake.made[0] == std::vector<int32_t>({10, 11, 12}),
+          "host session created with 10, 11, 12");
+    alive_set.erase(12);
+    fake.now += 2100000000;
+    hint.report(4000000, 8000000, true, true);
+    check(fake.set_to.size() == 1 && fake.set_to[0] == std::vector<int32_t>({10, 11}),
+          "stale pending_ still prunes dead host TID 12 via thread_alive");
+    check(fake.scans == 1, "dead host TID pruning does not re-walk /proc/self/task");
+  }
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

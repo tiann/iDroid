@@ -88,7 +88,8 @@ class GuestWork {
 
   // Sample at most one other candidate per report, even after an app
   // switch. A changed thread, missing count or long gap needs a fresh pair.
-  int64_t sample(int64_t now, int64_t period, Read read_ns) {
+  int64_t sample(int64_t now, int64_t period, Read read_ns, int32_t* dead_tid = nullptr) {
+    if (dead_tid) *dead_tid = 0;
     if (apps_.empty()) return 0;
     Counter& scan = apps_[cursor_];
     cursor_ = (cursor_ + 1) % apps_.size();
@@ -122,7 +123,8 @@ class GuestWork {
     }
     if ((!due || active_ != scan.id) && !read_ns(active_, &count, &fd_)) {
       // An exited task can still be on the roster until the next rescan.
-      // Retry at the candidate scan rate instead of reopening it every frame.
+      // Surface it so FrameHint can verify and prune the dead TID immediately.
+      if (dead_tid) *dead_tid = active_;
       forget(active_);
       return 0;
     }
