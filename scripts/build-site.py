@@ -624,7 +624,8 @@ def check(out):
             target = out / link.lstrip("/")
             if not (target / "index.html" if link.endswith("/") else target).is_file():
                 bad.append(f"{where}: {link} is not on the site")
-    if not re.search(rf"^google\.com, {ADSENSE}, DIRECT,", (out / "ads.txt").read_text(), re.M):
+    ads = out / "ads.txt"
+    if not re.search(rf"^google\.com, {ADSENSE}, DIRECT,", ads.read_text() if ads.is_file() else "", re.M):
         bad.append(f"/ads.txt: {ADSENSE} is not a seller")
     if bad:
         fail("\n  " + "\n  ".join(bad))
