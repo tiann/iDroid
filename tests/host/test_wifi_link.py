@@ -158,10 +158,19 @@ STUBS.update({
         public final java.util.concurrent.BlockingQueue<byte[]> packets =
                 new java.util.concurrent.LinkedBlockingQueue<>();
         private final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        public volatile boolean inputShutdown, outputShutdown, shutdownBeforeClose, failWrite;
         public void connect(LocalSocketAddress a) throws java.io.IOException { opened.add(this); }
         public LocalSocket getPeerCredentials() { return this; }
         public int getUid() { return 42; }
-        public void close() throws java.io.IOException { closed.countDown(); }
+        public void shutdownInput() throws java.io.IOException { inputShutdown = true; }
+        public void shutdownOutput() throws java.io.IOException { outputShutdown = true; }
+        public void close() throws java.io.IOException {
+            if (closed.getCount() > 0) shutdownBeforeClose = inputShutdown && outputShutdown;
+            closed.countDown();
+        }
+        public boolean awaitClosed() throws InterruptedException {
+            return closed.await(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
         public java.io.InputStream getInputStream() {
             return new java.io.InputStream() {
                 public int read() {
@@ -173,7 +182,10 @@ STUBS.update({
         public java.io.OutputStream getOutputStream() {
             return new java.io.OutputStream() {
                 public void write(int b) { throw new AssertionError(); }
-                public void write(byte[] packet) { packets.add(packet); }
+                public void write(byte[] packet) throws java.io.IOException {
+                    if (failWrite) throw new java.io.IOException("broken pipe");
+                    packets.add(packet);
+                }
             };
         }
     """,
@@ -338,12 +350,19 @@ public class WifiReplay {
                 return;
             }
             WifiLink.start(app);
-            snapshot(true);
+            LocalSocket firstSock = snapshot(true);
             ConnectivityManager.NetworkCallback old = app.cm.callback;
             WifiLink.stop();
+            if (!firstSock.awaitClosed() || !firstSock.shutdownBeforeClose)
+                throw new AssertionError("stop() must shut down input/output before close()");
             app.wm.level = -40;
             WifiLink.start(app);
             LocalSocket s = snapshot(true);
+            s.failWrite = true;
+            WifiLink.refresh();
+            if (!s.awaitClosed() || !s.shutdownBeforeClose)
+                throw new AssertionError("lost() after write error must shut down input/output before close()");
+            s = snapshot(true);
             CarPlay.pending = 1234;
             WifiLink.refresh();
             ByteBuffer pending = report(s, true);

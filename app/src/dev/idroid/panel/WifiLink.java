@@ -276,12 +276,7 @@ final class WifiLink {
             } catch (IllegalArgumentException ignored) {
             }
         }
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        closeSocket(s);
         if (t != null) t.interrupt();
     }
 
@@ -929,11 +924,13 @@ final class WifiLink {
                 lock.notifyAll();
             }
         }
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        closeSocket(s);
+    }
+
+    private static void closeSocket(LocalSocket s) {
+        if (s == null) return;
+        try { s.shutdownInput(); } catch (IOException ignored) { }
+        try { s.shutdownOutput(); } catch (IOException ignored) { }
+        try { s.close(); } catch (IOException ignored) { }
     }
 }

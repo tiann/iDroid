@@ -531,11 +531,13 @@ final class TorchLink {
             }
             if (dropped) turnOffIfOwnedLocked();
         }
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        closeSocket(s);
+    }
+
+    private static void closeSocket(LocalSocket s) {
+        if (s == null) return;
+        try { s.shutdownInput(); } catch (IOException ignored) { }
+        try { s.shutdownOutput(); } catch (IOException ignored) { }
+        try { s.close(); } catch (IOException ignored) { }
     }
 }
