@@ -941,6 +941,103 @@ func macJobProgram(job map[string]any) string {
 
 const macLaunchdPruneVersion = "mac-16\n"
 
+const simLaunchdPruneVersion = "sim-5\n"
+
+// Simulator-only core daemons kept verbatim alongside launchdCoreKeepLabels and
+// launchdEagerLabels so launchd_sim, SpringBoard, and CoreDevice bring up the display
+// and audio path without stripping their original startup triggers.
+var simExtraCoreLabels = map[string]bool{
+	"com.apple.configd_sim":                  true,
+	"com.apple.iokitsimd":                    true,
+	"com.apple.ids_simd":                     true,
+	"com.apple.installcoordinationd":         true,
+	"com.apple.PosterBoard":                  true,
+	"com.apple.testmanagerd":                 true,
+	"com.apple.coredevice.dtdeviceinfod":     true,
+	"com.apple.coredevice.dtuhidd":           true,
+	"com.apple.audio.systemsoundserver-simd": true,
+}
+
+func isSimCoreLabel(label string) bool {
+	return launchdCoreKeepLabels[label] || launchdEagerLabels[label] || simExtraCoreLabels[label]
+}
+
+// Crash-looping, Watch companion, Apple Intelligence / Siri speech / model catalog,
+// Fitness / Sleep, and ad / telemetry daemons deleted from CoreSimulator runtimes.
+// Daemons whose clients look up core MachServices during boot (such as biomed, siriactionsd,
+// mediaanalysisd*, photoanalysisd, corespotlightservice, cloudd, passd, and amsaccountsd)
+// stay in the cache as on-demand jobs with auto-start keys stripped instead of being removed.
+var simDisabledDaemons = map[string]bool{
+	"com.apple.fileindexerd":                    true,
+	"com.apple.gamed":                           true,
+	"com.apple.spotlightknowledged":             true,
+	"com.apple.spotlightknowledged.updater":     true,
+	"com.apple.mlhostd":                         true,
+	"com.apple.wcd":                             true,
+	"com.apple.replicatord":                     true,
+	"com.apple.pairedsyncd":                     true,
+	"com.apple.bulletindistributord":            true,
+	"com.apple.nanoprefsyncd.2":                 true,
+	"com.apple.brook.brookcompaniond":           true,
+	"com.apple.companionappd":                   true,
+	"com.apple.addressbooksyncd":                true,
+	"com.apple.appconduitd":                     true,
+	"com.apple.eventkitsyncd":                   true,
+	"com.apple.NPKCompanionAgent":               true,
+	"com.apple.analyticsd":                      true,
+	"com.apple.privacyaccountingd":              true,
+	"com.apple.batteryintelligenced":            true,
+	"com.apple.powerexperienced":                true,
+	"com.apple.symptomsd":                       true,
+	"com.apple.symptomsd-diag":                  true,
+	"com.apple.symptomsd-darwin":                true,
+	"com.apple.symptomsd.distributed":           true,
+	"com.apple.symptomsd.helper":                true,
+	"com.apple.aps.tcpdump.en0":                 true,
+	"com.apple.aps.tcpdump.pdp_ip0":             true,
+	"com.apple.locate":                          true,
+	// Keep com.apple.nanoregistryd and com.apple.nanoregistrylaunchd on-demand:
+	// removing them makes Simulator donotdisturbd self-deadlock inside NanoRegistry
+	// during startup (issue #43), cascading into PosterBoard -> iconservicesagent ->
+	// SpringBoard main-thread hang (black wallpaper, blank icons, frozen display).
+	"com.apple.nanobackupd":                     true,
+	"com.apple.nanotimekitcompaniond":           true,
+	"com.apple.nanoappregistryd":                true,
+	"com.apple.nanomapscd":                      true,
+	"com.apple.nanosystemsettingsd":             true,
+	"com.apple.modelcatalogd":                   true,
+	"com.apple.ModelCatalogAgent":               true,
+	"com.apple.modelmanagerd":                   true,
+	"com.apple.intelligenceplatformd":           true,
+	"com.apple.intelligencecontextd":            true,
+	"com.apple.intelligenceflowd":               true,
+	"com.apple.intelligencetasksd":              true,
+	"com.apple.GenerativeFunctions.agentstored": true,
+	// Keep com.apple.generativeexperiencesd, com.apple.corespeechd, com.apple.sirittsd,
+	// and com.apple.homed on-demand to match launchdReenabledLabels (tools/fwprep/launchd.go)
+	// and prevent XPC lookup retry loops from Settings / SpringBoard / apps.
+	"com.apple.speechmaintenanced":              true,
+	"com.apple.siriinferenced":                  true,
+	"com.apple.siriknowledged":                  true,
+	"com.apple.activityawardsd":                 true,
+	"com.apple.activitysharingd":                true,
+	"com.apple.fitnesscoachingd":                true,
+	"com.apple.fitnessintelligenced":            true,
+	"com.apple.fitcore":                         true,
+	"com.apple.fitcore.session":                 true,
+	// Keep com.apple.sleepd as an on-demand job: deleting it causes mobiletimerd
+	// and SpringBoard (Sleep.framework) to spin-retry com.apple.sleepd.sleepserver,
+	// flooding HighVolume diagnostics (>60 MB/min).
+	"com.apple.ap.adprivacyd":                   true,
+	"com.apple.ap.promotedcontentd":             true,
+	"com.apple.triald":                          true,
+	"com.apple.parsec-fbf":                      true,
+	"com.apple.parsecd":                         true,
+	"com.apple.suggestd":                        true,
+	"com.apple.carkitd":                         true,
+	"com.apple.homeeventsd":                     true,
+}
+
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
 // out, the right-side menu bar falls back to a partially working host, and third-party
@@ -994,6 +1091,9 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	if err := pruneMacLaunchd(root); err != nil {
+		return err
+	}
+	if err := pruneCachedSimulatorRuntimes(root); err != nil {
 		return err
 	}
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
@@ -1155,7 +1255,7 @@ func refreshMacLaunchd(root string) error {
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
 	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneVersion &&
 		!macLaunchJobLost(root) {
-		return nil
+		return pruneCachedSimulatorRuntimes(root)
 	}
 	return applyMacLaunchdPruning(root)
 }
@@ -1496,6 +1596,175 @@ func pruneMacLaunchd(root string) error {
 	}
 	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false); err != nil {
 		return err
+	}
+	return nil
+}
+
+// pruneSimulatorRuntime applies 3-tier pruning to a CoreSimulator RuntimeRoot's launchd
+// cache and LaunchDaemons directory: disabled daemons are deleted, core daemons stay
+// verbatim, and all other daemons keep their MachServices for on-demand launch with
+// auto-start keys stripped.
+func pruneSimulatorRuntime(runtimeRoot string) error {
+	cachePath := filepath.Join(runtimeRoot, "System/Library/xpc/launchd.plist")
+	if _, err := os.Stat(cachePath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	stampPath := filepath.Join(runtimeRoot, "System/Library/xpc/.sim-launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == simLaunchdPruneVersion {
+		return nil
+	}
+	origPath := cachePath + ".orig"
+	if _, err := os.Stat(origPath); os.IsNotExist(err) {
+		raw, err := os.ReadFile(cachePath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(origPath, raw, 0o644); err != nil {
+			return err
+		}
+	}
+	raw, err := os.ReadFile(origPath)
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	stripAutoStart := func(job map[string]any) {
+		delete(job, "RunAtLoad")
+		delete(job, "KeepAlive")
+		delete(job, "LaunchEvents")
+		delete(job, "StartInterval")
+		delete(job, "StartCalendarInterval")
+	}
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
+		for key, rawJob := range lds {
+			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
+			label := ""
+			job, isMap := rawJob.(map[string]any)
+			if isMap {
+				label, _ = job["Label"].(string)
+			}
+			if simDisabledDaemons[label] || simDisabledDaemons[baseLabel] {
+				delete(lds, key)
+				continue
+			}
+			if isSimCoreLabel(label) || isSimCoreLabel(baseLabel) {
+				continue
+			}
+			if isMap {
+				stripAutoStart(job)
+			}
+		}
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(runtimeRoot, "System/Library/LaunchDaemons")
+	ldOrig := ldDir + ".orig"
+	if _, err := os.Stat(ldOrig); os.IsNotExist(err) {
+		if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+			if err := os.Rename(ldDir, ldOrig); err != nil {
+				return err
+			}
+		}
+	}
+	if entries, err := os.ReadDir(ldOrig); err == nil {
+		if err := os.RemoveAll(ldDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(ldDir, 0o755); err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			baseLabel := strings.TrimSuffix(name, ".plist")
+			if simDisabledDaemons[baseLabel] {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(ldOrig, name))
+			if err != nil {
+				return err
+			}
+			outBytes := b
+			var job map[string]any
+			if _, err := plist.Unmarshal(b, &job); err == nil && job != nil {
+				label, _ := job["Label"].(string)
+				if simDisabledDaemons[label] {
+					continue
+				}
+				if !isSimCoreLabel(label) && !isSimCoreLabel(baseLabel) {
+					stripAutoStart(job)
+					if marshaled, merr := plist.Marshal(job, plist.XMLFormat); merr == nil {
+						outBytes = marshaled
+					}
+				}
+			}
+			perm := os.FileMode(0o444)
+			if info, err := e.Info(); err == nil {
+				perm = info.Mode().Perm()
+			}
+			if err := os.WriteFile(filepath.Join(ldDir, name), outBytes, perm); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	syscall.Sync()
+	if err := writeFileAtomic(stampPath, []byte(simLaunchdPruneVersion)); err != nil {
+		return err
+	}
+	return os.Chmod(stampPath, 0o444)
+}
+
+func pruneSimulatorVolume(volRoot string) error {
+	matches, err := filepath.Glob(filepath.Join(volRoot, "Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot"))
+	if err != nil {
+		return err
+	}
+	for _, rt := range matches {
+		if err := pruneSimulatorRuntime(rt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pruneCachedSimulatorRuntimes(macRoot string) error {
+	cacheDir := filepath.Join(macRoot, "Library/Developer/CoreSimulator/.idroid-cache")
+	if _, err := os.Stat(cacheDir); err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "fwprep: warning: stat simulator runtime cache %s: %v\n", cacheDir, err)
+		}
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: warning: scan simulator runtime cache %s: %v\n", cacheDir, err)
+		return nil
+	}
+	for _, rt := range matches {
+		if err := pruneSimulatorRuntime(rt); err != nil {
+			// Isolate optional cached runtime failures so mandatory macOS boot
+			// preparation (cache patches, DNS/input jobs, other runtimes) completes.
+			// The affected runtime's stamp stays stale so a later boot can retry.
+			fmt.Fprintf(os.Stderr, "fwprep: warning: prune cached simulator runtime %s: %v\n", rt, err)
+		}
 	}
 	return nil
 }

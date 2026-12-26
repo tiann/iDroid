@@ -27,6 +27,7 @@
 
 #include "entry_maps.h"
 #include "fileport.h"
+#include "iosurface.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "lock.h"
@@ -51,9 +52,12 @@ struct Entry {
   bool used;
   bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
   bool reserved;   // exportable anonymous remap; future growth must reserve disk blocks
+  bool surface_in_ram;  // true => surface_id lives in GPU surface RAM; false => ios-<surface_id>
   int32_t owner;   // host pid of the process that made it
-  int32_t backing; // > 0: sub-range view into g->entries[backing] (+1 in backing.ports); 0: owns mem-<i>
-  uint64_t base;   // byte offset into backing's file (0 when backing == 0)
+  int32_t backing; // > 0: sub-range view into g->entries[backing] (+1 in backing.ports); 0: root
+  uint32_t surface_id;  // > 0: backed by an IOSurface (+1 global surface ref); 0: owns mem-<i>
+  uint64_t surface_off; // byte offset in surface backing file corresponding to logical offset 0
+  uint64_t base;   // byte offset into backing's logical space (0 when backing == 0)
   uint64_t size;   // logical object size
   std::atomic<uint64_t> file_size;  // backing file length when backing == 0 (monotonic while live)
   std::atomic<uint64_t> ref_state;  // low 32 bits: port refs; high 32 bits: file_size sequence
@@ -82,13 +86,16 @@ struct RemoteMap {
   // 0 = free, 1 = pending (holds +1 ref on entry_id), 2 = busy (realizing/cancelling/trimming),
   // 3 = initializing under g->lock.
   std::atomic<uint32_t> state;
+  std::atomic<uint64_t> gen;  // incremented under state == 3 on every publication
   std::atomic<int32_t> target_task;
-  int32_t entry_id;
-  int32_t prot;
+  std::atomic<int32_t> entry_id;
+  std::atomic<int32_t> prot;
+  std::atomic<uint32_t> surface_id;
+  std::atomic<bool> surface_in_ram;
   std::atomic<uint64_t> addr;
   std::atomic<uint64_t> end;  // exclusive upper bound (addr + len); trim updates only one endpoint
-  uint64_t offset;
-  bool immutable;
+  std::atomic<uint64_t> offset;
+  std::atomic<bool> immutable;
 };
 
 struct Table {
@@ -324,17 +331,80 @@ inline uint32_t entry_ports_acquire(const Entry& e) {
 struct EntrySnapshot {
   bool used;
   bool immutable;
+  bool surface_in_ram;
   int32_t backing;
+  uint32_t surface_id;
+  uint64_t surface_off;
   uint64_t base;
   uint64_t size;
 };
 
 EntrySnapshot snapshot_entry_locked(int i) {
   const Entry& e = g->entries[i];
-  return {e.used, e.immutable, e.backing, e.base, e.size};
+  return {e.used, e.immutable, e.surface_in_ram, e.backing, e.surface_id, e.surface_off, e.base,
+          e.size};
 }
 
-// An fd for entry i in this process.
+struct BackingFd {
+  int fd = -1;
+  bool close_on_drop = true;
+  BackingFd() = default;
+  BackingFd(const BackingFd&) = delete;
+  BackingFd& operator=(const BackingFd&) = delete;
+  ~BackingFd() {
+    if (fd >= 0 && close_on_drop) close(fd);
+  }
+};
+
+// Opens (or borrows for in-RAM IOSurfaces) the backing fd for entry i in this process.
+bool open_backing(int i, bool rdonly, BackingFd* out, uint64_t* max_size_out = nullptr) {
+  EntrySnapshot e{};
+  EntrySnapshot root{};
+  int file_id = i;
+  {
+    shm::Hold h(g->lock);
+    if (i <= 0 || i >= kEntries) return false;
+    e = snapshot_entry_locked(i);
+    if (!e.used) return false;
+    if (e.backing > 0) {
+      file_id = e.backing;
+      if (file_id >= kEntries) return false;
+      root = snapshot_entry_locked(file_id);
+      if (!root.used) return false;
+    } else {
+      root = e;
+    }
+  }
+  if (root.surface_id != 0) {
+    bool close_fd = false;
+    int fd = iosurface::open_backing_fd(root.surface_id, root.surface_in_ram, rdonly, &close_fd,
+                                        max_size_out);
+    if (fd < 0) return false;
+    out->fd = fd;
+    out->close_on_drop = close_fd;
+    return true;
+  }
+  char p[path::kMax + 64];
+  file_of(file_id, p, sizeof p);
+  int fd = open(p, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+  if (fd < 0) {
+    logf("ikernel: memory entry %d: open %s: %s", file_id, p, strerror(errno));
+    return false;
+  }
+  if (max_size_out) {
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+      close(fd);
+      return false;
+    }
+    *max_size_out = static_cast<uint64_t>(st.st_size);
+  }
+  out->fd = fd;
+  out->close_on_drop = true;
+  return true;
+}
+
+// An fd for entry i in this process (file-backed mem-* entries).
 int fd_for(int i, bool rdonly = false) {
   EntrySnapshot e{};
   {
@@ -431,10 +501,13 @@ bool grow_backing_file(int fd, int file_id, uint64_t need_size) {
 }
 
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
+// For IOSurface-backed entries, returns the surface id via *released_surface_out so the caller
+// releases the global IOSurface reference after dropping g->lock.
 // Lock held.
-void free_entry(int i) {
+void free_entry(int i, uint32_t* released_surface_out = nullptr) {
   Entry& e = g->entries[i];
   const int32_t b = e.backing;
+  const uint32_t sid = (b == 0) ? e.surface_id : 0;
   const int64_t fsize = static_cast<int64_t>(e.file_size.load(std::memory_order_relaxed));
   if (entry_ports_acquire(e) == 0) {
     if (b == 0) g->dead_bytes.fetch_sub(fsize, std::memory_order_acq_rel);
@@ -442,6 +515,8 @@ void free_entry(int i) {
   }
   if (b > 0 && b < kEntries) {
     drop_ref(b);
+  } else if (sid != 0) {
+    if (released_surface_out) *released_surface_out = sid;
   } else {
     char p[path::kMax + 64];
     file_of(i, p, sizeof p);
@@ -449,6 +524,9 @@ void free_entry(int i) {
   }
   e.used = false;
   e.backing = 0;
+  e.surface_id = 0;
+  e.surface_in_ram = false;
+  e.surface_off = 0;
   e.base = 0;
   e.file_size.store(0, std::memory_order_relaxed);
   e.ref_state.store(0, std::memory_order_relaxed);
@@ -458,8 +536,12 @@ void free_entry(int i) {
 
 // Discards a newly allocated backing entry that was never mapped or handed out via a port.
 void discard_new_entry(int idx) {
-  shm::Hold h(g->lock);
-  free_entry(idx);
+  uint32_t sid = 0;
+  {
+    shm::Hold h(g->lock);
+    free_entry(idx, &sid);
+  }
+  if (sid) iosurface::release_global(sid);
 }
 
 void init_thresholds_locked() {
@@ -515,7 +597,107 @@ void finish_collect_locked(uint64_t claim_token, bool complete, const bool* exam
   *used_out = used;
 }
 
-bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, bool track_fd = false) {
+struct SurfaceCand {
+  int idx;
+  uint32_t sid;
+  bool in_ram;
+  uint64_t lo;
+  uint64_t hi;
+};
+
+bool exclude_mapped_entries_with_surfaces(bool (&cand)[kEntries], size_t& remaining,
+                                          const std::vector<SurfaceCand>& scands, int fd) {
+  constexpr size_t kBlock = 32 << 10;
+  constexpr size_t kCap = kBlock + 4160;
+  static thread_local char buf[kCap + 1];
+  size_t kept = 0;
+  auto handle_line = [&](const char* ls, const char* le) {
+    uint64_t lo = 0, hi = 0, off = 0;
+    int prot = 0;
+    bool shared = false;
+    const char* pb = nullptr;
+    const char* pe = nullptr;
+    if (!parse_maps_span(ls, le, 0, &lo, &hi, &prot, &shared, &off, &pb, &pe)) return;
+    if (pb >= pe) return;
+    const size_t plen = static_cast<size_t>(pe - pb);
+    constexpr char kMemPrefix[] = "/.ikernel-shm/mem-";
+    constexpr char kIosPrefix[] = "/.ikernel-shm/ios-";
+    constexpr char kRamPrefix[] = "/memfd:idroid-surfaces";
+    const auto find_sub = [&](const char* needle, size_t nlen) -> const char* {
+      if (plen < nlen) return nullptr;
+      for (const char* p = pb; p + nlen <= pe; ++p) {
+        if (memcmp(p, needle, nlen) == 0) return p;
+      }
+      return nullptr;
+    };
+    if (const char* m = find_sub(kMemPrefix, sizeof(kMemPrefix) - 1)) {
+      unsigned id = 0;
+      const char* num = m + sizeof(kMemPrefix) - 1;
+      const auto res = std::from_chars(num, pe, id);
+      if (res.ec == std::errc{} && id > 0 && id < kEntries && cand[id]) {
+        cand[id] = false;
+        --remaining;
+      }
+      return;
+    }
+    if (const char* m = find_sub(kIosPrefix, sizeof(kIosPrefix) - 1)) {
+      unsigned sid = 0;
+      const char* num = m + sizeof(kIosPrefix) - 1;
+      const auto res = std::from_chars(num, pe, sid);
+      if (res.ec == std::errc{} && sid > 0 && (res.ptr == pe || *res.ptr == ' ')) {
+        for (const auto& sc : scands) {
+          if (!sc.in_ram && sc.sid == sid && cand[sc.idx]) {
+            cand[sc.idx] = false;
+            if (--remaining == 0) return;
+          }
+        }
+      }
+      return;
+    }
+    if (find_sub(kRamPrefix, sizeof(kRamPrefix) - 1) && hi > lo) {
+      const uint64_t vma_len = hi - lo;
+      const uint64_t vma_hi = (off <= UINT64_MAX - vma_len) ? (off + vma_len) : UINT64_MAX;
+      for (const auto& sc : scands) {
+        if (sc.in_ram && cand[sc.idx] && off < sc.hi && vma_hi > sc.lo) {
+          cand[sc.idx] = false;
+          if (--remaining == 0) return;
+        }
+      }
+    }
+  };
+  for (;;) {
+    const size_t space = kCap - kept;
+    const ssize_t got = read(fd, buf + kept, space > kBlock ? kBlock : space);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    const size_t total = kept + static_cast<size_t>(got);
+    const char* cur = buf;
+    const char* end = buf + total;
+    while (cur < end && remaining) {
+      const char* nl = static_cast<const char*>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
+      if (!nl) break;
+      handle_line(cur, nl);
+      cur = nl + 1;
+    }
+    if (remaining == 0) return true;
+    if (got == 0) {
+      if (cur < end) handle_line(cur, end);
+      return true;
+    }
+    kept = static_cast<size_t>(end - cur);
+    if (kept >= kCap) {
+      // Overlong line: discard until the next newline.
+      kept = 0;
+    } else if (kept > 0 && cur != buf) {
+      memmove(buf, cur, kept);
+    }
+  }
+}
+
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining,
+                         const std::vector<SurfaceCand>& scands, bool track_fd = false) {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
@@ -548,7 +730,12 @@ bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, bool track_fd
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    complete = exclude_mapped_entries(cand, remaining, [fd](char* buf, size_t n) { return read(fd, buf, n); });
+    if (scands.empty()) {
+      complete = exclude_mapped_entries(cand, remaining,
+                                        [fd](char* buf, size_t n) { return read(fd, buf, n); });
+    } else {
+      complete = exclude_mapped_entries_with_surfaces(cand, remaining, scands, fd);
+    }
     if (track_fd) {
       Hold open_guard(trap::g_open_lock);
       close(fd);
@@ -566,6 +753,7 @@ void collect_unlocked(uint64_t claim_token = 0, bool track_fd = false) {
   bool cand[kEntries] = {};
   bool examined[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
+  std::vector<SurfaceCand> scands;
   int freed = 0;
   int used = 0;
   size_t remaining = 0;
@@ -581,12 +769,17 @@ void collect_unlocked(uint64_t claim_token = 0, bool track_fd = false) {
       }
     }
     for (int i = 1; i < kEntries; ++i) {
-      if (g->entries[i].used && g->entries[i].backing == 0 &&
-          entry_ports_acquire(g->entries[i]) == 0) {
+      const Entry& e = g->entries[i];
+      if (e.used && e.backing == 0 && entry_ports_acquire(e) == 0) {
         cand[i] = true;
         examined[i] = true;
-        cand_gen[i] = g->entries[i].gen;
+        cand_gen[i] = e.gen;
         ++remaining;
+        if (e.surface_id != 0) {
+          const uint64_t hi = (e.surface_off <= UINT64_MAX - e.size) ? (e.surface_off + e.size)
+                                                                     : UINT64_MAX;
+          scands.push_back({i, e.surface_id, e.surface_in_ram, e.surface_off, hi});
+        }
       }
     }
     if (remaining == 0) finish_collect_locked(claim_token, /*complete=*/true, nullptr, nullptr, &used);
@@ -597,19 +790,23 @@ void collect_unlocked(uint64_t claim_token = 0, bool track_fd = false) {
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
-  const bool complete = scan_mapped_entries(cand, remaining, track_fd);
+  const bool complete = scan_mapped_entries(cand, remaining, scands, track_fd);
+  std::vector<uint32_t> released_surfaces;
   {
     shm::Hold h(g->lock);
     if (complete) {
       for (int i = 1; i < kEntries; ++i)
         if (cand[i] && g->entries[i].used && g->entries[i].gen == cand_gen[i] &&
             g->entries[i].backing == 0 && entry_ports_acquire(g->entries[i]) == 0) {
-          free_entry(i);
+          uint32_t sid = 0;
+          free_entry(i, &sid);
+          if (sid) released_surfaces.push_back(sid);
           ++freed;
         }
     }
     finish_collect_locked(claim_token, complete, examined, cand_gen, &used);
   }
+  for (uint32_t sid : released_surfaces) iosurface::release_global(sid);
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
 }
 
@@ -701,7 +898,7 @@ void reclaim_dead_remote() {
     uint32_t exp = 1;
     if (rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
       if (rm.target_task.load(std::memory_order_relaxed) == target) {
-        int32_t eid = rm.entry_id;
+        int32_t eid = rm.entry_id.load(std::memory_order_relaxed);
         rm.state.store(0, std::memory_order_release);
         if (eid > 0 && eid < kEntries) drop_ref(eid);
       } else {
@@ -808,18 +1005,41 @@ bool map_private_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, i
   return true;
 }
 
-bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
-                        bool use_private) {
+struct ScopedRemoteFd {
+  int fd = -1;
+  bool close_fd = false;
+  ScopedRemoteFd() = default;
+  ScopedRemoteFd(int f, bool c) : fd(f), close_fd(c) {}
+  ScopedRemoteFd(const ScopedRemoteFd&) = delete;
+  ScopedRemoteFd& operator=(const ScopedRemoteFd&) = delete;
+  ~ScopedRemoteFd() {
+    if (close_fd && fd >= 0) close(fd);
+  }
+};
+
+// Opens (or borrows) the backing fd for a pending remote mapping without holding slot state == 2,
+// so potentially slow GPU surface RAM IPC never stalls concurrent fault waiters or unmaps.
+int open_remote_backing_fd(int32_t eid, uint32_t surface_id, bool surface_in_ram,
+                           bool use_private, bool* close_fd_out) {
+  if (close_fd_out) *close_fd_out = true;
+  if (surface_id != 0) {
+    return iosurface::open_backing_fd_signal_safe(surface_id, surface_in_ram, use_private,
+                                                  close_fd_out);
+  }
   char p[path::kMax + 64];
   file_of(eid, p, sizeof p);
   int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
   if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
+  return fd;
+}
+
+bool realize_remote_map_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot,
+                           bool use_private) {
   if (fd < 0) return false;
   void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
                  static_cast<off_t>(offset));
   if (r != MAP_FAILED) {
-    close(fd);
     if (prot & PROT_EXEC)
       clear_code_cache(addr, len);
     vm::mark(addr, len, true);
@@ -827,20 +1047,17 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     return true;
   }
   if (use_private && (prot & PROT_EXEC) && exec_denied(errno)) {
-    bool ok = map_private_from_fd(fd, addr, len, offset, prot);
-    close(fd);
-    if (!ok) return false;
+    if (!map_private_from_fd(fd, addr, len, offset, prot)) return false;
     vm::mark(addr, len, true);
     return true;
   }
-  close(fd);
   return false;
 }
 
 // Publishes a new pending slot for the right surviving half of a split remote mapping, retaining
 // +1 reference on eid under g->lock (caller holds state == 2 on the original slot so eid is live).
-bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t addr, uint64_t len,
-                          uint64_t offset, bool imm) {
+bool publish_split_remote(int target_task, int32_t eid, uint32_t surface_id, bool surface_in_ram,
+                          int32_t prot, uint64_t addr, uint64_t len, uint64_t offset, bool imm) {
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1) reclaim_dead_remote();
     shm::Hold h(g->lock);
@@ -853,13 +1070,16 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
       add_ref_locked(eid);
       RemoteMap& nrm = g->remote[cand];
       nrm.state.store(3, std::memory_order_relaxed);
+      nrm.gen.fetch_add(1, std::memory_order_relaxed);
       nrm.target_task.store(target_task, std::memory_order_relaxed);
-      nrm.entry_id = eid;
-      nrm.prot = prot;
+      nrm.entry_id.store(eid, std::memory_order_relaxed);
+      nrm.surface_id.store(surface_id, std::memory_order_relaxed);
+      nrm.surface_in_ram.store(surface_in_ram, std::memory_order_relaxed);
+      nrm.prot.store(prot, std::memory_order_relaxed);
       nrm.addr.store(addr, std::memory_order_relaxed);
       nrm.end.store(addr + len, std::memory_order_relaxed);
-      nrm.offset = offset;
-      nrm.immutable = imm;
+      nrm.offset.store(offset, std::memory_order_relaxed);
+      nrm.immutable.store(imm, std::memory_order_relaxed);
       nrm.state.store(1, std::memory_order_release);
       return true;
     }
@@ -887,8 +1107,11 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
         e.used = true;
         e.immutable = immutable;
         e.reserved = reserved;
+        e.surface_in_ram = false;
         e.owner = static_cast<int32_t>(getpid());
         e.backing = 0;
+        e.surface_id = 0;
+        e.surface_off = 0;
         e.base = 0;
         e.size = len;
         e.file_size.store(len, std::memory_order_relaxed);
@@ -929,26 +1152,46 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
 // The target realizes remote mappings on first access, possibly long after
 // the source changed. Pin the bytes now, before publishing a pending copy.
 int snapshot_entry(int file_id, uint64_t offset, uint64_t len) {
-  int src = fd_for(file_id, /*rdonly=*/true);
-  if (src < 0) return -1;
+  BackingFd src;
+  if (!open_backing(file_id, /*rdonly=*/true, &src)) return -1;
   int idx = -1;
   int dst = new_backing(len, &idx, /*immutable=*/true);
   if (dst >= 0) {
     off_t pos = static_cast<off_t>(offset);
-    while (len) {
-      ssize_t n = sendfile(dst, src, &pos, len);
+    uint64_t rem = len;
+    while (rem) {
+      ssize_t n = sendfile(dst, src.fd, &pos, rem);
       if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) break;
-      len -= static_cast<uint64_t>(n);
+      if (n > 0) {
+        rem -= static_cast<uint64_t>(n);
+        continue;
+      }
+      // Fallback for backing fds where sendfile is unsupported.
+      uint8_t buf[16384];
+      while (rem) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, sizeof buf));
+        ssize_t r = pread(src.fd, buf, chunk, pos);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        size_t written = 0;
+        while (written < static_cast<size_t>(r)) {
+          ssize_t w = write(dst, buf + written, static_cast<size_t>(r) - written);
+          if (w < 0 && errno == EINTR) continue;
+          if (w <= 0) break;
+          written += static_cast<size_t>(w);
+        }
+        if (written != static_cast<size_t>(r)) break;
+        pos += static_cast<off_t>(written);
+        rem -= written;
+      }
+      break;
     }
     close(dst);
-    if (len) {
-      shm::Hold h(g->lock);
-      free_entry(idx);
+    if (rem) {
+      discard_new_entry(idx);
       idx = -1;
     }
   }
-  close(src);
   return idx;
 }
 
@@ -1542,8 +1785,11 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
         e.used = true;
         e.immutable = root_immutable;
         e.reserved = false;
+        e.surface_in_ram = false;
         e.owner = static_cast<int32_t>(getpid());
         e.backing = root_id;
+        e.surface_id = 0;
+        e.surface_off = 0;
         e.base = root_off;
         e.size = len;
         e.file_size.store(0, std::memory_order_relaxed);
@@ -1561,6 +1807,131 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     return -1;
   }
   return idx;
+}
+
+// Creates (or reuses an existing) zero-copy memory entry backed directly by an IOSurface's
+// shared memory (GPU surface RAM or ios-<id>). Takes ownership of the caller's global surface
+// reference on `sid` and releases it on reuse or error.
+int new_surface_entry(uint32_t sid, bool in_ram, uint64_t surf_off, uint64_t len) {
+  int exact_id = -1;
+  int parent_id = -1;
+  uint64_t sub_off = 0;
+  {
+    shm::Hold h(g->lock);
+    for (int i = 1; i < kEntries; ++i) {
+      const Entry& e = g->entries[i];
+      if (!e.used || e.backing != 0 || e.immutable || e.surface_id != sid ||
+          e.surface_in_ram != in_ram)
+        continue;
+      if (e.surface_off == surf_off && e.size == len) {
+        add_ref_locked(i);
+        exact_id = i;
+        break;
+      }
+      if (parent_id < 0 && e.surface_off <= surf_off && surf_off - e.surface_off <= e.size &&
+          len <= e.size - (surf_off - e.surface_off)) {
+        add_ref_locked(i);
+        parent_id = i;
+        sub_off = surf_off - e.surface_off;
+      }
+    }
+  }
+  if (exact_id > 0) {
+    if (parent_id > 0) drop_ref(parent_id);
+    iosurface::release_global(sid);
+    return exact_id;
+  }
+  if (parent_id > 0) {
+    int view = new_view(parent_id, sub_off, len, /*imm_filter=*/0);
+    drop_ref(parent_id);
+    if (view > 0) {
+      iosurface::release_global(sid);
+      return view;
+    }
+  }
+  if (threshold_reached_unlocked() && !request_async_collect()) {
+    reclaim_dead_remote();
+    if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
+  }
+  int idx = -1;
+  for (int pass = 0; pass < 2 && idx < 0; ++pass) {
+    if (pass == 1) {
+      reclaim_dead_remote();
+      collect_unlocked();
+    }
+    shm::Hold h(g->lock);
+    init_thresholds_locked();
+    for (int i = 1; i < kEntries; ++i) {
+      if (!g->entries[i].used) {
+        Entry& e = g->entries[i];
+        e.used = true;
+        e.immutable = false;
+        e.reserved = false;
+        e.surface_in_ram = in_ram;
+        e.owner = static_cast<int32_t>(getpid());
+        e.backing = 0;
+        e.surface_id = sid;
+        e.surface_off = surf_off;
+        e.base = 0;
+        e.size = len;
+        e.file_size.store(len, std::memory_order_relaxed);
+        e.ref_state.store(1, std::memory_order_release);
+        e.ledger = Ledger::kNone;
+        ++e.gen;
+        idx = i;
+        break;
+      }
+    }
+    if (idx >= 0) g->used.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (idx < 0) {
+    iosurface::release_global(sid);
+    logf("ikernel: out of memory entries");
+    return -1;
+  }
+  return idx;
+}
+
+// Recovers an existing live surface-backed memory entry (or creates a view on it) when a
+// shared mapping backed by surface RAM or ios-<sid> is re-exported after its LocalMap slot
+// was dropped (e.g. by a writable mprotect or cache eviction).
+int reuse_surface_entry_for_backing(bool in_ram, uint32_t sid_hint, uint64_t backing_off,
+                                    uint64_t len) {
+  int exact_id = -1;
+  int parent_id = -1;
+  uint64_t sub_off = 0;
+  {
+    shm::Hold h(g->lock);
+    for (int i = 1; i < kEntries; ++i) {
+      const Entry& e = g->entries[i];
+      if (!e.used || e.backing != 0 || e.immutable || e.surface_id == 0 ||
+          e.surface_in_ram != in_ram)
+        continue;
+      if (!in_ram && e.surface_id != sid_hint) continue;
+      if (e.surface_off == backing_off && e.size == len) {
+        add_ref_locked(i);
+        exact_id = i;
+        break;
+      }
+      if (parent_id < 0 && e.surface_off <= backing_off &&
+          backing_off - e.surface_off <= e.size &&
+          len <= e.size - (backing_off - e.surface_off)) {
+        add_ref_locked(i);
+        parent_id = i;
+        sub_off = backing_off - e.surface_off;
+      }
+    }
+  }
+  if (exact_id > 0) {
+    if (parent_id > 0) drop_ref(parent_id);
+    return exact_id;
+  }
+  if (parent_id > 0) {
+    int view = new_view(parent_id, sub_off, len, /*imm_filter=*/0);
+    drop_ref(parent_id);
+    if (view > 0) return view;
+  }
+  return -1;
 }
 
 }  // namespace
@@ -2030,10 +2401,12 @@ void on_unmap(uint64_t addr, uint64_t len) {
         rm.state.store(1, std::memory_order_release);
         continue;
       }
-      int32_t eid = rm.entry_id;
-      uint64_t offset = rm.offset;
-      int32_t prot = rm.prot;
-      bool imm = rm.immutable;
+      int32_t eid = rm.entry_id.load(std::memory_order_relaxed);
+      uint32_t sid = rm.surface_id.load(std::memory_order_relaxed);
+      bool sin_ram = rm.surface_in_ram.load(std::memory_order_relaxed);
+      uint64_t offset = rm.offset.load(std::memory_order_relaxed);
+      int32_t prot = rm.prot.load(std::memory_order_relaxed);
+      bool imm = rm.immutable.load(std::memory_order_relaxed);
       if (u0 <= m0 && u1 >= m1) {
         // Unmap covers the entire pending range.
         rm.state.store(0, std::memory_order_release);
@@ -2041,7 +2414,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
       } else if (u0 <= m0) {
         // Prefix unmap: trim leading pages and advance backing offset (end stays constant).
         rm.addr.store(u1, std::memory_order_relaxed);
-        rm.offset = offset + (u1 - m0);
+        rm.offset.store(offset + (u1 - m0), std::memory_order_relaxed);
         rm.state.store(1, std::memory_order_release);
       } else if (u1 >= m1) {
         // Suffix unmap: shrink upper bound, keeping leading addr and offset unchanged.
@@ -2051,14 +2424,59 @@ void on_unmap(uint64_t addr, uint64_t len) {
         // Interior hole: split into [m0, u0) and [u1, m1) preserving both backing offsets.
         // If the pending table is full, realize [m0, m1) now so the caller's subsequent
         // PROT_NONE/MAP_FIXED overwrite leaves both surviving halves mapped at exact offsets.
-        if (publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), imm)) {
+        if (publish_split_remote(self_task, eid, sid, sin_ram, prot, u1, m1 - u1,
+                                 offset + (u1 - m0), imm)) {
           rm.end.store(u0, std::memory_order_relaxed);
           rm.state.store(1, std::memory_order_release);
         } else {
-          if (realize_remote_map(eid, m0, m1 - m0, offset, prot, imm) && prot != PROT_NONE)
-            record_completed_mapping(m0, m1, PROT_READ);
-          rm.state.store(0, std::memory_order_release);
-          port_gone(static_cast<uint64_t>(eid));
+          // Drop state == 2 before potentially slow backing fd acquisition so concurrent fault
+          // waiters and unmaps never time out in wait_remote_slot, then revalidate under state == 2.
+          const uint64_t gen0 = rm.gen.load(std::memory_order_relaxed);
+          rm.state.store(1, std::memory_order_release);
+          bool close_fd = true;
+          int fd = open_remote_backing_fd(eid, sid, sin_ram, imm, &close_fd);
+          ScopedRemoteFd sfd(fd, close_fd);
+          uint32_t exp2 = 1;
+          if (!rm.state.compare_exchange_strong(exp2, 2, std::memory_order_acq_rel)) {
+            if (exp2 == 2 && wait_remote_slot(rm) && waited_slot != i) {
+              waited_slot = i;
+              --i;
+            }
+            continue;
+          }
+          m0 = rm.addr.load(std::memory_order_relaxed);
+          m1 = rm.end.load(std::memory_order_relaxed);
+          if (rm.gen.load(std::memory_order_relaxed) != gen0) {
+            rm.state.store(1, std::memory_order_release);
+            if (waited_slot != i) {
+              waited_slot = i;
+              --i;
+            }
+            continue;
+          }
+          if (rm.target_task.load(std::memory_order_relaxed) != self_task || m1 <= u0 || m0 >= u1) {
+            rm.state.store(1, std::memory_order_release);
+            continue;
+          }
+          offset = rm.offset.load(std::memory_order_relaxed);
+          prot = rm.prot.load(std::memory_order_relaxed);
+          if (u0 <= m0 && u1 >= m1) {
+            rm.state.store(0, std::memory_order_release);
+            port_gone(static_cast<uint64_t>(eid));
+          } else if (u0 <= m0) {
+            rm.addr.store(u1, std::memory_order_relaxed);
+            rm.offset.store(offset + (u1 - m0), std::memory_order_relaxed);
+            rm.state.store(1, std::memory_order_release);
+          } else if (u1 >= m1) {
+            rm.end.store(u0, std::memory_order_relaxed);
+            rm.state.store(1, std::memory_order_release);
+          } else {
+            if (fd >= 0 && realize_remote_map_fd(fd, m0, m1 - m0, offset, prot, imm) &&
+                prot != PROT_NONE)
+              record_completed_mapping(m0, m1, PROT_READ);
+            rm.state.store(0, std::memory_order_release);
+            port_gone(static_cast<uint64_t>(eid));
+          }
         }
       }
     }
@@ -2384,6 +2802,21 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           return 0;
         }
       }
+      // Live IOSurface mapping (surface RAM memfd or ios-<id>): share its backing directly
+      // without copying or replacing the caller's VMA, so SimRenderServer and iOS Simulator
+      // processes stay coherent with GPU-rendered pixels.
+      uint32_t sid = 0;
+      bool in_ram = false;
+      uint64_t surf_off = 0;
+      if (iosurface::lookup_local_range(addr, len, &sid, &in_ram, &surf_off)) {
+        int idx = new_surface_entry(sid, in_ram, surf_off, len);
+        if (idx < 0) return kKernResourceShortage;
+        *size = len;
+        *name = port_for(idx, prot);
+        ILOG(kVm, "memory entry from %#llx: shares IOSurface %u (+%#llx, ram=%d) as %d",
+             (unsigned long long)offset, sid, (unsigned long long)surf_off, in_ram ? 1 : 0, idx);
+        return 0;
+      }
     }
 
     // Memory vm::map_anon has just made readable and writable, unchanged since (g_fresh), and
@@ -2406,14 +2839,17 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     }
 
     // Single /proc/self/maps pass for non-copy shared entries: simultaneously checks whether
-    // [addr, addr + len) is already backed by a contiguous shared mem-* mapping (avoiding a
-    // throwaway backing file) and collects VMA slices for the fallback share path.
+    // [addr, addr + len) is already backed by a contiguous shared mem-* or IOSurface mapping
+    // (avoiding a throwaway backing file or breaking framebuffer sharing after LocalMap
+    // eviction / writable mprotect) and collects VMA slices for the fallback share path.
     if (!want_copy && !fresh) {
       prepare_write(addr, len);
       uint64_t cursor = addr;
       const uint64_t end = addr + len;
       bool covered = true;
       bool shared_ok = true;
+      enum class SharedKind { None, Mem, SurfaceFile, SurfaceRam };
+      SharedKind shared_kind = SharedKind::None;
       int shared_id = -1;
       uint64_t base_off = 0;
       visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int host_prot, bool shared,
@@ -2426,18 +2862,30 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         if (hi <= cursor) return true;
         const uint64_t s_hi = std::min(hi, end);
         if (shared_ok) {
-          const char* m = shared ? strstr(p, "/.ikernel-shm/mem-") : nullptr;
-          if (!m || strstr(m, "(deleted)")) {
+          SharedKind kind = SharedKind::None;
+          int id = -1;
+          if (shared) {
+            if (const char* m = strstr(p, "/.ikernel-shm/mem-"); m && !strstr(m, "(deleted)")) {
+              id = atoi(m + strlen("/.ikernel-shm/mem-"));
+              if (id > 0) kind = SharedKind::Mem;
+            } else if (const char* ios = strstr(p, "/.ikernel-shm/ios-")) {
+              id = atoi(ios + strlen("/.ikernel-shm/ios-"));
+              if (id > 0) kind = SharedKind::SurfaceFile;
+            } else if (strstr(p, "/memfd:idroid-surfaces")) {
+              id = 0;
+              kind = SharedKind::SurfaceRam;
+            }
+          }
+          if (kind == SharedKind::None) {
             shared_ok = false;
           } else {
-            const int id = atoi(m + strlen("/.ikernel-shm/mem-"));
             const uint64_t slice_off = off + (cursor - lo);
-            if (id <= 0) {
-              shared_ok = false;
-            } else if (shared_id < 0) {
+            if (shared_kind == SharedKind::None) {
+              shared_kind = kind;
               shared_id = id;
               base_off = slice_off;
-            } else if (id != shared_id || slice_off != base_off + (cursor - addr)) {
+            } else if (kind != shared_kind || id != shared_id ||
+                       slice_off != base_off + (cursor - addr)) {
               shared_ok = false;
             }
           }
@@ -2466,13 +2914,21 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         cursor = s_hi;
         return cursor < end;
       });
-      if (shared_ok && cursor >= end && shared_id > 0) {
-        int idx = new_view(shared_id, base_off, len, /*imm_filter=*/0);
+      if (shared_ok && cursor >= end && shared_kind != SharedKind::None) {
+        int idx = -1;
+        if (shared_kind == SharedKind::Mem && shared_id > 0) {
+          idx = new_view(shared_id, base_off, len, /*imm_filter=*/0);
+        } else if (shared_kind == SharedKind::SurfaceRam ||
+                   shared_kind == SharedKind::SurfaceFile) {
+          idx = reuse_surface_entry_for_backing(shared_kind == SharedKind::SurfaceRam,
+                                                static_cast<uint32_t>(shared_id), base_off, len);
+        }
         if (idx > 0) {
           *size = len;
           *name = port_for(idx, prot);
-          ILOG(kVm, "memory entry from %#llx: shares mapped entry %d (+%#llx) as %d",
-               (unsigned long long)offset, shared_id, (unsigned long long)base_off, idx);
+          ILOG(kVm, "memory entry from %#llx: shares mapped backing (kind=%d id=%d +%#llx) as %d",
+               (unsigned long long)offset, static_cast<int>(shared_kind), shared_id,
+               (unsigned long long)base_off, idx);
           return 0;
         }
       }
@@ -2548,6 +3004,16 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     }
     int kr = 0;
     if (want_copy) {
+      struct LocalSurfacePin {
+        shm::QuiesceGuard quiesce;
+        uint32_t id = 0;
+        ~LocalSurfacePin() {
+          if (id) iosurface::unpin_local_range(id);
+        }
+      } surface_pin;
+      if (iosurface::pin_local_range(addr, len, &surface_pin.id)) {
+        iosurface::cpu_reads(surface_pin.id);
+      }
       if (!guarded || !copy_sparse_snapshot(tmp, addr, len, idx, src_mi))
         kr = stage_source(tmp, addr, len);
     } else {
@@ -2627,6 +3093,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
               uint64_t offset, bool copy, int cur_prot) {
   ensure_table();
   EntrySnapshot e{};
+  EntrySnapshot root{};
   int file_id = static_cast<int>(index);
   uint64_t backing_size = 0;
   struct FilePin {
@@ -2648,6 +3115,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
         file_id = e.backing;
         if (file_id >= kEntries || !g->entries[file_id].used) return 4;
       }
+      root = snapshot_entry_locked(file_id);
       backing_size = g->entries[file_id].file_size.load(std::memory_order_relaxed);
       // Pin file_id across lock drop + mmap installation so collect_unlocked() cannot unlink
       // or reclaim mem-<file_id> before the mapping is visible in /proc/<pid>/maps.
@@ -2660,30 +3128,39 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   if (!size) size = e.size > offset ? e.size - offset : 0;
   uint64_t len = vm::round_up(size);
   if (!len) return 4;
-  if (e.backing > 0) {
+  if (e.backing > 0 || root.surface_id != 0) {
     if (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset) return 4;
   } else if (offset > UINT64_MAX - len) {
     return 4;
   }
 
-  const uint64_t file_off = e.base + offset;
+  const uint64_t logical_off = e.base + offset;
+  if (root.surface_id != 0 &&
+      (logical_off > root.size || len > root.size - logical_off ||
+       root.surface_off > UINT64_MAX - logical_off)) {
+    return 4;
+  }
+  const uint64_t file_off = root.surface_off + logical_off;
   const bool use_private = copy || e.immutable;
-  const bool need_grow = e.backing == 0 && file_off + len > backing_size;
-  int fd = fd_for(file_id, /*rdonly=*/use_private && !need_grow);
-  if (fd < 0) return 4;
+  const bool need_grow = root.surface_id == 0 && e.backing == 0 && file_off + len > backing_size;
+  BackingFd bfd;
+  uint64_t max_size = 0;
+  if (!open_backing(file_id, /*rdonly=*/use_private && !need_grow, &bfd,
+                    root.surface_id ? &max_size : nullptr)) {
+    return 4;
+  }
+  if (root.surface_id != 0 && (file_off > max_size || len > max_size - file_off)) return 4;
   // Extend without shrinking a concurrent larger mapping. Never publish
   // pages beyond EOF if the filesystem cannot provide the extra space.
-  if (need_grow && !grow_backing_file(fd, file_id, file_off + len)) {
-    close(fd);
+  if (need_grow && !grow_backing_file(bfd.fd, file_id, file_off + len)) {
     return kKernResourceShortage;
   }
   int prot = (cur_prot & kExactProt) ? (cur_prot & 7) : (cur_prot ? cur_prot : PROT_READ);
   // Clean MAP_PRIVATE pages would still follow writes through shared aliases.
   bool snapshot = copy && !e.immutable;
   if (!snapshot && (prot & PROT_EXEC) && (flags & 0x4000)) {
-    int kr = probe_exec(fd, prot, use_private);
+    int kr = probe_exec(bfd.fd, prot, use_private);
     if (kr && (!use_private || kr != kKernProtectionFailure)) {
-      close(fd);
       return kr;
     }
     snapshot = kr != 0;
@@ -2695,13 +3172,12 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       uint64_t len;
       uint64_t offset;
       int prot;
-    } req{fd, len, file_off, prot};
+    } req{bfd.fd, len, file_off, prot};
     int kr = vm::map_prepared(addr_io, len, mask, flags, prot,
         +[](void* context, void** staged) {
           auto& r = *static_cast<SnapshotRequest*>(context);
           return stage_private_from_fd(r.fd, r.len, r.offset, r.prot, staged);
         }, &req);
-    close(fd);
     if (!kr && (prot & PROT_EXEC))
       __builtin___clear_cache(reinterpret_cast<char*>(*addr_io), reinterpret_cast<char*>(*addr_io + len));
     return kr;
@@ -2709,7 +3185,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
-  if (kr) { close(fd); return kr; }
+  if (kr) return kr;
   // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
   // LocalMap so immediate client `mach_vm_copy` stays zero-copy; hold LocalGuard across
   // insertion and mmap so a concurrent write fault cannot consume the slot before mmap.
@@ -2722,26 +3198,26 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     remove_overlap_locked(addr, addr + len);
     bool tracked = false;
     if (track_cow) {
-      tracked = insert_slot_locked({addr, addr + len, file_id, file_off, prot, true, false, true});
+      tracked = insert_slot_locked({addr, addr + len, file_id, logical_off, prot, true, false, true});
       if (!tracked) map_prot = prot;
     }
     r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
-             (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(file_off));
+             (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, bfd.fd,
+             static_cast<off_t>(file_off));
     if (r == MAP_FAILED) {
       err = errno;
       if (tracked) remove_overlap_locked(addr, addr + len);
     } else if (!tracked) {
       if (!use_private) {
-        insert_slot_locked({addr, addr + len, file_id, file_off, prot, false, true, false});
+        insert_slot_locked({addr, addr + len, file_id, logical_off, prot, false, true, false});
       } else if (e.immutable && !(prot & PROT_WRITE)) {
-        insert_slot_locked({addr, addr + len, file_id, file_off, prot, true, false, true});
+        insert_slot_locked({addr, addr + len, file_id, logical_off, prot, true, false, true});
       }
     }
   }
   if (r == MAP_FAILED) {
     if (use_private && (prot & PROT_EXEC) && exec_denied(err)) {
-      bool ok = map_private_from_fd(fd, addr, len, file_off, prot);
-      close(fd);
+      bool ok = map_private_from_fd(bfd.fd, addr, len, file_off, prot);
       if (!ok) {
         vm::release(addr, len);
         return 2;  // KERN_PROTECTION_FAILURE
@@ -2752,11 +3228,9 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
            (unsigned long long)addr, (unsigned long long)len);
       return 0;
     }
-    close(fd);
     vm::release(addr, len);
     return (!use_private && (prot & PROT_EXEC) && exec_denied(err)) ? 2 : 3;
   }
-  close(fd);
   if (prot & PROT_EXEC)
     clear_code_cache(addr, len);
   bump_maps_gen(addr, addr + len);
@@ -2996,7 +3470,7 @@ void task_gone(int task) {
     uint32_t exp = 1;
     if (rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
       if (rm.target_task.load(std::memory_order_relaxed) == task) {
-        int32_t eid = rm.entry_id;
+        int32_t eid = rm.entry_id.load(std::memory_order_relaxed);
         rm.state.store(0, std::memory_order_release);
         port_gone(static_cast<uint64_t>(eid));
       } else {
@@ -3011,6 +3485,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
   ensure_table();
   if (ipc::pid_of_task(target_task) < 0) return 4;
   EntrySnapshot e{};
+  EntrySnapshot root{};
   int file_id = 0;
   uint64_t backing_size = 0;
   bool imm = false;
@@ -3020,6 +3495,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     e = snapshot_entry_locked(static_cast<int>(index));
     file_id = e.backing > 0 ? e.backing : static_cast<int>(index);
     if (file_id <= 0 || file_id >= kEntries || !g->entries[file_id].used) return 4;
+    root = snapshot_entry_locked(file_id);
     add_ref_locked(file_id);
     backing_size = g->entries[file_id].file_size.load(std::memory_order_relaxed);
     imm = g->entries[file_id].immutable;
@@ -3030,8 +3506,9 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
   }
   if (!size) size = e.size > offset ? e.size - offset : 0;
   uint64_t len = vm::round_up(size);
-  if (!len || (e.backing > 0 ? (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset)
-                             : (offset > UINT64_MAX - len))) {
+  if (!len || ((e.backing > 0 || root.surface_id != 0)
+                   ? (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset)
+                   : (offset > UINT64_MAX - len))) {
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
@@ -3039,25 +3516,32 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     port_gone(file_id);
     return 3;  // KERN_NO_SPACE
   }
+  const uint64_t logical_off = e.base + offset;
+  if (root.surface_id != 0 &&
+      (logical_off > root.size || len > root.size - logical_off ||
+       root.surface_off > UINT64_MAX - logical_off)) {
+    port_gone(static_cast<uint64_t>(file_id));
+    return 4;
+  }
   const int eff_prot = (cur_prot & kExactProt) ? (cur_prot & 7) : cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
   if (!copy && !imm && (eff_prot & PROT_EXEC)) {
-    int pfd = fd_for(file_id, /*rdonly=*/!(eff_prot & PROT_WRITE));
-    if (pfd < 0) {
+    BackingFd pfd;
+    if (!open_backing(file_id, /*rdonly=*/!(eff_prot & PROT_WRITE), &pfd)) {
       port_gone(static_cast<uint64_t>(file_id));
       return 4;
     }
-    int kr = probe_exec(pfd, eff_prot, /*use_private=*/false);
-    close(pfd);
+    int kr = probe_exec(pfd.fd, eff_prot, /*use_private=*/false);
     if (kr) {
       port_gone(static_cast<uint64_t>(file_id));
       return kr;
     }
   }
-  uint64_t file_off = e.base + offset;
-  if (e.backing == 0 && file_off + len > backing_size) {
-    int fd = fd_for(file_id, false);
-    bool ok = fd >= 0 && grow_backing_file(fd, file_id, file_off + len);
-    if (fd >= 0) close(fd);
+  uint64_t file_off = root.surface_off + logical_off;
+  uint32_t rm_surface_id = root.surface_id;
+  bool rm_surface_in_ram = root.surface_in_ram;
+  if (root.surface_id == 0 && e.backing == 0 && file_off + len > backing_size) {
+    BackingFd bfd;
+    bool ok = open_backing(file_id, false, &bfd) && grow_backing_file(bfd.fd, file_id, file_off + len);
     if (!ok) {
       port_gone(file_id);
       return kKernResourceShortage;
@@ -3070,6 +3554,8 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     file_id = snapshot;
     file_off = 0;
     imm = true;
+    rm_surface_id = 0;
+    rm_surface_in_ram = false;
   }
   uint64_t align = vm::kPage;
   if (mask && (mask & (mask + 1)) == 0 && mask + 1 > align) align = mask + 1;
@@ -3096,13 +3582,16 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     g->remote_cursor = cur + len;
     RemoteMap& rm = g->remote[slot];
     rm.state.store(3, std::memory_order_relaxed);
+    rm.gen.fetch_add(1, std::memory_order_relaxed);
     rm.target_task.store(target_task, std::memory_order_relaxed);
-    rm.entry_id = file_id;
-    rm.prot = eff_prot;
+    rm.entry_id.store(file_id, std::memory_order_relaxed);
+    rm.surface_id.store(rm_surface_id, std::memory_order_relaxed);
+    rm.surface_in_ram.store(rm_surface_in_ram, std::memory_order_relaxed);
+    rm.prot.store(eff_prot, std::memory_order_relaxed);
     rm.addr.store(addr, std::memory_order_relaxed);
     rm.end.store(addr + len, std::memory_order_relaxed);
-    rm.offset = file_off;
-    rm.immutable = imm;
+    rm.offset.store(file_off, std::memory_order_relaxed);
+    rm.immutable.store(imm, std::memory_order_relaxed);
     rm.state.store(1, std::memory_order_release);
   }
   if (slot < 0) {
@@ -3176,8 +3665,8 @@ bool remote_pending(uint64_t addr) {
 bool on_remote_fault(uint64_t fault_addr) {
   if (!g || fault_addr < kRemoteLo || fault_addr >= kRemoteHi) return false;
   int self_task = ipc::current_task();
-  for (int pass = 0; pass < 2; ++pass) {
-    bool waited = false;
+  for (int pass = 0; pass < 4; ++pass) {
+    bool rescan = false;
     for (int i = 0; i < kRemoteMaps; ++i) {
       RemoteMap& rm = g->remote[i];
       uint32_t st = rm.state.load(std::memory_order_acquire);
@@ -3187,40 +3676,59 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint64_t m1 = rm.end.load(std::memory_order_relaxed);
       if (fault_addr < m0 || fault_addr >= m1) continue;
       if (st == 2) {
-        // Another thread in this task is realizing or trimming this exact mapping.
+        // Another thread in this task is installing or trimming this exact mapping.
         if (!wait_remote_slot(rm)) return false;
-        waited = true;
+        rescan = true;
         break;
       }
+      // Snapshot the slot's generation and backing identity before opening the backing fd.
+      // Leaving state == 1 across open_remote_backing_fd() ensures a slow GPU surface RAM
+      // exchange never stalls concurrent fault waiters or overlapping unmaps in wait_remote_slot().
+      const uint64_t gen0 = rm.gen.load(std::memory_order_acquire);
+      const int32_t eid = rm.entry_id.load(std::memory_order_relaxed);
+      const uint32_t sid = rm.surface_id.load(std::memory_order_relaxed);
+      const bool sin_ram = rm.surface_in_ram.load(std::memory_order_relaxed);
+      const bool imm = rm.immutable.load(std::memory_order_relaxed);
+      if (rm.gen.load(std::memory_order_acquire) != gen0 ||
+          rm.state.load(std::memory_order_acquire) != 1) {
+        rescan = true;
+        break;
+      }
+      bool close_fd = true;
+      int fd = open_remote_backing_fd(eid, sid, sin_ram, imm, &close_fd);
+      ScopedRemoteFd sfd(fd, close_fd);
+
       uint32_t exp = 1;
       if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         if (exp == 2) {
           if (!wait_remote_slot(rm)) return false;
-          waited = true;
+          rescan = true;
           break;
         }
         continue;
       }
-      // Re-verify ownership and range after winning state == 2 (slot may have been trimmed
-      // or reused between our initial load and the CAS).
+      // Re-verify generation, ownership, and range after winning state == 2 (the slot may have
+      // been trimmed, split, unmapped, or reused while the backing fd was being fetched).
       m0 = rm.addr.load(std::memory_order_relaxed);
       m1 = rm.end.load(std::memory_order_relaxed);
-      if (rm.target_task.load(std::memory_order_relaxed) != self_task || fault_addr < m0 || fault_addr >= m1) {
+      if (rm.gen.load(std::memory_order_relaxed) != gen0 ||
+          rm.target_task.load(std::memory_order_relaxed) != self_task ||
+          fault_addr < m0 || fault_addr >= m1) {
         rm.state.store(1, std::memory_order_release);
-        continue;
+        rescan = true;
+        break;
       }
-      int32_t eid = rm.entry_id;
-      uint64_t len = m1 - m0;
-      uint64_t offset = rm.offset;
-      int prot = rm.prot;
-      bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.immutable);
+      const uint64_t len = m1 - m0;
+      const uint64_t offset = rm.offset.load(std::memory_order_relaxed);
+      const int prot = rm.prot.load(std::memory_order_relaxed);
+      bool ok = (fd >= 0) && realize_remote_map_fd(fd, m0, len, offset, prot, imm);
       if (ok && prot != PROT_NONE) record_completed_mapping(m0, m1, PROT_READ);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
       port_gone(static_cast<uint64_t>(eid));
       return ok && prot != PROT_NONE;
     }
-    if (!waited) break;
+    if (!rescan) break;
   }
   // A peer thread may have finished realizing the mapping and cleared its pending slot before
   // we entered this handler. Allow a single retry for that completed mapping generation; a second

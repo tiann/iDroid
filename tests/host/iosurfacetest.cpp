@@ -99,9 +99,19 @@ namespace vm {
 static std::atomic<int> g_release_calls{0};
 static std::atomic<uint64_t> g_last_released_addr{0};
 static std::atomic<uint64_t> g_last_released_len{0};
+static std::atomic<uint64_t> g_guard_after_bytes{0};
+static std::atomic<uint64_t> g_last_guard_addr{0};
+static std::atomic<uint64_t> g_last_guard_len{0};
 uint64_t allocate(uint64_t len, uint64_t, uint64_t, bool) {
-  void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  return p == MAP_FAILED ? 0 : reinterpret_cast<uint64_t>(p);
+  const uint64_t guard = g_guard_after_bytes.load(std::memory_order_relaxed);
+  void* p = mmap(nullptr, len + guard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  const uint64_t addr = reinterpret_cast<uint64_t>(p);
+  if (guard) {
+    g_last_guard_addr.store(addr + len, std::memory_order_relaxed);
+    g_last_guard_len.store(guard, std::memory_order_relaxed);
+  }
+  return addr;
 }
 void release(uint64_t addr, uint64_t len) {
   g_last_released_addr.store(addr, std::memory_order_relaxed);
@@ -143,6 +153,10 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *fd = g_ram_fd;
   *size = g_ram_size;
   return true;
+}
+int open_surface_ram_signal_safe(bool* close_fd_out) {
+  if (close_fd_out) *close_fd_out = false;
+  return g_ram_fd;
 }
 uint32_t g_legacy_busy = 0;
 std::atomic<unsigned> g_legacy_timeouts{0};
@@ -2866,9 +2880,106 @@ int main() {
       if (none_p != MAP_FAILED) munmap(none_p, pg);
       if (ro_p != MAP_FAILED) munmap(ro_p, pg);
       if (rw_p != MAP_FAILED) munmap(rw_p, pg);
-      const uint64_t rel[6] = {id};
-      iosurface::trap(5, rel);
-      iosurface::trap(5, rel);
+
+      // lookup_local_range + open_backing_fd for file-backed surface (memobj zero-copy sharing).
+      {
+        uint64_t pix_addr = 0, st_addr = 0;
+        memcpy(&pix_addr, made.data() + 0x00, 8);
+        memcpy(&st_addr, made.data() + 0x08, 8);
+        uint32_t found_id = 0;
+        bool found_ram = true;
+        uint64_t found_off = 0;
+        check(iosurface::lookup_local_range(pix_addr, vm::kPage, &found_id, &found_ram, &found_off) &&
+                  found_id == id && !found_ram && found_off == vm::kPage,
+              "lookup_local_range finds file-backed surface pixel range");
+        bool close_fd = false;
+        uint64_t max_sz = 0;
+        int bfd = iosurface::open_backing_fd(found_id, found_ram, false, &close_fd, &max_sz);
+        check(bfd >= 0 && close_fd && max_sz >= 2 * vm::kPage,
+              "open_backing_fd opens file-backed surface with close_fd=true");
+        if (bfd >= 0) {
+          uint8_t mark = 0x5c;
+          *reinterpret_cast<volatile uint8_t*>(pix_addr + 17) = mark;
+          uint8_t got = 0;
+          check(pread(bfd, &got, 1, static_cast<off_t>(found_off + 17)) == 1 && got == mark,
+                "open_backing_fd shares live pixels with mapped IOSurface");
+          close(bfd);
+        }
+        iosurface::release_global(found_id);
+
+        // pin_local_range keeps the local mapping alive across a concurrent final detach
+        // (such as during VM_COPY), so cpu_reads and pixel reads remain valid until unpin.
+        uint32_t pinned_id = 0;
+        check(iosurface::pin_local_range(pix_addr, vm::kPage, &pinned_id) && pinned_id == id,
+              "pin_local_range pins local mapping and global surface");
+        const uint64_t rel_one[6] = {id};
+        // First release drops the extra lookup ref; second drops the creator's final local ref
+        // while pin_local_range is still held.
+        iosurface::trap(5, rel_one);
+        iosurface::trap(5, rel_one);
+        iosurface::cpu_reads(pinned_id);
+        uint8_t still_mapped = *reinterpret_cast<volatile uint8_t*>(pix_addr + 17);
+        check(still_mapped == 0x5c,
+              "local mapping and state page stay mapped across final detach while pinned");
+        iosurface::unpin_local_range(pinned_id);
+      }
+
+      // Small 1-pixel-page surface (0x8000 mapped bytes) followed by a 64 KiB PROT_NONE guard:
+      // cpu_reads and cpu_writes must use byte offsets kStOnGpu (0x3ff8) and kStSeed (0xc),
+      // never fault into the guard page (e.g. 4 * 0x3ff8 == 0xffe0), and advance the real seed.
+      {
+        const uint64_t guard_len = 4 * vm::kPage;
+        vm::g_guard_after_bytes.store(guard_len, std::memory_order_relaxed);
+        vm::g_last_guard_addr.store(0, std::memory_order_relaxed);
+        vm::g_last_guard_len.store(0, std::memory_order_relaxed);
+        iosurface::Props gp{};
+        gp.width = 4;
+        gp.height = 4;
+        gp.pixel_format = 0x42475241;  // 'BGRA'
+        gp.bytes_per_row = 16;
+        gp.alloc_size = 64;
+        std::vector<uint64_t> gout;
+        std::vector<uint8_t> gmade;
+        const int32_t grc = iosurface::method(0, {}, "", &gp, gout, gmade);
+        vm::g_guard_after_bytes.store(0, std::memory_order_relaxed);
+        const uint64_t guard_addr = vm::g_last_guard_addr.load(std::memory_order_relaxed);
+        check(grc == 0 && gmade.size() >= 0x1c && guard_addr != 0,
+              "create 1-page surface with trailing PROT_NONE guard page");
+        if (grc == 0 && gmade.size() >= 0x1c) {
+          uint32_t gid = 0;
+          uint64_t gst_addr = 0;
+          memcpy(&gst_addr, gmade.data() + 0x08, 8);
+          memcpy(&gid, gmade.data() + 0x18, 4);
+          auto* seed_word = reinterpret_cast<volatile uint32_t*>(gst_addr + 0xc);
+          auto* wrong_seed_word = reinterpret_cast<volatile uint32_t*>(gst_addr + 0x30);
+          auto* on_gpu_word = reinterpret_cast<volatile uint32_t*>(gst_addr + 0x3ff8);
+          const uint32_t seed0 = *seed_word;
+          *wrong_seed_word = 0;
+          *on_gpu_word = 0;
+
+          int lock_calls = 0;
+          gpu::g_during_lock = [&] { ++lock_calls; };
+          iosurface::cpu_reads(gid);
+          check(lock_calls == 0 && *seed_word == seed0 && *wrong_seed_word == 0,
+                "cpu_reads uses byte offset kStOnGpu without faulting on guard page");
+          iosurface::cpu_writes(gid);
+          check(lock_calls == 0 && *seed_word == seed0 + 1 && *wrong_seed_word == 0,
+                "cpu_writes increments byte offset kStSeed (0xc) and leaves 0x30 untouched");
+
+          *on_gpu_word = 1;
+          iosurface::cpu_reads(gid);
+          check(lock_calls == 1 && *seed_word == seed0 + 1,
+                "cpu_reads invokes gpu::surface_lock when kStOnGpu (0x3ff8) is set");
+          iosurface::cpu_writes(gid);
+          check(lock_calls == 2 && *seed_word == seed0 + 2 && *wrong_seed_word == 0,
+                "cpu_writes invokes gpu::surface_lock and advances kStSeed when kStOnGpu is set");
+          gpu::g_during_lock = nullptr;
+
+          const uint64_t grel[6] = {gid};
+          iosurface::trap(5, grel);
+        }
+        if (guard_addr) munmap(reinterpret_cast<void*>(guard_addr), guard_len);
+      }
     }
     rmdir(path::g_shm_dir);
   }

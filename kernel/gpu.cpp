@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -266,6 +267,9 @@ std::vector<int> g_plain_all;  // includes sockets being connected or waiting fo
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
+std::atomic<int> g_ram_fd_atomic{-1};
+std::atomic<uint64_t> g_ram_dev_atomic{0};
+std::atomic<uint64_t> g_ram_ino_atomic{0};
 uint64_t g_ram_size = 0;
 bool g_ram_polling = false;  // protected by g_ram_lock, negotiated with the RAM fd
 dev_t g_ram_dev;
@@ -980,6 +984,7 @@ void reset_after_fork() {
   // Exec can also reach here without before_fork. Drop low slots before
   // file actions, closing only a descriptor that still names our backing.
   if (g_ram_fd < fileport::kPrivate) {
+    g_ram_fd_atomic.store(-1, std::memory_order_release);
     if (owns_low_ram_fd()) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
@@ -1252,6 +1257,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
   if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
+    g_ram_fd_atomic.store(-1, std::memory_order_release);
     g_ram_fd = -1;
     g_ram_size = 0;
   }
@@ -1277,10 +1283,13 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
           }
           g_ram_dev = st.st_dev;
           g_ram_ino = st.st_ino;
+          g_ram_dev_atomic.store(static_cast<uint64_t>(st.st_dev), std::memory_order_relaxed);
+          g_ram_ino_atomic.store(static_cast<uint64_t>(st.st_ino), std::memory_order_relaxed);
         }
         g_ram_size = rp.out[0];
         g_ram_polling = rp.scalars_out >= 2 && (rp.out[1] & gpulink::kSurfacePolling);
         g_ram_fd = backing;
+        g_ram_fd_atomic.store(backing, std::memory_order_release);
       } else if (file >= 0) {
         ::close(file);
       }
@@ -1292,6 +1301,90 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_size;
   if (polling) *polling = g_ram_polling;
   return true;
+}
+
+int open_surface_ram_signal_safe(bool* close_fd_out) {
+  if (close_fd_out) *close_fd_out = false;
+  const int cached = g_ram_fd_atomic.load(std::memory_order_acquire);
+  if (cached >= fileport::kPrivate) return cached;
+  if (cached >= 0) {
+    struct stat st {};
+    if (fstat(cached, &st) == 0 &&
+        static_cast<uint64_t>(st.st_dev) == g_ram_dev_atomic.load(std::memory_order_relaxed) &&
+        static_cast<uint64_t>(st.st_ino) == g_ram_ino_atomic.load(std::memory_order_relaxed)) {
+      return cached;
+    }
+  }
+  if (g_host.empty() || g_host.size() > sizeof(sockaddr_un::sun_path)) return -1;
+  const int link = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (link < 0) return -1;
+  timeval tv{2, 0};
+  setsockopt(link, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(link, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  if (!connect_host(link)) {
+    ::close(link);
+    return -1;
+  }
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kSurfaceRam;
+  iovec out = {&rq, sizeof rq};
+  msghdr msg{};
+  msg.msg_iov = &out;
+  msg.msg_iovlen = 1;
+  ssize_t n;
+  do n = sendmsg(link, &msg, MSG_NOSIGNAL);
+  while (n < 0 && errno == EINTR);
+  if (n != static_cast<ssize_t>(sizeof rq)) {
+    ::close(link);
+    return -1;
+  }
+  alignas(gpulink::Reply) uint8_t recv_buf[sizeof(gpulink::Reply) + 256];
+  iovec in = {recv_buf, sizeof recv_buf};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
+  msghdr reply{};
+  reply.msg_iov = &in;
+  reply.msg_iovlen = 1;
+  reply.msg_control = control;
+  reply.msg_controllen = sizeof control;
+  do n = recvmsg(link, &reply, MSG_CMSG_CLOEXEC);
+  while (n < 0 && errno == EINTR);
+  ::close(link);
+  int got = -1;
+  bool cmsg_bad = false;
+  if (n >= 0) {
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm)) {
+      if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+      if (cm->cmsg_len < CMSG_LEN(0)) {
+        cmsg_bad = true;
+        continue;
+      }
+      const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      for (size_t i = 0; i < count; ++i) {
+        int fd_in = -1;
+        memcpy(&fd_in, CMSG_DATA(cm) + i * sizeof(int), sizeof fd_in);
+        if (got < 0) got = fd_in;
+        else if (fd_in >= 0) {
+          ::close(fd_in);
+          cmsg_bad = true;
+        }
+      }
+    }
+  }
+  bool ok = n >= static_cast<ssize_t>(sizeof(gpulink::Reply)) && !cmsg_bad &&
+            (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0 && got >= 0;
+  gpulink::Reply rp{};
+  if (ok) {
+    memcpy(&rp, recv_buf, sizeof rp);
+    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) &&
+         rp.scalars_out <= gpulink::kScalars && rp.result == 0 && rp.out[0] != 0;
+  }
+  if (!ok) {
+    if (got >= 0) ::close(got);
+    return -1;
+  }
+  if (close_fd_out) *close_fd_out = true;
+  return got;
 }
 
 void surface_publish(uint32_t id) { any_call(gpulink::kSurfacePublish, {id}); }

@@ -1022,10 +1022,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
           // sensitive and preserving, fast statfs, 2TB, hidden files, decmpfs, 64-bit ids.
-          // Use the real file IDs on the Mac's Preboot volume. Carbon's fallback
-          // FileIDTree can lose track of the App cryptex's nested bundle paths.
-          // Leave the firmlinked Mac system/data tree on path-based bookmarks.
-          const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
+          // Use the real file IDs on the Mac's Preboot volume and for Simulator processes
+          // (whose iOS CoreServicesInternal lacks macOS CarbonCore's FileIDTree fallback and
+          // returns NULL for _NSURLFileIDKey without VOL_CAP_FMT_PATH_FROM_ID, causing FSNode
+          // reachability checks in lsd to fail). Leave macOS processes on the firmlinked
+          // System/Data tree on path-based bookmarks.
+          const bool path_from_id = !d::g_macos_ssv || d::g_simulator_process ||
+                                    !strcmp(mnt.on, kMacPreboot);
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |

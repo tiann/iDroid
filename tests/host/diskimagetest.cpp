@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -53,6 +54,7 @@
 #include "../../kernel/sandbox.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
+#include "../../kernel/vm.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -1167,6 +1169,42 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+static void test_simulator_path_from_id(const std::string& top) {
+  std::string root = top + "/sim-caps";
+  mkdir(root.c_str(), 0755);
+  path::set_root(root.c_str());
+  trap::init_ino_cache();
+
+  // getattrlist rejects output buffers outside the guest address range.
+  void* gpage = mmap(reinterpret_cast<void*>(vm::kGuestLo), vm::kPage, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (gpage != reinterpret_cast<void*>(vm::kGuestLo)) fatal("mmap guest memory: %s", strerror(errno));
+  auto* gbuf = static_cast<uint8_t*>(gpage);
+
+  auto read_vol_caps_fmt = [&](const char* guest, uint32_t* fmt_out) -> bool {
+    uint32_t al_caps[6] = {5, 0, 0x80020000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES
+    memset(gbuf, 0, 64);
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_caps),
+                                         reinterpret_cast<uint64_t>(gbuf), 64, 0);
+    if (r.err) return false;
+    memcpy(fmt_out, gbuf + 4, 4);
+    return true;
+  };
+  const bool was_mac = darwin::g_macos_ssv;
+  const bool was_sim = darwin::g_simulator_process;
+  darwin::g_macos_ssv = true;
+  uint32_t root_fmt_mac = 0, root_fmt_sim = 0;
+  darwin::g_simulator_process = false;
+  check(read_vol_caps_fmt("/", &root_fmt_mac) && (root_fmt_mac & 0x4000u) == 0,
+        "macOS process keeps VOL_CAP_FMT_PATH_FROM_ID clear on /");
+  darwin::g_simulator_process = true;
+  check(read_vol_caps_fmt("/", &root_fmt_sim) && (root_fmt_sim & 0x4000u) != 0,
+        "Simulator process sees VOL_CAP_FMT_PATH_FROM_ID on /");
+  munmap(gpage, vm::kPage);
+  darwin::g_simulator_process = was_sim;
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1196,6 +1234,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_simulator_path_from_id(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

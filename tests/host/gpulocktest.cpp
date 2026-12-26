@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -320,11 +321,37 @@ int main() {
   check(call_result == static_cast<int32_t>(0xE00002D8) /* NotReady */ ||
             call_result == static_cast<int32_t>(0xE00002CD) /* NotOpen */,
         "the call reports the closed client");
+  // A child process that has never called gpu::surface_ram() must still obtain a surface RAM
+  // descriptor via open_surface_ram_signal_safe() on its first remote fault.
+  {
+    pid_t rf_pid = fork();
+    if (rf_pid == 0) {
+      gpu::reset_after_fork();
+      bool close_fd = false;
+      int fd = gpu::open_surface_ram_signal_safe(&close_fd);
+      bool ok = fd >= 0 && close_fd;
+      if (ok) {
+        struct stat st {};
+        ok = fstat(fd, &st) == 0;
+      }
+      if (fd >= 0 && close_fd) close(fd);
+      _exit(ok ? 0 : 1);
+    }
+    int st = 0;
+    check(rf_pid > 0 && waitpid(rf_pid, &st, 0) == rf_pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "open_surface_ram_signal_safe opens surface RAM in a fresh child before any IOSurface call");
+  }
   int ram = -1;
   uint64_t size = 0;
   bool polling = false;
   check(gpu::surface_ram(&ram, &size, &polling) && ram >= 0 && polling,
         "the host advertises surface polling with the RAM descriptor");
+  {
+    bool close_fd = true;
+    int borrowed = gpu::open_surface_ram_signal_safe(&close_fd);
+    check(borrowed == ram && !close_fd,
+          "open_surface_ram_signal_safe borrows the cached surface RAM descriptor once open");
+  }
   const uint32_t ids[] = {11, 17, 21}, bad[] = {99, 17, 21};
   check(gpu::released_surfaces(ids) == 5, "the surface poll preserves the order of the request");
   check(!gpu::released_surfaces({ids, 1}) && !gpu::released_surfaces(bad),

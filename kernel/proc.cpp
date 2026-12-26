@@ -1983,6 +1983,11 @@ bool is_protected_daemon(const char* path) {
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
       "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
       "amfid",                "pboard",              "xpcproxy",
+      // CoreSimulator & Device Hub host/runtime processes.
+      "launchd_sim",          "SimRenderServer",     "SimMetalHost",
+      "CoreSimulatorService", "SimLaunchHost-arm64", "dtdeviceinfod",
+      "dtuhidd",              "simdiskimaged",       "CoreDeviceService",
+      "DeviceHub",            "DevicesTrampoline",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
@@ -2045,8 +2050,12 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
+  const bool is_sim_daemon =
+      gp.starts_with("/Library/Developer/CoreSimulator/") &&
+      (gp.find("/RuntimeRoot/usr/libexec/") != std::string_view::npos ||
+       gp.find("/RuntimeRoot/System/Library/") != std::string_view::npos);
   if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
-      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
+      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/") || is_sim_daemon)) {
     // a non-core system daemon binary, never an app or protected daemon
     if (!busy) return 1;
     return pct < levels.critical_pct ? 2 : -1;

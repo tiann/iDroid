@@ -1840,15 +1840,111 @@ void registration_done(uint32_t id, uint64_t client) {
 }
 
 void cpu_reads(uint32_t id) {
-  Local l;
-  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  uint64_t base = pin_local(id, Access::Attachment);
+  if (!base) return;
+  const bool on_gpu = word(base, kStOnGpu)->load(std::memory_order_relaxed) != 0;
+  unpin_local(id);
+  if (on_gpu) gpu::surface_lock(id, true);
 }
 
 void cpu_writes(uint32_t id) {
-  Local l;
-  if (!local(id, &l)) return;
-  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
-  word(l, kStSeed)->fetch_add(1);
+  uint64_t base = pin_local(id, Access::Attachment);
+  if (!base) return;
+  const bool on_gpu = word(base, kStOnGpu)->load(std::memory_order_relaxed) != 0;
+  if (on_gpu) gpu::surface_lock(id, false);
+  word(base, kStSeed)->fetch_add(1);
+  unpin_local(id);
+}
+
+bool lookup_local_range(uint64_t addr, uint64_t len, uint32_t* id_out, bool* in_ram_out,
+                        uint64_t* file_off_out) {
+  if (!g || !len) return false;
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (const auto& l : g_local) {
+    if (l.refs <= 0 || addr < l.addr || len > l.len || addr - l.addr > l.len - len) continue;
+    {
+      shm::Hold h(g->lock);
+      Surface* s = find(l.id);
+      if (!s || s->in_ram != l.in_ram || (l.in_ram && s->ram_at != l.ram_at)) continue;
+      ++s->refs;
+    }
+    const uint64_t base_off = l.in_ram ? l.ram_at : 0;
+    if (id_out) *id_out = l.id;
+    if (in_ram_out) *in_ram_out = l.in_ram;
+    if (file_off_out) *file_off_out = base_off + (addr - l.addr);
+    return true;
+  }
+  return false;
+}
+
+bool pin_local_range(uint64_t addr, uint64_t len, uint32_t* id_out) {
+  if (!g || !len) return false;
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (auto& l : g_local) {
+    if (l.refs <= 0 || addr < l.addr || len > l.len || addr - l.addr > l.len - len) continue;
+    {
+      shm::Hold h(g->lock);
+      Surface* s = find(l.id);
+      if (!s || s->in_ram != l.in_ram || (l.in_ram && s->ram_at != l.ram_at)) continue;
+      ++s->refs;
+      count_holder(*s, 1);
+    }
+    ++l.busy;
+    if (id_out) *id_out = l.id;
+    return true;
+  }
+  return false;
+}
+
+void unpin_local_range(uint32_t id) {
+  if (!g || !id) return;
+  unpin_local(id);
+  drop_global(id, true);
+}
+
+void release_global(uint32_t id) {
+  if (g && id) drop_global(id);
+}
+
+int open_backing_fd(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out,
+                    uint64_t* max_size_out) {
+  if (close_fd_out) *close_fd_out = false;
+  if (in_ram) {
+    int fd = -1;
+    uint64_t ram_size = 0;
+    if (!gpu::surface_ram(&fd, &ram_size)) return -1;
+    if (max_size_out) *max_size_out = ram_size;
+    if (close_fd_out) *close_fd_out = false;
+    return fd;
+  }
+  char f[path::kMax + 64];
+  file_of(id, f, sizeof f);
+  int fd = open(f, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+  if (fd < 0 && !rdonly) fd = open(f, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  if (max_size_out) {
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+      close(fd);
+      return -1;
+    }
+    *max_size_out = static_cast<uint64_t>(st.st_size);
+  }
+  if (close_fd_out) *close_fd_out = true;
+  return fd;
+}
+
+int open_backing_fd_signal_safe(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out) {
+  if (close_fd_out) *close_fd_out = false;
+  if (in_ram) {
+    return gpu::open_surface_ram_signal_safe(close_fd_out);
+  }
+  char f[path::kMax + 64];
+  file_of(id, f, sizeof f);
+  int fd = open(f, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+  if (fd < 0 && !rdonly) fd = open(f, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0 && close_fd_out) *close_fd_out = true;
+  return fd;
 }
 
 }  // namespace idroid::iosurface
