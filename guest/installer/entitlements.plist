@@ -7,6 +7,9 @@
   <!-- Launch the guest Settings app for the fixed navigation shortcuts. -->
   <key>com.apple.springboard.opensensitiveurl</key><true/>
   <key>com.apple.springboard.deliveropenurlusingworkspace</key><true/>
+  <!-- Which way the interface is turned (FrontBoard's display layout monitor), for a desktop
+       window's pointer. -->
+  <key>com.apple.frontboardservices.display-layout-monitor</key><true/>
   <!-- Sync iOS orientation lock with Android (AXSpringBoardServer setOrientationLocked:). -->
   <key>com.apple.accessibility.physicalinteraction.client</key><true/>
   <!-- Let BluetoothManager turn off the guest when Android cannot share the radio. -->

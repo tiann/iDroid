@@ -76,6 +76,13 @@ public class BootStatsTest {
         if (BootStats.macPanelPortrait(null) != null || BootStats.macPanelPortrait("") != null
                 || BootStats.macPanelPortrait("invalid") != null)
             throw new AssertionError("unknown geometry must not force a rotation");
+        // A desktop window is shaped to the running Mac's own display (DesktopWindow.aspect).
+        if (Math.abs(BootStats.macPanelAspect("650x1440@144") - 650f / 1440) > 1e-6f)
+            throw new AssertionError("portrait Mac aspect");
+        if (Math.abs(BootStats.macPanelAspect("2560x1440@109") - 2560f / 1440) > 1e-6f)
+            throw new AssertionError("landscape Mac aspect");
+        if (BootStats.macPanelAspect(null) != 0f || BootStats.macPanelAspect("invalid") != 0f)
+            throw new AssertionError("unknown Mac aspect");
         String portraitBoot = BootStats.resolvePanelSpec("650x1440@144",
                 java.util.Arrays.asList("--panel", "1920x1080@160"));
         if (!Boolean.FALSE.equals(BootStats.macPanelPortrait(portraitBoot)))

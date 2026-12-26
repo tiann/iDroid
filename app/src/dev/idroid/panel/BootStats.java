@@ -192,6 +192,13 @@ final class BootStats {
         return dimensions == null ? null : dimensions[1] > dimensions[0];
     }
 
+    /** Width over height of the effective panel, or 0 until its geometry is known. */
+    static float macPanelAspect(String panelSpec) {
+        int[] dimensions = parsePanelSpec(panelSpec);
+        return dimensions == null || dimensions[0] <= 0 || dimensions[1] <= 0 ? 0f
+                : (float) dimensions[0] / dimensions[1];
+    }
+
     /** Whether macOS is running with a known panel spec different from the next boot's. */
     static boolean macDesktopRestartNeeded(String runningSpec, String effectiveSpec) {
         return runningSpec != null && !runningSpec.equals(effectiveSpec);

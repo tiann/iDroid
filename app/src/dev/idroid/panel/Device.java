@@ -397,7 +397,7 @@ enum Device {
         boolean portrait = external == null && MacOrientation.current(c) == MacOrientation.PORTRAIT;
         return MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
-                dm[0], dm[1], dm[2], portrait);
+                dm[0], dm[1], dm[2], portrait, external != null && DesktopControls.macPortrait(c));
     }
 
     /**

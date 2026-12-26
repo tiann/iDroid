@@ -295,6 +295,65 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   Release modifiers before committing composed text.
   Closing the keyboard restores the previous layout. A manual layout change or loss of
   focus cancels pending text. The regular keyboard remains available without the agent.
+- **Desktop windows (Samsung DeX, Android's desktop on a monitor; `DesktopWindow.java`,
+  `DesktopShape.java`, `DesktopReshape.java`, `DesktopControls.java`).** A desktop window is
+  one on a display not the device's own (DeX or Android's desktop on a monitor); split
+  screen, picture-in-picture and a phone's pop-up windows are not. A free-form window on the
+  device's own screen (a tablet's or a Googlebook's desktop windowing) is not one yet:
+  Android has no public call for a window's mode, and it has not been tried on such a device.
+  Such a window opens in the device's shape (an iPhone portrait, a Mac 16:9, or the running
+  Mac's own display, which a window shaped before macOS started takes once it has) unless the
+  person resized it before; each device keeps its own size (full screen is not taken for
+  one) and its own way up, and a
+  switch to another system from Settings opens a new window in that system's size where the
+  old one was. iOS stays upright in it. The caption holds Home and App Switcher buttons for
+  the iPhone and iPad (the bottom edge's swipes, which a mouse makes badly: a press dragged
+  from the very edge, where the window resizes; App Switcher is Home pressed twice,
+  `PanelView.switcherByHome`, which SpringBoard takes with iOS on its side too, where the
+  quick actions' swipe up from the panel's bottom does nothing; a window shaped to the device is made at
+  least wide enough for them beside the caption's own buttons, `DesktopControls.captionWidth`,
+  so a first one does not hide them behind the handle), an orientation toggle for the iPhone and iPad (Portrait or Landscape, Ctrl+Alt+R; a desktop has no Auto: a turn opens
+  the window again with its picture's width and height swapped, snapped to the device's
+  shape and made smaller to fit the monitor (`DesktopShape.turned`), as an app cannot resize
+  its own window, through `DesktopReshape`'s task; full screen turns in place), one for the
+  Mac's display on a monitor (Portrait or Landscape, `DesktopControls.macPortrait`, apart
+  from Settings' Mac display orientation, which is the device screen's: macOS sets its display
+  as it starts, so one running the other way is offered a restart, else it turns at its next
+  start; `Device.macPanelGeometry`), and a button that opens iDroid's settings for every system. The way chosen is the way the device is
+  held, as iOS and its motion sensors are told; the window follows the app in front: an app
+  that turns iOS's interface on its side or upright turns the window that way for as long as
+  it does (`DesktopShape.follow`, half a second after the turn so an app opening or closing
+  does not), and the picture is turned to stay the right way up whichever side it is on
+  (`DesktopShape.pictureTurns`). A screen that allows only portrait or only landscape (the
+  iPhone's Home Screen, a landscape-only game) holds the device that way: the toggle is
+  greyed with that way's icon and does nothing, and that way becomes the way chosen, as a
+  phone turned for it stays turned, so the next app opens that way up until another is chosen
+  (`DesktopShape.heldTo`). iOS's interface orientation comes from `idroid-installd`
+  (FrontBoardServices' display layout monitor, in a watcher process of its own, to
+  `/dev/idroid-interface-orientation`); what the screen in front allows from
+  `idroid-orientation.dylib` (`guest/panel/Orientation.m`), loaded into SpringBoard, which
+  reads its scene manager's foreground application scenes' supported orientations, or its
+  Home Screen's with none in front, twice a second, to `/dev/idroid-orientation-mask`, which
+  only SpringBoard may open. Both land in the app's home (`InterfaceOrientation.java`,
+  watched through `FolderWatch.java`, as Android keeps one watch a folder per process). Its buttons take no keyboard focus, so no
+  focus outline is drawn on them. A window filling the display hides the caption, so the
+  panel keeps the whole display: the iPhone's and iPad's buttons are then behind a small
+  handle (pulled or clicked open, closing after 5 s unused), at the edge chosen for the
+  Mac's bar (`mac_bar_edge`, top, left or right). An iPhone's or iPad's desktop window does
+  not capture the mouse, which can leave it as from any other window and reach its handle in
+  full screen: over the panel iOS's pointer is put where the cursor is (an absolute
+  position), a press is a touch there and the wheel goes in the mouse's reports without the
+  buttons; that position is turned to iOS's interface, which places an absolute pointer as it
+  is turned (`DesktopShape.pointer`), as is a hovering pen's on the iPhone. A keyboard's dormant mouse is published on its first sample there.
+- **Mac in a desktop window (`MacControls.java`).** The key bar's row moves into the middle
+  of the window's caption where it fits beside the caption's buttons, and back to the
+  pull-down bar where it does not; the pull-down handle and the keyboard button are not
+  shown while it is there. With a physical keyboard connected (any external alphabetic
+  input device, as DeX's configuration may not say), the keys it has are left out of the
+  bar: only 文, Clipboard and ⌥↔⌘ stay. A full-screen window has no caption, so its
+  settings button is on the pull-down bar instead and the panel keeps the whole height.
+  Settings can put the pull-down handle and its bar on the left or right edge instead of the
+  top (`mac_bar_edge`), the bar then a column, clear of a caption.
 - **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo
   and Save. **Full Screen** sends **⌃⌘F** to enter or leave full screen in supported apps.
   These use the foreground Mac app's keyboard shortcuts and its own clipboard.
@@ -336,8 +395,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   termination notifications as devices come and go. Mouse reports carry timestamped relative
   motion, an eight-button mask and both scroll axes. The registry advertises the five
   standard Android button positions, extra positions as observed, and wheel axes
-  reported by the device. The panel never turns mouse input
-  into touches; iOS handles the pointer and clicks.
+  reported by the device. Outside a desktop window (above), the panel never turns mouse
+  input into touches; iOS handles the pointer and clicks.
 - **Stylus.** What an Android stylus means is decided in one place, `PenState` (plain Java,
   `tests/android/PenStateTest.java`); `PanelView` feeds it the pen's samples and carries out
   what it says. Nothing in it is particular to one brand of pen: it reads Android's stylus
@@ -905,7 +964,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
 | `guest/airdrop/` | AirDrop window adapter: collects what the share sheet shares and hands it to Android's Quick Share through `GuestAirDrop` (`scripts/build-installer.sh`) |
 | `guest/maps/` | Maps widget snapshot adapter: MapKit draws in-process so Home Screen widgets are not a black surface (`scripts/build-installer.sh`) |
-| `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`), and what SpringBoard draws on a screen that no iPhone has: the status bar and Dynamic Island in line with the camera hole, the Home Screen's layout and icon editing (`idroid-status-bar.dylib`) (`scripts/build-installer.sh`) |
+| `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`), and what SpringBoard draws on a screen that no iPhone has: the status bar and Dynamic Island in line with the camera hole, the Home Screen's layout and icon editing (`idroid-status-bar.dylib`), and SpringBoard's report of the orientations the screen in front allows (`idroid-orientation.dylib`), all from `scripts/build-installer.sh` |
 | `guest/share/` | IPA share sheet, Install app, and read-only Android folder in Files (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |

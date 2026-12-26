@@ -51,8 +51,10 @@ public class MainActivity extends Activity {
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
+    private DesktopControls desktopControls;  // a desktop monitor's window's controls: settings, orientation
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
+    private InterfaceOrientation interfaceOrientation;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private DisplayManager displayManager;
     private android.os.PowerManager powerManager;
@@ -223,6 +225,11 @@ public class MainActivity extends Activity {
         a.link.key(PanelLink.USAGE_HOME, false);
     }
 
+    /** The system's window, if there is one (DesktopWindow.openAs places the next one where it is). */
+    static Activity window() {
+        return visible == null ? null : visible.get();
+    }
+
     /** Closes this task when Settings shuts down all instances. */
     static void closeTask() {
         MainActivity a = visible == null ? null : visible.get();
@@ -363,9 +370,11 @@ public class MainActivity extends Activity {
         macControls.setOnBarChange(null);
         if (wasBar) macControls.closeBar();
         macControls.releaseAllKeys();
+        if (desktopControls != null) desktopControls.setCenter(null);
         macRoot.removeView(macControls);
         macControls = newMacControls();
         macRoot.addView(macControls);
+        if (desktopControls != null) desktopControls.setCenter(macControls.captionKeys());
         if (wasKeyboard) macControls.setKeyboardOpen(true);
         else if (wasBar) macControls.setBarOpen(true);
         if (external != null) external.refreshState();
@@ -418,6 +427,11 @@ public class MainActivity extends Activity {
             finish();
             return;
         }
+        // A desktop monitor's window of another shape than the device's: opened again shaped.
+        openedSize = savedInstanceState != null ? savedInstanceState.getParcelable("desktop_opened_size")
+                : DesktopWindow.openedSize(this);
+        // Not the watch's window: a task of its own in :watch, opened again as nothing else.
+        if (!(this instanceof WatchActivity) && DesktopWindow.reshape(this, Device.current(this), savedInstanceState)) return;
         displayManager = getSystemService(DisplayManager.class);
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
@@ -460,6 +474,10 @@ public class MainActivity extends Activity {
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         sentVolume = getSharedPreferences("volume", MODE_PRIVATE).getFloat("sent", -1);
         Device device = Device.current(this);
+        // The system this window is (DesktopWindow.left, turned): never the watch's window,
+        // which DesktopWindow neither shapes nor opens again.
+        windowDevice = this instanceof WatchActivity ? null : device;
+        windowOrientation = DesktopControls.orientation(this, device);  // and which way up
         tv = device == Device.TV;
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
@@ -482,6 +500,14 @@ public class MainActivity extends Activity {
         panel = new PanelView(this);
         if (phone) getSharedPreferences("panel", MODE_PRIVATE)
                 .registerOnSharedPreferenceChangeListener(lockPrefChanged);
+        if (!tv && !watch && device != Device.MAC) {
+            interfaceOrientation = new InterfaceOrientation(device.home(this));
+            panel.setInterfaceOrientation(interfaceOrientation);
+            interfaceOrientation.onChange(() -> {
+                volumeHandler.removeCallbacks(followInterface);
+                volumeHandler.postDelayed(followInterface, FOLLOW_DELAY_MS);
+            });
+        }
         if (orientationLock != null) {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
@@ -527,8 +553,13 @@ public class MainActivity extends Activity {
                     android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
             overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
             root.addView(performance, overlayParams);
+            // The main window's desktop controls; the watch's window keeps its own (withControls).
+            desktopControls = new DesktopControls(this, device, root, content, this::desktopOrientationChanged);
+            if (macControls != null) desktopControls.setCenter(macControls.captionKeys());
         }
         setContentView(root);
+        if (desktopControls != null) desktopControls.attached();
+        desktopChanged();
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -583,6 +614,16 @@ public class MainActivity extends Activity {
     private boolean recreatePendingQuickActions;
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
+    /** iOS's Home, from a desktop window's caption (DesktopControls). */
+    void iosHome() {
+        if (panel != null) panel.home();
+    }
+
+    /** iOS's app switcher, from a desktop window's caption (DesktopControls). */
+    void iosAppSwitcher() {
+        if (panel != null) panel.switcherByHome();
+    }
+
     private void backWithoutGesture() {
         if (macControls != null && macControls.isBarOpen()) {
             macControls.closeBar();
@@ -742,6 +783,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyShortcutEvent(KeyEvent e) {
+        if (desktopControls != null && desktopControls.key(e)) return true;
         // Android can offer a chord here instead of dispatchKeyEvent. System-reserved
         // shortcuts that never reach this window remain Android's.
         if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
@@ -750,6 +792,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (desktopControls != null && desktopControls.key(e)) return true;
         if (tv) {
             int code = e.getKeyCode();
             // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
@@ -1059,7 +1102,15 @@ public class MainActivity extends Activity {
         if (c == null) return;
         c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         int hide = hiddenBars();
-        c.hide(hide);
+        // A desktop window's caption holds its controls (DesktopControls): it stays shown, or a
+        // desktop (Samsung DeX) still draws it but reports no room for it. Not on a window filling
+        // the display: there it goes with the other bars, and the controls are behind a handle, so
+        // the panel has the whole display.
+        int caption = desktopControls != null && !DesktopWindow.fillsDisplay(this)
+                ? WindowInsets.Type.captionBar() : 0;
+        c.hide(hide & ~caption);
+        if (caption != 0) c.show(caption);
+        else if (desktopControls != null && DesktopWindow.onDesktop(this)) c.hide(WindowInsets.Type.captionBar());
         if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
         boolean room = leavesRoomAtTop();
         boolean bottomRoom = leavesRoomAtBottom();
@@ -1299,6 +1350,64 @@ public class MainActivity extends Activity {
                 || (macControls != null && (macControls.isBarOpen() || macControls.isBlackedOut()));
         performance.sync(hidden);
     }
+
+    /** The window may have moved onto or off a desktop monitor. */
+    private void desktopChanged() {
+        boolean on = DesktopWindow.onDesktop(this);
+        if (orientationLock != null) orientationLock.setDesktop(on);
+        if (macControls != null) macControls.updateHardwareKeyboard(getResources().getConfiguration());
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean multi, Configuration config) {
+        super.onMultiWindowModeChanged(multi, config);
+        if (panel != null) panel.windowModeChanged();
+        if (desktopControls != null) desktopControls.windowChanged();
+        desktopChanged();
+    }
+
+    /**
+     * How long iOS's interface is to stay turned before a desktop window follows it: past the
+     * half turn of an app opening or closing, so a passing one does not turn the window.
+     */
+    private static final long FOLLOW_DELAY_MS = 500;
+
+    /** iOS's interface was turned: a desktop window follows an app that turned it (DesktopShape.follow). */
+    private final Runnable followInterface = () -> {
+        InterfaceOrientation io = this.interfaceOrientation;
+        Device device = this.windowDevice;
+        if (io == null || device == null || isFinishing() || isDestroyed() || !DesktopWindow.onDesktop(this)) return;
+        DesktopControls.allowed(device, io.allowed());
+        if (!DesktopControls.follow(this, device, io.turns())) {
+            if (desktopControls != null) desktopControls.followed();  // what the screen allows may have changed
+            // The same shape, but the picture may turn in it (landscape left and right, upside down).
+            if (panel != null) panel.desktopOrientationChanged();
+            return;
+        }
+        android.util.Log.i("iDroid", "desktop window follows iOS turned " + io.turns() + ", allowed " + io.allowed());
+        if (desktopControls != null) desktopControls.followed();
+        desktopOrientationChanged();
+    };
+
+    /** The orientation chosen on a desktop monitor (DesktopControls): the picture turns with it. */
+    private void desktopOrientationChanged() {
+        // A window opened again at the new way up's size, where it can be (DesktopWindow.turned).
+        if (windowDevice != null && DesktopWindow.turned(this, windowDevice)) return;
+        if (windowDevice != null) windowOrientation = DesktopControls.orientation(this, windowDevice);
+        if (panel != null) panel.desktopOrientationChanged();
+    }
+
+    @Override
+    public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data,
+            android.view.Menu menu, int deviceId) {
+        super.onProvideKeyboardShortcuts(data, menu, deviceId);
+        if (desktopControls == null || !DesktopControls.turns(Device.current(this)) || !DesktopWindow.onDesktop(this)) return;
+        android.view.KeyboardShortcutGroup g = new android.view.KeyboardShortcutGroup(getString(R.string.desktop_orientation_title));
+        g.addItem(new android.view.KeyboardShortcutInfo(getString(R.string.desktop_orientation_shortcut),
+                KeyEvent.KEYCODE_R, KeyEvent.META_CTRL_ON | KeyEvent.META_ALT_ON));
+        data.add(g);
+    }
+
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
@@ -1338,9 +1447,16 @@ public class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
+        if (desktopControls != null) {
+            desktopControls.windowChanged();  // it may have moved display
+            applyImmersiveMode();  // or come to fill it, or stopped: the caption with it
+        }
+        if (panel != null) panel.windowModeChanged();
+        desktopChanged();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
+            if (desktopControls != null) desktopControls.densityChanged();
             if (watchCase != null) watchCase.onDensityChanged();
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }
@@ -1451,6 +1567,7 @@ public class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putBoolean("pin_attempted", pinAttemptedThisVisit);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
+        if (openedSize != null) out.putParcelable("desktop_opened_size", openedSize);
     }
 
     @Override
@@ -1526,6 +1643,7 @@ public class MainActivity extends Activity {
         registerLockReceiver();
         refreshPowerState();
         if (orientationLock != null) orientationLock.start();
+        if (interfaceOrientation != null) interfaceOrientation.start();
         android.view.Display startDisplay = currentDisplay();
         lastDisplayRotationState = displayRotationState(startDisplay);
         if (panel != null && !mac && !watch) panel.syncRotation();
@@ -1576,8 +1694,12 @@ public class MainActivity extends Activity {
             if (Device.current(app) == Device.MAC) {
                 IosFiles.rootsChanged(app);
                 runOnUiThread(() -> {
-                    if (link == startLink && !startLink.stopped() && !isFinishing() && !isDestroyed())
+                    if (link == startLink && !startLink.stopped() && !isFinishing() && !isDestroyed()) {
                         syncGuestDisplay();
+                        // A desktop window shaped before macOS chose its display: shaped to it now.
+                        if (windowDevice == Device.MAC && DesktopWindow.wrongWay(this, Device.MAC))
+                            desktopOrientationChanged();
+                    }
                 });
             }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
@@ -1866,9 +1988,23 @@ public class MainActivity extends Activity {
         panel.setLink(link);
     }
 
+    /**
+     * The system this activity shows, as chosen when it was created: a switch chooses the next
+     * before this window stops, whose size is still this one's.
+     */
+    private Device windowDevice;
+    /** Which way up this window shows it (DesktopControls), turned in place or not at all since. */
+    private int windowOrientation;
+    /**
+     * The size this window opened at, as the system gave it (DesktopWindow.left compares); its
+     * own, not shared: the next system's window opens before this one stops (openAs).
+     */
+    private android.graphics.Point openedSize;
+
     @Override
     protected void onStop() {
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
+        if (windowDevice != null) DesktopWindow.left(this, windowDevice, windowOrientation, openedSize);
         started = false;
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
@@ -1887,12 +2023,14 @@ public class MainActivity extends Activity {
         if (macControls != null) macControls.releaseAllKeys();
         volumeKeys.cancel();
         if (motionLink != null) { motionLink.release(); motionLink = null; }
-        LocationLink.stop(this);
-        CellularLink.stop();
+        LocationLink.stopFor(this);
+        CellularLink.stopFor(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (Build.VERSION.SDK_INT >= 29) unregisterThermalListener();
         lastDisplayRotationState = -1;
         if (orientationLock != null) orientationLock.stop();
+        if (interfaceOrientation != null) interfaceOrientation.stop();
+        volumeHandler.removeCallbacks(followInterface);
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
@@ -1942,6 +2080,7 @@ public class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         if (keyCapture != null) { keyCapture.stop(); keyCapture = null; }
         if (batteryDialog != null) { batteryDialog.dismiss(); batteryDialog = null; }
+        if (desktopControls != null) desktopControls.detach();
         if (mac && isFinishing()) ExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }

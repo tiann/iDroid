@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- Which way up an iPhone or iPad is held on a desktop monitor (DesktopControls): the
+         window's caption bar, Ctrl+Alt+R. -->
+    <string name="desktop_orientation_title">Orientation</string>
+    <string name="desktop_orientation_portrait">Portrait</string>
+    <string name="desktop_orientation_landscape">Landscape</string>
+    <string name="desktop_orientation_now">Orientation: %1$s</string>
+    <string name="desktop_orientation_turn">Orientation: %1$s. Click for %2$s</string>
+    <string name="desktop_orientation_held">Orientation: %1$s, held by the app on screen</string>
+    <!-- iOS's Home, in an iPhone's or iPad's desktop window caption (with nav_switcher beside it):
+         a mouse cannot easily make the swipe up from the bottom edge, where the window resizes. -->
+    <string name="desktop_home">Home</string>
+    <!-- The window's caption bar on a desktop monitor opens iDroid's settings. -->
+    <string name="desktop_settings">iDroid settings</string>
+    <!-- The pull-down handle over a full-screen iPhone or iPad window, for the controls above. -->
+    <string name="desktop_controls_handle">Window controls</string>
+    <string name="desktop_orientation_shortcut">Switch between Portrait and Landscape</string>
+    <!-- A Mac's display chosen Portrait or Landscape in its desktop window's caption while macOS
+         runs the other way: macOS sets its display as it starts (%1$s: desktop_orientation_portrait
+         or _landscape). -->
+    <string name="desktop_mac_restart_title">Restart macOS in %1$s?</string>
+    <string name="desktop_mac_restart_body">macOS sets up its display when it starts. Restart it now to turn it, or it turns the next time it starts. Unsaved work in macOS will be lost.</string>
+    <string name="desktop_mac_restart_now">Restart</string>
+    <string name="desktop_mac_restart_later">Later</string>
+</resources>

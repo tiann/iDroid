@@ -33,6 +33,10 @@
 //
 // And it keeps iOS's orientation lock in step with Android's auto-rotate (OrientationLockSync.java):
 // it reports the lock to /dev/idroid-orientation-lock and sets it on the app's 'R' and 'r'.
+//
+// It also reports which way iOS's interface is turned (FrontBoard's display layout) to
+// /dev/idroid-interface-orientation, which the app places a desktop window's pointer by
+// (InterfaceOrientation.java): iOS places an absolute pointer as its interface is turned.
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <crt_externs.h>
@@ -78,6 +82,22 @@ extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buf
 - (BOOL)showNotificationCenter:(BOOL)show;
 - (BOOL)isOrientationLocked;
 - (void)setOrientationLocked:(BOOL)locked;
+@end
+
+// FrontBoardServices' display layout monitor (loaded at run time; not in the SDK).
+@interface IDroidDisplayLayout : NSObject
+- (long)interfaceOrientation;
+@end
+
+@interface IDroidDisplayLayoutMonitorConfiguration : NSObject
++ (instancetype)configurationForDefaultMainDisplayMonitor;
+- (void)setTransitionHandler:(void (^)(id monitor, IDroidDisplayLayout *layout, id context))handler;
+@end
+
+@interface IDroidDisplayLayoutMonitor : NSObject
++ (instancetype)monitorWithConfiguration:(IDroidDisplayLayoutMonitorConfiguration *)configuration;
+- (IDroidDisplayLayout *)currentLayout;
+- (void)invalidate;
 @end
 
 @interface MCMContainer : NSObject
@@ -210,6 +230,111 @@ static void watchOrientationLock(void) {
   });
 }
 
+static dispatch_queue_t interfaceOrientationQueue(void) {
+  static dispatch_queue_t q;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    q = dispatch_queue_create("dev.idroid.interface-orientation", DISPATCH_QUEUE_SERIAL);
+  });
+  return q;
+}
+
+static long gLastInterfaceOrientation;  // on interfaceOrientationQueue: what the host was told
+
+// "1\n" to "4\n" (UIInterfaceOrientation), when it changes.
+static void reportInterfaceOrientation(long orientation) {
+  dispatch_async(interfaceOrientationQueue(), ^{
+    if (orientation < 1 || orientation > 4 || orientation == gLastInterfaceOrientation) return;
+    int fd = open("/dev/idroid-interface-orientation", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+      NSLog(@"interface-orientation: %s", strerror(errno));
+      return;
+    }
+    char val[3] = {(char)('0' + orientation), '\n', 0};
+    ssize_t n = write(fd, val, 2);
+    int err = errno;
+    close(fd);
+    if (n != 2) {
+      NSLog(@"interface-orientation write: %s", strerror(err));
+      return;
+    }
+    gLastInterfaceOrientation = orientation;
+  });
+}
+
+// FrontBoard's layout monitor waits for its first layout on the main queue, and this daemon's
+// main thread waits on the inbox: so it runs in a process of its own (this program with
+// kInterfaceOrientationWatcher), on that process's main run loop. SpringBoard answers it only
+// once it has started, so the watcher is started when the Home Screen is up, and anew after a
+// respring. It also reads the current layout every half second, in case a change came while
+// it was connecting.
+static const char kInterfaceOrientationWatcher[] = "--interface-orientation";
+
+// A layout's interface orientation (UIInterfaceOrientation), or 0 for none. A layout leaves it
+// unknown while nothing in it turns (an iPhone's Home Screen), which is upright.
+static long layoutOrientation(IDroidDisplayLayout *layout) {
+  if (![layout respondsToSelector:@selector(interfaceOrientation)]) return 0;
+  long orientation = [layout interfaceOrientation];
+  return orientation == 0 ? 1 : orientation;
+}
+
+static int interfaceOrientationWatcher(void) {
+  dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
+  Class configClass = NSClassFromString(@"FBSDisplayLayoutMonitorConfiguration");
+  Class monitorClass = NSClassFromString(@"FBSDisplayLayoutMonitor");
+  if (![configClass respondsToSelector:@selector(configurationForDefaultMainDisplayMonitor)] ||
+      ![monitorClass respondsToSelector:@selector(monitorWithConfiguration:)]) {
+    NSLog(@"interface-orientation: no display layout monitor");
+    return 1;
+  }
+  IDroidDisplayLayoutMonitorConfiguration *config = [configClass configurationForDefaultMainDisplayMonitor];
+  if ([config respondsToSelector:@selector(setTransitionHandler:)]) {
+    [config setTransitionHandler:^(id monitor, IDroidDisplayLayout *layout, id context) {
+      (void)monitor;
+      (void)context;
+      reportInterfaceOrientation(layoutOrientation(layout));
+    }];
+  }
+  static IDroidDisplayLayoutMonitor *monitor;  // for as long as the watcher runs
+  monitor = [monitorClass monitorWithConfiguration:config];
+  if (!monitor) {
+    NSLog(@"interface-orientation: the monitor did not start");
+    return 1;
+  }
+  CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(
+      NULL, CFAbsoluteTimeGetCurrent(), 0.5, 0, 0, ^(CFRunLoopTimerRef t) {
+        (void)t;
+        @autoreleasepool {
+          IDroidDisplayLayout *layout = [monitor respondsToSelector:@selector(currentLayout)] ? [monitor currentLayout] : nil;
+          reportInterfaceOrientation(layoutOrientation(layout));
+        }
+      });
+  CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+  CFRunLoopRun();
+  return 0;
+}
+
+static pid_t gInterfaceOrientationWatcher;  // on interfaceOrientationQueue
+
+// A new watcher, for a SpringBoard that has started (the one before, if any, ended).
+static void monitorInterfaceOrientation(void) {
+  dispatch_async(interfaceOrientationQueue(), ^{
+    if (gInterfaceOrientationWatcher > 0) {
+      kill(gInterfaceOrientationWatcher, SIGKILL);
+      while (waitpid(gInterfaceOrientationWatcher, NULL, 0) < 0 && errno == EINTR) {}
+      gInterfaceOrientationWatcher = 0;
+    }
+    char *argv[] = {(char *)kSelf, (char *)kInterfaceOrientationWatcher, NULL};
+    pid_t pid;
+    int err = posix_spawn(&pid, kSelf, NULL, NULL, argv, *_NSGetEnviron());
+    if (err != 0) {
+      NSLog(@"interface-orientation watcher: %s", strerror(err));
+      return;
+    }
+    gInterfaceOrientationWatcher = pid;
+  });
+}
+
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
 // appear by its name).
 static void watchHome(void) {
@@ -231,6 +356,7 @@ static void watchHome(void) {
         gSpringBoardReady = YES;
         publishOrientationLock(YES);  // a new SpringBoard: what it has now
       });
+      monitorInterfaceOrientation();
     }
   });
 }
@@ -1707,6 +1833,9 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
   }
+  if (argc == 2 && strcmp(argv[1], kInterfaceOrientationWatcher) == 0) {
+    @autoreleasepool { return interfaceOrientationWatcher(); }
+  }
   @autoreleasepool {
     int enabled = 0;
     size_t size = sizeof enabled;
@@ -1716,6 +1845,7 @@ int main(int argc, char **argv) {
     gBootOrientationPending = access(kHomeReady, F_OK) != 0 && errno == ENOENT;
     watchControls();
     watchOrientationLock();
+    if (access(kHomeReady, F_OK) == 0) monitorInterfaceOrientation();  // a daemon restart
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     if (packagesEnabled) watchPkgService();
     else unlink(kPkgSock);  // a socket left by an earlier boot

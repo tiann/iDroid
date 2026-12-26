@@ -57,10 +57,12 @@ final class OrientationLockSync {
     private final Runnable resyncOrientation;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ContentObserver settingsObserver;
-    private FileObserver fileObserver;
+    private FolderWatch.Listener fileListener;
+    private File watchedDir;
     private Runnable pendingPushTask;
     private Runnable reconcileTask;
     private boolean started;
+    private volatile boolean desktop;
 
     /**
      * `orientationSettled` says whether SpringBoard has been shown the panel's orientation
@@ -96,7 +98,6 @@ final class OrientationLockSync {
         return initialRequestedOrientation();
     }
 
-    @SuppressWarnings("deprecation")  // FileObserver(File, int) requires API 29
     void start() {
         Uri uri = Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION);
         File dir = device.home(app);
@@ -108,34 +109,36 @@ final class OrientationLockSync {
                 onAndroidSettingChanged();
             }
         };
-        FileObserver fo = new FileObserver(dir.getPath(), FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
-            @Override
-            public void onEvent(int event, String path) {
-                if (FILE_NAME.equals(path)) onGuestFileChanged();
-            }
+        FolderWatch.Listener fo = (event, name) -> {
+            if (FILE_NAME.equals(name) && (event & (FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO)) != 0)
+                onGuestFileChanged();
         };
 
         synchronized (STATE_LOCK) {
             if (started) return;
             started = true;
             settingsObserver = so;
-            fileObserver = fo;
+            fileListener = fo;
+            watchedDir = dir;
         }
         if (uri != null) {
             app.getContentResolver().registerContentObserver(uri, false, so);
         }
-        fo.startWatching();
+        FolderWatch.add(dir, fo);
     }
 
     void stop() {
         ContentObserver so;
-        FileObserver fo;
+        FolderWatch.Listener fo;
+        File dir;
         synchronized (STATE_LOCK) {
             started = false;
             so = settingsObserver;
             settingsObserver = null;
-            fo = fileObserver;
-            fileObserver = null;
+            fo = fileListener;
+            fileListener = null;
+            dir = watchedDir;
+            watchedDir = null;
             if (pendingPushTask != null && sharedState != null) {
                 sharedState.onPushFailed();  // sent again on the next start
             }
@@ -143,7 +146,7 @@ final class OrientationLockSync {
             cancelReconcileLocked();
         }
         if (so != null) app.getContentResolver().unregisterContentObserver(so);
-        if (fo != null) fo.stopWatching();
+        if (fo != null) FolderWatch.remove(dir, fo);
     }
 
     /** After Kernel.boot: `fresh` when this process booted a new system just now. */
@@ -409,7 +412,19 @@ final class OrientationLockSync {
         }
     }
 
+    /**
+     * Whether the panel is in a window on a desktop monitor, where the phone's rotation lock does
+     * not apply: the way up is the one chosen in the window's caption (DesktopControls), so iOS is
+     * told unlocked there. Called on the main thread.
+     */
+    void setDesktop(boolean onDesktop) {
+        if (desktop == onDesktop) return;
+        desktop = onDesktop;
+        onAndroidSettingChanged();
+    }
+
     private boolean readAndroidLocked() {
+        if (desktop) return false;
         return Settings.System.getInt(app.getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 0) == 0;
     }
 

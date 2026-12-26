@@ -110,6 +110,14 @@ public final class MacDesktopTest {
                 "900x1440@144", "portrait on local display");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300, true)),
                 "2560x1440@300", "external display overrides portrait");
+        // A desktop window's own choice turns a monitor's (DesktopControls.macPortrait), which
+        // the device screen's portrait setting does not.
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300, false, true)),
+                "1440x2560@300", "monitor portrait from the desktop window");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320, false, true)),
+                "1440x900@144", "the desktop window's choice is the monitor's only");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, true, 1440, 3840, 2160, 300, false, true)),
+                "1920x1080@160", "Desktop overrides the monitor's portrait");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, 1440, 1800, 2880, 320, true)),
                 "1920x1080@160", "Desktop overrides portrait");
         // Chooser deduplication and selection on different display sizes

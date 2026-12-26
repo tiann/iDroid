@@ -76,6 +76,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
   guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m -o "$O/idroid-status-bar.dylib"
 codesign -f -s - "$O/idroid-status-bar.dylib"
 
+# SpringBoard's report of the orientations the screen in front allows (desktop windows).
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall -Werror -fobjc-arc \
+  -dynamiclib -install_name /usr/libexec/idroid-orientation.dylib -framework Foundation -framework UIKit \
+  guest/panel/Orientation.m -o "$O/idroid-orientation.dylib"
+codesign -f -s - "$O/idroid-orientation.dylib"
+
 # User-session input source for the Mac key bar.
 xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
   -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \

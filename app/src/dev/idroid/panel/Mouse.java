@@ -24,9 +24,13 @@ final class Mouse {
                     d.getSources())) continue;
             int source = d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
                     ? InputDevice.SOURCE_MOUSE_RELATIVE : InputDevice.SOURCE_MOUSE;
+            // A touchpad has no wheel's axes, but scrolls both ways with two fingers
+            // (PanelView.touchpadGesture). iOS is told of its wheel from the start: the kernel
+            // keeps the device iOS first matched while only its flags change, a wheel included.
+            boolean pad = MouseState.touchpad(d.getSources());
             result.add(new MouseState.Device(id, d.getVendorId(), d.getProductId(), d.getDescriptor(), d.getName(),
-                    d.getKeyboardType(), d.getMotionRange(MotionEvent.AXIS_VSCROLL, source) != null,
-                    d.getMotionRange(MotionEvent.AXIS_HSCROLL, source) != null));
+                    d.getKeyboardType(), pad || d.getMotionRange(MotionEvent.AXIS_VSCROLL, source) != null,
+                    pad || d.getMotionRange(MotionEvent.AXIS_HSCROLL, source) != null));
         }
         return result;
     }
@@ -39,8 +43,17 @@ final class Mouse {
     /** Do not sum a batch. Each hardware sample has its own time and axes, including
      * relative axes that some hosts provide along with an absolute cursor position. */
     static void samples(MouseState state, int slot, MotionEvent e, boolean captured) {
+        samples(state, slot, e, captured, true);
+    }
+
+    /**
+     * withButtons false: the sample's buttons are left out (a desktop window's uncaptured
+     * mouse, whose presses are touches: PanelView.desktopPointer).
+     */
+    static void samples(MouseState state, int slot, MotionEvent e, boolean captured, boolean withButtons) {
         boolean relative = captured || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
-        int action = e.getActionMasked(), button = e.getActionButton(), buttons = e.getButtonState();
+        int action = e.getActionMasked();
+        int button = withButtons ? e.getActionButton() : 0, buttons = withButtons ? e.getButtonState() : 0;
         for (int h = 0; h < e.getHistorySize(); h++) {
             state.sample(PanelView.timeOf(e, h), slot, action, button, buttons, relative,
                     e.getHistoricalX(h), e.getHistoricalY(h), e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, h),

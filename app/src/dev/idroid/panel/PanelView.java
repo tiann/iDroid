@@ -193,6 +193,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
+    // guarded by lock: the way iOS is told the device is held, quarterTurns but where a desktop
+    // window is turned for the front app (heldQuarterTurns)
+    private int heldTurns;
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
     private int externalWidth, externalHeight;  // guarded by lock
@@ -387,6 +390,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 : device == Device.PHONE || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
         penMouse = pen.mouse();
         pencil = pen.pencil();
+        // The panel takes focus to capture a mouse; with a keyboard attached Android would ring
+        // it with its default focus highlight, a line around iOS's picture (desktop windows).
+        if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
         int slop = ViewConfiguration.get(context).getScaledTouchSlop();
         remote = device == Device.TV
                 ? new TvRemote(slop, TvRemote.SURFACE_DP * getResources().getDisplayMetrics().density) : null;
@@ -433,6 +439,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             padZoomPrefs.registerOnSharedPreferenceChangeListener(padZoomChanged);
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
+        refreshDesktop();
         if (requestedHz > 0) applyRateNow();
     }
 
@@ -482,7 +489,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int q;
         synchronized (lock) {
             this.link = link;
-            q = quarterTurns;
+            q = heldTurns;
         }
         if (link != null) link.setDisplayQuarterTurns(q);
         onConnection(link, 0);
@@ -607,6 +614,47 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // Large displays can ignore the activity orientation request. Keep frames, touch
     // coordinates and sensor reports in the same orientation even in a wide window.
+    /** The orientation chosen on a desktop monitor changed (DesktopControls). */
+    void desktopOrientationChanged() {
+        cancelTouches();
+        syncRotation();
+    }
+
+    /** The window may have moved display, or come to fill it, or stopped. */
+    void windowModeChanged() {
+        if (refreshDesktop()) {
+            cancelTouches();
+            syncRotation();  // the way chosen in its caption holds there, the display's elsewhere
+        }
+        updateMouseCapture();  // a desktop window's mouse is not captured
+    }
+
+    /**
+     * In a desktop window (DesktopWindow.onDesktop), where the caption's orientation holds;
+     * elsewhere the display's rotation holds. Kept, as working it out reads the configuration.
+     */
+    private boolean desktop;
+
+    /** Works out desktop again: whether it changed. */
+    private boolean refreshDesktop() {
+        Context c = getContext();
+        boolean now = c instanceof android.app.Activity && DesktopWindow.onDesktop((android.app.Activity) c);
+        if (now == desktop) return false;
+        desktop = now;
+        if (desktop && zoomButton != null) {
+            // A desktop window has no zoom of its own (no button, two fingers are iPadOS's):
+            // the window is sized instead. A view magnified before comes back whole.
+            zooming = false;
+            synchronized (lock) {
+                zoom = 1f;
+                zoomX = zoomY = 0.5f;
+            }
+            draw();
+        }
+        refreshControls();
+        return true;
+    }
+
     void setPortraitLocked(boolean locked) {
         if (portraitLocked == locked) return;
         cancelTouches();
@@ -614,10 +662,31 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
+    /**
+     * The way the device is held, as iOS is told, for a picture turned q: a desktop window's is
+     * the way chosen in its caption even while it is turned for the front app (DesktopShape.follow),
+     * so iOS turns back the way chosen once an app lets it; elsewhere the picture's.
+     */
+    private int heldQuarterTurns(int q, int width, int height) {
+        if (desktop && width > 0 && height > 0 && !watch && !mac && !homeView && remote == null && !portraitLocked)
+            return DesktopShape.turns(DesktopControls.held(getContext()));
+        return q;
+    }
+
     private int displayQuarterTurns(int width, int height) {
         int q = 0;
         if (!watch && !mac && !homeView && remote == null && !portraitLocked) {
             Display d = getDisplay();
+            // A desktop window (DesktopWindow.onDesktop: Samsung DeX, or Android's desktop on a
+            // monitor) never turns with the display: its window is shaped by hand, the device is
+            // held the way the window is, upright in a tall one, on its side in a wide one, not as
+            // a phone turned on its side because the monitor is wide.
+            // The way chosen in its caption (DesktopControls) holds over the window's shape.
+            if (desktop && width > 0 && height > 0) {
+                InterfaceOrientation io = interfaceOrientation;
+                return DesktopShape.pictureTurns(DesktopControls.orientation(getContext()),
+                        io == null ? -1 : io.turns());
+            }
             int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
             q = rot & 3;
             boolean naturalLandscape = false;
@@ -683,7 +752,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private void updateControls() {
         if (zoomButton != null) {
-            int visibility = !failed && showsIos() ? VISIBLE : INVISIBLE;
+            int visibility = !failed && showsIos() && !desktop ? VISIBLE : INVISIBLE;
             if (zoomButton.getVisibility() != visibility) {
                 zoomButton.setVisibility(visibility);
                 // The SurfaceView left a hole across the whole window at startup.
@@ -917,6 +986,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** The panel's rectangle, centered in the view. */
     private void layoutScreen(int width, int height) {
         int q = displayQuarterTurns(width, height);
+        int held = heldQuarterTurns(q, width, height);
         float aspect = defaultAspect;
         int panelWidth = 0, panelHeight = 0;
         long hostSize = 0;  // the host's, where the layout is made for it
@@ -997,6 +1067,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             // Readers must see the transform and its fitted rectangle together.
             quarterTurns = q;
+            heldTurns = held;
             target = link;
             screen.set(l, t, r, b);
             layoutWidth = width;
@@ -1005,7 +1076,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             outline.rewind();
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
-        if (target != null) target.setDisplayQuarterTurns(q);
+        if (target != null) target.setDisplayQuarterTurns(held);
         pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
@@ -2047,7 +2118,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;
-            synchronized (lock) { q = quarterTurns; }
+            synchronized (lock) { q = heldTurns; }
             source.setDisplayQuarterTurns(q);
             postDelayed(next, readyAtLatest);
         }
@@ -2328,6 +2399,26 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         slots.backEnd(commit);
     }
 
+    /** Between the two presses of switcherByHome(), well inside SpringBoard's double press. */
+    private static final long HOME_DOUBLE_PRESS_MS = 120;
+
+    /**
+     * iOS's app switcher by pressing Home twice, which SpringBoard takes in any orientation and
+     * which closes the switcher again when it is open. appSwitcher()'s swipe comes up from the
+     * panel's bottom edge, which is the side of iOS's interface while it is on its side, where
+     * it does nothing: a desktop window's caption (DesktopControls) is used in either.
+     */
+    void switcherByHome() {
+        if (!showsIos() || remote != null) return;
+        link.key(PanelLink.USAGE_HOME, true);
+        link.key(PanelLink.USAGE_HOME, false);
+        postDelayed(() -> {
+            if (!showsIos()) return;
+            link.key(PanelLink.USAGE_HOME, true);
+            link.key(PanelLink.USAGE_HOME, false);
+        }, HOME_DOUBLE_PRESS_MS);
+    }
+
     void appSwitcher() {
         if (!showsIos() || !slots.isEmpty()) return;
         endFling();
@@ -2552,6 +2643,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /**
      * iOS's pointer to where the pen is over the panel (an absolute position, turned as touches
      * are), with `buttons` held: an iPhone's pointer follows a hovering pen as it does a mouse.
+     * In a desktop window it is turned to iOS's interface, as the mouse's is (desktopPointer).
      */
     private void penPointer(MotionEvent e, int i, int buttons) {
         float px = e.getX(i), py = e.getY(i);
@@ -2565,14 +2657,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             v = clamp01((py - screen.top) / sh);
             q = quarterTurns & 3;
         }
-        float x, y;
-        switch (q) {
-            case 1:  x = 1f - v; y = u;      break;
-            case 2:  x = 1f - u; y = 1f - v; break;
-            case 3:  x = v;      y = 1f - u; break;
-            default: x = u;      y = v;      break;
-        }
-        link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, x, y);
+        InterfaceOrientation io = interfaceOrientation;
+        // Elsewhere an interface turn of 0: turned by the picture's turn alone, as touches are.
+        DesktopShape.pointer(u, v, q, uncapturedDesktop() ? (io == null ? -1 : io.turns()) : 0, penPoint);
+        link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, penPoint[0], penPoint[1]);
     }
 
     private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, int buttons) {
@@ -2597,6 +2685,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent e) {
+        if (!watch && !mac && touchpadGesture(e)) return true;
+        if (desktopMouse(e)) return desktopPointer(e);
         if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         int action = e.getActionMasked();
         if ((pencil || penMouse) && e.getPointerCount() > 0 && isStylus(e, 0)
@@ -2744,6 +2834,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (!watch && !mac && touchpadGesture(e)) return true;
+        if (desktopMouse(e)) return desktopPointer(e);
         if (remote != null) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -2891,8 +2983,207 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.mouseReport(nanos, slot, buttons, dx, dy, sx, sy);
     }
 
+    /** Dp a touchpad's two fingers move for one wheel unit of iOS's scrolling (touchpadGesture). */
+    private static final float TOUCHPAD_DP_PER_WHEEL = 10f;
+    /** A swipe of three fingers or more: Android's classification 4, not in the SDK's API. */
+    private static final int CLASSIFICATION_MULTI_FINGER_SWIPE = 4;
+    private float gestureX, gestureY;  // touchpadGesture's last place of the gesture's finger, on the UI thread
+
+    /**
+     * A touchpad's gesture (Android 14+: a laptop's trackpad, Samsung DeX's phone used as a
+     * touchpad). Android gives its two-finger swipe as a finger of its own dragged the way the
+     * content goes (CLASSIFICATION_TWO_FINGER_SWIPE), as it would be on a touch screen: taken as
+     * a touch, it dragged iOS's screen (a swipe on the home screen opened Today View) instead of
+     * scrolling. It is iOS's wheel instead, under the pointer, by the finger's movement. A pinch,
+     * which a mouse has no equivalent of, is Android's two fingers of its own on iOS's screen
+     * (pinching around the pointer); a swipe of three fingers or more is multiFingerSwipe's.
+     */
+    private boolean touchpadGesture(MotionEvent e) {
+        if (Build.VERSION.SDK_INT < 34) return false;
+        int kind = e.getClassification();
+        if (kind != MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE && kind != MotionEvent.CLASSIFICATION_PINCH
+                && kind != CLASSIFICATION_MULTI_FINGER_SWIPE) return false;
+        if (kind == MotionEvent.CLASSIFICATION_PINCH) {
+            if (link != null) sendContacts(e);
+            return true;
+        }
+        if (kind == CLASSIFICATION_MULTI_FINGER_SWIPE) {
+            if (link != null) multiFingerSwipe(e);
+            return true;
+        }
+        if (kind != MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE || link == null || !mice.active()) return true;
+        int slot = mouseSlot(e.getDeviceId());
+        if (slot < 0 || e.getPointerCount() < 1) return true;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            gestureX = e.getX();
+            gestureY = e.getY();
+            return true;
+        }
+        if (action != MotionEvent.ACTION_MOVE) return true;
+        // The finger goes the way the content does (Android's own setting for the touchpad's
+        // direction included). iOS's wheel, turned by natural scrolling (on by default), takes
+        // the content up for VSCROLL down (negative) and left for HSCROLL right (positive).
+        float perDp = 1f / (TOUCHPAD_DP_PER_WHEEL * getResources().getDisplayMetrics().density);
+        for (int h = 0; h <= e.getHistorySize(); h++) {
+            boolean last = h == e.getHistorySize();
+            float x = last ? e.getX() : e.getHistoricalX(h), y = last ? e.getY() : e.getHistoricalY(h);
+            float dx = x - gestureX, dy = y - gestureY;
+            gestureX = x;
+            gestureY = y;
+            if (dx == 0 && dy == 0) continue;
+            mice.sample(last ? timeOf(e) : timeOf(e, h), slot, MotionEvent.ACTION_SCROLL, 0, 0, false,
+                    x, y, 0, 0, dx * perDp, -dy * perDp);
+        }
+        return true;
+    }
+
+    /** Fingers, and dp between them, of multiFingerSwipe's touches. */
+    private static final int SWIPE_FINGERS = 4;
+    private static final float SWIPE_SPREAD_DP = 40f;
+
+    /**
+     * A touchpad's swipe of three fingers or more, which Android gives as one finger of its own
+     * (CLASSIFICATION_MULTI_FINGER_SWIPE) where the system has not taken it: four fingers on
+     * iOS's screen, side by side, moving with it. iPadOS takes those as its trackpad takes three
+     * (up: Home or, held, the App Switcher; sideways: the next app), where three fingers on its
+     * screen would undo or redo.
+     */
+    private void multiFingerSwipe(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
+                && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return;
+        float spread = SWIPE_SPREAD_DP * getResources().getDisplayMetrics().density;
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[SWIPE_FINGERS];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[SWIPE_FINGERS];
+        for (int i = 0; i < SWIPE_FINGERS; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = e.getX() + (i - (SWIPE_FINGERS - 1) / 2f) * spread;
+            coords[i].y = e.getY() + (i == 0 || i == SWIPE_FINGERS - 1 ? spread / 3 : 0);  // a hand's arc
+        }
+        if (action == MotionEvent.ACTION_DOWN) {
+            for (int n = 1; n <= SWIPE_FINGERS; n++)
+                touches(e, n == 1 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_POINTER_DOWN, n - 1, n, props, coords);
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            touches(e, MotionEvent.ACTION_MOVE, 0, SWIPE_FINGERS, props, coords);
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            touches(e, MotionEvent.ACTION_CANCEL, 0, SWIPE_FINGERS, props, coords);
+        } else {
+            for (int n = SWIPE_FINGERS; n >= 1; n--)
+                touches(e, n == 1 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_POINTER_UP, n - 1, n, props, coords);
+        }
+    }
+
+    /** sendContacts for the first count of multiFingerSwipe's fingers, index the one acting. */
+    private void touches(MotionEvent from, int action, int index, int count,
+                         MotionEvent.PointerProperties[] props, MotionEvent.PointerCoords[] coords) {
+        int masked = action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP
+                ? action | index << MotionEvent.ACTION_POINTER_INDEX_SHIFT : action;
+        MotionEvent t = MotionEvent.obtain(from.getDownTime(), from.getEventTime(), masked, count, props, coords,
+                0, 0, 1f, 1f, from.getDeviceId(), 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        sendContacts(t);
+        t.recycle();
+    }
+
+    /** An iPhone's or iPad's desktop window (desktop), whose mouse is not captured (desktopMouse). */
+    private boolean uncapturedDesktop() {
+        return desktop && !watch && !mac && !homeView && remote == null;
+    }
+
+    /** Which way iOS's interface is turned (MainActivity's; null where it is not watched). */
+    private volatile InterfaceOrientation interfaceOrientation;
+    private final float[] desktopPoint = new float[2];  // desktopPointer's, on the UI thread
+    private final float[] penPoint = new float[2];  // penPointer's, on the UI thread
+
+    void setInterfaceOrientation(InterfaceOrientation io) {
+        interfaceOrientation = io;
+    }
+
+    /**
+     * A mouse over an iPhone's or iPad's desktop window (desktop). Such a window is one among
+     * others, so its mouse is not captured: it must be able to leave the window, and reach the
+     * window's own controls (the full-screen handle included).
+     */
+    private boolean desktopMouse(MotionEvent e) {
+        if (!uncapturedDesktop() || hasPointerCapture() || !isMouseEvent(e)) return false;
+        mice.noticed(e.getDeviceId());  // a keyboard's dormant mouse is published on its first real sample
+        return true;
+    }
+
+    /**
+     * The uncaptured mouse of a desktop window: iOS's pointer goes where Android's cursor is
+     * over the panel, so it carries on from where the cursor comes in. The position is absolute;
+     * unlike a touch's, it is turned not to the upright panel but to iOS's interface, which
+     * places an absolute pointer as it is turned (DesktopShape.pointer, by what idroid-installd
+     * reports: InterfaceOrientation). A press, its drag and release are a touch there (an iPhone
+     * takes a click at an absolute position for a long press); the wheel is iOS's, under the
+     * pointer, without the buttons, which are the touch's.
+     */
+    private boolean desktopPointer(MotionEvent e) {
+        if (link == null) return true;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL) {
+            if (!mice.active()) return true;
+            int slot = mouseSlot(e.getDeviceId());
+            if (slot >= 0) Mouse.samples(mice, slot, e, false, false);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN)
+            desktopButtonPress = (e.getButtonState() & MotionEvent.BUTTON_PRIMARY) == 0 && otherButtons(e) != 0;
+        if (desktopButtonPress && action != MotionEvent.ACTION_HOVER_MOVE && action != MotionEvent.ACTION_HOVER_ENTER
+                && action != MotionEvent.ACTION_HOVER_EXIT) {
+            boolean end = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+            if (end) desktopButtonPress = false;
+            pointTo(e, end ? 0 : otherButtons(e));
+            return true;
+        }
+        if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_BUTTON_PRESS
+                || action == MotionEvent.ACTION_BUTTON_RELEASE) return true;  // the press is the touch below
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
+                || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            sendContacts(e);
+            return true;
+        }
+        pointTo(e, 0);
+        return true;
+    }
+
+    /**
+     * A press of a mouse's other buttons than the primary over a desktop window (desktopPointer):
+     * they are iOS's mouse buttons where its pointer is (the secondary a context menu, as a
+     * two-finger tap on a touchpad gives it), not a touch, which knows of no button.
+     */
+    private boolean desktopButtonPress;
+
+    /** The buttons of e but the primary, in the pointer event's order (left, right, middle, back, forward). */
+    private static int otherButtons(MotionEvent e) {
+        return e.getButtonState() & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY
+                | MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_FORWARD);
+    }
+
+    /** iOS's pointer where e is over the panel, with buttons held (desktopPointer). */
+    private void pointTo(MotionEvent e, int buttons) {
+        float px = e.getX(), py = e.getY();
+        if (!Float.isFinite(px) || !Float.isFinite(py)) return;
+        float u, v;
+        int q;
+        synchronized (lock) {
+            float sw = screen.width(), sh = screen.height();
+            if (sw <= 0f || sh <= 0f) return;
+            u = clamp01((px - screen.left) / sw);
+            v = clamp01((py - screen.top) / sh);
+            q = quarterTurns;
+        }
+        InterfaceOrientation io = interfaceOrientation;
+        DesktopShape.pointer(u, v, q & 3, io == null ? -1 : io.turns(), desktopPoint);
+        link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, desktopPoint[0], desktopPoint[1]);
+    }
+
     private void updateMouseCapture() {
-        if (!mice.shouldCapture()) {
+        if (!mice.shouldCapture() || uncapturedDesktop()) {
             if (hasPointerCapture()) releasePointerCapture();
         } else if (!hasPointerCapture() && hasWindowFocus()) {
             setFocusableInTouchMode(true);
@@ -2937,7 +3228,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
-        if (zoomButton != null && zoomTouch(e)) return true;
+        if (zoomButton != null && !desktop && zoomTouch(e)) return true;
         trackScroll(e);
         if (menuBar != null && touchMode != MacTouchMode.TRACKPAD) {
             if (action == MotionEvent.ACTION_DOWN) {

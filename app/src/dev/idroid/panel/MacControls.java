@@ -32,6 +32,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -66,6 +67,10 @@ final class MacControls extends FrameLayout {
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
     static final String PREF_KEYBOARD_BUTTON = "mac_keyboard_button";
     static final String PREF_TOP_HANDLE = "mac_top_handle";
+    /** The edge the handle and the bar are at: "top" (the default), "left" or "right". */
+    static final String PREF_BAR_EDGE = "mac_bar_edge";
+    static final String[] EDGES = {"top", "left", "right"};
+    private static final int TOP = 0, LEFT = 1, RIGHT = 2;
     private static final long AUTO_CLOSE_MS = 180;
 
     private final Supplier<PanelLink> linkSupplier;
@@ -77,6 +82,7 @@ final class MacControls extends FrameLayout {
                     showKeyboardButton = prefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
                     updateOverlayVisibility();
                 }
+                if (key == null || PREF_BAR_EDGE.equals(key)) applyEdge();
                 if (key == null || PREF_TOP_HANDLE.equals(key)) {
                     showTopHandle = prefs.getBoolean(PREF_TOP_HANDLE, true);
                     updateOverlayVisibility();
@@ -87,7 +93,10 @@ final class MacControls extends FrameLayout {
     private final View blackoutView;
     private final View topHandle;
     private final View keyBar;
-    private final HorizontalScrollView shortcuts;
+    /** The editing actions' scroller: across under a top bar, up and down beside a side's (applyEdge). */
+    private final FrameLayout shortcuts;
+    private final HorizontalScrollView editAcross;
+    private final ScrollView editDown;
     private final TextView toggleBtn;
     private final TextView externalBtn;
     private ImageButton trackpadBtn;
@@ -104,6 +113,22 @@ final class MacControls extends FrameLayout {
     /** The device of KeyboardCapture's keys in pressedKeys: no InputDevice has this id. */
     private static final int RAW_KEYBOARD = Integer.MIN_VALUE;
     private boolean hideOverlay, hardwareKeyboard;
+    /** The edge the handle and bar are at (TOP, LEFT, RIGHT), and the views that change with it. */
+    private int edge = TOP;
+    private FrameLayout notch;
+    private View grabber;
+    private LinearLayout rows, edit;
+    private ScrollView sideScroll;
+    /** The bar's row of keys, and the scroll it is in until it moves to a window's caption. */
+    private LinearLayout keyRow;
+    private HorizontalScrollView keyScroll;
+    /** Keys a keyboard of its own has: not shown while one is connected. */
+    private final java.util.List<View> typingKeys = new java.util.ArrayList<>();
+    private TextView closeChip, settingsChip;
+    /** The key row is in a desktop window's caption (DesktopControls), not the pulled-down bar. */
+    private boolean docked;
+    /** The key row's width changed: where it goes is looked at again. */
+    private Runnable onKeysResized;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
     private final Runnable autoCloseBar = () -> {
@@ -138,34 +163,39 @@ final class MacControls extends FrameLayout {
         FrameLayout handleZone = new FrameLayout(context);
         handleZone.setContentDescription(context.getString(R.string.mac_bar_handle_desc));
         handleZone.setTooltipText(context.getString(R.string.mac_bar_handle_desc));
-        FrameLayout notch = new FrameLayout(context);
+        notch = new FrameLayout(context);
         GradientDrawable notchBg = new GradientDrawable();
         notchBg.setColor(0xFF000000);
         float r = dp(6);
         notchBg.setCornerRadii(new float[]{0, 0, 0, 0, r, r, r, r});
         notch.setBackground(notchBg);
-        View grabber = new View(context);
+        grabber = new View(context);
         grabber.setBackground(pill(0x66FFFFFF, dp(2)));
         LayoutParams grabLp = new LayoutParams(dp(22), dp(2), Gravity.CENTER);
         notch.addView(grabber, grabLp);
         handleZone.addView(notch, new LayoutParams(dp(56), dp(8), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         handleZone.setClickable(true);
+        unfocused(handleZone);
         handleZone.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             setBarOpen(true);
         });
         handleZone.setOnTouchListener(new OnTouchListener() {
-            private float downY;
+            private float downX, downY;
             private boolean opened;
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
+                        downX = ev.getRawX();
                         downY = ev.getRawY();
                         opened = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        if (!opened && ev.getRawY() - downY >= dp(14)) {
+                        // Pulled away from its edge: down from the top, in from a side.
+                        float pulled = edge == LEFT ? ev.getRawX() - downX
+                                : edge == RIGHT ? downX - ev.getRawX() : ev.getRawY() - downY;
+                        if (!opened && pulled >= dp(14)) {
                             opened = true;
                             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                             setBarOpen(true);
@@ -228,6 +258,7 @@ final class MacControls extends FrameLayout {
         tpLp.rightMargin = dp(3);
         trackpadBtn.setLayoutParams(tpLp);
         trackpadBtn.setOnClickListener(v -> toggleTrackpadMode());
+        unfocused(trackpadBtn);
         if (context instanceof Activity) trackpadBtn.setOnLongClickListener(v -> {
             MacTouchMode.choose(new Ui((Activity) context), panelPrefs);
             return true;
@@ -236,7 +267,7 @@ final class MacControls extends FrameLayout {
         updateTrackpadChip();
 
         barKeyboardBtn = keyChip("⌨", v -> setKeyboardOpen(!keyboardOpen));
-        bar.addView(barKeyboardBtn);
+        bar.addView(typing(barKeyboardBtn));
         unicodeBtn = keyChip("文", v -> toggleUnicode());
         String unicodeLabel = context.getString(R.string.mac_unicode_input);
         unicodeBtn.setContentDescription(unicodeLabel);
@@ -244,38 +275,55 @@ final class MacControls extends FrameLayout {
         bar.addView(unicodeBtn);
         bar.addView(keyChip(context.getString(R.string.clip_title), v -> clipboard.run()));
 
-        bar.addView(keyChip("Esc", v -> tapHid(HID_ESCAPE, false)));
-        bar.addView(keyChip("Tab", v -> tapHid(HID_TAB, false)));
-        bar.addView(keyChip("Caps Lock", v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false)));
-        bar.addView(modifier("⇧", HID_LSHIFT, "Shift"));
-        bar.addView(modifier("⌃", HID_LCTRL, "Control"));
-        bar.addView(modifier("⌥", HID_LALT, "Option"));
-        bar.addView(modifier("⌘", HID_LGUI, context.getString(R.string.mac_command_key)));
-        bar.addView(keyChip("←", v -> tapHid(HID_LEFT, false)));
-        bar.addView(keyChip("↑", v -> tapHid(HID_UP, false)));
-        bar.addView(keyChip("↓", v -> tapHid(HID_DOWN, false)));
-        bar.addView(keyChip("→", v -> tapHid(HID_RIGHT, false)));
-        bar.addView(keyChip("⌘Space", v -> {
+        bar.addView(typing(keyChip("Esc", v -> tapHid(HID_ESCAPE, false))));
+        bar.addView(typing(keyChip("Tab", v -> tapHid(HID_TAB, false))));
+        bar.addView(typing(keyChip("Caps Lock", v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false))));
+        bar.addView(typing(modifier("⇧", HID_LSHIFT, "Shift")));
+        bar.addView(typing(modifier("⌃", HID_LCTRL, "Control")));
+        bar.addView(typing(modifier("⌥", HID_LALT, "Option")));
+        bar.addView(typing(modifier("⌘", HID_LGUI, context.getString(R.string.mac_command_key))));
+        bar.addView(typing(keyChip("←", v -> tapHid(HID_LEFT, false))));
+        bar.addView(typing(keyChip("↑", v -> tapHid(HID_UP, false))));
+        bar.addView(typing(keyChip("↓", v -> tapHid(HID_DOWN, false))));
+        bar.addView(typing(keyChip("→", v -> tapHid(HID_RIGHT, false))));
+        bar.addView(typing(keyChip("⌘Space", v -> {
             boolean press = !pressedKeys.get(HID_LGUI) && latched.get(HID_LGUI) == null;
             if (press) sendHid(HID_LGUI, true);
             tapHid(HID_SPACE, false);
             if (press) sendHid(HID_LGUI, false);
-        }));
+        })));
         swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
         styleChip(swapAltCmdBtn, swapAltCmd);
         bar.addView(swapAltCmdBtn);
-        bar.addView(keyChip("✕", v -> closeBar()));
+        // iDroid's settings, where the desktop window's caption cannot show them (full screen).
+        settingsChip = keyChip("", v -> {
+            closeBar();
+            if (getContext() instanceof MainActivity) DesktopControls.openSettings((MainActivity) getContext());
+        });
+        icon(settingsChip, R.drawable.nav_settings_small);
+        String settingsLabel = context.getString(R.string.desktop_settings);
+        settingsChip.setContentDescription(settingsLabel);
+        settingsChip.setTooltipText(settingsLabel);
+        settingsChip.setVisibility(GONE);
+        bar.addView(settingsChip);
+        closeChip = keyChip("✕", v -> closeBar());
+        bar.addView(closeChip);
         barScroll.addView(bar);
+        keyRow = bar;
+        keyScroll = barScroll;
 
         // Keep editing actions in this window so the IME keeps its focus.
         // The two rows scroll independently on a narrow display.
-        LinearLayout rows = new LinearLayout(context);
+        rows = new LinearLayout(context);
         rows.setOrientation(LinearLayout.VERTICAL);
         rows.setGravity(Gravity.CENTER_HORIZONTAL);
         rows.addView(barScroll, LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        shortcuts = new HorizontalScrollView(context);
-        shortcuts.setHorizontalScrollBarEnabled(false);
-        LinearLayout edit = new LinearLayout(context);
+        shortcuts = new FrameLayout(context);
+        editAcross = new HorizontalScrollView(context);
+        editAcross.setHorizontalScrollBarEnabled(false);
+        editDown = new ScrollView(context);
+        editDown.setVerticalScrollBarEnabled(false);
+        edit = new LinearLayout(context);
         edit.setGravity(Gravity.CENTER_VERTICAL);
         edit.setPadding(dp(6), dp(4), dp(6), dp(4));
         edit.setBackground(pill(0xEB0A0A0C, dp(16)));
@@ -288,7 +336,8 @@ final class MacControls extends FrameLayout {
         edit.addView(shortcut(R.string.mac_shortcut_find, 'f'));
         edit.addView(shortcut(R.string.mac_shortcut_save, 's'));
         edit.addView(shortcut(R.string.mac_shortcut_full_screen, 'f', true));
-        shortcuts.addView(edit);
+        editAcross.addView(edit);
+        shortcuts.addView(editAcross);
         shortcuts.setVisibility(GONE);
         LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
@@ -301,6 +350,26 @@ final class MacControls extends FrameLayout {
         keyBar = rows;
         keyBar.setVisibility(GONE);
         addView(keyBar, barLp);
+        // At a side, the keys are a column, which scrolls up and down; pushed back to its edge, it closes.
+        sideScroll = new ScrollView(context) {
+            private float downX, downY;
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    downX = ev.getRawX();
+                    downY = ev.getRawY();
+                } else if (ev.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    float back = edge == LEFT ? downX - ev.getRawX() : ev.getRawX() - downX;
+                    if (back >= dp(20) && back > Math.abs(ev.getRawY() - downY)) {
+                        closeBar();
+                        return true;
+                    }
+                }
+                return super.onInterceptTouchEvent(ev);
+            }
+        };
+        sideScroll.setVerticalScrollBarEnabled(false);
+        applyEdge();
 
         // Unobtrusive floating keyboard button at bottom-right corner (optional in Settings).
         toggleBtn = new TextView(context);
@@ -524,6 +593,8 @@ final class MacControls extends FrameLayout {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefChanged);
+        android.hardware.input.InputManager im = getContext().getSystemService(android.hardware.input.InputManager.class);
+        if (im != null) im.registerInputDeviceListener(keyboards, getHandler());
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         updateTrackpadChip();
@@ -596,16 +667,7 @@ final class MacControls extends FrameLayout {
         }
         if (top != topInset) {
             topInset = top;
-            LayoutParams handleLp = (LayoutParams) topHandle.getLayoutParams();
-            if (handleLp != null) {
-                handleLp.topMargin = topInset;
-                topHandle.setLayoutParams(handleLp);
-            }
-            LayoutParams barLp = (LayoutParams) keyBar.getLayoutParams();
-            if (barLp != null) {
-                barLp.topMargin = topInset + dp(8);
-                keyBar.setLayoutParams(barLp);
-            }
+            applyEdge();
         }
         return super.onApplyWindowInsets(insets);
     }
@@ -614,6 +676,8 @@ final class MacControls extends FrameLayout {
     protected void onDetachedFromWindow() {
         releaseAllKeys();
         panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefChanged);
+        android.hardware.input.InputManager inputs = getContext().getSystemService(android.hardware.input.InputManager.class);
+        if (inputs != null) inputs.unregisterInputDeviceListener(keyboards);
         removeCallbacks(autoCloseBar);
         phoneTouchActive = false;
         wakingFromBlackout = false;
@@ -634,10 +698,213 @@ final class MacControls extends FrameLayout {
     }
 
     void updateHardwareKeyboard(Configuration cfg) {
-        hardwareKeyboard = cfg != null
+        boolean was = hardwareKeyboard;
+        // A desktop monitor's window (Samsung DeX) may be told of no keyboard while one is
+        // connected: the connected devices are asked as well.
+        hardwareKeyboard = (cfg != null
                 && cfg.keyboard == Configuration.KEYBOARD_QWERTY
-                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) || keyboardConnected();
+        for (View v : typingKeys) v.setVisibility(hardwareKeyboard ? GONE : VISIBLE);
+        if (hardwareKeyboard != was && onKeysResized != null) onKeysResized.run();
+        // On a desktop monitor the bar is not left open over the Mac's menu bar once a keyboard
+        // is there; the IME's keyboard, asked for, stays.
+        if (hardwareKeyboard && onDesktop() && barOpen && !keyboardOpen) closeBar();
         updateOverlayVisibility();
+    }
+
+    /** Whether a keyboard with letters is connected: a physical one, not the phone's buttons. */
+    private boolean keyboardConnected() {
+        android.hardware.input.InputManager im = getContext().getSystemService(android.hardware.input.InputManager.class);
+        if (im == null) return false;
+        for (int id : im.getInputDeviceIds()) {
+            android.view.InputDevice d = im.getInputDevice(id);
+            // isEnabled is Android 8.1's, isExternal 10's (as Keyboard.isKeyboard guards them).
+            if (d != null && !d.isVirtual()
+                    && (android.os.Build.VERSION.SDK_INT < 27 || d.isEnabled())
+                    && (android.os.Build.VERSION.SDK_INT < 29 || d.isExternal())
+                    && d.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
+        }
+        return false;
+    }
+
+    private final android.hardware.input.InputManager.InputDeviceListener keyboards =
+            new android.hardware.input.InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { updateHardwareKeyboard(getResources().getConfiguration()); }
+        @Override public void onInputDeviceRemoved(int id) { updateHardwareKeyboard(getResources().getConfiguration()); }
+        @Override public void onInputDeviceChanged(int id) { updateHardwareKeyboard(getResources().getConfiguration()); }
+    };
+
+    /**
+     * A control the mouse or a touch uses, never the keyboard: it takes no focus, so typing stays
+     * the Mac's (InputSink) and no focus outline is drawn around it.
+     */
+    private static void unfocused(View v) {
+        v.setFocusable(false);
+        v.setFocusableInTouchMode(false);
+        v.setDefaultFocusHighlightEnabled(false);
+    }
+
+    private void chipPadding(int vertical) {
+        for (int i = 0; i < keyRow.getChildCount(); i++) {
+            View v = keyRow.getChildAt(i);
+            if (v instanceof TextView) v.setPadding(dp(10), vertical, dp(10), vertical);
+        }
+    }
+
+    /**
+     * Puts the handle and the bar at the edge chosen in Settings (PREF_BAR_EDGE): the top's
+     * middle, as the Mac's menu bar's empty middle is, or halfway down a side, out of the way of
+     * a desktop window's caption; at a side the keys are a column.
+     */
+    private void applyEdge() {
+        String chosen = panelPrefs.getString(PREF_BAR_EDGE, EDGES[TOP]);
+        edge = TOP;
+        for (int i = 0; i < EDGES.length; i++) if (EDGES[i].equals(chosen)) edge = i;
+        boolean side = edge != TOP;
+        int along = edge == LEFT ? Gravity.START : Gravity.END;
+
+        LayoutParams hl = (LayoutParams) topHandle.getLayoutParams();
+        hl.width = side ? dp(22) : dp(96);
+        hl.height = side ? dp(96) : dp(22);
+        hl.gravity = side ? along | Gravity.CENTER_VERTICAL : Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        hl.topMargin = side ? 0 : topInset;
+        topHandle.setLayoutParams(hl);
+        notch.setLayoutParams(new LayoutParams(side ? dp(8) : dp(56), side ? dp(56) : dp(8),
+                side ? along | Gravity.CENTER_VERTICAL : Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        float r = dp(6);
+        GradientDrawable notchBg = new GradientDrawable();
+        notchBg.setColor(0xFF000000);
+        // Rounded on the side away from the edge it hangs from.
+        notchBg.setCornerRadii(edge == LEFT ? new float[] {0, 0, r, r, r, r, 0, 0}
+                : edge == RIGHT ? new float[] {r, r, 0, 0, 0, 0, r, r}
+                : new float[] {0, 0, 0, 0, r, r, r, r});
+        notch.setBackground(notchBg);
+        grabber.setLayoutParams(new LayoutParams(side ? dp(2) : dp(22), side ? dp(22) : dp(2), Gravity.CENTER));
+
+        if (!docked) {
+            android.view.ViewGroup into = side ? sideScroll : keyScroll;
+            if (keyRow.getParent() != into) {
+                if (keyRow.getParent() != null) ((android.view.ViewGroup) keyRow.getParent()).removeView(keyRow);
+                // Its own size again: the caption's middle had it at the caption's height.
+                into.addView(keyRow, new android.view.ViewGroup.LayoutParams(
+                        LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+            }
+            stack(keyRow, side);
+        }
+        stack(edit, side);
+        // The column scrolls up and down where the window is too short for it.
+        android.view.ViewGroup editInto = side ? editDown : editAcross;
+        if (edit.getParent() != editInto) {
+            ((android.view.ViewGroup) edit.getParent()).removeView(edit);
+            editInto.addView(edit);
+            shortcuts.removeAllViews();
+            shortcuts.addView(editInto);
+        }
+        rows.removeAllViews();
+        rows.setOrientation(side ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        rows.setGravity(side ? Gravity.CENTER_VERTICAL : Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        if (!side) {
+            sl.topMargin = dp(3);
+            rows.addView(keyScroll, LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            rows.addView(shortcuts, sl);
+        } else if (edge == LEFT) {
+            sl.leftMargin = dp(3);
+            rows.addView(sideScroll, LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            rows.addView(shortcuts, sl);
+        } else {
+            sl.rightMargin = dp(3);
+            rows.addView(shortcuts, sl);
+            rows.addView(sideScroll, LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        }
+        LayoutParams bl = (LayoutParams) keyBar.getLayoutParams();
+        bl.gravity = side ? along | Gravity.CENTER_VERTICAL : Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        bl.topMargin = side ? topInset : topInset + dp(8);
+        bl.leftMargin = edge == LEFT ? dp(8) : 0;
+        bl.rightMargin = edge == RIGHT ? dp(8) : 0;
+        keyBar.setLayoutParams(bl);
+    }
+
+    /** Lays a row of chips out in a line, across or (a side's column) down, each as wide as the widest. */
+    private void stack(LinearLayout row, boolean down) {
+        row.setOrientation(down ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View v = row.getChildAt(i);
+            boolean icon = v == trackpadBtn;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    down ? LinearLayout.LayoutParams.MATCH_PARENT : icon ? dp(36) : LinearLayout.LayoutParams.WRAP_CONTENT,
+                    down ? icon ? dp(32) : LinearLayout.LayoutParams.WRAP_CONTENT
+                            : icon ? LinearLayout.LayoutParams.MATCH_PARENT : LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (down) lp.topMargin = lp.bottomMargin = dp(3);
+            else lp.leftMargin = lp.rightMargin = dp(3);
+            v.setLayoutParams(lp);
+        }
+    }
+
+    /**
+     * A chip showing an icon in place of words: drawn as its text, so it is centred as words
+     * are however wide the chip (a side's column), and tinted as they are (styleChip).
+     */
+    private void icon(TextView chip, int res) {
+        android.graphics.drawable.Drawable d = getContext().getDrawable(res).mutate();
+        d.setBounds(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+        d.setTint(chip.getCurrentTextColor());
+        android.text.SpannableString text = new android.text.SpannableString(" ");
+        text.setSpan(new android.text.style.ImageSpan(d, Build.VERSION.SDK_INT >= 29
+                        ? android.text.style.DynamicDrawableSpan.ALIGN_CENTER
+                        : android.text.style.DynamicDrawableSpan.ALIGN_BASELINE),
+                0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        chip.setText(text);
+        chip.setTag(d);
+    }
+
+    /** Marks a key a keyboard of its own has (typingKeys). */
+    private View typing(View key) {
+        typingKeys.add(key);
+        return key;
+    }
+
+    /**
+     * The bar's keys for a desktop window's caption (DesktopControls.Center): the same keys, so
+     * what is latched shows in either place; while there, the pull-down bar and its handle and
+     * button are not shown.
+     */
+    DesktopControls.Center captionKeys() {
+        return new DesktopControls.Center() {
+            @Override public View view() { return keyRow; }
+
+            @Override public void placed(boolean inCaption) {
+                if (docked == inCaption) return;
+                docked = inCaption;
+                if (inCaption) {
+                    if (barOpen && !keyboardOpen) closeBar();
+                    keyRow.setBackground(null);
+                    keyRow.setPadding(0, 0, 0, 0);
+                    stack(keyRow, false);
+                    trackpadBtn.setVisibility(GONE);
+                    closeChip.setVisibility(GONE);
+                    chipPadding(dp(3));  // the caption's height
+                } else {
+                    applyEdge();
+                    keyRow.setBackground(pill(0xEB0A0A0C, dp(16)));
+                    keyRow.setPadding(dp(6), dp(4), dp(6), dp(4));
+                    closeChip.setVisibility(VISIBLE);
+                    updateTrackpadChip();
+                    chipPadding(dp(6));
+                }
+                updateOverlayVisibility();
+            }
+
+            @Override public void settingsElsewhere(boolean elsewhere) {
+                settingsChip.setVisibility(elsewhere ? VISIBLE : GONE);
+            }
+
+            @Override public void setOnResized(Runnable resized) { onKeysResized = resized; }
+        };
+    }
+
+    private boolean onDesktop() {
+        return getContext() instanceof Activity && DesktopWindow.onDesktop((Activity) getContext());
     }
 
     private void scheduleBlackout() {
@@ -669,11 +936,16 @@ final class MacControls extends FrameLayout {
     }
 
     private void updateOverlayVisibility() {
-        boolean desktopHidden = hideOverlay && hardwareKeyboard;
+        // The keys in a desktop window's caption: neither is needed. A keyboard of its own: the
+        // overlay is hidden if asked; and in a desktop window the keyboard button is (the Mac's
+        // keys are on the keyboard) when the handle is shown, the way to the bar's other keys
+        // (Clipboard, 文, ⌥↔⌘, full screen's settings) when they are not in the caption.
+        boolean overlayHidden = docked || hardwareKeyboard && hideOverlay;
+        boolean buttonHidden = overlayHidden || hardwareKeyboard && onDesktop() && showTopHandle;
         boolean open = barOpen || keyboardOpen;
         boolean controlsHidden = blackedOut || wakingFromBlackout;
-        topHandle.setVisibility(controlsHidden || open || desktopHidden || !showTopHandle ? GONE : VISIBLE);
-        toggleBtn.setVisibility(controlsHidden || open || desktopHidden || !showKeyboardButton ? GONE : VISIBLE);
+        topHandle.setVisibility(controlsHidden || open || overlayHidden || !showTopHandle ? GONE : VISIBLE);
+        toggleBtn.setVisibility(controlsHidden || open || buttonHidden || !showKeyboardButton ? GONE : VISIBLE);
         if (externalBtn != null) {
             externalBtn.setVisibility(controlsHidden || !externalDisplayAvailable ? GONE : VISIBLE);
         }
@@ -692,7 +964,7 @@ final class MacControls extends FrameLayout {
     }
 
     private void updateTrackpadChip() {
-        if (externalDisplayActive) {
+        if (externalDisplayActive || docked) {
             trackpadBtn.setVisibility(GONE);
             return;
         }
@@ -808,6 +1080,8 @@ final class MacControls extends FrameLayout {
         boolean show = latched.size() == 1 && latched.get(HID_LGUI) != null
                 && !pressedKeys.hasModifier();
         shortcuts.setVisibility(show ? VISIBLE : GONE);
+        // In a caption the row's ⌘ latched shows its shortcuts below, where the bar would be.
+        if (docked && !keyboardOpen) keyBar.setVisibility(show ? VISIBLE : GONE);
     }
 
     private TextView shortcut(int label, char key) {
@@ -899,11 +1173,14 @@ final class MacControls extends FrameLayout {
         lp.rightMargin = dp(3);
         tv.setLayoutParams(lp);
         tv.setOnClickListener(click);
+        unfocused(tv);
         return tv;
     }
 
     private void styleChip(TextView tv, boolean active) {
         tv.setTextColor(active ? Color.BLACK : 0xFFF5F5F7);
+        if (tv.getTag() instanceof android.graphics.drawable.Drawable)
+            ((android.graphics.drawable.Drawable) tv.getTag()).setTint(active ? Color.BLACK : 0xFFF5F5F7);
         tv.setBackground(pill(active ? 0xFF3DDC84 : 0xFF232326, dp(10)));
     }
 

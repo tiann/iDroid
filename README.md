@@ -159,9 +159,16 @@ can follow iOS only when Android exposes them as individually controllable light
 Connect a mouse to Android before or while iOS is running. iOS receives up to eight
 independent mice with relative movement, horizontal and vertical scrolling and up to
 eight buttons when Android delivers the extra buttons as distinct keys. Apps can
-use `GCMouse` directly. iDroid does not draw a cursor or turn clicks into touches.
+use `GCMouse` directly. iDroid does not draw a cursor, and outside a desktop window
+(below) it does not turn clicks into touches.
 If a typing keyboard also advertises a mouse, its pointer appears only after actual
 movement, a mouse button press or scrolling. Typing alone does not capture the pointer.
+
+In a desktop window (Samsung DeX, or Android's desktop on a monitor) the iPhone's and
+iPad's mouse is not captured, so it moves on across the desktop like any other window's.
+Over iOS, its pointer is put where Android's cursor is, a click or a drag is a touch there,
+and the wheel scrolls. The window's caption has Home and App Switcher buttons in place of the
+swipes up from the bottom edge.
 
 For the iPhone system pointer, enable **Settings → Accessibility → Touch → AssistiveTouch**
 in iOS. **Pointer Style** controls automatic hiding. **Always Show Menu** controls the

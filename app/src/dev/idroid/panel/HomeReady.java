@@ -40,7 +40,7 @@ final class HomeReady {
     private final GuestShare share;
     private final Runnable onHomeReady;
     private final android.app.Activity activity;
-    private FileObserver observer;
+    private FolderWatch.Listener observer;
     private long lastNotifiedStamp = -1L;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
@@ -56,29 +56,26 @@ final class HomeReady {
     }
 
     /** Tells the panel now, and when the file comes. */
-    @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
     synchronized void start() {
         stop();
-        dir.mkdirs();
-        observer = new FileObserver(dir.getPath(), FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE) {
-            @Override
-            public void onEvent(int event, String path) {
-                if (NAME.equals(path)) check();
-                else if (REBOOT_REQUEST.equals(path) && (event & FileObserver.MOVED_TO) != 0)
-                    checkRebootRequest();
-                else if (SafeModeNotice.NAME.equals(path)
-                        && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
-                    SafeModeNotice.checkAndShow(activity);
+        observer = (event, path) -> {
+            if (NAME.equals(path)) {
+                if ((event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE)) != 0) check();
+            } else if (REBOOT_REQUEST.equals(path) && (event & FileObserver.MOVED_TO) != 0) {
+                checkRebootRequest();
+            } else if (SafeModeNotice.NAME.equals(path)
+                    && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0) {
+                SafeModeNotice.checkAndShow(activity);
             }
         };
-        observer.startWatching();
+        FolderWatch.add(dir, observer);
         checkRebootRequest();
         check();
     }
 
     synchronized void stop() {
         share.stop();
-        if (observer != null) observer.stopWatching();
+        if (observer != null) FolderWatch.remove(dir, observer);
         observer = null;
     }
 

@@ -295,11 +295,23 @@ final class MacDesktop {
 
     static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
                                       int displayW, int displayH, int displayDpi, boolean localPortrait) {
+        return resolvePanelGeometry(cfg, externalDisplay, localMaxWidthCap, displayW, displayH, displayDpi,
+                localPortrait, false);
+    }
+
+    /**
+     * monitorPortrait: on an external monitor, a desktop window's own choice (its caption's
+     * orientation button, DesktopControls.macPortrait), which the device screen's portrait
+     * setting is not.
+     */
+    static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
+                                      int displayW, int displayH, int displayDpi, boolean localPortrait,
+                                      boolean monitorPortrait) {
         if (cfg != null && cfg.enabled) {
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
         return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi,
-                !externalDisplay && localPortrait);
+                externalDisplay ? monitorPortrait : localPortrait);
     }
 
     /**

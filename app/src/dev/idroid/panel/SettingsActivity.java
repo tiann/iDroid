@@ -1230,6 +1230,10 @@ public final class SettingsActivity extends Activity {
                         "pad zoom magnify 平板 缩放", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
             }
+            if (DesktopControls.turns(current))
+                indexSetting(R.string.settings_mac_bar_edge,
+                        "handle bar position edge left right side window controls 位置 左 右", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
             if (current == Device.MAC) {
                 indexSetting(R.string.settings_mac_touch,
                         "trackpad touch mouse input mac 触控板 触屏 鼠标", Page.CONTROLS,
@@ -1245,6 +1249,9 @@ public final class SettingsActivity extends Activity {
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_privilege,
                         "privilege shizuku root adb 权限 提权", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_mac_bar_edge,
+                        "handle bar position edge left right side 位置 左 右", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
             }
         }
@@ -1847,6 +1854,8 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
                     (button, checked) -> prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked).apply());
         }
+        if (DesktopControls.turns(current))  // the window controls' handle on a full-screen desktop window
+            barEdgeRow(g, getSharedPreferences("panel", MODE_PRIVATE));
         if (current == Device.PAD) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(PanelView.PAD_ZOOM, true);
@@ -1884,9 +1893,33 @@ public final class SettingsActivity extends Activity {
             // On a Mac the bridge is the keyboard's: its home is here, beside what it enables.
             ui.row(input, getString(R.string.settings_privilege), keyboardPrivilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
+            barEdgeRow(input, prefs);
             ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
                     getString(R.string.settings_mac_touch_external));
         }
+    }
+
+    /**
+     * Where the pull-down handle and its controls hang (MacControls.PREF_BAR_EDGE): the Mac's key
+     * bar, and an iPhone's or iPad's window controls in a full-screen desktop window.
+     */
+    private void barEdgeRow(LinearLayout input, android.content.SharedPreferences prefs) {
+        int[] edgeLabels = {R.string.settings_mac_bar_edge_top, R.string.settings_mac_bar_edge_left,
+                R.string.settings_mac_bar_edge_right};
+        int edge = java.util.Arrays.asList(MacControls.EDGES)
+                .indexOf(prefs.getString(MacControls.PREF_BAR_EDGE, MacControls.EDGES[0]));
+        TextView[] edgeDetail = new TextView[1];
+        edgeDetail[0] = row(input, getString(R.string.settings_mac_bar_edge),
+                getString(edgeLabels[Math.max(edge, 0)]), v -> {
+                    String[] labels = new String[edgeLabels.length];
+                    for (int i = 0; i < labels.length; i++) labels[i] = getString(edgeLabels[i]);
+                    int now = java.util.Arrays.asList(MacControls.EDGES)
+                            .indexOf(prefs.getString(MacControls.PREF_BAR_EDGE, MacControls.EDGES[0]));
+                    ui.choose(getString(R.string.settings_mac_bar_edge), labels, Math.max(now, 0), which -> {
+                        prefs.edit().putString(MacControls.PREF_BAR_EDGE, MacControls.EDGES[which]).apply();
+                        edgeDetail[0].setText(labels[which]);
+                    });
+                });
     }
 
     private void apps() {
@@ -2501,9 +2534,11 @@ public final class SettingsActivity extends Activity {
                     new Thread(() -> {
                         Kernel.switchTo(app, d);
                         runOnUiThread(() -> {
-                            startActivity(new android.content.Intent(app, MainActivity.class)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                            // In a desktop window, a window of its own shape (DesktopWindow.openAs).
+                            if (!DesktopWindow.openAs(this, d))
+                                startActivity(new android.content.Intent(app, MainActivity.class)
+                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
                             finish();
                         });
                     }, "switch device").start();

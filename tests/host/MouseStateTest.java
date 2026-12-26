@@ -96,6 +96,12 @@ public final class MouseStateTest implements MouseState.Output {
                 "built-in device advertising SOURCE_MOUSE is excluded");
         check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE_RELATIVE),
                 "built-in device advertising SOURCE_MOUSE_RELATIVE is excluded");
+        int touchpad = InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_TOUCHPAD;
+        check(MouseState.isMouseDevice(false, true, false, touchpad),
+                "a built-in touchpad moving the pointer (DeX's phone touchpad, a laptop's) is admitted");
+        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_TOUCHPAD),
+                "a built-in touchpad with no pointer is not a mouse");
+        check(!MouseState.isMouseDevice(true, true, false, touchpad), "a virtual touchpad is excluded");
         check(!MouseState.isMouseDevice(false, true, true, pen),
                 "external pen tablet is excluded from mouse inventory");
         check(!MouseState.isMouseDevice(true, true, true, InputDevice.SOURCE_MOUSE),
@@ -294,6 +300,27 @@ public final class MouseStateTest implements MouseState.Output {
         expect("0 attach 10", "1 detach", "2 detach", "3 detach", "4 detach", "5 detach", "6 detach", "7 detach");
     }
 
+    /**
+     * A desktop window's uncaptured mouse (PanelView.desktopPointer): its moves and presses go to
+     * iOS as an absolute pointer and touches, not through sample, which sees only its wheel, with
+     * the buttons left out (Mouse.samples withButtons false).
+     */
+    private void desktopWindow() {
+        mouse.noticed(12);  // a composite keyboard's mouse, first moved over the window
+        expect("0 attach 12");
+        mouse.noticed(12);
+        expect();
+        // A press held (a touch), the wheel rolled, the press let go: no guest button is pressed.
+        // (Its first wheel announces it again, as having one.)
+        mouse.sample(2, 0, MotionEvent.ACTION_SCROLL, 0, 0, false, 30, 40, 0, 0, 0, -1);
+        expect("0 attach 12", "0 buttons 0 at 2 scroll 0.0,-1.0");
+        // Captured later (another kind of window), the published mouse reports as before.
+        mouse.sample(3, 0, MotionEvent.ACTION_MOVE, 0, 0, true, 2, -3, 0, 0, 0, 0);
+        expect("0 buttons 0 at 3 move 2.0,-3.0");
+        mouse.noticed(99);  // not a known device: nothing
+        expect();
+    }
+
     public static void main(String[] args) {
         routing();
         MouseState boot = new MouseStateTest().mouse;
@@ -309,6 +336,7 @@ public final class MouseStateTest implements MouseState.Output {
         boot.devicesChanged(Collections.emptyList());
         new MouseStateTest(device(10), pen(50)).penSlot();
         new MouseStateTest(keyboard(12)).composite();
+        new MouseStateTest(keyboard(12)).desktopWindow();
         new MouseStateTest(device(10), device(11)).hotplug();
         new MouseStateTest(device(10)).desktopDirections();
         new MouseStateTest(device(10)).relative();

@@ -35,13 +35,17 @@ public final class OrientationLockSyncTest {
         return d.shouldPush && d.pushLocked && d.pushDelayMs == SETTLE && !d.unlockFirst && d.resyncFirst;
     }
 
-    /** A system booted and synced: Android's setting confirmed by iOS at `now`. */
+    /**
+     * A system booted and synced: Android's setting confirmed by iOS by `now`, long enough
+     * before it that SpringBoard's kept lock is no longer expected (BOOT_RESTORE_WINDOW_MS).
+     */
     private static OrientationLockSyncState synced(boolean pad, boolean androidLocked, long now) {
+        long at = now - OrientationLockSyncState.BOOT_RESTORE_WINDOW_MS - 100;
         OrientationLockSyncState s = new OrientationLockSyncState(pad, androidLocked);
         s.onFreshBoot(androidLocked);
-        s.onHomeReady(true, now);
-        s.onPushSent(now);
-        s.onGuestReport(androidLocked, now + 50);
+        s.onHomeReady(true, at);
+        s.onPushSent(at);
+        s.onGuestReport(androidLocked, at + 50);
         return s;
     }
 
@@ -354,7 +358,9 @@ public final class OrientationLockSyncTest {
         check(!late.shouldPush && !s.hasPendingPush() && late.activityMode == PORTRAIT,
                 "a late echo confirms the push");
         check(s.syncedAndroid() == 1, "and records Android's setting");
-        OrientationLockSyncState.Decision cc = s.onGuestReport(false, 1000L + ECHO + 3000L);
+        // (After SpringBoard's kept lock could still come back: BOOT_RESTORE_WINDOW_MS.)
+        OrientationLockSyncState.Decision cc = s.onGuestReport(false,
+                1000L + ECHO + 2000L + OrientationLockSyncState.BOOT_RESTORE_WINDOW_MS + 1);
         check(cc.activityMode == OVERRIDE, "a Control Center unlock after it takes effect");
 
         // The first report after a silent window is iOS's own choice when it differs.
@@ -556,6 +562,41 @@ public final class OrientationLockSyncTest {
         check(OrientationLockSyncState.parseReport("abc") == -1, "parse 'abc' -> -1");
     }
 
+    private static void testBootRestore() {
+        long restore = OrientationLockSyncState.BOOT_RESTORE_WINDOW_MS;
+        // The Home Screen's unlock confirmed (twice), then SpringBoard puts back the lock it kept
+        // from the last boot: the unlock goes once more, and its echo settles it.
+        OrientationLockSyncState s = new OrientationLockSyncState(false, false);
+        s.onHomeReady(true, 1000L);
+        s.onPushSent(1000L);
+        s.onGuestReport(false, 1050L);
+        s.onGuestReport(false, 1090L);
+        OrientationLockSyncState.Decision back = s.onGuestReport(true, 1740L);
+        check(pushes(back, false, 0L, false) && back.activityMode == FOLLOW,
+                "SpringBoard's kept lock right after the Home Screen's push gets the push again");
+        s.onPushSent(1750L);
+        s.onGuestReport(false, 1800L);
+        check(!s.hasPendingPush() && !s.effectiveLocked(), "the second push's echo settles it");
+        OrientationLockSyncState.Decision again = s.onGuestReport(true, 2000L);
+        check(!again.shouldPush && s.effectiveLocked(), "only once: a lock after that is iOS's own");
+
+        // After the window, a change is Control Center's.
+        OrientationLockSyncState late = new OrientationLockSyncState(false, false);
+        late.onHomeReady(true, 1000L);
+        late.onPushSent(1000L);
+        late.onGuestReport(false, 1050L);
+        OrientationLockSyncState.Decision cc = late.onGuestReport(true, 1050L + restore + 1);
+        check(!cc.shouldPush && late.effectiveLocked(), "a lock after the restore window is iOS's own");
+
+        // Not for a push made by changing Android's setting.
+        OrientationLockSyncState live = synced(false, false, 100L);
+        live.onAndroidChanged(true, true, 10000L);
+        live.onPushSent(10000L);
+        live.onGuestReport(true, 10050L);
+        OrientationLockSyncState.Decision lc = live.onGuestReport(false, 10500L);
+        check(!lc.shouldPush && !live.effectiveLocked(), "a change after a live push is iOS's own");
+    }
+
     public static void main(String[] args) {
         testColdBootPhone();
         testPadLandscapeBootWaitsForOrientation();
@@ -564,6 +605,7 @@ public final class OrientationLockSyncTest {
         testPadOtherBoots();
         testLiveAndroidToggle();
         testIosToggles();
+        testBootRestore();
         testPadRelockAfterOverride();
         testEchoWindow();
         testEchoWindowExpiryWithoutReport();

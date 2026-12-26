@@ -634,20 +634,29 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = bluetooth::kTransport;
     return n;
   }
-  // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
-  // stock choice where there is one, and is told where the panel has its camera hole. Respect
-  // developer overrides.
-  if (identity::phone() &&
-      !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
+  // SpringBoard's own: the orientations the screen in front allows, reported for a desktop
+  // window (iPhone and iPad), and on an iPhone what it draws on a screen that no iPhone has (the
+  // status bar and Dynamic Island in line with the camera hole, which it is told of). Explicit
+  // developer overrides are respected.
+  if (identity::ios() && !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
+    static char libs[128];
+    libs[0] = '\0';
+    auto add = [](const char* lib) {
+      char host[path::kMax];
+      if (path::resolve(lib, true, host) != 0 || access(host, R_OK) != 0) return false;
+      const size_t used = strlen(libs);
+      snprintf(libs + used, sizeof libs - used, "%s%s", used ? ":" : "DYLD_INSERT_LIBRARIES=", lib);
+      return true;
+    };
+    add("/usr/libexec/idroid-orientation.dylib");
+    if (identity::phone() && add("/usr/libexec/idroid-status-bar.dylib")) {
       static const char* hole = getenv("IDROID_CAMERA_HOLE");
       static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
       if (hole) out[n++] = variable.c_str();
     }
+    if (libs[0]) out[n++] = libs;
   }
   // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
   if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
