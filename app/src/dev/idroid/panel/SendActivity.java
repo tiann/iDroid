@@ -84,13 +84,25 @@ public final class SendActivity extends Activity {
         }
         try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
             if (in == null) throw new IOException("no stream");
-            byte[] buf = new byte[1 << 16];
-            for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
+            copyStream(in, out);
         } catch (IOException | SecurityException e) {
             f.delete();
             return false;
         }
         IosFiles.shared(f);
         return true;
+    }
+
+    /**
+     * What the stream holds, to the file. A provider's stream can return no bytes without being
+     * at its end, and ending the copy on one leaves a short file that the toast counts as sent
+     * (AndroidFolder.streamFile, #5126).
+     */
+    static void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[1 << 16];
+        for (int n; (n = in.read(buf)) != -1; ) {
+            if (n == 0) continue;
+            out.write(buf, 0, n);
+        }
     }
 }
