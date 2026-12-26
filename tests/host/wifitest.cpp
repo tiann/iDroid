@@ -160,7 +160,7 @@ struct KevMsg {
   uint32_t kev_subclass;
   uint32_t id;
   uint32_t event_code;
-  uint8_t data[600];
+  uint8_t data[608];
 };
 
 constexpr uint32_t kSiocGA80211 = 0xc02869c9u;
@@ -1424,6 +1424,59 @@ void test_kev_filter_and_concurrency() {
   reporter.join();
 }
 
+// wifid gets each change of the signal strength as RSSI_CHANGED (39), and one after a join.
+void test_rssi_changed() {
+  wifi::Report r = make_report("SignalNet", wifi::kSecWpa2Psk, 5180, htonl(0x0a000002u));
+  r.rssi = -50;
+  wifi::report(r);
+  int fd = open_filtered_kev(6, 1);
+  KevMsg ev{};
+  while (recv_kev(fd, &ev, 50)) {}
+
+  auto is_signal = [&](int32_t rssi) {
+    int32_t got = 0;
+    int16_t snr = 0, noise = 0;
+    uint32_t rate = 0;
+    memcpy(&got, ev.data + 16 + 4, 4);
+    memcpy(&snr, ev.data + 16 + 0x0c, 2);
+    memcpy(&noise, ev.data + 16 + 0x10, 2);
+    memcpy(&rate, ev.data + 16 + 0x90, 4);
+    return ev.event_code == 39 && ev.total_size == 24 + 16 + 0x250 && !strcmp(reinterpret_cast<char*>(ev.data), "en0") &&
+           ev.data[16] == 1 && got == rssi && ev.data[16 + 0x0b] == 1 && snr == rssi + 95 &&
+           ev.data[16 + 0x0e] == 1 && noise == -95 && rate == r.link_speed;
+  };
+  wifi::report(r);
+  check(!recv_kev(fd, &ev, 50), "the same signal makes no event");
+  r.rssi = -71;
+  wifi::report(r);
+  check(recv_kev(fd, &ev, 200) && is_signal(-71), "a new signal is one RSSI_CHANGED");
+  check(!recv_kev(fd, &ev, 50), "and nothing else");
+
+  // The address and the signal change in one report: both are told.
+  r.ipv4_addr = htonl(0x0a000003u);
+  r.rssi = -66;
+  wifi::report(r);
+  check(recv_kev(fd, &ev, 200) && is_signal(-66), "RSSI_CHANGED beside another change");
+
+  r.associated = 0;
+  wifi::report(r);
+  while (recv_kev(fd, &ev, 50)) check(ev.event_code != 39, "no signal without a network");
+  r.rssi = -80;
+  wifi::report(r);
+  check(!recv_kev(fd, &ev, 50), "a signal without a network makes no event");
+  r.associated = 1;
+  wifi::report(r);
+  int signals = 0;
+  bool after_link = false;
+  while (recv_kev(fd, &ev, 100)) {
+    if (ev.event_code == 4) after_link = true;
+    if (ev.event_code == 39) signals += after_link && is_signal(-80) ? 1 : 100;
+  }
+  check(signals == 1, "one RSSI_CHANGED after the join's LINK_CHANGED");
+  wifi::on_fd_closed(fd);
+  close(fd);
+}
+
 void test_idle_bssid_noise_suppressed() {
   wifi::Report idle{};
   idle.powered = 1;
@@ -1467,6 +1520,7 @@ int main() {
   test_carplay();
   test_bad_guest_pointers();
   test_kev_filter_and_concurrency();
+  test_rssi_changed();
   test_idle_bssid_noise_suppressed();
 
   if (g_failures) {
