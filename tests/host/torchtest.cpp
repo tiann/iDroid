@@ -63,6 +63,9 @@ void report(const Report&) {}
 namespace sensors {
 void report_location(const Report&) {}
 }  // namespace sensors
+namespace proc {
+void set_panel_visible(bool) {}
+}  // namespace proc
 }  // namespace idroid
 
 using namespace idroid;
