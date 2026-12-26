@@ -74,6 +74,7 @@ EXPECTED_HOST_ORDER = [
     "peerwatchtest",
     "objectlisttest",
     "keventidletest",
+    "keventvnodetest",
     "signalkevtest",
     "keventdeletetest",
     "keventservicetest",

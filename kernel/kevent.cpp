@@ -8,10 +8,12 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef MADV_WIPEONFORK
@@ -33,6 +35,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "path.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
@@ -87,16 +90,26 @@ struct Knote {
   uint16_t active_prev, active_next;  // 1-based circular active list (0 when unlinked)
   int64_t fired;     // timers: expirations; user: pending
   uint64_t deadline; // timers (mach absolute)
-  uint64_t interval; // timers, in absolute ticks (0: one-shot)
+  union {
+    uint64_t interval;    // timers, in absolute ticks (0: one-shot)
+    uint64_t vnode_size;  // EVFILT_VNODE: the file's size when last looked at
+  };
   bool in_epoll;
   int edge_fd = -1;
   uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
-  uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
-  int32_t p_status;           // its exit status
+  union {
+    uint32_t p_execs;         // EVFILT_PROC: the target's counters when last seen
+    uint32_t vnode_links;     // EVFILT_VNODE: the file's link count when last looked at
+  };
+  uint32_t p_forks;
+  uint32_t p_pending;         // EVFILT_PROC, EVFILT_VNODE: NOTE_* bits not yet delivered
+  union {
+    int32_t p_status;         // EVFILT_PROC: its exit status
+    int32_t vnode_wd;         // EVFILT_VNODE: its file's watch in g_inotify (from 1), 0 = none, -1 = polled
+  };
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
@@ -142,6 +155,9 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 // after the original descriptor is closed, including above kSockBits.
 struct WaitingSocket { int fd; uint64_t serial; };
 
+// What a polled EVFILT_VNODE knote's file was like when last looked at (poll_vnodes).
+struct VnodeSeen { int64_t mtime, ctime; uint64_t name; uint32_t mode, uid, gid; };
+
 // Large per-process tables kept on a MADV_WIPEONFORK anonymous mapping rather than .bss:
 // fork() neither write-protects the parent's pages (no COW TLB shootdowns in launchd) nor
 // copies their PTEs to the child, and reset_after_fork() skips zeroing them on fork().
@@ -155,6 +171,7 @@ struct Tables {
   int32_t wl_hash[kWlHash];
   WaitingSocket waiting[kMaxKnotes];
   int16_t timer_knotes[kMaxKnotes];
+  VnodeSeen vnode_seen[kMaxKnotes];
 };
 
 bool g_tables_wipe_on_fork = false;
@@ -769,6 +786,234 @@ void unwatch_edge(Knote& k) {
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 constexpr uint64_t kNetworkEvent = 1ull << 62;
+constexpr uint64_t kVnodeEvent = kNetworkEvent | 1;
+
+// EVFILT_VNODE, by the host's inotify: one instance for the process, made with its first
+// watch, and one watch for each file (inotify gives the same one for the same inode).
+// The NOTE_* values are those of Darwin's <sys/event.h>.
+constexpr uint32_t NOTE_DELETE = 0x1, NOTE_WRITE = 0x2, NOTE_EXTEND = 0x4, NOTE_ATTRIB = 0x8,
+                   NOTE_LINK = 0x10, NOTE_RENAME = 0x20;
+int g_inotify = -1;
+int g_vnode_watched = 0;  // how many knotes it serves (Knote::vnode_wd > 0)
+
+// Registers a duplicate of `from` out of the guest's way as g_inotify. Under g_edge_lock, as all
+// that opens or closes a descriptor of the instance: a fork between would copy one that the
+// child does not know of, and the instance would outlive its last watch here.
+bool place_inotify(int from) {
+  int fd = fcntl(from, F_DUPFD_CLOEXEC, kEdgeFdMin);
+  if (fd < 0) return false;
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.u64 = kVnodeEvent;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) != 0) {
+    close(fd);
+    return false;
+  }
+  g_inotify = fd;
+  return true;
+}
+
+void close_inotify(bool ours) {
+  if (g_inotify < 0) return;
+  // The parent of a fork still has this instance open and registered.
+  {
+    Hold eh(g_edge_lock);
+    if (ours) epoll_ctl(g_epoll, EPOLL_CTL_DEL, g_inotify, nullptr);
+    close(g_inotify);
+    g_inotify = -1;
+  }
+  if (ours) proc::watch_files(false);
+}
+
+bool open_inotify() {
+  if (g_inotify >= 0) return true;
+  if (!proc::watch_files(true)) return false;
+  bool ok;
+  {
+    Hold eh(g_edge_lock);
+    int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    ok = fd >= 0 && place_inotify(fd);
+    if (fd >= 0) close(fd);
+  }
+  if (!ok) proc::watch_files(false);
+  return ok;
+}
+
+// A file the host does not watch is looked at every kVnodePollNs by the timer thread: Android
+// allows one user 128 inotify instances, which all of iOS and the app share, and more of iOS's
+// programs than that leaves room for watch files (see proc::watch_files).
+constexpr uint64_t kVnodePollNs = 2000000000ull;
+constexpr int32_t kPolled = -1;  // Knote::vnode_wd
+int g_vnode_polled = 0;          // how many knotes are
+uint64_t g_vnode_poll_at = 0;    // when they are next looked at (mach absolute; 0: none is)
+
+int64_t stat_ns(const timespec& t) { return t.tv_sec * 1000000000ll + t.tv_nsec; }
+
+// Tells a renamed file from one whose attributes changed.
+uint64_t vnode_name(int fd) {
+  char link[64], name[path::kMax];
+  path::format_proc_self_fd(link, sizeof link, fd);
+  ssize_t n = readlink(link, name, sizeof name);
+  uint64_t h = 14695981039346656037ull;
+  for (ssize_t i = 0; i < n; ++i) h = (h ^ static_cast<uint8_t>(name[i])) * 1099511628211ull;
+  return h;
+}
+
+void watch_vnode(int i) {
+  Knote& k = g_knotes[i];
+  const int fd = static_cast<int>(k.kev.ident);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
+  k.vnode_size = static_cast<uint64_t>(st.st_size);
+  k.vnode_links = static_cast<uint32_t>(st.st_nlink);
+  char path[64];
+  path::format_proc_self_fd(path, sizeof path, fd);
+  uint32_t mask = IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF;
+  mask |= S_ISDIR(st.st_mode) ? IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO : IN_MODIFY;
+  int wd = open_inotify() ? inotify_add_watch(g_inotify, path, mask) : -1;
+  if (wd > 0) {
+    k.vnode_wd = wd;
+    ++g_vnode_watched;
+    return;
+  }
+  if (!g_vnode_watched) close_inotify(true);  // it serves nothing
+  k.vnode_wd = kPolled;
+  g_t->vnode_seen[i] = {stat_ns(st.st_mtim), stat_ns(st.st_ctim), vnode_name(fd), st.st_mode, st.st_uid, st.st_gid};
+  if (g_vnode_polled++ == 0) {
+    g_vnode_poll_at = commpage::absolute_time() + ns_to_abs(kVnodePollNs);
+    g_timer_seq.fetch_add(1, std::memory_order_release);
+    queue_wake(&g_timer_seq, false);
+  }
+}
+
+void unwatch_vnode(Knote& k) {
+  const int wd = k.vnode_wd;
+  k.vnode_wd = 0;
+  if (wd == kPolled) {
+    if (--g_vnode_polled == 0) g_vnode_poll_at = 0;
+    return;
+  }
+  if (--g_vnode_watched == 0) return close_inotify(true);  // for another process to have
+  for (int i = 0; i < g_knote_end; ++i) {
+    const Knote& o = g_knotes[i];
+    if (o.used && o.kev.filter == EVFILT_VNODE && o.vnode_wd == wd) return;
+  }
+  inotify_rm_watch(g_inotify, wd);
+}
+
+// Looks at the files that are polled (g_lock held).
+void poll_vnodes() {
+  for (int i = 0; i < g_knote_end; ++i) {
+    Knote& k = g_knotes[i];
+    if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vnode_wd != kPolled) continue;
+    struct stat st;
+    const int fd = static_cast<int>(k.kev.ident);
+    if (fstat(fd, &st) != 0) continue;
+    auto& seen = g_t->vnode_seen[i];
+    const int64_t mtime = stat_ns(st.st_mtim), ctime = stat_ns(st.st_ctim);
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    // The host's file times move with its clock tick: a write in the tick of the last look
+    // leaves them as they were, and only the size tells of it.
+    if (ctime == seen.ctime && mtime == seen.mtime && size == k.vnode_size && st.st_nlink == k.vnode_links) continue;
+    uint32_t notes = 0;
+    if (mtime != seen.mtime || size != k.vnode_size) notes |= NOTE_WRITE;
+    if (size > k.vnode_size && S_ISREG(st.st_mode)) notes |= NOTE_EXTEND;
+    if (st.st_nlink != k.vnode_links) notes |= st.st_nlink ? NOTE_LINK : NOTE_DELETE;
+    if (st.st_nlink) {
+      const uint64_t name = vnode_name(fd);
+      if (name != seen.name) notes |= NOTE_RENAME;
+      seen.name = name;
+    }
+    if (!notes || st.st_mode != seen.mode || st.st_uid != seen.uid || st.st_gid != seen.gid) notes |= NOTE_ATTRIB;
+    seen.mode = st.st_mode;
+    seen.uid = st.st_uid;
+    seen.gid = st.st_gid;
+    seen.mtime = mtime;
+    seen.ctime = ctime;
+    k.vnode_size = size;
+    k.vnode_links = static_cast<uint32_t>(st.st_nlink);
+    if (!(notes &= k.kev.fflags)) continue;
+    k.p_pending |= notes;
+    activate(i);
+  }
+}
+
+// The NOTE_* bits of one inotify event on knote k's file. The host tells of an unlink and of
+// a new link as a change of attributes: the link count tells them apart.
+uint32_t vnode_notes(Knote& k, uint32_t mask, bool named) {
+  uint32_t notes = 0;
+  struct stat st;
+  if (named) {  // an entry of a watched directory
+    if (!(mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))) return 0;
+    notes = NOTE_WRITE;
+    // A folder in it is a link to it (its "..").
+    if ((mask & IN_ISDIR) && fstat(static_cast<int>(k.kev.ident), &st) == 0 && st.st_nlink != k.vnode_links) {
+      if (st.st_nlink) notes |= NOTE_LINK;
+      k.vnode_links = st.st_nlink;
+    }
+    return notes;
+  }
+  if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
+  if (mask & IN_DELETE_SELF) notes |= NOTE_DELETE;
+  if (!(mask & (IN_MODIFY | IN_ATTRIB))) return notes;
+  if (fstat(static_cast<int>(k.kev.ident), &st) != 0) return notes;
+  if (mask & IN_MODIFY) {
+    notes |= NOTE_WRITE;
+    if (static_cast<uint64_t>(st.st_size) > k.vnode_size) notes |= NOTE_EXTEND;
+    k.vnode_size = static_cast<uint64_t>(st.st_size);
+  }
+  if (mask & IN_ATTRIB) {
+    if (st.st_nlink == k.vnode_links) notes |= NOTE_ATTRIB;
+    else notes |= st.st_nlink ? NOTE_LINK : NOTE_DELETE;
+    k.vnode_links = st.st_nlink;
+  }
+  return notes;
+}
+
+// Called with g_lock held when g_inotify is readable. A folder may change faster than this reads,
+// and all other events wait for the lock: it takes one buffer of events (epoll tells of the rest)
+// and goes through the knotes once for all of them.
+void vnode_events() {
+  alignas(inotify_event) char buf[4096];
+  struct Changed { int wd; uint32_t self, entries; };  // what happened to a file, and in a folder
+  Changed changed[sizeof buf / sizeof(inotify_event)];
+  int count = 0;
+  bool lost = false, ended = false;  // lost: events were dropped, and any file may have changed
+  const ssize_t n = g_inotify < 0 ? 0 : read(g_inotify, buf, sizeof buf);
+  for (ssize_t at = 0; at < n;) {
+    const auto* ev = reinterpret_cast<const inotify_event*>(buf + at);
+    at += static_cast<ssize_t>(sizeof *ev + ev->len);
+    if (ev->mask & IN_Q_OVERFLOW) {
+      lost = true;
+      continue;
+    }
+    int c = 0;
+    while (c < count && changed[c].wd != ev->wd) ++c;
+    if (c == count) changed[count++] = {ev->wd, 0, 0};
+    (ev->len ? changed[c].entries : changed[c].self) |= ev->mask;
+  }
+  if (!count && !lost) return;
+  for (int i = 0; i < g_knote_end; ++i) {
+    Knote& k = g_knotes[i];
+    if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vnode_wd <= 0) continue;
+    uint32_t notes = lost ? NOTE_WRITE : 0;
+    for (int c = 0; c < count; ++c) {
+      if (changed[c].wd != k.vnode_wd) continue;
+      if (changed[c].entries) notes |= vnode_notes(k, changed[c].entries, true);
+      if (changed[c].self) notes |= vnode_notes(k, changed[c].self, false);
+      if (changed[c].self & IN_IGNORED) {
+        k.vnode_wd = 0;
+        --g_vnode_watched;
+        ended = true;
+      }
+      break;
+    }
+    if (!(notes &= k.kev.fflags)) continue;
+    k.p_pending |= notes;
+    activate(i);
+  }
+  if (ended && !g_vnode_watched) close_inotify(true);
+}
 
 void* epoll_main(void*) {
   epoll_event evs[64];
@@ -782,6 +1027,10 @@ void* epoll_main(void*) {
         temp_unlock();
         trap::necp_route_event();
         g_lock.lock();
+        continue;
+      }
+      if (evs[i].data.u64 == kVnodeEvent) {
+        vnode_events();
         continue;
       }
       int fd = evs[i].data.fd;
@@ -1026,6 +1275,13 @@ void* timer_main(void*) {
         if (g_wl_watch_armed && watchdog_at < next) next = watchdog_at;
       } else {
         watchdog_at = 0;
+      }
+      if (g_vnode_poll_at) {
+        if (now >= g_vnode_poll_at) {
+          poll_vnodes();
+          g_vnode_poll_at = now + ns_to_abs(kVnodePollNs);
+        }
+        if (g_vnode_poll_at < next) next = g_vnode_poll_at;
       }
       if (trap::necp_has_route_watch()) {
         if (network_at == 0) {
@@ -1285,6 +1541,7 @@ int find(int kq, uint64_t ident, int16_t filter, uint64_t udata, bool udata_spec
 void drop(int i) {
   Knote& k = g_knotes[i];
   if (k.edge_fd >= 0) unwatch_edge(k);
+  if (k.kev.filter == EVFILT_VNODE && k.vnode_wd) unwatch_vnode(k);
   // Out of service before g_lock is dropped below: no collector may produce it then.
   k.enabled = false;
   k.active = false;
@@ -1340,9 +1597,10 @@ int apply(int kq, const Kev& c) {
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
   // The old host fd is still open between fd_closed and dup2. A private
-  // edge duplicate taken there would keep watching the old file indefinitely.
+  // edge duplicate or an inotify watch taken there would keep watching the old file indefinitely.
   if ((c.flags & EV_ADD) &&
-      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK)) {
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK ||
+       c.filter == EVFILT_VNODE)) {
     for (int fd : g_replacing)
       if (c.ident == static_cast<uint64_t>(fd)) return d::EBADF_;
   }
@@ -1485,6 +1743,11 @@ int apply(int kq, const Kev& c) {
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
+      case EVFILT_VNODE:
+        mark_tracked_fd(static_cast<int>(c.ident));
+        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        watch_vnode(i);
+        break;
       case EVFILT_SIGNAL:
         // XNU (filt_sigattach): the ident is the signal number, EV_CLEAR is set by the kernel
         // and the registration's data is ignored. The count lives in the shared process entry
@@ -1562,6 +1825,7 @@ int apply(int kq, const Kev& c) {
       k.kev.ext[0] = c.ext[0];
       k.kev.ext[1] = c.ext[1];
     }
+    if (c.filter == EVFILT_VNODE) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_TIMER) {
       k.kev.fflags = c.fflags;
       k.kev.data = c.data;
@@ -1666,6 +1930,13 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
     case EVFILT_USER:
       out->data = k.kev.data;
       if (k.kev.flags & EV_CLEAR) k.active = false;
+      break;
+    case EVFILT_VNODE:
+      out->fflags = k.p_pending;
+      if (k.kev.flags & EV_CLEAR) {
+        k.p_pending = 0;
+        k.active = false;
+      }
       break;
     case EVFILT_READ:
     case EVFILT_WRITE: {
@@ -2539,6 +2810,11 @@ int fd_closed(int fd) {
   // A guest close or dup2 can target the private duplicate. Move the watch
   // while fd is still occupied, then leave fd itself to the caller.
   if (fd >= kEdgeFdMin) {
+    if (fd == g_inotify) {
+      Hold eh(g_edge_lock);
+      if (!place_inotify(fd)) return d::err(errno);
+      epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+    }
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used || k.edge_fd != fd) continue;
@@ -2552,7 +2828,9 @@ int fd_closed(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
-    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
+    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK &&
+        k.kev.filter != EVFILT_VNODE)
+      continue;
     if (k.busy) {
       k.enabled = false;
       k.active = false;
@@ -2626,6 +2904,10 @@ static void reset_queues(bool exec) {
   g_kq_high_fds.store(0, std::memory_order_relaxed);
   for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
   g_edge_fd_count = 0;
+  close_inotify(exec);
+  g_vnode_watched = 0;
+  g_vnode_polled = 0;
+  g_vnode_poll_at = 0;
   g_pw_head = g_pw_tail = 0;
   g_pw_signals = 0;
   const pid_t pid = getpid();
@@ -2771,7 +3053,7 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-  if (fd == g_epoll) return true;
+  if (fd == g_epoll || fd == g_inotify) return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
