@@ -2062,10 +2062,26 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
     if (p.swap_budget < 4) p.swap_budget = 4;
   }
 
-  if (fg_daemon_pressure) {
+  if (fg_daemon_pressure || bg_daemon_pressure || (hidden_long && p.swap_budget > 0)) {
     p.elevated_pressure = true;
   }
   return p;
+}
+
+bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns) {
+  if (!path || !*path) return false;
+  if (!(dirty.flags & DirtyState::kTracked)) return false;
+  if (dirty.flags & DirtyState::kLaunching) return false;
+  if (dirty.dirty()) return false;
+  if (dirty.clean_at_ns <= 0 || now_ns < dirty.clean_at_ns ||
+      (now_ns - dirty.clean_at_ns) < DirtyState::kIdleAfterNs) {
+    return false;
+  }
+  if (is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".app/") != std::string_view::npos || gp.find(".appex/") != std::string_view::npos)
+    return false;
+  return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
 }
 
 bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
@@ -2148,12 +2164,8 @@ bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& 
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
   int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
-  if (still < 0 && allow_idle_daemon && !p->dirty.busy(now) && !is_protected_daemon(p->path)) {
-    const std::string_view gp(p->path);
-    if (gp.find(".app/") == std::string_view::npos && gp.find(".appex/") == std::string_view::npos &&
-        (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
-      still = 1;
-    }
+  if (still < 0 && allow_idle_daemon && is_early_shed_idle_daemon(p->path, p->dirty, now)) {
+    still = 1;
   }
   if (still < 0 || still > tier) return false;
   const int32_t before = p->killed_by;
@@ -2241,19 +2253,20 @@ void shed_under_pressure() {
                               ? swap_pressure_policy(total_kb, avail_kb, swap_total_kb, swap_free_kb,
                                                      hidden_for, identity::mac(), live_procs)
                               : SwapPressurePolicy{};
-  int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  if (sp.shed_idle_daemons && early_appex > sp.early_appex_limit) {
-    budget = std::max(budget, std::clamp(early_appex - sp.early_appex_limit, 0, sp.swap_budget));
-  }
-  const int total_budget = std::max(budget, sp.swap_budget);
-  const bool report_pressure = (budget > 0 || sp.elevated_pressure) && pct >= 20;
+  const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const int swap_tier0_cap =
+      (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
+          ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)
+          : 0;
+  const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
   g->pressure.store({static_cast<int16_t>(report_pressure ? 20 : pct), false});
-  if (!total_budget) return;
+  if (orig_budget <= 0 && sp.swap_budget <= 0) return;
 
   struct Victim {
     int32_t pid;
     int32_t host;
     int tier;
+    bool from_swap_policy;
     int64_t held_since_ns;
     char path[256];
   };
@@ -2271,24 +2284,23 @@ void shed_under_pressure() {
         susp_apps[nsusp].pid = p.pid;
         susp_apps[nsusp].host = p.host_pid;
         susp_apps[nsusp].tier = 0;
+        susp_apps[nsusp].from_swap_policy = true;
         susp_apps[nsusp].held_since_ns = p.held_since_ns;
         snprintf(susp_apps[nsusp].path, sizeof susp_apps[nsusp].path, "%s", p.path);
         ++nsusp;
         continue;
       }
       int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
-      if (tier < 0 && sp.shed_idle_daemons && !p.dirty.busy(now) && !is_protected_daemon(p.path)) {
-        const std::string_view gp(p.path);
-        if (gp.find(".app/") == std::string_view::npos &&
-            gp.find(".appex/") == std::string_view::npos &&
-            (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
-          tier = 1;
-        }
+      bool from_swap_policy = false;
+      if (tier < 0 && sp.shed_idle_daemons && is_early_shed_idle_daemon(p.path, p.dirty, now)) {
+        tier = 1;
+        from_swap_policy = true;
       }
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
+      victims[n].from_swap_policy = from_swap_policy;
       victims[n].held_since_ns = 0;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
@@ -2297,9 +2309,12 @@ void shed_under_pressure() {
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension, PosterBoard the poster on screen): ShedHistory says how soon the same
   // path may go again. Recorded only after a successful kill.
+  // Keep kills under the swap/background policy strictly bounded by sp.swap_budget,
+  // independent of orig_budget reserved for candidates eligible under the original policy.
   static ShedHistory history;
   const bool severe = pct < levels.severe_pct;
-  int killed = 0;
+  int orig_killed = 0;
+  int swap_killed = 0;
 
   // 1. Shed excess stale suspended background apps (LRU: oldest suspended first), always
   // sparing the `keep_suspended_apps` most recently suspended apps for instant app switching.
@@ -2308,13 +2323,13 @@ void shed_under_pressure() {
       return a.held_since_ns < b.held_since_ns;
     });
     const int excess = nsusp - sp.keep_suspended_apps;
-    for (int i = 0; i < excess && killed < total_budget; ++i) {
+    for (int i = 0; i < excess && swap_killed < sp.swap_budget; ++i) {
       if (!history.may_shed(susp_apps[i].path, now, severe)) continue;
       if (!shed_picked_suspended_app(susp_apps[i].pid, susp_apps[i].host,
                                      susp_apps[i].held_since_ns, now, sp.min_suspended_ns)) {
         continue;
       }
-      ++killed;
+      ++swap_killed;
       history.shed(susp_apps[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed suspended app at memory level %d "
            "(available %ld of %ld kB, swap %ld of %ld kB)",
@@ -2325,21 +2340,36 @@ void shed_under_pressure() {
   }
 
   // 2. Shed extensions and idle daemons by tier.
-  int tier0_killed = 0;
-  for (int tier = 0; tier <= 2 && killed < total_budget; ++tier) {
-    // When triggered solely by swap/background pressure (budget == 0), skip tier 0 extensions
-    // below early_appex_limit and only shed clean idle tier-1 daemons.
-    if (tier == 0 && budget == 0) continue;
-    for (int i = 0; i < n && killed < total_budget; ++i) {
-      if (tier == 0 && tier0_killed >= budget) break;
+  int swap_tier0_killed = 0;
+  for (int tier = 0; tier <= 2 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
+    for (int i = 0; i < n && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++i) {
       if (victims[i].tier != tier) continue;
+      bool charge_swap = false;
+      if (victims[i].from_swap_policy) {
+        if (swap_killed >= sp.swap_budget) continue;
+        charge_swap = true;
+      } else if (tier == 0) {
+        if (orig_killed < orig_budget) {
+          charge_swap = false;
+        } else if (swap_tier0_killed < swap_tier0_cap && swap_killed < sp.swap_budget) {
+          charge_swap = true;
+        } else {
+          continue;
+        }
+      } else {
+        if (orig_killed >= orig_budget) continue;
+      }
       if (!history.may_shed(victims[i].path, now, severe)) continue;
       if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now,
-                       sp.shed_idle_daemons)) {
+                       victims[i].from_swap_policy && sp.shed_idle_daemons)) {
         continue;
       }
-      ++killed;
-      if (tier == 0) ++tier0_killed;
+      if (charge_swap) {
+        ++swap_killed;
+        if (tier == 0) ++swap_tier0_killed;
+      } else {
+        ++orig_killed;
+      }
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,

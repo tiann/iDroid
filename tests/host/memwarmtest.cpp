@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -68,16 +70,15 @@ const char* kSampleSmaps =
 
 void test_parse_smaps() {
   const auto vmas = idroid::swap_warm::parse_smaps(kSampleSmaps, 64);
-  check(vmas.size() == 4, "parse_smaps keeps 4 valid swapped VMAs (excludes /dev, guard, [vvar], <64kB)");
-  if (vmas.size() == 4) {
-    check(vmas[0].lo == 0x7935400000ULL && vmas[0].swap_kb == 38624 && vmas[0].shared && !vmas[0].file_backed,
-          "largest swapped VMA (/memfd:idroid-surfaces) sorted first as non-file shared");
-    check(vmas[1].lo == 0x7a1e004000ULL && vmas[1].swap_kb == 19348 && !vmas[1].shared && !vmas[1].file_backed,
-          "second largest VMA (dense scudo primary) sorted second");
-    check(vmas[2].lo == 0x7b6e006000ULL && vmas[2].swap_kb == 3036,
-          "third VMA (sparse scudo primary) sorted third");
-    check(vmas[3].lo == 0x7c10eb3000ULL && vmas[3].swap_kb == 512 && vmas[3].file_backed,
-          "file-backed shared library VMA identified as file_backed");
+  check(vmas.size() == 3,
+        "parse_smaps keeps 3 valid private swapped VMAs (excludes MAP_SHARED memfd, /dev, guard, [vvar], <64kB)");
+  if (vmas.size() == 3) {
+    check(vmas[0].lo == 0x7a1e004000ULL && vmas[0].swap_kb == 19348 && !vmas[0].shared && !vmas[0].file_backed,
+          "largest private VMA (dense scudo primary) sorted first");
+    check(vmas[1].lo == 0x7b6e006000ULL && vmas[1].swap_kb == 3036 && !vmas[1].shared,
+          "second private VMA (sparse scudo primary) sorted second");
+    check(vmas[2].lo == 0x7c10eb3000ULL && vmas[2].swap_kb == 512 && !vmas[2].shared && vmas[2].file_backed,
+          "private file-backed shared library VMA included as file_backed");
   }
 }
 
@@ -112,13 +113,21 @@ struct MockWarmCtx {
 
 void test_pagemap_and_fallback() {
   using namespace idroid::swap_warm;
-  // 1. Pagemap path: sparse memfd with only 2 swapped pages + dense anon + file VMA.
+  // 1. Pagemap path:
+  //    - Large MAP_PRIVATE file-backed mapping (16 MiB) with only 2 swapped private CoW pages:
+  //      must inspect pagemap and populate ONLY those 8 KiB via MADV_POPULATE_READ (not
+  //      MADV_WILLNEED over all 16 MiB, which wouldn't swap in CoW pages and would burn budget).
+  //    - MAP_SHARED memfd reporting Swap with cleared/missing PTEs (all zeros in pagemap):
+  //      must be excluded so sparse holes are never zero-filled.
+  //    - Private anonymous mapping with 2 swapped pages: populates ONLY those 8 KiB.
   MockWarmCtx ctx;
   ctx.smaps =
       "100000-108000 rw-s 00000000 00:01 1 /memfd:idroid-surfaces (deleted)\n"
-      "Size: 32 kB\nRss: 4 kB\nSwap: 8 kB\n"
-      "200000-204000 r-xp 00000000 fe:01 2 /lib/libtest.so\n"
-      "Size: 16 kB\nRss: 8 kB\nSwap: 8 kB\n";
+      "Size: 32 kB\nRss: 4 kB\nSwap: 16 kB\n"
+      "200000-1200000 rw-p 00000000 fe:01 2 /System/Library/Caches/dyld_shared_cache_arm64e\n"
+      "Size: 16384 kB\nRss: 4096 kB\nSwap: 8 kB\n"
+      "2000000-2008000 rw-p 00000000 00:00 0 [anon:scudo:primary]\n"
+      "Size: 32 kB\nRss: 4 kB\nSwap: 8 kB\n";
 
   static MockWarmCtx* active = nullptr;
   active = &ctx;
@@ -134,9 +143,11 @@ void test_pagemap_and_fallback() {
     }
     for (size_t i = 0; i < count; ++i) {
       const uint64_t p = va + i * page_size;
-      // Only pages 0x102000 and 0x103000 are swapped; others are holes or resident.
-      if (p == 0x102000 || p == 0x103000) out[i] = kPmSwap;
-      else if (p == 0x100000) out[i] = kPmPresent;
+      // Shared memfd (0x100000..0x108000) has cleared PTEs (0) even though smaps reports Swap.
+      // Large private file mapping has only two swapped CoW pages at 0x204000..0x206000.
+      // Private anon mapping has two swapped pages at 0x2002000..0x2004000.
+      if (p == 0x204000 || p == 0x205000 || p == 0x2002000 || p == 0x2003000) out[i] = kPmSwap;
+      else if (p == 0x200000 || p == 0x2000000) out[i] = kPmPresent;
       else out[i] = 0;
     }
     return static_cast<ssize_t>(count);
@@ -154,36 +165,35 @@ void test_pagemap_and_fallback() {
 
   Config cfg{};
   cfg.min_vma_swap_kb = 4;
+  cfg.max_warm_bytes = 64ULL << 10;  // far smaller than the 16 MiB private file mapping
   std::atomic<bool> cancel{false};
   const Stats st = warm_swapped_pages(cfg, &cancel, seams);
   check(st.used_pagemap && !st.cancelled && !st.unsupported, "pagemap path succeeds cleanly");
-  check(ctx.advised.size() == 2, "pagemap path advises exact swapped run + file VMA");
+  check(st.bytes_advised == 16384 && ctx.advised.size() == 2,
+        "pagemap warms exact swapped runs in both large private file and private anon, skipping shared memfd");
   if (ctx.advised.size() == 2) {
-    check(ctx.advised[0] == std::make_tuple(0x102000ULL, 8192ULL, kMadvPopulateRead),
-          "memfd advises ONLY exact swapped pages [0x102000, +8KiB), skipping holes");
-    check(ctx.advised[1] == std::make_tuple(0x200000ULL, 16384ULL, MADV_WILLNEED),
-          "file-backed VMA uses MADV_WILLNEED");
+    check(ctx.advised[0] == std::make_tuple(0x204000ULL, 8192ULL, kMadvPopulateRead),
+          "large MAP_PRIVATE file populates ONLY exact CoW swapped pages [0x204000, +8KiB) via MADV_POPULATE_READ");
+    check(ctx.advised[1] == std::make_tuple(0x2002000ULL, 8192ULL, kMadvPopulateRead),
+          "private anon populates ONLY exact swapped pages [0x2002000, +8KiB), skipping holes");
   }
 
-  // 2. Fallback path (pagemap EACCES): skips sparse memfd & low-density anon, warms dense anon only.
+  // 2. Fallback path (pagemap EACCES): skips shared memfd, low-density anon, and private file,
+  //    warming only bounded dense private anonymous VMA.
   ctx.advised.clear();
   ctx.allow_pagemap = false;
   ctx.smaps = kSampleSmaps;
   cfg.min_vma_swap_kb = 64;
+  cfg.max_warm_bytes = 256ULL << 20;
   cfg.max_chunk_bytes = 64ULL << 20;
   const Stats fb = warm_swapped_pages(cfg, &cancel, seams);
   check(!fb.used_pagemap, "fallback detects unreadable pagemap");
-  // Expected: 7a1e004000 (96% dense, 21504 kB <= 32 MiB) via MADV_POPULATE_READ,
-  //           7c10eb3000 (libreims_vgpu.so, file_backed) via MADV_WILLNEED.
-  // Excluded: 7935400000 (memfd shared) and 7b6e006000 (40% dense).
-  check(ctx.advised.size() == 2, "fallback skips sparse memfd and 40%-dense anon, warms dense anon + file");
-  if (ctx.advised.size() == 2) {
+  check(ctx.advised.size() == 1,
+        "fallback skips shared memfd, 40%-dense anon, and file VMA, warming only dense private anon");
+  if (ctx.advised.size() == 1) {
     check(std::get<0>(ctx.advised[0]) == 0x7a1e004000ULL &&
               std::get<2>(ctx.advised[0]) == kMadvPopulateRead,
           "fallback warms dense scudo primary with MADV_POPULATE_READ");
-    check(std::get<0>(ctx.advised[1]) == 0x7c10eb3000ULL &&
-              std::get<2>(ctx.advised[1]) == MADV_WILLNEED,
-          "fallback warms file-backed library with MADV_WILLNEED");
   }
 
   // 3. EINVAL on older Linux (< 5.14) stops cleanly.
@@ -258,18 +268,147 @@ void test_cache_warm_and_visibility() {
   const auto capped = MemWarm::warm_cache_dir(root, policy, &cancel);
   check(capped.bytes == 2000, "warm_cache_dir enforces max_cache_bytes cap");
 
-  // Visibility policy: short hide ignored, >=3s triggers resume, 10s cooldown blocks repeat.
-  MemWarm warm(silent_say);
-  const auto t0 = MemWarm::Clock::now();
-  check(!warm.on_visibility(true, t0), "initial showing without prior hide does not trigger resume");
-  check(!warm.on_visibility(false, t0 + std::chrono::seconds(1)), "hiding never triggers warm");
-  check(!warm.on_visibility(true, t0 + std::chrono::seconds(2)), "1 s hide below 3 s threshold ignored");
-  check(!warm.on_visibility(false, t0 + std::chrono::seconds(5)), "second hide recorded");
-  check(warm.on_visibility(true, t0 + std::chrono::seconds(9)), "4 s hide triggers resume warm");
-  check(!warm.on_visibility(false, t0 + std::chrono::seconds(10)), "third hide recorded");
-  check(!warm.on_visibility(true, t0 + std::chrono::seconds(15)), "resume inside 10 s cooldown suppressed");
-  check(!warm.on_visibility(false, t0 + std::chrono::seconds(16)), "fourth hide recorded");
-  check(warm.on_visibility(true, t0 + std::chrono::seconds(20)), "resume after 10 s cooldown triggers again");
+  // Running worker test: start() the real worker thread and verify start pass, mid-flight hide
+  // cancellation, retry permitted after cancel (cooldown not stamped), and cooldown enforced after
+  // a completed resume pass.
+  struct WorkerHarness {
+    std::mutex mu;
+    std::condition_variable cv;
+    MemWarm::Clock::time_point now = MemWarm::Clock::now();
+    bool block_swap_until_cancel = false;
+    bool in_swap = false;
+    int swap_calls = 0;
+    int cache_calls = 0;
+    int done_count = 0;
+    MemWarm::Reason last_reason = MemWarm::Reason::kStart;
+    bool last_cancelled = false;
+
+    bool wait_in_swap() {
+      std::unique_lock<std::mutex> hold(mu);
+      return cv.wait_for(hold, std::chrono::seconds(2), [&] { return in_swap; });
+    }
+    bool wait_done(int target) {
+      std::unique_lock<std::mutex> hold(mu);
+      return cv.wait_for(hold, std::chrono::seconds(2), [&] { return done_count >= target; });
+    }
+  } harness;
+
+  MemWarm::Hooks hooks{};
+  hooks.ctx = &harness;
+  hooks.now_fn = [](void* raw) {
+    auto* h = static_cast<WorkerHarness*>(raw);
+    std::lock_guard<std::mutex> hold(h->mu);
+    return h->now;
+  };
+  hooks.warm_swap = [](const std::atomic<bool>* c, void* raw) {
+    auto* h = static_cast<WorkerHarness*>(raw);
+    idroid::swap_warm::Stats s{};
+    bool should_block = false;
+    {
+      std::lock_guard<std::mutex> hold(h->mu);
+      ++h->swap_calls;
+      should_block = h->block_swap_until_cancel;
+      h->in_swap = true;
+    }
+    h->cv.notify_all();
+    if (should_block) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (!c->load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
+        usleep(1000);
+      }
+      s.cancelled = c->load(std::memory_order_relaxed);
+    } else {
+      s.bytes_advised = 4096;
+    }
+    {
+      std::lock_guard<std::mutex> hold(h->mu);
+      h->in_swap = false;
+    }
+    return s;
+  };
+  hooks.warm_cache = [](const std::string& d, const MemWarm::Policy& p,
+                        const std::atomic<bool>* c, void* raw) {
+    auto* h = static_cast<WorkerHarness*>(raw);
+    {
+      std::lock_guard<std::mutex> hold(h->mu);
+      ++h->cache_calls;
+    }
+    return MemWarm::warm_cache_dir(d, p, c);
+  };
+  hooks.on_pass_done = [](MemWarm::Reason r, bool cancelled, void* raw) {
+    auto* h = static_cast<WorkerHarness*>(raw);
+    {
+      std::lock_guard<std::mutex> hold(h->mu);
+      h->last_reason = r;
+      h->last_cancelled = cancelled;
+      ++h->done_count;
+    }
+    h->cv.notify_all();
+  };
+
+  {
+    MemWarm warm(silent_say, MemWarm::Policy{}, hooks);
+    warm.start(root);
+
+    // 1. Cold-start trigger runs cache warming on worker thread (no swap warm).
+    warm.trigger_start();
+    check(harness.wait_done(1), "worker completed start warm pass");
+    check(harness.last_reason == MemWarm::Reason::kStart && !harness.last_cancelled &&
+              harness.swap_calls == 0 && harness.cache_calls == 1,
+          "start pass warms cache only and completes cleanly");
+
+    // 2. Short hide (< 3 s) ignored.
+    const auto t0 = harness.now;
+    check(!warm.on_visibility(true, t0), "initial showing without prior hide does not trigger resume");
+    check(!warm.on_visibility(false, t0 + std::chrono::seconds(1)), "hiding never triggers warm");
+    check(!warm.on_visibility(true, t0 + std::chrono::seconds(2)), "1 s hide below 3 s threshold ignored");
+
+    // 3. Resume pass cancelled mid-flight by hide: must cancel cleanly and NOT stamp cooldown.
+    {
+      std::lock_guard<std::mutex> hold(harness.mu);
+      harness.block_swap_until_cancel = true;
+      harness.now = t0 + std::chrono::seconds(9);
+    }
+    check(!warm.on_visibility(false, t0 + std::chrono::seconds(5)), "hide before cancelled resume");
+    check(warm.on_visibility(true, t0 + std::chrono::seconds(9)), "4 s hide schedules resume on worker");
+    check(harness.wait_in_swap(), "worker entered swap warm on resume");
+    check(!warm.on_visibility(false, t0 + std::chrono::seconds(10)), "hide during resume cancels in-flight pass");
+    check(harness.wait_done(2), "in-flight resume pass exited promptly on cancel");
+    check(harness.last_reason == MemWarm::Reason::kResume && harness.last_cancelled &&
+              harness.swap_calls == 1 && harness.cache_calls == 1,
+          "cancelled resume pass skipped cache warm and reported cancelled");
+
+    // 4. Retry immediately after next >= 3 s hide (still inside 10 s window from t0+9s):
+    //    must succeed because cancelled pass did not stamp cooldown.
+    {
+      std::lock_guard<std::mutex> hold(harness.mu);
+      harness.block_swap_until_cancel = false;
+      harness.now = t0 + std::chrono::seconds(14);
+    }
+    check(warm.on_visibility(true, t0 + std::chrono::seconds(14)),
+          "cancelled pass did not consume cooldown; retry triggers resume");
+    check(harness.wait_done(3), "retry resume pass completed cleanly");
+    check(harness.last_reason == MemWarm::Reason::kResume && !harness.last_cancelled &&
+              harness.swap_calls == 2 && harness.cache_calls == 2,
+          "completed resume pass ran both swap and cache warming");
+
+    // 5. Completed pass stamped cooldown at t0 + 14 s: another >= 3 s hide/show at t0 + 20 s
+    //    must be suppressed, while t0 + 25 s (after 10 s cooldown) must trigger again.
+    check(!warm.on_visibility(false, t0 + std::chrono::seconds(16)), "hide inside cooldown");
+    check(!warm.on_visibility(true, t0 + std::chrono::seconds(20)),
+          "resume inside 10 s cooldown after completed pass suppressed");
+    check(!warm.on_visibility(false, t0 + std::chrono::seconds(21)), "hide before cooldown expiry");
+    {
+      std::lock_guard<std::mutex> hold(harness.mu);
+      harness.now = t0 + std::chrono::seconds(25);
+    }
+    check(warm.on_visibility(true, t0 + std::chrono::seconds(25)),
+          "resume after 10 s cooldown triggers worker again");
+    check(harness.wait_done(4), "post-cooldown resume pass completed");
+    check(harness.swap_calls == 3 && harness.cache_calls == 3,
+          "post-cooldown resume ran full swap + cache pass");
+    warm.stop();
+  }
 
   // Live self smoke test against real /proc/self/smaps & /proc/self/pagemap.
   const auto live = idroid::swap_warm::warm_swapped_pages();

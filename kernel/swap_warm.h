@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Self-process swapped-page warming for foreground resume: reads /proc/self/smaps to locate
-// VMAs with pages pushed to swap (e.g. by Android/OEM memory reclaimers such as HyperOS mimd),
-// then uses /proc/self/pagemap (bit 62, PM_SWAP) to populate only the exact pages currently in
-// swap via madvise(MADV_POPULATE_READ), without faulting untouched holes in sparse mappings such
-// as 1 GiB memfds or sparse allocator arenas. Falls back safely to high-density private
-// anonymous VMAs if /proc/self/pagemap is unreadable.
+// private VMAs (anonymous heaps and private file-backed CoW segments) with pages pushed to swap
+// (e.g. by Android/OEM memory reclaimers such as HyperOS mimd), then uses /proc/self/pagemap
+// (bit 62, PM_SWAP) to populate only the exact swapped pages via madvise(MADV_POPULATE_READ),
+// without faulting untouched holes in sparse arenas. MAP_SHARED mappings (such as sparse /memfd:*
+// surface arenas) are explicitly excluded because Linux clears process PTEs when swapping shmem
+// pages, leaving pagemap unable to distinguish swapped shmem pages from unallocated sparse holes.
+// Falls back safely to high-density private anonymous VMAs if /proc/self/pagemap is unreadable.
 #pragma once
 
 #include <errno.h>
@@ -65,9 +67,11 @@ struct Stats {
   bool unsupported = false;
 };
 
-// Parse /proc/self/smaps text into candidate VMAs sorted by swap_kb descending.
-// Excludes unreadable mappings, device mappings (/dev/...), and kernel special mappings
-// ([vvar], [vdso], [vsyscall]), as well as VMAs below min_vma_swap_kb.
+// Parse /proc/self/smaps text into candidate private VMAs sorted by swap_kb descending.
+// Excludes unreadable mappings, MAP_SHARED mappings (including sparse /memfd:* arenas whose
+// swapped shmem pages clear process PTEs so pagemap cannot distinguish them from sparse holes),
+// device mappings (/dev/...), and kernel special mappings ([vvar], [vdso], [vsyscall]), as well
+// as VMAs below min_vma_swap_kb.
 inline std::vector<Vma> parse_smaps(const char* text, uint64_t min_vma_swap_kb = 64) {
   std::vector<Vma> out;
   if (!text) return out;
@@ -76,7 +80,7 @@ inline std::vector<Vma> parse_smaps(const char* text, uint64_t min_vma_swap_kb =
 
   auto flush = [&]() {
     if (!have_cur) return;
-    if (cur.readable && !cur.device && !cur.special && cur.hi > cur.lo &&
+    if (cur.readable && !cur.shared && !cur.device && !cur.special && cur.hi > cur.lo &&
         cur.swap_kb >= min_vma_swap_kb) {
       out.push_back(cur);
     }
@@ -322,22 +326,14 @@ inline Stats warm_swapped_pages(const Config& cfg, const std::atomic<bool>* canc
       break;
     }
     if (stats.bytes_advised >= cfg.max_warm_bytes || stats.unsupported) break;
+    if (v.shared) continue;  // shared/shmem PTEs are cleared on swap; pagemap cannot locate them
     ++stats.vmas_scanned;
 
-    // For clean/swapped file-backed mappings (e.g. libreims_vgpu.so, libllvm-qgl.so),
-    // MADV_WILLNEED is always safe and never allocates zero pages.
-    if (v.file_backed) {
-      for (uint64_t at = v.lo; at < v.hi; at += max_chunk) {
-        if (cancel && cancel->load(std::memory_order_relaxed)) {
-          stats.cancelled = true;
-          break;
-        }
-        const uint64_t end = std::min(v.hi, at + max_chunk);
-        if (!apply_range(at, end, MADV_WILLNEED)) break;
-      }
-      continue;
-    }
-
+    // Both private anonymous mappings and MAP_PRIVATE file-backed mappings (shared cache, Mach-O,
+    // .so) hold per-process swap PTEs for their swapped anonymous/CoW pages. Inspect pagemap so
+    // only the actual swapped pages are populated via MADV_POPULATE_READ (Linux file readahead
+    // via MADV_WILLNEED does not restore private CoW swapped pages and would spend the budget on
+    // large clean file ranges).
     if (pagemap_ok) {
       bool vma_pagemap_failed = false;
       for (uint64_t at = v.lo; at < v.hi;) {

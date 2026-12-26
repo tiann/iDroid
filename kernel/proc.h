@@ -286,6 +286,9 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
 // InputUI/Spotlight or CoreServices).
 bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
                                 int64_t now_ns, int64_t min_suspended_ns);
+// True when a non-core daemon is eligible for early (above-severe) swap-pressure shedding:
+// requires established dirty tracking, completed launch, and the clean-idle aging window.
+bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns);
 // Notify jetsam whether the Android panel is currently attached/visible.
 void set_panel_visible(bool visible);
 // What was shed, by path, so that one iOS starts again at once is not killed in a loop. The

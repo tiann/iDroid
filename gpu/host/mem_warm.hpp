@@ -8,14 +8,15 @@
 //    blob (pipelines-*). When cold or evicted from Linux page cache, synchronous pipeline creation
 //    blocks iOS app main threads on hundreds of small random reads (rt-cache-lookup).
 // 2. While backgrounded, Android/OEM memory reclaimers (e.g. HyperOS mimd) swap out gpu-host's
-//    heap, /memfd:idroid-surfaces, and /memfd:reims-vgpu into zram, causing major page-fault
+//    private anonymous heap and private CoW library data into zram, causing major page-fault
 //    storms on the first interaction after returning to foreground.
 //
 // MemWarm runs a single low-priority worker thread (`gpu-warm`, nice +2) that:
 // - on cold start: queues async POSIX_FADV_WILLNEED readahead on the GPU cache files in priority
 //   order (pipeline answers -> VkPipelineCache blob -> youngest g<N> renders -> translations);
 // - on foreground resume (after being hidden for >= kMinHiddenMs): cancels immediately if hidden
-//   again, otherwise warms swapped-out gpu-host pages (exact PM_SWAP runs via swap_warm.h) and
+//   again, otherwise warms gpu-host's private swapped-out pages (exact PM_SWAP runs via
+//   swap_warm.h; shared memfds are excluded because Linux clears shmem PTEs on swap) and
 //   re-warms the GPU disk cache files.
 #pragma once
 
@@ -62,8 +63,20 @@ class MemWarm {
 
   using Clock = std::chrono::steady_clock;
 
+  // Optional test hooks; null members fall back to production implementations.
+  struct Hooks {
+    idroid::swap_warm::Stats (*warm_swap)(const std::atomic<bool>* cancel, void* ctx) = nullptr;
+    CacheStats (*warm_cache)(const std::string& cache_dir, const Policy& policy,
+                             const std::atomic<bool>* cancel, void* ctx) = nullptr;
+    Clock::time_point (*now_fn)(void* ctx) = nullptr;
+    void (*on_pass_done)(Reason reason, bool cancelled, void* ctx) = nullptr;
+    void* ctx = nullptr;
+  };
+
   explicit MemWarm(void (*say)(const char* fmt, ...)) : say_(say) {}
   MemWarm(void (*say)(const char* fmt, ...), Policy policy) : say_(say), policy_(policy) {}
+  MemWarm(void (*say)(const char* fmt, ...), Policy policy, Hooks hooks)
+      : say_(say), policy_(policy), hooks_(hooks) {}
 
   ~MemWarm() { stop(); }
 
@@ -254,6 +267,10 @@ class MemWarm {
   }
 
  private:
+  Clock::time_point now_time() const {
+    return hooks_.now_fn ? hooks_.now_fn(hooks_.ctx) : Clock::now();
+  }
+
   void run_loop() {
     pthread_setname_np(pthread_self(), "gpu-warm");
     (void)setpriority(PRIO_PROCESS, 0, 2);
@@ -269,29 +286,32 @@ class MemWarm {
         cache_dir = cache_dir_;
       }
 
-      const auto t0 = Clock::now();
+      const auto t0 = now_time();
       idroid::swap_warm::Stats swap_stats{};
       if (reason == Reason::kResume) {
-        // Pull back gpu-host's own swapped pages first so Vulkan/reims-vgpu hot structures and
-        // live memfd buffers are resident before the user opens an app.
-        swap_stats = idroid::swap_warm::warm_swapped_pages({}, &cancel_);
+        // Pull back gpu-host's own private swapped pages first so Vulkan/reims-vgpu hot
+        // structures are resident before the user opens an app.
+        swap_stats = hooks_.warm_swap ? hooks_.warm_swap(&cancel_, hooks_.ctx)
+                                      : idroid::swap_warm::warm_swapped_pages({}, &cancel_);
       }
       CacheStats cache_stats{};
       if (!cancel_.load(std::memory_order_relaxed)) {
-        cache_stats = warm_cache_dir(cache_dir, policy_, &cancel_);
+        cache_stats = hooks_.warm_cache ? hooks_.warm_cache(cache_dir, policy_, &cancel_, hooks_.ctx)
+                                        : warm_cache_dir(cache_dir, policy_, &cancel_);
       }
+      const auto t1 = now_time();
       const auto elapsed_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+          std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
       const bool was_cancelled = swap_stats.cancelled || cache_stats.cancelled ||
                                  cancel_.load(std::memory_order_relaxed);
       if (reason == Reason::kResume && !was_cancelled) {
         std::lock_guard<std::mutex> hold(lock_);
-        last_resume_ = Clock::now();
+        last_resume_ = t1;
         has_last_resume_ = true;
       }
 
       if (say_ && (cache_stats.files > 0 || swap_stats.bytes_advised > 0)) {
-        say_("warm (%s%s): %llu cache files (%.1f MiB), %.1f MiB swapped in %lld ms",
+        say_("warm (%s%s): %llu cache files (%.1f MiB readahead), %.1f MiB swap populated in %lld ms",
              reason == Reason::kStart ? "start" : "resume",
              was_cancelled ? ", cancelled" : "",
              static_cast<unsigned long long>(cache_stats.files),
@@ -299,11 +319,15 @@ class MemWarm {
              static_cast<double>(swap_stats.bytes_advised) / (1024.0 * 1024.0),
              static_cast<long long>(elapsed_ms));
       }
+      if (hooks_.on_pass_done) {
+        hooks_.on_pass_done(reason, was_cancelled, hooks_.ctx);
+      }
     }
   }
 
   void (*say_)(const char* fmt, ...) = nullptr;
   Policy policy_;
+  Hooks hooks_{};
   std::string cache_dir_;
   std::mutex lock_;
   std::condition_variable cv_;

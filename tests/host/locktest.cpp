@@ -706,11 +706,13 @@ int main() {
         printf("swap_pressure_policy(clean boot): FAILED\n");
         failures++;
       }
-      // Backgrounded >=30s with moderate swap (30% used, 25% avail, 150 procs): keep 2 suspended
-      // apps (>=30s) and shed clean idle daemons to shrink footprint before mimd swaps core procs.
-      const auto bg = proc::swap_pressure_policy(11274928, 2800000, 12582908, 9200000, 35 * kSec, false, 150);
+      // Backgrounded >=30s with moderate swap (30% used, 28% avail > 25% sysctl threshold,
+      // 150 procs, <=8 early extensions so orig_budget == 0): keep 2 suspended apps (>=30s),
+      // shed clean idle daemons, and raise elevated_pressure so vm.memory_pressure reports 1.
+      const auto bg = proc::swap_pressure_policy(11274928, 3156980, 12582908, 9200000, 35 * kSec, false, 150);
       if (bg.keep_suspended_apps != 2 || bg.min_suspended_ns != 30 * kSec ||
-          !bg.shed_idle_daemons || bg.early_appex_limit != 8 || bg.swap_budget != 4) {
+          !bg.shed_idle_daemons || bg.early_appex_limit != 8 || bg.swap_budget != 4 ||
+          !bg.elevated_pressure) {
         printf("swap_pressure_policy(background 35s): FAILED\n");
         failures++;
       }
@@ -718,6 +720,33 @@ int main() {
           !proc::is_protected_daemon("/usr/libexec/idroid-cellular")) {
         printf("is_protected_daemon(idroid bridges): FAILED\n");
         failures++;
+      }
+      // is_early_shed_idle_daemon: requires established kTracked, not kLaunching, not dirty,
+      // and past kIdleAfterNs so freshly spawned/exec'd daemons are never killed during launch.
+      {
+        using D = proc::DirtyState;
+        const int64_t now = 200 * kSec;
+        D untracked{};
+        D launching{};
+        launching.track(D::kTracked | D::kIdleExit | D::kLaunching, 10 * kSec);
+        D recent{};
+        recent.track(D::kTracked | D::kIdleExit, now - 5 * kSec);
+        D dirty_d{};
+        dirty_d.track(D::kTracked | D::kIdleExit, 10 * kSec);
+        dirty_d.set(true, true, 10 * kSec);
+        D idle_d{};
+        idle_d.track(D::kTracked | D::kIdleExit | D::kLaunching, 10 * kSec);
+        idle_d.clear(D::kLaunching);
+        if (proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", untracked, now) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", launching, now) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", recent, now) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", dirty_d, now) ||
+            proc::is_early_shed_idle_daemon("/usr/libexec/idroid-location", idle_d, now) ||
+            proc::is_early_shed_idle_daemon("/Applications/Photos.app/Photos", idle_d, now) ||
+            !proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", idle_d, now)) {
+          printf("is_early_shed_idle_daemon: FAILED\n");
+          failures++;
+        }
       }
       // macOS never sheds suspended apps.
       const auto mac_p = proc::swap_pressure_policy(11274928, 2136556, 12582908, 5754272, 60 * kSec, true);
