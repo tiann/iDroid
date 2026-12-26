@@ -54,6 +54,44 @@ final class SileoDownloadTest {
         expectIOError(() -> SileoDownload.parse("a\\b\t1\t" + digest + "\thttps://example.com/a"), "backslash rejected");
         expectIOError(() -> SileoDownload.parse("a\rb\t1\t" + digest + "\thttps://example.com/a"), "CR rejected");
         expectIOError(() -> SileoDownload.parse("a\0b\t1\t" + digest + "\thttps://example.com/a"), "NUL rejected");
+        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a\t"),
+                "trailing tab rejected");
+        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://"),
+                "empty https host rejected");
+        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://:443/a"),
+                "missing https host rejected");
+        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a\r\n"),
+                "trailing CR in URL rejected");
+        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a b"),
+                "whitespace in URL rejected");
+        check(SileoDownload.parse(
+                "bootstrap-iphoneos-arm64.tar.zst\t20772810\t" + digest
+                + "\thttps://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst\n"
+                + "org.coolstar.sileo_2.5.1_iphoneos-arm64.deb\t2909972\t" + digest
+                + "\thttps://github.com/Sileo/Sileo/releases/download/2.5.1/"
+                + "org.coolstar.sileo_2.5.1_iphoneos-arm64.deb\n").size() == 2,
+                "real fwprep URLs accepted");
+
+        byte[] buf = new byte[64];
+        SileoDownload.Item item = parsed.get(0);
+        check(SileoDownload.matchesCached(new ByteArrayInputStream(payload), item, buf, new AtomicBoolean(false)),
+                "matching cached stream accepted");
+        check(!SileoDownload.matchesCached(
+                new ByteArrayInputStream("short".getBytes(StandardCharsets.UTF_8)),
+                item, buf, new AtomicBoolean(false)),
+                "truncated cached stream triggers re-fetch");
+        check(!SileoDownload.matchesCached(
+                new ByteArrayInputStream("sileo-payload-extra".getBytes(StandardCharsets.UTF_8)),
+                item, buf, new AtomicBoolean(false)),
+                "grown cached stream triggers re-fetch");
+        expectIOError(() -> SileoDownload.matchesCached(
+                new InputStream() {
+                    @Override public int read() throws IOException { throw new IOException("disk error"); }
+                }, item, buf, new AtomicBoolean(false)),
+                "real I/O error still propagates");
+        expectIOError(() -> SileoDownload.matchesCached(
+                new ByteArrayInputStream(payload), item, buf, new AtomicBoolean(true)),
+                "cancellation still propagates");
 
         Path tmp = Files.createTempDirectory("sileo-dl-test-");
         try {
