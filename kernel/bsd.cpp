@@ -2680,12 +2680,18 @@ struct UlockWaiterSlot {
 };
 constexpr size_t kUlockStripes = 64;
 constexpr size_t kUlockStripeSlots = 16;
+constexpr size_t kUlockOverflowSlots = 512;
 struct alignas(64) UlockStripe {
   Lock lock;
   std::atomic<uint32_t> total{0};
   UlockWaiterSlot slots[kUlockStripeSlots]{};
 };
 UlockStripe g_ulock_stripes[kUlockStripes];
+// Overflow table used only when a single stripe holds more than kUlockStripeSlots distinct
+// contended unfair-lock addresses simultaneously. Lock order is always stripe.lock -> overflow.
+Lock g_ulock_overflow_lock;
+std::atomic<uint32_t> g_ulock_overflow_total{0};
+UlockWaiterSlot g_ulock_overflow[kUlockOverflowSlots];
 
 inline UlockStripe& ulock_stripe(uint64_t addr) {
   return g_ulock_stripes[(static_cast<uint32_t>(addr >> 2) * 0x9e3779b1u) >> 26];
@@ -2881,6 +2887,9 @@ void reset_sync_after_fork() {
     s.total.store(0, std::memory_order_relaxed);
     for (auto& w : s.slots) w = {0, 0};
   }
+  new (&g_ulock_overflow_lock) Lock();
+  g_ulock_overflow_total.store(0, std::memory_order_relaxed);
+  for (auto& w : g_ulock_overflow) w = {0, 0};
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
@@ -2984,6 +2993,11 @@ int32_t ulock_waiter_count(uint64_t addr) {
   Hold h(s.lock);
   for (const auto& w : s.slots)
     if (w.n > 0 && w.addr == addr) return w.n;
+  if (g_ulock_overflow_total.load(std::memory_order_acquire) > 0) {
+    Hold oh(g_ulock_overflow_lock);
+    for (const auto& w : g_ulock_overflow)
+      if (w.n > 0 && w.addr == addr) return w.n;
+  }
   return 0;
 }
 
@@ -2999,7 +3013,30 @@ void ulock_waiter_enter(uint64_t addr) {
     }
     if (free_slot < 0 && s.slots[i].n == 0) free_slot = static_cast<int>(i);
   }
-  if (free_slot >= 0) s.slots[free_slot] = {addr, 1};
+  // If overflow entries exist, check whether addr already lives in overflow so we never
+  // split one address's waiters across both the stripe and the overflow table.
+  if (free_slot < 0 || g_ulock_overflow_total.load(std::memory_order_acquire) > 0) {
+    Hold oh(g_ulock_overflow_lock);
+    int ov_free = -1;
+    for (size_t i = 0; i < kUlockOverflowSlots; ++i) {
+      if (g_ulock_overflow[i].n > 0 && g_ulock_overflow[i].addr == addr) {
+        ++g_ulock_overflow[i].n;
+        g_ulock_overflow_total.fetch_add(1, std::memory_order_release);
+        s.total.fetch_add(1, std::memory_order_seq_cst);
+        return;
+      }
+      if (ov_free < 0 && g_ulock_overflow[i].n == 0) ov_free = static_cast<int>(i);
+    }
+    if (free_slot < 0) {
+      if (ov_free >= 0) {
+        g_ulock_overflow[ov_free] = {addr, 1};
+        g_ulock_overflow_total.fetch_add(1, std::memory_order_release);
+      }
+      s.total.fetch_add(1, std::memory_order_seq_cst);
+      return;
+    }
+  }
+  s.slots[free_slot] = {addr, 1};
   s.total.fetch_add(1, std::memory_order_seq_cst);
 }
 
@@ -3007,12 +3044,22 @@ void ulock_waiter_enter(uint64_t addr) {
 int32_t ulock_waiter_leave(uint64_t addr) {
   UlockStripe& s = ulock_stripe(addr);
   Hold h(s.lock);
-  int32_t left = 0;
   for (auto& w : s.slots)
     if (w.n > 0 && w.addr == addr) {
-      left = --w.n;
-      break;
+      int32_t left = --w.n;
+      s.total.fetch_sub(1, std::memory_order_acq_rel);
+      return left;
     }
+  int32_t left = 0;
+  if (g_ulock_overflow_total.load(std::memory_order_acquire) > 0) {
+    Hold oh(g_ulock_overflow_lock);
+    for (auto& w : g_ulock_overflow)
+      if (w.n > 0 && w.addr == addr) {
+        left = --w.n;
+        g_ulock_overflow_total.fetch_sub(1, std::memory_order_acq_rel);
+        break;
+      }
+  }
   s.total.fetch_sub(1, std::memory_order_acq_rel);
   return left;
 }

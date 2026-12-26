@@ -108,6 +108,10 @@ size_t root_len();
 // Installs a cross-process shared generation counter for the system path cache (optional;
 // falls back to a process-local counter in standalone tests).
 void init_shared_cache_gen(std::atomic<uint32_t>* shared_gen);
+// Maps a root-anchored shared generation page beside root() so independent ikernel
+// invocations sharing the same root (such as --scratch beside a booted guest) invalidate
+// each other's system path caches; falls back to fallback_gen if the parent is not writable.
+bool init_root_cache_gen(std::atomic<uint32_t>* fallback_gen = nullptr);
 // Invalidates cached system path components across all processes sharing the generation counter.
 void invalidate_sys_cache();
 // Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.

@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
+#include <vector>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
@@ -2208,14 +2210,17 @@ bool test_ulock_unfair_fast_paths() {
   }
   uint64_t a2_args[9] = {kUnfairNoErrno, a2, 0x999u, 0, 0, 0, 0, 0, 0};
   trap::Sys m2 = trap::bsd(ctx, B_ulock_wait2, a2_args);
-  // Unlock a1 and wake t1.
+  // Unlock a1 and wake t1. If t1 was still between ulock_waiter_enter and FUTEX_WAIT
+  // when we stored 0, ulock_wake may legitimately return -ENOENT while t1 still finishes
+  // via the re-check mismatch path with return value 0.
   w1->store(0, std::memory_order_release);
   trap::Sys wk = trap::bsd(ctx, B_ulock_wake, wake_args);
   t1.join();
-  if (left_a1 != 1 || m2.err != 0 || m2.v0 != 0 || wk.err != 0 || wk.v0 != 0 || t1_ret.load() != 0) {
-    fprintf(stderr, "ulock test: stripe exactness failed left_a1=%llu m2=(%d,%llu) wk=(%d,%llu) t1=%lld\n",
+  const bool wake_ok = wk.err == 0 && (wk.v0 == 0 || static_cast<int64_t>(wk.v0) == -darwin::ENOENT_);
+  if (left_a1 != 1 || m2.err != 0 || m2.v0 != 0 || !wake_ok || t1_ret.load() != 0) {
+    fprintf(stderr, "ulock test: stripe exactness failed left_a1=%llu m2=(%d,%llu) wk=(%d,%lld) t1=%lld\n",
             static_cast<unsigned long long>(left_a1), m2.err, static_cast<unsigned long long>(m2.v0),
-            wk.err, static_cast<unsigned long long>(wk.v0), static_cast<long long>(t1_ret.load()));
+            wk.err, static_cast<long long>(wk.v0), static_cast<long long>(t1_ret.load()));
     return false;
   }
 
@@ -2231,7 +2236,7 @@ bool test_ulock_unfair_fast_paths() {
       while (true) {
         uint32_t want = self_tid & ~waiters_mask;
         uint32_t expected = 0;
-        if (w1->compare_exchange_weak(expected, want, std::memory_order_acquire, std::memory_order_relaxed))
+        if (w1->compare_exchange_strong(expected, want, std::memory_order_acquire, std::memory_order_relaxed))
           break;
         cur = expected;
         uint32_t next = cur & ~1u;
@@ -2260,6 +2265,116 @@ bool test_ulock_unfair_fast_paths() {
   s2.join();
   if (counter.load() != 4000) {
     fprintf(stderr, "ulock stress: expected counter=4000, got %u\n", counter.load());
+    return false;
+  }
+
+  // 5. Stripe exhaustion overflow: fill all 16 slots of one stripe with 16 distinct colliding
+  //    addresses, then sleep two threads on a 17th colliding address and verify exact remaining
+  //    waiter counts (first awakened returns 1, second returns 0).
+  uint64_t ov_region = 0x170080000ull;
+  constexpr size_t kOvBytes = vm::kPage * 4;
+  if (vm::map_anon(&ov_region, kOvBytes, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  std::vector<uint64_t> colliding;
+  const uint32_t target_stripe = stripe_of(ov_region);
+  for (uint64_t off = 0; off < kOvBytes && colliding.size() < 17; off += 4) {
+    if (stripe_of(ov_region + off) == target_stripe) colliding.push_back(ov_region + off);
+  }
+  if (colliding.size() < 17) {
+    fprintf(stderr, "ulock overflow test: found only %zu colliding addresses\n", colliding.size());
+    return false;
+  }
+  for (uint64_t a : colliding)
+    reinterpret_cast<std::atomic<uint32_t>*>(a)->store(0x302u, std::memory_order_release);
+
+  std::vector<std::thread> fillers;
+  fillers.reserve(16);
+  for (size_t i = 0; i < 16; ++i) {
+    uint64_t addr = colliding[i];
+    fillers.emplace_back([addr] {
+      ucontext_t fuc{};
+      trap::Ctx fctx{&fuc, thread_prepare()};
+      uint64_t wa[9] = {kUnfairNoErrno, addr, 0x302u, 0, 0, 0, 0, 0, 0};
+      trap::bsd(fctx, B_ulock_wait2, wa);
+    });
+  }
+  // Wait until all 16 stripe slots are registered.
+  for (size_t i = 0; i < 16; ++i) {
+    bool seen = false;
+    for (int tries = 0; tries < 200; ++tries) {
+      uint64_t ma[9] = {kUnfairNoErrno, colliding[i], 0x999u, 0, 0, 0, 0, 0, 0};
+      trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, ma);
+      if (mr.err == 0 && mr.v0 == 1) { seen = true; break; }
+      usleep(1000);
+    }
+    if (!seen) {
+      fprintf(stderr, "ulock overflow test: filler %zu did not register\n", i);
+      return false;
+    }
+  }
+
+  // Launch 2 threads on the 17th (overflow) address.
+  uint64_t ov_addr = colliding[16];
+  std::atomic<int64_t> ov_ret[2]{{-999}, {-999}};
+  std::thread ov_t0([&] {
+    ucontext_t ouc{};
+    trap::Ctx octx{&ouc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, 0x302u, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(octx, B_ulock_wait2, wa);
+    ov_ret[0].store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  std::thread ov_t1([&] {
+    ucontext_t ouc{};
+    trap::Ctx octx{&ouc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, 0x302u, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(octx, B_ulock_wait2, wa);
+    ov_ret[1].store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  bool ov_both = false;
+  for (int tries = 0; tries < 200; ++tries) {
+    uint64_t ma[9] = {kUnfairNoErrno, ov_addr, 0x999u, 0, 0, 0, 0, 0, 0};
+    trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, ma);
+    if (mr.err == 0 && mr.v0 == 2) { ov_both = true; break; }
+    usleep(1000);
+  }
+  // Give both overflow threads a moment to enter FUTEX_WAIT, then wake one at a time while
+  // keeping *ov_addr unchanged so FUTEX_WAKE(1) wakes strictly one sleeper per call.
+  usleep(10000);
+  uint64_t ov_wake[9] = {kUnfairNoErrno, ov_addr, 0, 0, 0, 0, 0, 0, 0};
+  for (int tries = 0; tries < 50; ++tries) {
+    trap::Sys r1 = trap::bsd(ctx, B_ulock_wake, ov_wake);
+    if (r1.err == 0 && r1.v0 == 0) break;
+    usleep(1000);
+  }
+  // Wait until the first overflow thread has exited ulock_wait2 (leaving exactly 1 waiter).
+  uint64_t ov_after_first = 99;
+  for (int tries = 0; tries < 200; ++tries) {
+    uint64_t ma[9] = {kUnfairNoErrno, ov_addr, 0x999u, 0, 0, 0, 0, 0, 0};
+    trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, ma);
+    if (mr.err == 0 && mr.v0 == 1) { ov_after_first = mr.v0; break; }
+    usleep(1000);
+  }
+  for (int tries = 0; tries < 50; ++tries) {
+    trap::Sys r2 = trap::bsd(ctx, B_ulock_wake, ov_wake);
+    if (r2.err == 0 && r2.v0 == 0) break;
+    usleep(1000);
+  }
+  ov_t0.join();
+  ov_t1.join();
+
+  // Release all 16 stripe fillers.
+  for (size_t i = 0; i < 16; ++i) {
+    reinterpret_cast<std::atomic<uint32_t>*>(colliding[i])->store(0, std::memory_order_release);
+    uint64_t fw[9] = {kUnfairNoErrno, colliding[i], 0, 0, 0, 0, 0, 0, 0};
+    trap::bsd(ctx, B_ulock_wake, fw);
+  }
+  for (auto& f : fillers) f.join();
+
+  const int64_t r0 = ov_ret[0].load(), r1 = ov_ret[1].load();
+  const bool ov_ok = ov_both && ov_after_first == 1 && ((r0 == 1 && r1 == 0) || (r0 == 0 && r1 == 1));
+  if (!ov_ok) {
+    fprintf(stderr, "ulock overflow test failed: both=%d after_first=%llu r0=%lld r1=%lld\n",
+            ov_both ? 1 : 0, static_cast<unsigned long long>(ov_after_first),
+            static_cast<long long>(r0), static_cast<long long>(r1));
     return false;
   }
   return true;

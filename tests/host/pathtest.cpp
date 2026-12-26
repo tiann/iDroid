@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <thread>
 #include <unistd.h>
@@ -526,6 +527,86 @@ int main() {
         ++failures;
       }
       if (fd >= 0) close(fd);
+    }
+    // O_SYMLINK (O_PATH | O_NOFOLLOW) on an iOS system symlink must NOT use the
+    // canonical sealed_host shortcut; fchdir must resolve the guest target instead.
+    mk("/usr/lib/realdir");
+    at("/usr/lib/dirlink", p);
+    symlink("/usr/lib/realdir", p);
+    {
+      const std::string old = path::process_cwd();
+      int fd = open(p, O_PATH | O_NOFOLLOW);
+      char guest[path::kMax], sealed[path::kMax];
+      if (fd < 0 || path::fd_guest_path(fd, guest, sealed) || strcmp(guest, "/usr/lib/dirlink") ||
+          sealed[0] != '\0' || path::chdir_fd(fd, true) ||
+          strcmp(path::cwd(), "/usr/lib/realdir") || old != path::process_cwd()) {
+        fprintf(stderr, "FAIL iOS O_SYMLINK fchdir (guest=%s sealed=%s cwd=%s)\n",
+                guest, sealed, path::cwd());
+        ++failures;
+      } else {
+        printf("ok iOS O_SYMLINK fchdir resolves through guest root\n");
+      }
+      if (fd >= 0) close(fd);
+      path::thread_cwd_clear();
+    }
+    at("/usr/lib/dirlink", p);
+    unlink(p);
+    at("/usr/lib/realdir", p);
+    rmdir(p);
+
+    // Independent ikernel invocations sharing the same root (e.g. --scratch beside a booted
+    // guest) share the root-anchored generation page so mutations invalidate across arenas.
+    {
+      if (!path::init_root_cache_gen()) {
+        fprintf(stderr, "FAIL init_root_cache_gen on writable temp root\n");
+        ++failures;
+      } else {
+        // Populate parent's cache with /usr/lib/link -> /usr/lib/b.
+        at("/usr/lib/b", want);
+        expect("/usr/lib/link", 0, want);
+        pid_t child = fork();
+        if (child == 0) {
+          // Simulate an independent ikernel process initialized from scratch on the same root.
+          path::set_root(root);
+          if (!path::init_root_cache_gen()) _exit(2);
+          char cp[path::kMax];
+          at("/usr/lib/link", cp);
+          unlink(cp);
+          symlink("a", cp);
+          path::maybe_invalidate_sys_cache_host(cp);
+          _exit(0);
+        }
+        int st = 0;
+        if (child < 0 || waitpid(child, &st, 0) != child || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+          fprintf(stderr, "FAIL cross-invocation cache invalidation child\n");
+          ++failures;
+        } else {
+          at("/usr/lib/a", want);
+          expect("/usr/lib/link", 0, want);
+          printf("ok cross-invocation root cache invalidation\n");
+        }
+        // Restore /usr/lib/link -> b for the macOS SSV checks below.
+        at("/usr/lib/link", p);
+        unlink(p);
+        symlink("b", p);
+        path::maybe_invalidate_sys_cache_host(p);
+        // Remove the root-anchored generation file so temp parent stays clean.
+        const char* rcur = path::root();
+        const size_t rlen = path::root_len();
+        const char* sl = strrchr(rcur, '/');
+        if (sl && sl > rcur) {
+          uint64_t rh = 14695981039346656037ull;
+          for (size_t i = 0; i < rlen; ++i) {
+            rh ^= static_cast<uint8_t>(rcur[i]);
+            rh *= 1099511628211ull;
+          }
+          char gp[path::kMax + 64];
+          snprintf(gp, sizeof gp, "%.*s/.ikernel-pathgen-%016llx",
+                   static_cast<int>(sl - rcur), rcur, static_cast<unsigned long long>(rh));
+          path::set_root(root);  // unmaps g_sys_cache_gen_map before unlinking
+          unlink(gp);
+        }
+      }
     }
 
     // 2. macOS sealed root: verify resolve_stat returns final metadata and exclusions stay uncached.

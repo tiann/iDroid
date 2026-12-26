@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <cstdlib>
@@ -77,6 +78,7 @@ struct alignas(64) SysCacheSlot {
 SysCacheSlot g_sys_cache[kSysCacheSlots];
 std::atomic<uint32_t> g_local_sys_cache_gen{1};
 std::atomic<uint32_t>* g_sys_cache_gen = &g_local_sys_cache_gen;
+void* g_sys_cache_gen_map = nullptr;
 
 inline uint32_t current_sys_cache_gen() {
   return g_sys_cache_gen->load(std::memory_order_acquire);
@@ -167,14 +169,58 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
+  if (g_sys_cache_gen_map) {
+    g_sys_cache_gen = &g_local_sys_cache_gen;
+    munmap(g_sys_cache_gen_map, 4096);
+    g_sys_cache_gen_map = nullptr;
+  }
   for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
   invalidate_sys_cache();
 }
 
 void init_shared_cache_gen(std::atomic<uint32_t>* shared_gen) {
   if (!shared_gen) return;
-  shared_gen->store(1, std::memory_order_relaxed);
+  uint32_t zero = 0;
+  shared_gen->compare_exchange_strong(zero, 1u, std::memory_order_acq_rel, std::memory_order_acquire);
   g_sys_cache_gen = shared_gen;
+}
+
+bool init_root_cache_gen(std::atomic<uint32_t>* fallback_gen) {
+  if (g_sys_cache_gen_map) {
+    g_sys_cache_gen = &g_local_sys_cache_gen;
+    munmap(g_sys_cache_gen_map, 4096);
+    g_sys_cache_gen_map = nullptr;
+  }
+  if (g_root_len > 1) {
+    const char* slash = strrchr(g_root, '/');
+    if (slash && slash > g_root) {
+      const size_t plen = static_cast<size_t>(slash - g_root);
+      const uint64_t rh = fnv1a(g_root, g_root_len);
+      char gen_path[kMax + 64];
+      if (plen + 40 < sizeof gen_path) {
+        snprintf(gen_path, sizeof gen_path, "%.*s/.ikernel-pathgen-%016llx",
+                 static_cast<int>(plen), g_root, static_cast<unsigned long long>(rh));
+        int fd = open(gen_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+          struct stat st{};
+          bool sized = fstat(fd, &st) == 0;
+          if (sized && st.st_size < 4096) {
+            uint32_t z = 0;
+            sized = pwrite(fd, &z, sizeof z, 4092) == static_cast<ssize_t>(sizeof z);
+          }
+          void* map = sized ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+          close(fd);
+          if (map != MAP_FAILED) {
+            g_sys_cache_gen_map = map;
+            init_shared_cache_gen(reinterpret_cast<std::atomic<uint32_t>*>(map));
+            return true;
+          }
+        }
+      }
+    }
+  }
+  init_shared_cache_gen(fallback_gen);
+  return false;
 }
 
 void invalidate_sys_cache() {
@@ -439,9 +485,12 @@ int fd_guest_path(int fd, char* out, char* sealed_host) {
   if (!rooted) strcpy(out, host);
   if (sealed_host) {
     // The kernel's path to an open directory is already canonical. Keep
-    // mutable paths, virtual devices and unlinked directories on the walk.
+    // mutable paths, virtual devices, unlinked directories, and non-directory
+    // descriptors (such as O_SYMLINK / O_PATH|O_NOFOLLOW links) on the walk.
+    struct stat st{};
     if (rooted && is_cacheable_system_path(out, strlen(out)) &&
-        !std::string_view(host).ends_with(" (deleted)"))
+        !std::string_view(host).ends_with(" (deleted)") &&
+        fstat(fd, &st) == 0 && S_ISDIR(st.st_mode))
       memcpy(sealed_host, host, n + 1);
     else
       sealed_host[0] = 0;
