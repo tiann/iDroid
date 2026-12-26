@@ -52,6 +52,10 @@ final class CameraLink implements Closeable {
     static final String HAS_WIDE = "camera_has_ultra_wide";
     static final String PREFER_WIDE = "iphone_prefer_ultra_wide";
     static final int REQUEST = 71;
+    // The lens geometry fwprep accepts (tools/fwprep/camera.go). The still size is what the camera
+    // profile publishes as that geometry, so a larger still would fail the next camera prepare.
+    private static final int STILL_MAX_LONG_SIDE = 4096;
+    private static final int STILL_MAX_SHORT_SIDE = 3072;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
     private final Handler handler;
@@ -558,22 +562,29 @@ final class CameraLink implements Closeable {
     }
 
     private static boolean constrainedMemory(Context context) {
+        long total = totalMemory(context);
+        // 8 GB phones expose ~7.3–7.8 GiB totalMem; 12 GB+ phones expose >10.5 GiB.
+        return total > 0 && total <= 9L * 1024 * 1024 * 1024;
+    }
+
+    private static long totalMemory(Context context) {
         ActivityManager am = context.getSystemService(ActivityManager.class);
-        if (am == null) return false;
+        if (am == null) return 0;
         ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
         am.getMemoryInfo(info);
-        // 8 GB phones expose ~7.3–7.8 GiB totalMem; 12 GB+ phones expose >10.5 GiB.
-        return info.totalMem > 0 && info.totalMem <= 9L * 1024 * 1024 * 1024;
+        return info.totalMem;
     }
 
     private static Size stillSize(Context context, CameraCharacteristics info, Size[] sizes) {
-        // On 8 GB devices, pairing a 12 MP YUV_420_888 burst stream with preview causes
-        // Android's camera HAL (DMA-BUF/ISP rings), ImageReader, and guest pixel-buffer
-        // pools to spike hundreds of megabytes and trigger Android LMK seconds after
-        // opening Camera. Reuse the preview stream for stills on 8 GB phones, falling
-        // back to the smallest valid YUV size if no preview size fits the display.
+        Size preview = previewSize(context, sizes);
+        Size larger = largerStill(context, info, sizes, preview);
+        if (larger != null) return larger;
+        // Nothing better qualifies, so this is exactly what the method returned before and no phone
+        // loses the still it has today. On 8 GB phones pairing a 12 MP YUV_420_888 burst stream with
+        // the preview spikes Android's camera HAL (DMA-BUF/ISP rings), ImageReader and the guest's
+        // pixel-buffer pools by hundreds of megabytes and triggers LMK seconds after Camera opens,
+        // which is why that class keeps the preview's own stream.
         if (constrainedMemory(context)) {
-            Size preview = previewSize(context, sizes);
             if (preview != null) return preview;
             return selectSmallestSize(sizes, 4096, 3072);
         }
@@ -583,7 +594,49 @@ final class CameraLink implements Closeable {
                 if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)
                     return selectSize(sizes, 4096, 3072);
         }
-        return previewSize(context, sizes);
+        return preview;
+    }
+
+    /**
+     * The largest still the device offers that is worth having over the preview: a real gain in
+     * usable pixels, inside this phone's memory budget, inside the geometry the camera profile can
+     * publish, and no cost to the session's frame rate. Null when the preview's own size is the best
+     * this phone can do, which leaves stillSize() on the answer it gave before this change.
+     */
+    private static Size largerStill(Context context, CameraCharacteristics info, Size[] sizes, Size preview) {
+        if (preview == null || sizes == null || info == null) return null;
+        long budget = CameraSelection.stillBudgetPixels(totalMemory(context));
+        if (budget <= 0) return null;
+        StreamConfigurationMap map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        if (map == null) return null;
+        // A larger number on its own is not worth the memory: ask for twice the pixels the preview
+        // actually shows once a 4:3 frame is taken from it.
+        long wanted = usablePixels(preview) * 2;
+        int base = advertisedMaxFrameRate(context, info, preview, null, false);
+        Size best = null;
+        for (Size size : sizes) {
+            int w = size.getWidth(), h = size.getHeight();
+            if (w <= preview.getWidth() && h <= preview.getHeight()) continue;
+            if (((w | h) & 1) != 0 || (long) w * h > budget) continue;
+            // The still size is what the camera profile publishes as the lens geometry, and fwprep
+            // refuses a lens larger than this (tools/fwprep/camera.go), so a still past it would
+            // fail the next camera prepare rather than take a bigger photo.
+            if (Math.max(w, h) > STILL_MAX_LONG_SIDE || Math.min(w, h) > STILL_MAX_SHORT_SIDE) continue;
+            if (usablePixels(size) < wanted) continue;
+            // A JPEG still costs the session nothing. A paired YUV still is part of the repeating
+            // request: it has to sustain 30 fps itself and must not lower the rate the preview alone
+            // reaches.
+            if (!supportsSize(jpegSizes(info), size)
+                    && (map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size) > 33_333_333L
+                        || advertisedMaxFrameRate(context, info, preview, size, false) < base)) continue;
+            if (best == null || usablePixels(size) > usablePixels(best)) best = size;
+        }
+        return best;
+    }
+
+    /** The pixels a still shows once a 4:3 frame is taken from it. */
+    private static long usablePixels(Size size) {
+        return CameraSelection.usablePixels(size.getWidth(), size.getHeight());
     }
 
     static Size selectSmallestSize(Size[] sizes, int maxLongSide, int maxShortSide) {
@@ -611,7 +664,7 @@ final class CameraLink implements Closeable {
             long area = (long) w * h;
             long longSide = Math.max(w, h), shortSide = Math.min(w, h);
             if (((w | h) & 1) != 0 || longSide > maxLongSide || shortSide > maxShortSide) continue;
-            long usable = Math.min(longSide, shortSide * 4 / 3) * Math.min(shortSide, longSide * 3 / 4);
+            long usable = CameraSelection.usablePixels(w, h);
             if (usable > bestUsable || (usable == bestUsable && area < bestArea)) {
                 best = size;
                 bestUsable = usable;

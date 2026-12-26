@@ -96,6 +96,30 @@ final class CameraSelection<T> {
     }
 
     /**
+     * The largest still, in pixels, that a phone with this much memory may hold for one capture.
+     * 0 keeps the still at the preview's size, which is what every phone had before.
+     *
+     * A still larger than the preview is a second Camera2 stream paired with it, and
+     * CameraLink.stillSize() records that pairing a 12 MP YUV_420_888 stream with the preview
+     * makes an 8 GB phone kill the app seconds after Camera opens. So the 8 GB class stays under
+     * the size that was measured to fail, and the 6 GB class the README calls the minimum keeps
+     * exactly what it has today.
+     */
+    static long stillBudgetPixels(long totalMemory) {
+        if (totalMemory <= 0) return 0;                      // unknown: unchanged
+        if (totalMemory <= 7L << 30) return 0;               // 6 GB and below: unchanged
+        if (totalMemory <= 9L << 30) return 8_000_000L;      // 8 GB: under the 12 MP that failed
+        return 12_600_000L;                                  // 12 GB and up: 4096x3072
+    }
+
+    /** The pixels a frame actually shows once a 4:3 picture is taken from it, as CameraLink counts them. */
+    static long usablePixels(int width, int height) {
+        long longSide = Math.max(width, height);
+        long shortSide = Math.min(width, height);
+        return Math.min(longSide, shortSide * 4 / 3) * Math.min(shortSide, longSide * 3 / 4);
+    }
+
+    /**
      * Returns the rear Camera2 source that supplies live frames for "Back Camera" under the
      * current Prefer Ultra Wide setting so capability advertisement matches open().
      */

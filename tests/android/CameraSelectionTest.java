@@ -102,6 +102,33 @@ public final class CameraSelectionTest {
             throw new AssertionError("normal rear mode must use back source for Back Camera FPS capability");
         if (!"back-60".equals(CameraSelection.rearCapabilitySource(true, "back-60", null)))
             throw new AssertionError("missing wide source must fall back to back source");
+
+        // A still bigger than the preview is bought with memory, by phone class. 12 MP is the
+        // size CameraLink.stillSize() records as an LMK on an 8 GB phone, and the README calls
+        // 4 GB experimental, so neither class may be handed a bigger stream than it has today.
+        if (CameraSelection.stillBudgetPixels(0) != 0)
+            throw new AssertionError("unknown memory must leave the still at the preview");
+        if (CameraSelection.stillBudgetPixels(4L << 30) != 0)
+            throw new AssertionError("4 GB must keep the still at the preview");
+        if (CameraSelection.stillBudgetPixels(6L << 30) != 0)
+            throw new AssertionError("6 GB, the README's minimum, must keep the still at the preview");
+        if (CameraSelection.stillBudgetPixels(8L << 30) <= 4_000_000L)
+            throw new AssertionError("8 GB must be able to hold a still larger than the preview");
+        if (CameraSelection.stillBudgetPixels(8L << 30) >= 12_000_000L)
+            throw new AssertionError("8 GB must stay under the 12 MP measured to trigger the LMK");
+        if (CameraSelection.stillBudgetPixels(12L << 30) < 12_000_000L)
+            throw new AssertionError("12 GB must be able to hold a 12 MP still");
+
+        // An upgrade has to be a real one, counted the way selectSize() counts usable pixels, so a
+        // slightly larger number does not buy a second stream and the memory that comes with it.
+        if (CameraSelection.usablePixels(1440, 1080) != 1440L * 1080)
+            throw new AssertionError("a 4:3 frame is usable whole");
+        if (CameraSelection.usablePixels(1920, 1080) != 1440L * 1080)
+            throw new AssertionError("a 16:9 frame is usable only as its 4:3 crop");
+        if (CameraSelection.usablePixels(3264, 2448) < CameraSelection.usablePixels(1440, 1080) * 2)
+            throw new AssertionError("an 8 MP still must be more than twice the preview");
+        if (CameraSelection.usablePixels(1920, 1440) >= CameraSelection.usablePixels(1440, 1080) * 2)
+            throw new AssertionError("1920x1440 is not a real upgrade over a 1440x1080 preview");
     }
 
     private static void assertClose(Float actual, float expected, String label) {
