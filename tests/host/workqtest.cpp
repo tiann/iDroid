@@ -47,6 +47,7 @@
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
+#include "../../kernel/home_cores.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -1433,6 +1434,50 @@ struct QosUpcallReport {
 
 // A helper thread of the kernel (a timer or event watcher) started by a background guest thread
 // runs at the process's niceness, and its creator keeps its own.
+bool test_helper_thread_affinity_without_nice() {
+  using namespace idroid;
+  cpu_set_t full{}, narrow{};
+  CPU_ZERO(&full);
+  CPU_ZERO(&narrow);
+  if (sched_getaffinity(0, sizeof full, &full) != 0 || CPU_COUNT(&full) < 2) {
+    puts("workqueue: fewer than 2 CPUs available, helper affinity reset not checked");
+    return true;
+  }
+  for (int c = 0; c < CPU_SETSIZE; ++c) {
+    if (CPU_ISSET(c, &full)) {
+      CPU_SET(c, &narrow);
+      break;
+    }
+  }
+  // Simulate a clamped/fixed-nice host where g_nice_reset_new_thread is null.
+  threads::g_nice_reset_new_thread = nullptr;
+  home_cores::set_helper_reset_mask(full);
+  if (sched_setaffinity(0, sizeof narrow, &narrow) != 0) {
+    home_cores::clear_helper_reset_mask();
+    puts("workqueue: sched_setaffinity refused, helper affinity reset not checked");
+    return true;
+  }
+  cpu_set_t helper_mask{};
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, [](void* out) -> void* {
+        (void)sched_getaffinity(0, sizeof(cpu_set_t), static_cast<cpu_set_t*>(out));
+        return nullptr;
+      }, &helper_mask) != 0 || pthread_join(t, nullptr) != 0) {
+    home_cores::clear_helper_reset_mask();
+    return false;
+  }
+  cpu_set_t creator_mask{};
+  (void)sched_getaffinity(0, sizeof creator_mask, &creator_mask);
+  home_cores::clear_helper_reset_mask();
+  if (!CPU_EQUAL(&helper_mask, &full) || !CPU_EQUAL(&creator_mask, &narrow)) {
+    fprintf(stderr, "helper affinity count %d (want %d), creator count %d (want %d)\n",
+            CPU_COUNT(&helper_mask), CPU_COUNT(&full), CPU_COUNT(&creator_mask), CPU_COUNT(&narrow));
+    return false;
+  }
+  puts("workqueue: helper thread resets affinity independently of setpriority");
+  return true;
+}
+
 bool test_helper_thread_niceness() {
   using namespace idroid;
   struct rlimit want_rl{40, 40};
@@ -2403,6 +2448,7 @@ int main() {
   if (!run_in_fork(test_failed_worker_create_cleanup)) return 1;
   if (!run_in_fork(test_constrained_wake_burst_stress)) return 1;
   if (!run_in_fork(test_helper_thread_niceness)) return 1;
+  if (!run_in_fork(test_helper_thread_affinity_without_nice)) return 1;
   if (!run_in_fork(test_workq_override_qos_separation)) return 1;
   if (!run_in_fork(test_bsdthread_create_setsched_and_policy_nice)) return 1;
   if (!run_in_fork(test_workq_return_clears_voucher)) return 1;

@@ -21,13 +21,42 @@ namespace idroid::cpu_topo {
 
 struct Info {
   int total = 1;
-  int p_cpus = 1;
-  int e_cpus = 0;
+  int p_cpus = 1;      // Mid-P + Prime (kept as 1 guest perflevel for hw.perflevel0 & commpage)
+  int mid_p_cpus = 0;  // Mid-P tier (e.g. cpu4-7 on xring_o3_asic; equals p_cpus on 2-cluster)
+  int prime_cpus = 0;  // Prime tier (e.g. cpu8-9 on xring_o3_asic; 0 on 2-cluster)
+  int e_cpus = 0;      // Efficiency tier (e.g. cpu0-3 on xring_o3_asic)
   bool heterogeneous = false;
+  bool three_cluster = false;
   cpu_set_t all_mask;
-  cpu_set_t p_mask;
-  cpu_set_t e_mask;
+  cpu_set_t p_mask;      // mid_p_mask | prime_mask
+  cpu_set_t mid_p_mask;  // intermediate tier(s) when three_cluster; equals p_mask on 2-cluster
+  cpu_set_t prime_mask;  // fastest tier(s) within 5% of max_khz when three_cluster; empty otherwise
+  cpu_set_t e_mask;      // lowest tier(s) within 5% of min_khz
 };
+
+enum class Tier : uint8_t {
+  kNone = 0,
+  kE,
+  kEMidP,
+  kMidP,
+  kP,
+};
+
+// Intersects the host-side placement tier mask with `allowed`.
+// Returns false if the host is homogeneous, tier is kNone, or fewer than 2 CPUs remain.
+inline bool resolve_tier_mask(const Info& info, Tier tier, const cpu_set_t& allowed, cpu_set_t* out) {
+  if (!out || !info.heterogeneous || tier == Tier::kNone) return false;
+  cpu_set_t want{};
+  switch (tier) {
+    case Tier::kE: want = info.e_mask; break;
+    case Tier::kEMidP: CPU_OR(&want, &info.e_mask, &info.mid_p_mask); break;
+    case Tier::kMidP: want = info.mid_p_mask; break;
+    case Tier::kP: want = info.p_mask; break;
+    case Tier::kNone: return false;
+  }
+  CPU_AND(out, &allowed, &want);
+  return CPU_COUNT(out) >= 2;
+}
 
 struct Policy {
   long max_khz;
@@ -117,10 +146,15 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
   Info out{};
   out.total = ncpu;
   out.p_cpus = ncpu;
+  out.mid_p_cpus = 0;
+  out.prime_cpus = 0;
   out.e_cpus = 0;
   out.heterogeneous = false;
+  out.three_cluster = false;
   CPU_ZERO(&out.all_mask);
   CPU_ZERO(&out.p_mask);
+  CPU_ZERO(&out.mid_p_mask);
+  CPU_ZERO(&out.prime_mask);
   CPU_ZERO(&out.e_mask);
   for (int i = 0; i < ncpu; ++i) CPU_SET(i, &out.all_mask);
 
@@ -196,8 +230,49 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
     out.p_cpus = pc;
     out.e_cpus = ec;
     out.heterogeneous = true;
+    // Host-only 3-cluster split (E / Mid-P / Prime); guest-visible topology stays 2 perflevels
+    // using p_mask (= mid_p_mask | prime_mask) and e_mask. Prime is any non-E policy within 5%
+    // of max_khz (inclusive); three_cluster activates only when a strictly intermediate Mid-P tier
+    // exists between E and Prime.
+    cpu_set_t verified_mid{}, verified_prime{};
+    CPU_ZERO(&verified_mid);
+    CPU_ZERO(&verified_prime);
+    for (int i = 0; i < npol; ++i) {
+      if (policies[i].max_khz <= 0 || !has_in_range_cpu(policies[i].mask)) continue;
+      bool is_e =
+          static_cast<uint64_t>(policies[i].max_khz - min_khz) * 20 <= static_cast<uint64_t>(min_khz);
+      if (is_e) continue;
+      bool is_prime =
+          static_cast<uint64_t>(max_khz - policies[i].max_khz) * 20 <= static_cast<uint64_t>(max_khz);
+      for (int c = 0; c < ncpu; ++c) {
+        if (!CPU_ISSET(c, &policies[i].mask)) continue;
+        if (is_prime)
+          CPU_SET(c, &verified_prime);
+        else
+          CPU_SET(c, &verified_mid);
+      }
+    }
+    if (CPU_COUNT(&verified_mid) > 0 && CPU_COUNT(&verified_prime) > 0) {
+      out.mid_p_mask = verified_mid;
+      out.prime_mask = verified_prime;
+      // Offline vanished CPUs went into p_mask (never e_mask); keep them out of verified mid_p_mask.
+      for (int c = 0; c < ncpu; ++c) {
+        if (!CPU_ISSET(c, &seen) && CPU_ISSET(c, &out.p_mask)) CPU_SET(c, &out.prime_mask);
+      }
+      out.mid_p_cpus = CPU_COUNT(&out.mid_p_mask);
+      out.prime_cpus = CPU_COUNT(&out.prime_mask);
+      out.three_cluster = true;
+    } else {
+      out.mid_p_mask = out.p_mask;
+      out.mid_p_cpus = out.p_cpus;
+      CPU_ZERO(&out.prime_mask);
+      out.prime_cpus = 0;
+      out.three_cluster = false;
+    }
   } else {
     CPU_ZERO(&out.p_mask);
+    CPU_ZERO(&out.mid_p_mask);
+    CPU_ZERO(&out.prime_mask);
     CPU_ZERO(&out.e_mask);
   }
   return out;
@@ -286,7 +361,10 @@ inline void init() {
   const int npol = resolve_policy_freqs(ncpu, raw, nraw, policies, 16);
 
   g_info = classify(ncpu, policies, npol, online_count > 0 ? &online_mask : nullptr);
-  if (g_info.heterogeneous) {
+  if (g_info.three_cluster) {
+    logf("ikernel: cpu_topo: %d CPUs (%d prime, %d mid-P, %d E)",
+         g_info.total, g_info.prime_cpus, g_info.mid_p_cpus, g_info.e_cpus);
+  } else if (g_info.heterogeneous) {
     logf("ikernel: cpu_topo: %d CPUs (%d P, %d E)", g_info.total, g_info.p_cpus, g_info.e_cpus);
   } else {
     logf("ikernel: cpu_topo: %d CPUs (homogeneous)", g_info.total);
