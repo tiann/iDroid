@@ -418,10 +418,28 @@ void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&
 }  // namespace scaler
 
 namespace ipc {
-uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
-uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
-bool io_interest_alive(uint64_t) { abort(); }
-bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
+static std::atomic<uint64_t> g_test_notifier{100};
+static std::atomic<uint32_t> g_test_notify_count{0};
+static std::mutex g_test_matching_mu;
+static std::vector<std::pair<uint64_t, uint32_t>> g_test_matching_iters;
+uint64_t io_interest_create(uint32_t, uint64_t) { return g_test_notifier.fetch_add(1); }
+uint64_t io_matching_create(uint32_t, uint32_t iter) {
+  const uint64_t n = g_test_notifier.fetch_add(1);
+  std::lock_guard<std::mutex> hold(g_test_matching_mu);
+  g_test_matching_iters.emplace_back(n, iter);
+  return n;
+}
+uint64_t lookup_matching_iter(uint64_t notifier) {
+  std::lock_guard<std::mutex> hold(g_test_matching_mu);
+  for (const auto& [n, it] : g_test_matching_iters)
+    if (n == notifier) return it;
+  return ~0ull;
+}
+bool io_interest_alive(uint64_t n) { return n != 0; }
+bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) {
+  g_test_notify_count.fetch_add(1);
+  return true;
+}
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x2000 && name < 0x2100) {
     if (data) *data = name - 0x2000;
@@ -2849,12 +2867,13 @@ int main() {
   test_swap();
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
-  char root[path::kMax];
-  snprintf(root, sizeof root, "%s/iokittest.XXXXXX", tmp);
-  if (!mkdtemp(root)) {
+  char parent[path::kMax], root[path::kMax];
+  snprintf(parent, sizeof parent, "%s/iokittest.XXXXXX", tmp);
+  if (!mkdtemp(parent)) {
     perror("mkdtemp");
     return 2;
   }
+  snprintf(root, sizeof root, "%s/root", parent);
   char dir[path::kMax], file[path::kMax];
   snprintf(dir, sizeof dir, "%s/System/Library/Caches/idroid", root);
   std::string mk = std::string("mkdir -p ") + dir;
@@ -3250,6 +3269,203 @@ int main() {
     }
     int status = 0;
     expect("mac APFS volume group", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // DiskImages2 slot reuse: run before the parent loads its non-macOS registry so the child
+  // initializes the macOS registry with AppleDiskImagesController. Covers generation-tagged
+  // registry IDs, pre-reuse DaemonPID termination matching, delayed IOServiceTerminate
+  // iterator draining across a full 8-slot activated cycle, and stale connection rejection.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      alarm(10);
+      g_test_mac = true;
+      iokit::boot_disk_images();
+      constexpr int32_t kNoDevice = static_cast<int32_t>(0xe00002c0);
+
+      auto get_prop_str = [&](uint64_t obj_data, const char* key) -> std::string {
+        std::string req;
+        putCStr(req, key);
+        put32(req, 256);
+        mig::Request rq{};
+        rq.id = 2812;
+        rq.kobj_data = obj_data;
+        rq.data = reinterpret_cast<const uint8_t*>(req.data());
+        rq.data_size = static_cast<uint32_t>(req.size());
+        rq.body = rq.data;
+        rq.size = 24 + rq.data_size;
+        mig::ReplySpec out;
+        if (!iokit::serve(mig::Kobj::kIoObject, rq, out) || out.ret || out.payload.size() < 4) return {};
+        uint32_t n = 0;
+        memcpy(&n, out.payload.data(), 4);
+        if (n == 0 || 4 + n > out.payload.size()) return {};
+        return std::string(reinterpret_cast<const char*>(out.payload.data() + 4),
+                           n - (out.payload[4 + n - 1] == 0 ? 1 : 0));
+      };
+
+      auto reg_terminate_iter = [&](const char* match_xml) -> uint64_t {
+        std::string body;
+        putCStr(body, "IOServiceTerminate");
+        putCStr(body, match_xml);
+        put32(body, 1);  // ref count
+        put32(body, 0);
+        mig::Request rq{};
+        rq.id = 2849;
+        rq.data = reinterpret_cast<const uint8_t*>(body.data());
+        rq.data_size = static_cast<uint32_t>(body.size());
+        rq.body = rq.data;
+        rq.size = 24 + rq.data_size;
+        rq.nports = 1;
+        rq.ports[0] = 0x5001;
+        mig::ReplySpec out;
+        if (!iokit::serve(mig::Kobj::kIoMain, rq, out) || out.ret || out.reply_notifier == 0 ||
+            out.ports.size() != 1 || out.ports[0] != 0)
+          return ~0ull;
+        return ipc::lookup_matching_iter(out.reply_notifier);
+      };
+
+      std::string ctrl_match;
+      putCStr(ctrl_match, "<dict><key>IOProviderClass</key><string>AppleDiskImagesController</string></dict>");
+      const uint64_t ctrl_obj = ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_match);
+      const uint64_t ctrl_conn =
+          ctrl_obj == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, ctrl_obj, std::string(4, 0));
+      expect("DiskImages2: open AppleDiskImagesController", ctrl_conn != ~0ull, 1);
+
+      auto create_disk = [&](uint8_t tag, const char* url, uint64_t* reg_id_out) -> bool {
+        std::string in(0x840, '\0');
+        uint64_t blocks = 1024;
+        uint32_t bsz = 4096;
+        memcpy(&in[0x08], &blocks, sizeof blocks);
+        memcpy(&in[0x10], &bsz, sizeof bsz);
+        for (int i = 0; i < 16; ++i) in[0x28 + i] = static_cast<char>(tag + i);
+        memcpy(&in[0x40], url, strlen(url));
+        mig::ReplySpec rep = call_method(ctrl_conn, 0, {}, in.data(), in.size(), 12);
+        if (rep.ret != 0 || rep.payload.size() < 16) return false;
+        uint32_t out_len = 0;
+        memcpy(&out_len, rep.payload.data(), 4);
+        if (out_len < 12) return false;
+        memcpy(reg_id_out, rep.payload.data() + 4, 8);
+        return rep.payload[4 + 8] == 1;
+      };
+      auto find_by_reg = [&](uint64_t reg_id) -> uint64_t {
+        char xml[160];
+        snprintf(xml, sizeof xml,
+                 "<dict><key>IORegistryEntryID</key><integer size=\"64\">0x%llx</integer></dict>",
+                 (unsigned long long)reg_id);
+        std::string req;
+        putCStr(req, xml);
+        ipc::g_last_io_object = ~0ull;
+        uint64_t p = ask_port(2873, mig::Kobj::kIoMain, 0, req);
+        return p == ~0ull ? ~0ull : ipc::g_last_io_object;
+      };
+      auto find_by_bsd = [&](const char* bsd) -> uint64_t {
+        std::string req;
+        putCStr(req, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
+        ipc::g_last_io_object = ~0ull;
+        uint64_t p = ask_port(2873, mig::Kobj::kIoMain, 0, req);
+        return p == ~0ull ? ~0ull : ipc::g_last_io_object;
+      };
+      auto open_obj = [&](uint64_t obj_data) -> uint64_t {
+        return ask_port(2862, mig::Kobj::kIoObject, obj_data, std::string(4, 0));
+      };
+
+      // 1. Create Image A in slot 0 (disk16), activate it, and record its volume UUID.
+      uint64_t reg_a = 0;
+      expect("DiskImages2: create image A", create_disk(0x10, "file:///tmp/A.dmg", &reg_a), 1);
+      const uint64_t dev_a = find_by_reg(reg_a);
+      expect("DiskImages2: find device A by generation-tagged reg_id",
+             dev_a != ~0ull && (dev_a >> 32) != 0, 1);
+      const uint64_t conn_a = open_obj(dev_a);
+      expect("DiskImages2: open device A", conn_a != ~0ull, 1);
+      expect("DiskImages2: activate device A", call_method(conn_a, 0, {}, nullptr, 0, 0).ret, 0);
+      const uint64_t vol_a = find_by_bsd("disk16s1s1");
+      const std::string uuid_a = vol_a != ~0ull ? get_prop_str(vol_a, "UUID") : std::string();
+      expect("DiskImages2: volume A published with UUID", vol_a != ~0ull && !uuid_a.empty(), 1);
+
+      // 2. Register live IOServiceTerminate iterators:
+      //    - one filtered by AppleDiskImageDevice + DaemonPID (drained BEFORE slot reuse)
+      //    - one filtered by AppleAPFSVolume (drained AFTER a full 8-slot activated cycle)
+      const uint64_t pid_term_iter = reg_terminate_iter(
+          "<dict><key>IOProviderClass</key><string>AppleDiskImageDevice</string>"
+          "<key>IOPropertyMatch</key><dict><key>DaemonPID</key><integer>4242</integer></dict></dict>");
+      expect("DiskImages2: register DaemonPID terminate iterator", pid_term_iter != ~0ull, 1);
+      const uint64_t term_iter =
+          reg_terminate_iter("<dict><key>IOProviderClass</key><string>AppleAPFSVolume</string></dict>");
+      expect("DiskImages2: register volume terminate iterator", term_iter != ~0ull, 1);
+
+      // 3. Eject A via conn_a, and immediately verify pre-reuse DaemonPID termination delivery.
+      expect("DiskImages2: eject A via conn_a", call_method(conn_a, 7, {}, nullptr, 0, 0).ret, 0);
+      bool saw_a_pid_term = false;
+      for (int step = 0; step < 8; ++step) {
+        ipc::g_last_io_object = ~0ull;
+        uint64_t p = ask_port(2802, mig::Kobj::kIoIterator, pid_term_iter);
+        if (p == ~0ull) break;
+        if (ipc::g_last_io_object == dev_a) saw_a_pid_term = true;
+      }
+      expect("DiskImages2: pre-reuse DaemonPID terminate matches departed snapshot", saw_a_pid_term, 1);
+
+      // 4. Cycle through slots 1..7, ACTIVATING and ejecting each intermediate image (7 * 7 = 49
+      //    events), so Image B reuses slot 0 without overflowing the event ring.
+      for (int k = 1; k < 8; ++k) {
+        uint64_t rtmp = 0;
+        char url[64];
+        snprintf(url, sizeof url, "file:///tmp/Tmp%d.dmg", k);
+        if (create_disk(static_cast<uint8_t>(0x30 + k * 8), url, &rtmp)) {
+          uint64_t dtmp = find_by_reg(rtmp);
+          uint64_t ctmp = dtmp == ~0ull ? ~0ull : open_obj(dtmp);
+          if (ctmp != ~0ull) {
+            call_method(ctmp, 0, {}, nullptr, 0, 0);  // activate intermediate device too
+            call_method(ctmp, 7, {}, nullptr, 0, 0);
+          }
+        }
+      }
+      uint64_t reg_b = 0;
+      expect("DiskImages2: create image B reusing slot 0", create_disk(0x90, "file:///tmp/B.dmg", &reg_b), 1);
+      expect("DiskImages2: reused slot gets distinct registry ID", reg_b != reg_a, 1);
+      expect("DiskImages2: stale reg_id A no longer matches slot 0", find_by_reg(reg_a) == ~0ull, 1);
+      const uint64_t dev_b = find_by_reg(reg_b);
+      const uint64_t conn_b = dev_b == ~0ull ? ~0ull : open_obj(dev_b);
+      expect("DiskImages2: open and activate device B",
+             conn_b != ~0ull && call_method(conn_b, 0, {}, nullptr, 0, 0).ret == 0, 1);
+      const uint64_t vol_b = find_by_bsd("disk16s1s1");
+      const std::string uuid_b = vol_b != ~0ull ? get_prop_str(vol_b, "UUID") : std::string();
+      expect("DiskImages2: volume B has new generation and distinct UUID",
+             vol_b != ~0ull && (vol_b >> 32) != (vol_a >> 32) && !uuid_b.empty() && uuid_b != uuid_a, 1);
+
+      // 5. Drain the delayed terminate iterator: must deliver A's generation & UUID, never B's.
+      bool saw_a_term = false, saw_b_term = false;
+      for (int step = 0; step < 64; ++step) {
+        ipc::g_last_io_object = ~0ull;
+        uint64_t p = ask_port(2802, mig::Kobj::kIoIterator, term_iter);
+        if (p == ~0ull) break;
+        const uint64_t got = ipc::g_last_io_object;
+        const std::string got_uuid = get_prop_str(got, "UUID");
+        if (got == vol_a && got_uuid == uuid_a) saw_a_term = true;
+        if (got == vol_b || got_uuid == uuid_b) saw_b_term = true;
+      }
+      expect("DiskImages2: delayed terminate delivers departed A with A's UUID, never B",
+             saw_a_term && !saw_b_term, 1);
+
+      // 6. Stale connection conn_a must be rejected and must not affect active image B.
+      expect("DiskImages2: stale conn_a selector 7 rejected with kIOReturnNoDevice",
+             call_method(conn_a, 7, {}, nullptr, 0, 0).ret, kNoDevice);
+      expect("DiskImages2: stale conn_a selector 0 rejected with kIOReturnNoDevice",
+             call_method(conn_a, 0, {}, nullptr, 0, 0).ret, kNoDevice);
+      expect("DiskImages2: closing stale conn_a leaves image B intact",
+             hid_request(2816, mig::Kobj::kIoConnect, conn_a).ret == 0 &&
+                 find_by_bsd("disk16s1s1") == vol_b,
+             1);
+
+      // Clean up B.
+      expect("DiskImages2: active conn_b ejects B", call_method(conn_b, 7, {}, nullptr, 0, 0).ret, 0);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("DiskImages2 slot reuse generation safety",
+           child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+               WEXITSTATUS(status) == 0,
+           1);
   }
 
   // SpringBoard can query the firmware shape before any IOKit request.
@@ -5340,7 +5556,7 @@ auto test_compass_motion = []() {
     expect("xml unclosed boolean rejected", match_xml(kUnclosed) == ~0ull, 1);
   }
 
-  std::string rm = std::string("rm -rf ") + root;
+  std::string rm = std::string("rm -rf ") + parent;
   system(rm.c_str());
 
   printf(failures ? "FAILED\n" : "done\n");

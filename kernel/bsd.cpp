@@ -141,7 +141,12 @@ bool fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  if (path::strip_root(host, out)) return true;
+  if (path::g_fd_volume_host_to_guest) {
+    int vres = path::g_fd_volume_host_to_guest(fd, host, out, nullptr);
+    if (vres > 0) return true;
+    if (vres < 0) return false;
+  }
+  if (path::host_to_guest(host, out)) return true;
   // A host device the guest opened through /dev (ptmx, a PTY slave, tty,
   // null, ...): its guest name is the same, except a slave is ttysNNN.
   if (strncmp(host, "/dev/pts/", 9) == 0 && host[9]) {
@@ -208,7 +213,7 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 
 int at_path_str(int64_t dirfd, const char* gpth, bool follow, char* host_out,
                 struct stat* st_out = nullptr, bool* have_st = nullptr,
-                bool no_link_anywhere = false) {
+                bool no_link_anywhere = false, char* guest_out = nullptr) {
   if (have_st) *have_st = false;
   char base[path::kMax];
   const char* b = nullptr;
@@ -217,8 +222,8 @@ int at_path_str(int64_t dirfd, const char* gpth, bool follow, char* host_out,
     b = base;
   }
   if (st_out && have_st && !no_link_anywhere)
-    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
-  return path::resolve(gpth, follow, host_out, nullptr, b, no_link_anywhere);
+    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b, guest_out);
+  return path::resolve(gpth, follow, host_out, guest_out, b, no_link_anywhere);
 }
 
 // Resolves (dirfd, path) to a host path. st_out and have_st, when given, take the final
@@ -938,9 +943,10 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
 Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   char gpth[path::kMax];
   if (int e = copy_in_str(p, gpth, sizeof gpth)) return Sys::fail(e);
-  char host_path[path::kMax];
+  char host_path[path::kMax], canonical_guest[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path_str(dirfd, gpth, follow, host_path)) return Sys::fail(e);
+  if (int e = at_path_str(dirfd, gpth, follow, host_path, nullptr, nullptr, false, canonical_guest))
+    return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -1120,6 +1126,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   // A new pair: its number may be one a closed pair had, whose grant is not this one's.
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
+  if (fd >= 0) note_fd_volume(fd, canonical_guest);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
@@ -1151,15 +1158,18 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
 }
 
 // Match ATTR_CMN_FILEID on each mount, including a root found by openbyid_np.
-void stat_volume(const char* host, d::stat64_* st) {
-  bool root;
-  if (int32_t dev = volume_dev(host, &root); dev >= 0) {
+void stat_volume(const char* host, d::stat64_* st, const char* guest = nullptr) {
+  bool root = false;
+  const int32_t dev = (guest && guest[0] == '/') ? volume_dev_for_guest(guest, &root)
+                                                 : volume_dev(host, &root);
+  if (dev >= 0) {
     st->dev = dev;
     if (root && S_ISDIR(st->mode)) st->ino = 2;
   }
 }
 
-Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
+Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr,
+            const char* guest_path = nullptr) {
   if (!vm::range_in_guest(out, sizeof(d::stat64_))) return Sys::fail(d::EFAULT_);
   struct stat st;
   int r;
@@ -1196,7 +1206,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
                          d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
     dst.birthtime = {sec, nsec};
-  stat_volume(host_path, &dst);
+  stat_volume(host_path, &dst, guest_path);
   return copy_out(out, &dst, sizeof dst) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
@@ -1424,6 +1434,7 @@ Sys duplicated(int from, int to, bool clofork = false) {
     necp_duplicated(from, to, clofork);
     fsevents::fd_duplicated(from, to);
     dev_synth_duplicated(from, to);
+    dup_fd_volume(from, to);
   }
   return host(to);
 }
@@ -2901,12 +2912,14 @@ void reset_sync_after_fork() {
 void reset_fd_slots_after_fork() {
   for (auto& slot : fd_slots) new (&slot) Lock();
   for (auto& list : fd_watches) list = nullptr;  // other threads' stacks: gone
+  reset_fd_volumes_after_fork();
 }
 
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   fd_replaced(fd);
+  forget_fd_volume(fd);
   return change_fd(fd, [&] { return close(fd); });
 }
 
@@ -2915,7 +2928,10 @@ int replace_guest_slot(int from, int to, int flags) {
   Hold guard(fd_slot(to));
   if (!flags) {
     int result = change_fd(to, [&] { return dup2(from, to); });
-    if (result >= 0 && from != to) fd_replaced(to);
+    if (result >= 0 && from != to) {
+      fd_replaced(to);
+      forget_fd_volume(to);
+    }
     return result;
   }
   // The slot stripe serializes replacements of this destination. Keep
@@ -2925,7 +2941,10 @@ int replace_guest_slot(int from, int to, int flags) {
     g_pending_pipe_dups.push_back(to);
   }
   int result = change_fd(to, [&] { return dup3(from, to, flags); });
-  if (result >= 0) fd_replaced(to);
+  if (result >= 0) {
+    fd_replaced(to);
+    forget_fd_volume(to);
+  }
   {
     Hold hold(g_pipe_exec_lock);
     std::erase(g_pending_pipe_dups, to);
@@ -3860,7 +3879,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // A symbolic link opened with O_SYMLINK is on its volume too: lstat says so, and
       // copyfile refuses a link whose fstat and lstat differ ("changed behind our feet").
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        if (hp) stat_volume(hp, &dst);
+        char fd_guest[path::kMax];
+        int32_t stale_fsid = -1;
+        int vres = (hp && path::g_fd_volume_host_to_guest)
+                       ? path::g_fd_volume_host_to_guest(fd, hp, fd_guest, &stale_fsid)
+                       : 0;
+        if (vres > 0) stat_volume(hp, &dst, fd_guest);
+        else if (vres < 0 && stale_fsid >= 0) dst.dev = stale_fsid;
+        else if (hp) stat_volume(hp, &dst);
         else if (int32_t dev = volume_dev(fd); dev >= 0) dst.dev = dev;
       }
       return copy_out(a[1], &dst, sizeof dst) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -3868,16 +3894,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
       // file's ACL. No file here has one: its size comes back 0.
-      char gpth[path::kMax], hp[path::kMax];
+      char gpth[path::kMax], hp[path::kMax], canonical[path::kMax];
       if (int e = copy_in_str(a[0], gpth, sizeof gpth)) return Sys::fail(e);
       bool follow = n == B_stat64 || n == B_stat64_extended;
       struct stat st;
       bool have_st = false;
-      if (int e = follow ? path::resolve_stat(gpth, true, hp, &st, &have_st)
-                         : path::resolve(gpth, false, hp))
+      if (int e = follow ? path::resolve_stat(gpth, true, hp, &st, &have_st, nullptr, canonical)
+                         : path::resolve(gpth, false, hp, canonical))
         return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
+      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr, canonical);
       uint64_t zero = 0;
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3] &&
           !copy_out(a[3], &zero, sizeof zero))
@@ -3893,7 +3919,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return r;
     }
     case B_fstatat64: {
-      char gpth[path::kMax], hp[path::kMax];
+      char gpth[path::kMax], hp[path::kMax], canonical[path::kMax];
       if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
       // AT_FDONLY: XNU stats the descriptor and ignores the name, which may be NULL (mds
       // checks each volume it indexes with fstatat(fd, NULL, &st, AT_REALDEV | AT_FDONLY)).
@@ -3912,12 +3938,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       struct stat st;
       bool have_st = false;
       if (int e = at_path_str(static_cast<int64_t>(a[0]), gpth, follow, hp,
-                              follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
+                              follow ? &st : nullptr, follow ? &have_st : nullptr, no_links, canonical))
         return Sys::fail(e);
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
+      return do_stat(hp, follow, a[2], have_st ? &st : nullptr, canonical);
     }
     case B_access: case B_faccessat: {
       char asked[path::kMax], hp[path::kMax];
@@ -5043,14 +5069,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // come from a call that answers with one of this kernel's own (stat's st_dev,
         // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
         struct stat got;
-        if (fstat(fd, &got) != 0 || (root ? volume_dev(host) != fsid : !identity_matches(fsid, host)) ||
-            (root ? !S_ISDIR(got.st_mode) || !fd_guest_path(fd, local) || strcmp(local, root) != 0
+        if (fstat(fd, &got) != 0 || !identity_matches(fsid, host) ||
+            (root ? !S_ISDIR(got.st_mode) ||
+                        (!volume_backing_matches(fsid, host) &&
+                         (!fd_guest_path(fd, local) || strcmp(local, root) != 0))
                   : static_cast<uint64_t>(got.st_ino) != ino)) {
           close(fd);
           *err_out = d::ENOENT_;
           *stale_out = true;
           return -1;
         }
+        note_fd_volume(fd, guest);
         return fd;
       };
       int fd = -1;

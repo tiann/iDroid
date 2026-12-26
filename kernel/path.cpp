@@ -233,6 +233,7 @@ size_t root_len() { return g_root_len; }
 
 bool (*g_volume_to_host)(const char* guest, char* host) = nullptr;
 bool (*g_volume_host_to_guest)(const char* host, char* guest) = nullptr;
+int (*g_fd_volume_host_to_guest)(int fd, const char* host, char* guest, int32_t* stale_fsid) = nullptr;
 
 bool to_host(const char* guest, char* host) {
   if (g_volume_to_host && g_volume_to_host(guest, host)) return true;
@@ -490,7 +491,13 @@ int fd_guest_path(int fd, char* out, char* sealed_host) {
   if (n <= 0) return darwin::EBADF_;
   if (n == sizeof host) return darwin::ENAMETOOLONG_;
   host[n] = 0;
-  const bool rooted = host_to_guest(host, out);
+  bool rooted = false;
+  if (g_fd_volume_host_to_guest) {
+    int vres = g_fd_volume_host_to_guest(fd, host, out, nullptr);
+    if (vres < 0) return darwin::EBADF_;
+    rooted = vres > 0;
+  }
+  if (!rooted) rooted = host_to_guest(host, out);
   if (!rooted) strcpy(out, host);
   if (sealed_host) {
     // The kernel's path to an open directory is already canonical. Keep
@@ -540,8 +547,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 }
 
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base) {
-  return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
+                 bool* have_st, const char* base, char* guest_out) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, false, st_out, have_st);
 }
 
 namespace {

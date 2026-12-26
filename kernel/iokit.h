@@ -55,9 +55,15 @@ bool apfs_volume(const char* bsd, std::string* name, std::string* uuid);
 
 // Virtual DiskImages2 devices (AppleDiskImagesController / DIDeviceIOUserClient, disk16..disk23).
 // disk_image_for_bsd matches disk16, disk16s1, or disk16s1s1 while active.
-bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out = nullptr);
+bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out = nullptr,
+                        uint32_t* gen_out = nullptr);
+bool disk_image_alive(int slot, uint32_t gen);
 bool disk_image_size(const char* bsd, uint64_t* bytes_out);
-void set_disk_image_volume_name(int slot, const char* name);
+// Serializes final generation validation, mount publication (`publish(ctx)`), and volume-label
+// update against concurrent device ejection under the disk-image table lock. Returns false
+// without invoking `publish` if the device has departed or its slot has been reused.
+bool commit_disk_image_mount(int slot, uint32_t expected_gen, const char* name,
+                             bool (*publish)(void* ctx), void* ctx);
 bool eject_disk_image_bsd(const char* bsd);
 void boot_disk_images();
 

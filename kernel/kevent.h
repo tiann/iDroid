@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "shm.h"
 #include "trap.h"
 
 namespace idroid::kevent {
@@ -96,6 +97,14 @@ struct FsEvents {
   std::atomic<uint32_t> unmounts;
   std::atomic<uint32_t> updates;
 };
+inline void post_fs_events(FsEvents* fe, uint32_t flags) {
+  if (!fe || !flags) return;
+  if (flags & VQ_MOUNT) fe->mounts.fetch_add(1, std::memory_order_release);
+  if (flags & VQ_UNMOUNT) fe->unmounts.fetch_add(1, std::memory_order_release);
+  if (flags & VQ_UPDATE) fe->updates.fetch_add(1, std::memory_order_release);
+  fe->seq.fetch_add(1, std::memory_order_acq_rel);
+  shm::futex_wake_all(&fe->seq);
+}
 void set_fs_events(FsEvents* events);
 void post_fs_event(uint32_t flags);
 

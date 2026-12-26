@@ -578,9 +578,18 @@ struct DiskSlot {
 };
 struct DiskEvent {
   uint32_t seq;
+  uint32_t generation;
   int8_t slot;
   uint8_t role;
   bool attached;
+  int32_t daemon_pid;
+  uint64_t bytes;
+  char image_url[512];
+  char shadow_url[256];
+  char instance_id[40];
+  char volume_uuid[40];
+  char container_uuid[40];
+  char volume_name[128];
 };
 struct DiskMatcher {
   bool used;
@@ -591,7 +600,9 @@ struct ShmDiskImages {
   shm::Lock lock;
   uint32_t event_seq;
   uint32_t next_slot;
-  DiskEvent events[64];
+  // Large enough for well over a full 8-slot attach/activate/eject cycle (8 * 7 = 56 events)
+  // so delayed iterators and departed property lookups do not lose earlier generations.
+  DiskEvent events[128];
   DiskMatcher matchers[128];
   DiskSlot slots[kMaxDiskImages];
 };
@@ -712,9 +723,13 @@ bool published(const Node& n) {
   return g_inputs->device(n).flags & 1;
 }
 
-// A registry slot survives unplug, but its service, sender ID and rights do not.
+// A registry slot survives unplug/eject, but its service, sender ID and rights do not.
 uint64_t object_data(int node) {
   const Node& n = g_nodes[node];
+  if (n.disk_image_slot >= 0 && g_disk_images) {
+    shm::Hold hold(g_disk_images->lock);
+    return uint64_t(g_disk_images->slots[n.disk_image_slot].generation) << 32 | node;
+  }
   if (!n.hotplug()) return node;
   shm::Hold hold(g_inputs->lock);
   return uint64_t(g_inputs->generation(n)) << 32 | node;
@@ -725,6 +740,13 @@ uint64_t registry_id(uint64_t data) {
 }
 
 bool current_input(const Node& n, uint32_t generation) {
+  if (n.disk_image_slot >= 0) {
+    if (!g_disk_images) return false;
+    shm::Hold hold(g_disk_images->lock);
+    const DiskSlot& s = g_disk_images->slots[n.disk_image_slot];
+    const bool live = n.disk_image_role == 1 ? s.allocated : s.active;
+    return live && s.generation == generation;
+  }
   if (!n.hotplug()) return true;
   shm::Hold hold(g_inputs->lock);
   return (g_inputs->device(n).flags & 1) && g_inputs->generation(n) == generation;
@@ -1098,8 +1120,23 @@ std::string decode_file_url(const char* url) {
 }
 
 void push_disk_event_locked(int8_t slot, uint8_t role, bool attached) {
+  const DiskSlot& s = g_disk_images->slots[slot];
   uint32_t seq = g_disk_images->event_seq++;
-  g_disk_images->events[seq % std::size(g_disk_images->events)] = {seq, slot, role, attached};
+  DiskEvent& ev = g_disk_images->events[seq % std::size(g_disk_images->events)];
+  ev = {};
+  ev.seq = seq;
+  ev.generation = s.generation;
+  ev.slot = slot;
+  ev.role = role;
+  ev.attached = attached;
+  ev.daemon_pid = s.daemon_pid;
+  ev.bytes = s.num_blocks * (s.block_size ? s.block_size : 4096u);
+  snprintf(ev.image_url, sizeof ev.image_url, "%s", s.image_url);
+  snprintf(ev.shadow_url, sizeof ev.shadow_url, "%s", s.shadow_url);
+  snprintf(ev.instance_id, sizeof ev.instance_id, "%s", s.instance_id);
+  snprintf(ev.volume_uuid, sizeof ev.volume_uuid, "%s", s.volume_uuid);
+  snprintf(ev.container_uuid, sizeof ev.container_uuid, "%s", s.container_uuid);
+  snprintf(ev.volume_name, sizeof ev.volume_name, "%s", s.volume_name);
 }
 
 void notify_disk_matchers(const std::vector<std::pair<uint64_t, DiskNotifyHeader>>& to_notify) {
@@ -1160,7 +1197,7 @@ int parse_disk_image_slot(const char* bsd) {
   return dnum - kDiskImageBase;
 }
 
-bool eject_disk_image_slot(int slot) {
+bool eject_disk_image_slot(int slot, uint32_t expected_gen = 0) {
   if (!g_disk_images || slot < 0 || slot >= kMaxDiskImages) return false;
   std::vector<std::pair<uint64_t, DiskNotifyHeader>> to_notify;
   bool was_allocated = false;
@@ -1168,13 +1205,11 @@ bool eject_disk_image_slot(int slot) {
   {
     shm::Hold hold(g_disk_images->lock);
     DiskSlot& s = g_disk_images->slots[slot];
+    if (expected_gen != 0 && s.generation != expected_gen) return false;
     was_allocated = s.allocated;
     bool was_active = s.active;
     daemon_host = s.daemon_host_pid;
-    s.active = false;
-    s.allocated = false;
-    s.daemon_pid = 0;
-    s.daemon_host_pid = 0;
+    // Snapshot departing device properties into termination events before clearing live state.
     if (was_active) {
       push_disk_event_locked(static_cast<int8_t>(slot), 6, false);
       push_disk_event_locked(static_cast<int8_t>(slot), 4, false);
@@ -1183,6 +1218,10 @@ bool eject_disk_image_slot(int slot) {
     if (was_allocated) {
       push_disk_event_locked(static_cast<int8_t>(slot), 1, false);
     }
+    s.active = false;
+    s.allocated = false;
+    s.daemon_pid = 0;
+    s.daemon_host_pid = 0;
     if (was_active || was_allocated) {
       collect_and_prune_disk_matchers_locked(to_notify, true);
     }
@@ -2449,28 +2488,53 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     const uint8_t role = g_nodes[node].disk_image_role;
     const int slot = g_nodes[node].disk_image_slot;
     snapshot = props;
+    auto apply_disk = [&](uint64_t bytes, int32_t daemon_pid, const char* image_url,
+                          const char* shadow_url, const char* instance_id,
+                          const char* container_uuid, const char* volume_uuid,
+                          const char* volume_name) {
+      auto set_str = [&](const char* k, const char* v) {
+        Value sv;
+        sv.t = Value::kString;
+        sv.s = v;
+        set_prop(snapshot, k, std::move(sv));
+      };
+      if (role == 1) {
+        if (image_url[0]) set_str("DiskImageURL", image_url);
+        if (shadow_url[0]) set_str("ShadowURL", shadow_url);
+        if (instance_id[0]) set_str("InstanceID", instance_id);
+        set_prop(snapshot, "DaemonPID", make_num(static_cast<uint64_t>(daemon_pid), 32));
+      } else if (role == 3 || role == 4) {
+        set_prop(snapshot, "Size", make_num(bytes, 64));
+      } else if (role == 5) {
+        if (container_uuid[0]) set_str("UUID", container_uuid);
+      } else if (role == 6) {
+        set_prop(snapshot, "Size", make_num(bytes, 64));
+        if (volume_uuid[0]) set_str("UUID", volume_uuid);
+        if (volume_name[0]) set_str("FullName", volume_name);
+      }
+    };
     shm::Hold hold(g_disk_images->lock);
     const DiskSlot& s = g_disk_images->slots[slot];
-    auto set_str = [&](const char* k, const char* v) {
-      Value sv;
-      sv.t = Value::kString;
-      sv.s = v;
-      set_prop(snapshot, k, std::move(sv));
-    };
-    const uint64_t bytes = s.num_blocks * (s.block_size ? s.block_size : 4096u);
-    if (role == 1) {
-      if (s.image_url[0]) set_str("DiskImageURL", s.image_url);
-      if (s.shadow_url[0]) set_str("ShadowURL", s.shadow_url);
-      if (s.instance_id[0]) set_str("InstanceID", s.instance_id);
-      set_prop(snapshot, "DaemonPID", make_num(static_cast<uint64_t>(s.daemon_pid), 32));
-    } else if (role == 3 || role == 4) {
-      set_prop(snapshot, "Size", make_num(bytes, 64));
-    } else if (role == 5) {
-      if (s.container_uuid[0]) set_str("UUID", s.container_uuid);
-    } else if (role == 6) {
-      set_prop(snapshot, "Size", make_num(bytes, 64));
-      if (s.volume_uuid[0]) set_str("UUID", s.volume_uuid);
-      if (s.volume_name[0]) set_str("FullName", s.volume_name);
+    const bool live_match = (!generation || *generation == 0) ||
+                            (*generation == s.generation && (role == 1 ? s.allocated : s.active));
+    if (live_match) {
+      const uint64_t bytes = s.num_blocks * (s.block_size ? s.block_size : 4096u);
+      apply_disk(bytes, s.daemon_pid, s.image_url, s.shadow_url, s.instance_id,
+                 s.container_uuid, s.volume_uuid, s.volume_name);
+    } else {
+      // Departed generation (either ejected before reuse or after slot reuse):
+      // restore the snapshotted properties captured when that generation terminated.
+      const uint32_t end = g_disk_images->event_seq;
+      const uint32_t cap = static_cast<uint32_t>(std::size(g_disk_images->events));
+      const uint32_t count = end < cap ? end : cap;
+      for (uint32_t k = 0; k < count; ++k) {
+        const DiskEvent& ev = g_disk_images->events[(end - 1 - k) % cap];
+        if (ev.slot == slot && ev.generation == *generation) {
+          apply_disk(ev.bytes, ev.daemon_pid, ev.image_url, ev.shadow_url, ev.instance_id,
+                     ev.container_uuid, ev.volume_uuid, ev.volume_name);
+          break;
+        }
+      }
     }
     return snapshot;
   }
@@ -2701,7 +2765,8 @@ std::string path_of(int i, const std::string& plane) {
   return r;
 }
 
-bool matches(int i, const Value& m, bool require_published = true);
+bool matches(int i, const Value& m, bool require_published = true,
+             const uint32_t* object_gen = nullptr);
 
 bool prop_match(const Value& props, const Value& want) {
   for (const auto& kv : want.dict) {
@@ -2711,7 +2776,7 @@ bool prop_match(const Value& props, const Value& want) {
   return true;
 }
 
-bool matches(int i, const Value& m, bool require_published) {
+bool matches(int i, const Value& m, bool require_published, const uint32_t* object_gen) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
@@ -2727,7 +2792,7 @@ bool matches(int i, const Value& m, bool require_published) {
     if (!any) return false;
   }
   Value snapshot;
-  const Value& props = node_properties(i, snapshot, nullptr, /*sample_gpu=*/false);
+  const Value& props = node_properties(i, snapshot, object_gen, /*sample_gpu=*/false);
   if (const Value* v = m.get("IOPropertyMatch")) {
     if (v->t == Value::kDict && !prop_match(props, *v)) return false;
     if (v->t == Value::kArray) {
@@ -2741,10 +2806,13 @@ bool matches(int i, const Value& m, bool require_published) {
   }
   if (const Value* v = m.get("IOPathMatch"))
     if (from_path(v->s) != i) return false;
-  if (const Value* v = m.get("IORegistryEntryID"))
-    if (v->num != registry_id(object_data(i))) return false;
+  if (const Value* v = m.get("IORegistryEntryID")) {
+    uint64_t obj = object_gen ? ((uint64_t(*object_gen) << 32) | static_cast<uint32_t>(i))
+                              : object_data(i);
+    if (v->num != registry_id(obj)) return false;
+  }
   if (const Value* v = m.get("IOParentMatch"))
-    if (n.parent < 0 || !matches(n.parent, *v, require_published)) return false;
+    if (n.parent < 0 || !matches(n.parent, *v, require_published, object_gen)) return false;
   if (const Value* v = m.get("IOResourceMatch")) {
     int res = -1;
     for (size_t k = 0; k < g_nodes.size(); ++k)
@@ -6638,7 +6706,8 @@ bool apfs_volume(const char* bsd, std::string* name, std::string* uuid) {
   return false;
 }
 
-bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out) {
+bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out,
+                        uint32_t* gen_out) {
   load();
   int slot = parse_disk_image_slot(bsd);
   if (slot < 0 || !g_disk_images) return false;
@@ -6647,7 +6716,15 @@ bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out
   if (!s.active || !s.image_guest_path[0]) return false;
   if (image_guest) *image_guest = s.image_guest_path;
   if (slot_out) *slot_out = slot;
+  if (gen_out) *gen_out = s.generation;
   return true;
+}
+
+bool disk_image_alive(int slot, uint32_t gen) {
+  if (!g_disk_images || slot < 0 || slot >= kMaxDiskImages || gen == 0) return false;
+  shm::Hold hold(g_disk_images->lock);
+  const DiskSlot& s = g_disk_images->slots[slot];
+  return s.active && s.generation == gen;
 }
 
 bool disk_image_size(const char* bsd, uint64_t* bytes_out) {
@@ -6661,11 +6738,17 @@ bool disk_image_size(const char* bsd, uint64_t* bytes_out) {
   return true;
 }
 
-void set_disk_image_volume_name(int slot, const char* name) {
-  if (!g_disk_images || slot < 0 || slot >= kMaxDiskImages || !name) return;
+bool commit_disk_image_mount(int slot, uint32_t expected_gen, const char* name,
+                             bool (*publish)(void* ctx), void* ctx) {
+  if (!g_disk_images || slot < 0 || slot >= kMaxDiskImages || expected_gen == 0) return false;
   shm::Hold hold(g_disk_images->lock);
-  snprintf(g_disk_images->slots[slot].volume_name,
-           sizeof g_disk_images->slots[slot].volume_name, "%s", name);
+  DiskSlot& s = g_disk_images->slots[slot];
+  if (!s.active || s.generation != expected_gen) return false;
+  if (publish && !publish(ctx)) return false;
+  if (name && name[0]) {
+    snprintf(s.volume_name, sizeof s.volume_name, "%s", name);
+  }
+  return true;
 }
 
 bool eject_disk_image_bsd(const char* bsd) {
@@ -6744,24 +6827,45 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         Iterator& it = *iter;
         if (it.pos >= it.items.size() && it.disk_live && g_disk_images) {
           std::vector<DiskEvent> pending;
+          bool overflowed = false;
+          uint32_t missed = 0;
           {
             shm::Hold dhold(g_disk_images->lock);
             uint32_t cur = it.disk_cursor;
             uint32_t end = g_disk_images->event_seq;
             const uint32_t cap = static_cast<uint32_t>(std::size(g_disk_images->events));
-            if (end - cur > cap) cur = end - cap;
+            if (end - cur > cap) {
+              overflowed = true;
+              missed = (end - cur) - cap;
+              cur = end - cap;
+            }
             for (; cur != end; ++cur) pending.push_back(g_disk_images->events[cur % cap]);
             it.disk_cursor = end;
+          }
+          if (overflowed) {
+            logf("ikernel: DiskImages2 iterator overflow: missed %u events", missed);
           }
           for (const DiskEvent& ev : pending) {
             if (ev.slot < 0 || ev.slot >= kMaxDiskImages || ev.role < 1 || ev.role > 6) continue;
             if ((it.disk_type == 102) == ev.attached) continue;
             int idx = g_disk_image_nodes[ev.slot][ev.role - 1];
             if (idx <= 0 || idx >= static_cast<int>(g_nodes.size())) continue;
-            if (!matches(idx, it.disk_filter, /*require_published=*/! (it.disk_type == 102))) continue;
-            uint64_t data = object_data(idx);
+            if (ev.attached && !current_input(g_nodes[idx], ev.generation)) continue;
+            if (!matches(idx, it.disk_filter, /*require_published=*/ev.attached, &ev.generation))
+              continue;
+            uint64_t data = (static_cast<uint64_t>(ev.generation) << 32) | static_cast<uint32_t>(idx);
             if (std::find(it.items.begin() + it.pos, it.items.end(), data) == it.items.end())
               it.items.push_back(data);
+          }
+          if (overflowed && it.disk_type != 102) {
+            // Re-seed any currently published disk nodes that match the filter so a delayed
+            // publish/match consumer recovers live devices even after ring overflow.
+            for (uint64_t data : match_all(it.disk_filter)) {
+              const uint32_t idx = static_cast<uint32_t>(data);
+              if (idx < g_nodes.size() && g_nodes[idx].disk_image_slot >= 0 &&
+                  std::find(it.items.begin() + it.pos, it.items.end(), data) == it.items.end())
+                it.items.push_back(data);
+            }
           }
         }
         if (it.pos < it.items.size()) port = ipc::io_object_port(it.items[it.pos++]);
@@ -7274,9 +7378,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           bool owned = false;
           {
             shm::Hold dhold(g_disk_images->lock);
-            owned = g_disk_images->slots[slot].daemon_host_pid == getpid();
+            const DiskSlot& s = g_disk_images->slots[slot];
+            owned = s.allocated && s.generation == cn.generation && s.daemon_host_pid == getpid();
           }
-          if (owned) eject_disk_image_slot(slot);
+          if (owned) eject_disk_image_slot(slot, cn.generation);
         }
       }
       if (rq.id == 2828 || rq.id == 2821) {
@@ -7340,6 +7445,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (g_nodes[node].disk_image_slot >= 0 && g_nodes[node].disk_image_role == 1 && g_disk_images) {
         shm::Hold dhold(g_disk_images->lock);
         DiskSlot& s = g_disk_images->slots[g_nodes[node].disk_image_slot];
+        if (!s.allocated || s.generation != generation) {
+          out.ret = kIOReturnNoDevice;
+          return true;
+        }
         s.daemon_pid = proc::self_pid();
         s.daemon_host_pid = getpid();
       }
@@ -7593,6 +7702,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleDiskImagesController") {
+        // DiskImages2 controller user-client ABI (DIDeviceCreatorUserClient), observed from
+        // macOS 27.x (26B131) diskimagescontroller / DiskImages2.framework:
+        //   selector 0 (create): 0x840-byte input struct carrying u64 num_blocks at +0x08,
+        //     u32 block_size at +0x10, 16-byte instance UUID at +0x28, NUL-terminated
+        //     image file URL at +0x40 (max 0x400), and shadow URL at +0x440 (max 0x400);
+        //     12-byte output struct carrying u64 IORegistryEntryID at +0x00 and u8 is_new at +0x08.
+        //   selector 1: teardown / no-op acknowledgement.
         if (!g_disk_images) { out.ret = kIOReturnNoResources; return true; }
         if (selector == 0) {
           if (inband.size() < 0x840 || inband_out < 12) {
@@ -7632,6 +7748,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (size_t dot = base.rfind('.'); dot != std::string::npos && dot > 0) base.erase(dot);
           if (base.empty()) base = "Disk Image";
           int chosen = -1;
+          uint32_t chosen_gen = 0;
           uint8_t is_new = 1;
           {
             shm::Hold dhold(g_disk_images->lock);
@@ -7642,6 +7759,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                              (kill(s.daemon_host_pid, 0) == 0 || errno != ESRCH);
                 chosen = i;
                 is_new = alive ? 0 : 1;
+                chosen_gen = s.generation;
                 break;
               }
             }
@@ -7667,10 +7785,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               g_disk_images->next_slot = static_cast<uint32_t>((chosen + 1) % kMaxDiskImages);
               DiskSlot& s = g_disk_images->slots[chosen];
               uint32_t gen = s.generation + 1;
+              if (gen == 0) gen = 1;
               s = {};
               s.allocated = true;
               s.active = false;
               s.generation = gen;
+              chosen_gen = gen;
               s.num_blocks = num_blocks;
               s.block_size = block_size;
               s.image_dev = img_dev;
@@ -7685,13 +7805,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
           if (chosen < 0) { out.ret = kIOReturnNoResources; return true; }
-          uint64_t reg_id = g_nodes[g_disk_image_nodes[chosen][0]].id;
+          const uint64_t dev_obj = (static_cast<uint64_t>(chosen_gen) << 32) |
+                                   static_cast<uint32_t>(g_disk_image_nodes[chosen][0]);
+          uint64_t reg_id = registry_id(dev_obj);
           memset(obytes.data(), 0, 12);
           memcpy(obytes.data(), &reg_id, sizeof reg_id);
           obytes[8] = is_new;
           inband_out = 12;
-          logf("ikernel: DiskImages2 create slot=%d reg=%#llx new=%u %s", chosen,
-               (unsigned long long)reg_id, is_new, guest_path.c_str());
+          logf("ikernel: DiskImages2 create slot=%d gen=%u reg=%#llx new=%u %s", chosen,
+               chosen_gen, (unsigned long long)reg_id, is_new, guest_path.c_str());
         } else if (selector == 1) {
           inband_out = 0;
         } else {
@@ -7701,25 +7823,42 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       } else if (cls == "AppleDiskImageDevice" && g_nodes[cn.node].disk_image_slot >= 0) {
+        // DiskImages2 device user-client selectors (DIDeviceIOUserClient), observed from
+        // macOS 27.x (26B131) diskimagesiod / DiskImages2.framework:
+        //   0: driverConnect, 1: completeCommand, 2: negotiateQueueDepth (1 scalar in/out),
+        //   3: stats (zero scalars out), 4: fetchRequestsStat (0x784-byte zeroed struct out),
+        //   5: sendFileToDriver, 6: reopenStashedFiles, 7: requestGracefulShutdown,
+        //   8: drainDormantQueue.
         if (!g_disk_images) { out.ret = kIOReturnNoResources; return true; }
         const int slot = g_nodes[cn.node].disk_image_slot;
+        if (!current_input(g_nodes[cn.node], cn.generation)) {
+          out.ret = kIOReturnNoDevice;
+          return true;
+        }
         switch (selector) {
           case 0: {  // driverConnect: publish disk16, disk16s1, disk16s1s1
-            create_disk_image_files(slot);
             std::vector<std::pair<uint64_t, DiskNotifyHeader>> to_notify;
+            bool activated = false;
             {
               shm::Hold dhold(g_disk_images->lock);
               DiskSlot& s = g_disk_images->slots[slot];
+              if (!s.allocated || s.generation != cn.generation) {
+                out.ret = kIOReturnNoDevice;
+                return true;
+              }
               if (!s.active) {
                 s.active = true;
+                activated = true;
                 push_disk_event_locked(static_cast<int8_t>(slot), 3, true);
                 push_disk_event_locked(static_cast<int8_t>(slot), 4, true);
                 push_disk_event_locked(static_cast<int8_t>(slot), 6, true);
                 collect_and_prune_disk_matchers_locked(to_notify, false);
               }
             }
+            if (activated) create_disk_image_files(slot);
             notify_disk_matchers(to_notify);
-            logf("ikernel: DiskImages2 active slot=%d (disk%d)", slot, kDiskImageBase + slot);
+            logf("ikernel: DiskImages2 active slot=%d gen=%u (disk%d)", slot, cn.generation,
+                 kDiskImageBase + slot);
             inband_out = 0;
             break;
           }
@@ -7743,8 +7882,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             std::fill(obytes.begin(), obytes.end(), 0);
             break;
           case 7:  // requestGracefulShutdown
-            logf("ikernel: DiskImages2 eject slot=%d", slot);
-            eject_disk_image_slot(slot);
+            logf("ikernel: DiskImages2 eject slot=%d gen=%u", slot, cn.generation);
+            if (!eject_disk_image_slot(slot, cn.generation)) {
+              out.ret = kIOReturnNoDevice;
+              return true;
+            }
             inband_out = 0;
             break;
           default:

@@ -207,6 +207,7 @@ class VolumeAccess {
  private:
   int volume_ = -1, slot_ = -1;
   uint64_t generation_ = 0;
+  bool is_backing_ = false;
   bool allowed_ = true;
 };
 
@@ -223,6 +224,16 @@ bool on_attached_volume(const char* host_path);
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
+// Device number from a resolved guest path directly (preserves the originating alias when
+// multiple mount points share a cached backing directory).
+int32_t volume_dev_for_guest(const char* guest_path, bool* at_root = nullptr);
+// Whether host_path lies inside the shared backing directory of the attached volume fsid.
+bool volume_backing_matches(int32_t fsid, const char* host_path);
+// Per-descriptor originating mount tracking for files opened through shared-backing aliases.
+void note_fd_volume(int fd, const char* guest_path);
+void dup_fd_volume(int from, int to);
+void forget_fd_volume(int fd);
+void reset_fd_volumes_after_fork();
 // Whether the file at host_path answers to fsid: the device it reports (volume_dev), or, for
 // a file on a Mac's firmlinked trees (/Users, /Applications, ...), also the Data volume's own
 // fsid, which statfs and ATTR_CMNEXT_REALFSID give for it.

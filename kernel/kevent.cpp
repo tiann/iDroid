@@ -1178,7 +1178,6 @@ void proc_scan() {
   if (n) flush();
 }
 
-pthread_t g_fs_thread;
 bool g_fs_thread_started = false;
 
 void fs_scan() {
@@ -1579,9 +1578,9 @@ int apply(int kq, const Kev& c) {
           k.fs.updates = fe->updates.load(std::memory_order_acquire);
         }
         fs_add(i);
-        if (fe && !g_fs_thread_started) {
-          g_fs_thread_started = true;
-          create_host_thread(&g_fs_thread, nullptr, fs_main, nullptr);
+        if (fe && !start_helper(g_fs_thread_started, "fs watcher", fs_main)) {
+          detach_knote(i);
+          return d::ENOMEM_;
         }
         break;
       }
@@ -2825,13 +2824,7 @@ void wake_timers() { kick_timers(); }
 void set_fs_events(FsEvents* events) { g_fs_events.store(events, std::memory_order_release); }
 
 void post_fs_event(uint32_t flags) {
-  FsEvents* fe = g_fs_events.load(std::memory_order_acquire);
-  if (!fe || !flags) return;
-  if (flags & VQ_MOUNT) fe->mounts.fetch_add(1, std::memory_order_release);
-  if (flags & VQ_UNMOUNT) fe->unmounts.fetch_add(1, std::memory_order_release);
-  if (flags & VQ_UPDATE) fe->updates.fetch_add(1, std::memory_order_release);
-  fe->seq.fetch_add(1, std::memory_order_acq_rel);
-  futex_call(&fe->seq, FUTEX_WAKE, INT_MAX);
+  post_fs_events(g_fs_events.load(std::memory_order_acquire), flags);
 }
 
 void watch_processes() {

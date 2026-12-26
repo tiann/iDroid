@@ -120,6 +120,10 @@ void maybe_invalidate_sys_cache_host(const char* host_path);
 // stored once under .idroid-cache/<key>) between guest mount points and their backing host path.
 extern bool (*g_volume_to_host)(const char* guest, char* host);
 extern bool (*g_volume_host_to_guest)(const char* host, char* guest);
+// Per-fd override for host_to_guest on shared-backing attached volumes: returns 1 on live
+// resolution (originating mount or surviving alias of the same backing), 0 if fd is not a
+// tracked shared-backing descriptor, or -1 if no live mount of that backing remains.
+extern int (*g_fd_volume_host_to_guest)(int fd, const char* host, char* guest, int32_t* stale_fsid);
 // Maps a resolved guest path to its host path.
 bool to_host(const char* guest, char* host);
 // Converts an absolute host path to its guest path.
@@ -174,7 +178,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 // one that is not a link, so the caller need not stat the same file again. have_st says
 // whether it did.
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base_guest = nullptr);
+                 bool* have_st, const char* base_guest = nullptr, char* guest_out = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS),

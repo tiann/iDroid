@@ -41,7 +41,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <condition_variable>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -98,15 +100,33 @@ bool apfs_volume(const char* bsd, std::string* name, std::string* uuid) {
   return true;
 }
 static std::string g_test_disk_img;
-bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out) {
-  if (!bsd || strcmp(bsd, "disk16s1s1") != 0 || g_test_disk_img.empty()) return false;
+static std::mutex g_test_disk_mu;
+static uint32_t g_test_disk_gen = 1;
+static std::string g_test_disk_vol_name;
+static void (*g_before_commit_hook)(void*) = nullptr;
+static void* g_before_commit_ctx = nullptr;
+bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out,
+                        uint32_t* gen_out) {
+  std::lock_guard<std::mutex> hold(g_test_disk_mu);
+  if (!bsd || strcmp(bsd, "disk16s1s1") != 0 || g_test_disk_img.empty() || g_test_disk_gen == 0)
+    return false;
   if (image_guest) *image_guest = g_test_disk_img;
   if (slot_out) *slot_out = 0;
+  if (gen_out) *gen_out = g_test_disk_gen;
   return true;
 }
-static std::string g_test_disk_vol_name;
-void set_disk_image_volume_name(int, const char* name) {
-  if (name) g_test_disk_vol_name = name;
+bool disk_image_alive(int slot, uint32_t gen) {
+  std::lock_guard<std::mutex> hold(g_test_disk_mu);
+  return slot == 0 && gen != 0 && g_test_disk_gen == gen;
+}
+bool commit_disk_image_mount(int slot, uint32_t expected_gen, const char* name,
+                             bool (*publish)(void* ctx), void* ctx) {
+  if (g_before_commit_hook) g_before_commit_hook(g_before_commit_ctx);
+  std::lock_guard<std::mutex> hold(g_test_disk_mu);
+  if (slot != 0 || expected_gen == 0 || g_test_disk_gen != expected_gen) return false;
+  if (publish && !publish(ctx)) return false;
+  if (name && name[0]) g_test_disk_vol_name = name;
+  return true;
 }
 void boot_disk_images() {}
 }  // namespace idroid::iokit
@@ -715,6 +735,61 @@ static void test_create_during_attach(const std::string& top) {
     check(darwin::is_read_only_host_path(file.c_str()), "and a guest call after it is refused");
   }
   check(diskimage::detach("/Volumes/Race", true) == 0 && !exists(mp), "it ejects");
+
+  // Same race for a cached CoreSimulator mount point: VolumePlaces must guard the emptiness
+  // check and placeholder mark, and boot() must never remove_tree a "c:" cached placeholder
+  // if a guest file is present.
+  std::string cs_vols = root + "/Library/Developer/CoreSimulator/Volumes";
+  mkdir((root + "/Library").c_str(), 0755);
+  mkdir((root + "/Library/Developer").c_str(), 0755);
+  mkdir((root + "/Library/Developer/CoreSimulator").c_str(), 0755);
+  mkdir(cs_vols.c_str(), 0755);
+  std::string sim_mp = cs_vols + "/RaceSim";
+  mkdir(sim_mp.c_str(), 0755);
+  std::string sim_file = sim_mp + "/guest-data";
+  std::atomic<int> sim_stage{0};
+  bool sim_ro = true;
+  std::thread sim_guest([&] {
+    trap::VolumePlaces places(sim_file.c_str());
+    sim_ro = darwin::is_read_only_host_path(sim_file.c_str());
+    sim_stage = 1;
+    usleep(300 * 1000);
+    if (!sim_ro) put_file(sim_file, 12);
+  });
+  while (sim_stage.load() == 0) usleep(1000);
+  on[0] = 0;
+  msg[0] = 0;
+  int sim_e = diskimage::attach("/Users/u/Race.dmg", "/Library/Developer/CoreSimulator/Volumes/RaceSim",
+                                false, on, sizeof on, msg, sizeof msg);
+  sim_guest.join();
+  check(!sim_ro && sim_e == darwin::EBUSY_ && exists(sim_file) && read_file(sim_file).size() == 12,
+        "cached attach refuses a mount point populated while guest held VolumePlaces");
+  diskimage::boot();
+  check(exists(sim_file) && read_file(sim_file).size() == 12,
+        "guest file in cached mount point survives attach race and boot");
+  unlink(sim_file.c_str());
+  // Even if an interrupted cached mount placeholder still carries a "c:" token in attached-volumes,
+  // boot() only rmdir()s it when empty and preserves any guest file written there.
+  int sim_ok = diskimage::attach("/Users/u/Race.dmg", "/Library/Developer/CoreSimulator/Volumes/RaceSim",
+                                 false, on, sizeof on, msg, sizeof msg);
+  check(sim_ok == 0, "cached attach succeeds on clean mount point");
+  if (sim_ok == 0) {
+    // Simulate a sudden power-off with a guest file somehow placed inside the placeholder dir.
+    trap::remove_volume("/Library/Developer/CoreSimulator/Volumes/RaceSim");
+    put_file(sim_file, 7);
+    diskimage::boot();
+    check(exists(sim_file) && read_file(sim_file).size() == 7,
+          "boot() never remove_tree()s a cached placeholder directory containing a guest file");
+    unlink(sim_file.c_str());
+    // Re-attach and simulate clean interrupted boot on an empty cached placeholder.
+    sim_ok = diskimage::attach("/Users/u/Race.dmg", "/Library/Developer/CoreSimulator/Volumes/RaceSim",
+                               false, on, sizeof on, msg, sizeof msg);
+    if (sim_ok == 0) {
+      trap::remove_volume("/Library/Developer/CoreSimulator/Volumes/RaceSim");
+      diskimage::boot();
+      check(!exists(sim_mp), "boot() rmdir()s an empty cached mount placeholder");
+    }
+  }
   diskimage::g_fwprep = nullptr;
 }
 
@@ -1306,20 +1381,50 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   put_file(img, 1024);
   std::string fake = top + "/fake-fwprep-cache";
   std::string count_file = top + "/unpack-count";
+  std::string enospc_guard_file = top + "/enospc-while-dir";
+  std::string pause_flag_file = top + "/unpack-pause-flag";
+  std::string pause_entered_file = top + "/unpack-pause-entered";
   unlink(count_file.c_str());
+  unlink(enospc_guard_file.c_str());
+  unlink(pause_flag_file.c_str());
+  unlink(pause_entered_file.c_str());
   const char* sh = access("/system/bin/sh", X_OK) == 0 ? "/system/bin/sh" : "/bin/sh";
   const char* mk = access("/system/bin/mkdir", X_OK) == 0 ? "/system/bin/mkdir" : "/bin/mkdir";
+  const char* sl = access("/system/bin/sleep", X_OK) == 0 ? "/system/bin/sleep"
+                   : (access("/bin/sleep", X_OK) == 0 ? "/bin/sleep" : "/usr/bin/sleep");
   {
     FILE* f = fopen(fake.c_str(), "w");
-    fprintf(f, "#!%s\necho x >> '%s'\n%s -p \"$3\"\necho ok > \"$3/runtime.txt\"\n"
-               "echo capacity 8192 1024\necho volume SimVol\n",
-            sh, count_file.c_str(), mk);
+    fprintf(f,
+            "#!%s\n"
+            "if [ -f '%s' ]; then\n"
+            "  IFS= read -r blockdir < '%s' || true\n"
+            "  if [ -n \"$blockdir\" ] && [ -d \"$blockdir\" ]; then\n"
+            "    echo 'error not enough space on device'\n"
+            "    exit 1\n"
+            "  fi\n"
+            "fi\n"
+            "if [ -f '%s' ]; then\n"
+            "  echo 1 > '%s'\n"
+            "  while [ -f '%s' ]; do %s 0.01; done\n"
+            "fi\n"
+            "echo x >> '%s'\n%s -p \"$3/nested\"\necho ok > \"$3/runtime.txt\"\n"
+            "echo deep > \"$3/nested/deep.txt\"\n"
+            "IFS= read -r firstline < \"$2\" || true\n"
+            "printf '%%s\\n' \"$firstline\" > \"$3/payload.txt\"\n"
+            "echo capacity 8192 1024\necho volume SimVol\n",
+            sh, enospc_guard_file.c_str(), enospc_guard_file.c_str(),
+            pause_flag_file.c_str(), pause_entered_file.c_str(), pause_flag_file.c_str(), sl,
+            count_file.c_str(), mk);
     fclose(f);
     chmod(fake.c_str(), 0755);
   }
   diskimage::g_fwprep = fake.c_str();
-  iokit::g_test_disk_img = "/sim.dmg";
-  iokit::g_test_disk_vol_name.clear();
+  {
+    std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+    iokit::g_test_disk_img = "/sim.dmg";
+    iokit::g_test_disk_gen = 1;
+    iokit::g_test_disk_vol_name.clear();
+  }
 
   // plan_exec hooks /sbin/mount_apfs only for virtual disk images.
   const char* argv_virt[] = {"/sbin/mount_apfs", "-o", "nobrowse,rdonly",
@@ -1444,16 +1549,841 @@ static void test_coresim_mount_and_cache(const std::string& top) {
             strcmp(fd_guest, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == 0 &&
             dev_sim >= 0x1000010 && dev_sim != dev_root && darwin::is_read_only_host_path(r1),
         "fd_guest_path prefers Volumes mount, volume_dev reports own fsid, and backing is read-only");
-  check(diskimage::detach(verify_guest.c_str(), false) == 0 && exists(r1) &&
-            trap::is_volume("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"),
-        "detaching transient VerifyB succeeds while SimA holds an open fd");
-  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == darwin::EBUSY_,
-        "detaching last mount SimA while fd is open returns EBUSY");
-  if (open_fd >= 0) close(open_fd);
+
+  // Both aliases sharing one backing report consistent fsids across getattrlist,
+  // volume_dev_for_guest, identity_matches, descriptor tracking, and cache-miss find_inode_path.
+  auto read_fsid = [](const char* guest, int32_t* fsid_out) -> bool {
+    uint32_t al_id[6] = {5, 0x4u, 0, 0, 0, 0};  // ATTR_CMN_FSID
+    uint8_t* fbuf = guest_buf;
+    memset(fbuf, 0, 32);
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_id),
+                                         reinterpret_cast<uint64_t>(fbuf), 32, 0);
+    if (r.err) return false;
+    memcpy(fsid_out, fbuf + 4, 4);
+    return true;
+  };
+  int32_t fsid_sim = -1, fsid_verify = -1;
+  const std::string sim_file = "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt";
+  const std::string verify_file = verify_guest + "/runtime.txt";
+  check(read_fsid(sim_file.c_str(), &fsid_sim) && read_fsid(verify_file.c_str(), &fsid_verify) &&
+            fsid_sim != fsid_verify &&
+            trap::volume_dev_for_guest(sim_file.c_str()) == fsid_sim &&
+            trap::volume_dev_for_guest(verify_file.c_str()) == fsid_verify &&
+            trap::identity_matches(fsid_sim, r1) && trap::identity_matches(fsid_verify, r2),
+        "concurrent shared-backing aliases match their own fsids in getattrlist, stat, and identity_matches");
+
+  // Descriptor originating from VerifyB preserves VerifyB's guest path and fsid.
+  int vfd = open(r2, O_RDONLY);
+  if (vfd >= 0) {
+    trap::note_fd_volume(vfd, verify_file.c_str());
+    char vfd_guest[path::kMax] = {};
+    int vfd_e = path::fd_guest_path(vfd, vfd_guest);
+    int32_t vfd_dev = trap::volume_dev(vfd);
+    int vfd_dup = dup(vfd);
+    if (vfd_dup >= 0) trap::dup_fd_volume(vfd, vfd_dup);
+    char dup_guest[path::kMax] = {};
+    int dup_e = vfd_dup >= 0 ? path::fd_guest_path(vfd_dup, dup_guest) : -1;
+    check(vfd_e == 0 && strcmp(vfd_guest, verify_file.c_str()) == 0 && vfd_dev == fsid_verify &&
+              dup_e == 0 && strcmp(dup_guest, verify_file.c_str()) == 0 &&
+              trap::volume_dev(vfd_dup) == fsid_verify,
+          "descriptor opened through VerifyB preserves VerifyB path and fsid across dup");
+    if (vfd_dup >= 0) {
+      trap::forget_fd_volume(vfd_dup);
+      close(vfd_dup);
+    }
+    trap::forget_fd_volume(vfd);
+    close(vfd);
+  } else {
+    check(false, "open backing file for VerifyB descriptor tracking");
+  }
+
+  // Cold-cache find_inode_path resolves uncached nested files through both aliases.
+  char deep_host[path::kMax] = {};
+  struct stat deep_st {};
+  char found_sim[path::kMax] = {}, found_verify[path::kMax] = {};
+  check(path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/nested/deep.txt", true,
+                      deep_host) == 0 &&
+            lstat(deep_host, &deep_st) == 0 &&
+            trap::find_inode_path(fsid_sim, deep_st.st_ino, found_sim, sizeof found_sim) &&
+            strcmp(found_sim, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/nested/deep.txt") == 0 &&
+            trap::find_inode_path(fsid_verify, deep_st.st_ino, found_verify, sizeof found_verify) &&
+            strcmp(found_verify, (verify_guest + "/nested/deep.txt").c_str()) == 0,
+        "cold-cache find_inode_path resolves nested file through both shared-backing aliases");
+
+  // AttachedVolume.disk preserves real DiskImages2 numbers (16, 17) and ordinary /Volumes
+  // attachments stay disjoint from disk16..disk23.
+  {
+    std::string plain_img = root + "/plain.dmg";
+    put_file(plain_img, 1024);
+    char pon[path::kMax] = {}, perr[256] = {};
+    int prc = diskimage::attach("/plain.dmg", "/Volumes/PlainVol", true, pon, sizeof pon, perr,
+                                sizeof perr);
+    trap::AttachedVolume listed[16];
+    int nl = trap::list_volumes(listed, 16);
+    int disk_sim = -1, disk_verify = -1, disk_plain = -1;
+    int32_t fsid_plain = -1;
+    for (int i = 0; i < nl; ++i) {
+      if (strcmp(listed[i].on, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0)
+        disk_sim = listed[i].disk;
+      else if (strcmp(listed[i].on, verify_guest.c_str()) == 0)
+        disk_verify = listed[i].disk;
+      else if (strcmp(listed[i].on, "/Volumes/PlainVol") == 0) {
+        disk_plain = listed[i].disk;
+        fsid_plain = listed[i].fsid;
+      }
+    }
+    check(prc == 0 && disk_sim == 16 && disk_verify == 17 && disk_plain >= 4 &&
+              (disk_plain < 16 || disk_plain >= 24),
+          "list_volumes preserves DiskImages2 disk16/disk17 and keeps hdiutil disks disjoint");
+    // Ordinary /Volumes DMG also supports cold-cache find_inode_path for VOL_CAP_FMT_PATH_FROM_ID.
+    char pdeep_host[path::kMax] = {}, pfound[path::kMax] = {};
+    struct stat pdeep_st {};
+    check(prc == 0 &&
+              path::resolve("/Volumes/PlainVol/nested/deep.txt", true, pdeep_host) == 0 &&
+              lstat(pdeep_host, &pdeep_st) == 0 &&
+              trap::find_inode_path(fsid_plain, pdeep_st.st_ino, pfound, sizeof pfound) &&
+              strcmp(pfound, "/Volumes/PlainVol/nested/deep.txt") == 0,
+          "ordinary /Volumes DMG resolves uncached file via find_inode_path");
+    if (prc == 0) check(diskimage::detach("/Volumes/PlainVol", true) == 0, "detach plain /Volumes DMG");
+  }
+
+  // Coordinated reader guard across shared-backing aliases: a reader reservation opened on
+  // VerifyB survives VerifyB's detach and still blocks the last mount SimA from non-forced detach.
+  {
+    std::string verify_host = root + verify_guest;
+    trap::VolumeAccess reader_on_verify(verify_host.c_str(), trap::VolumeAccess::Kind::Open);
+    check(static_cast<bool>(reader_on_verify), "acquire reader guard on VerifyB");
+    check(diskimage::detach(verify_guest.c_str(), false) == 0 && exists(r1) &&
+              trap::is_volume("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"),
+          "detaching transient VerifyB succeeds while SimA holds an open fd");
+    if (open_fd >= 0) {
+      close(open_fd);
+      open_fd = -1;
+    }
+    check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == darwin::EBUSY_,
+          "reader reservation from detached VerifyB still blocks last mount SimA from non-forced detach");
+  }
   check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == 0 && exists(r1),
-        "detaching last mount SimA after closing fd succeeds and keeps backing cached");
+        "detaching last mount SimA after reader guard and fd release succeeds and keeps backing cached");
+
+  // Full-content cache key: modifying a byte in the middle of a 256 KiB image (outside the
+  // first and last 64 KiB) while preserving size and mtime must NOT hit the stale cache entry.
+  {
+    std::string mid_img = root + "/mid256.dmg";
+    std::vector<uint8_t> data(256 * 1024, 0x41);
+    {
+      FILE* f = fopen(mid_img.c_str(), "wb");
+      fwrite(data.data(), 1, data.size(), f);
+      fclose(f);
+    }
+    struct stat mst_before {};
+    stat(mid_img.c_str(), &mst_before);
+    std::string mid_mp = csvols + "/MidTest";
+    mkdir(mid_mp.c_str(), 0755);
+    struct stat c0 {}, c1 {}, c2 {};
+    stat(count_file.c_str(), &c0);
+    int mrc1 = diskimage::attach("/mid256.dmg", "/Library/Developer/CoreSimulator/Volumes/MidTest",
+                                 false, on, sizeof on, err, sizeof err, "/dev/disk18s1s1", &vname);
+    stat(count_file.c_str(), &c1);
+    check(mrc1 == 0 && c1.st_size > c0.st_size, "initial attach of 256 KiB image unpacks once");
+    check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/MidTest", true) == 0,
+          "detach initial 256 KiB image");
+
+    // Flip 1 byte at offset 128 KiB and restore exact original mtime.
+    data[128 * 1024] ^= 0xff;
+    {
+      FILE* f = fopen(mid_img.c_str(), "wb");
+      fwrite(data.data(), 1, data.size(), f);
+      fclose(f);
+    }
+    struct timespec ts[2] = {mst_before.st_atim, mst_before.st_mtim};
+    utimensat(AT_FDCWD, mid_img.c_str(), ts, 0);
+    mkdir(mid_mp.c_str(), 0755);
+    int mrc2 = diskimage::attach("/mid256.dmg", "/Library/Developer/CoreSimulator/Volumes/MidTest",
+                                 false, on, sizeof on, err, sizeof err, "/dev/disk18s1s1", &vname);
+    stat(count_file.c_str(), &c2);
+    check(mrc2 == 0 && c2.st_size > c1.st_size,
+          "same-size mid-file update (with preserved mtime) invalidates cache key and re-unpacks");
+    check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/MidTest", true) == 0,
+          "detach updated 256 KiB image");
+  }
+
+  // Concurrent attach + cache pruning across > kMaxCacheEntries distinct images: cache lock
+  // pins each backing until add_volume registers it, so no mounted volume loses its backing.
+  {
+    std::vector<std::string> imgs = {"/conc0.dmg", "/conc1.dmg", "/conc2.dmg", "/conc3.dmg"};
+    for (size_t i = 0; i < imgs.size(); ++i) {
+      std::string p = root + imgs[i];
+      std::string content(2048, static_cast<char>('A' + i));
+      FILE* f = fopen(p.c_str(), "wb");
+      fwrite(content.data(), 1, content.size(), f);
+      fclose(f);
+    }
+    std::atomic<int> conc_ok{0};
+    std::vector<std::thread> workers;
+    for (size_t i = 0; i < imgs.size(); ++i) {
+      workers.emplace_back([&, i] {
+        std::string gmp = "/Library/Developer/CoreSimulator/Volumes/Conc" + std::to_string(i);
+        char lon[path::kMax] = {}, lerr[256] = {};
+        char dev_name[32];
+        snprintf(dev_name, sizeof dev_name, "/dev/disk%zus1s1", 18 + i);
+        if (diskimage::attach(imgs[i].c_str(), gmp.c_str(), false, lon, sizeof lon, lerr,
+                              sizeof lerr, dev_name) == 0) {
+          char hr[path::kMax] = {};
+          bool live = path::resolve((gmp + "/runtime.txt").c_str(), true, hr) == 0 && exists(hr);
+          if (live) conc_ok.fetch_add(1);
+          diskimage::detach(gmp.c_str(), true);
+        }
+      });
+    }
+    for (auto& t : workers) t.join();
+    check(conc_ok.load() == static_cast<int>(imgs.size()),
+          "concurrent attach/prune across >2 images keeps every active backing alive");
+  }
+
+  // Interrupted eviction artifacts (.evict-* and *.meta.new) are removed on boot().
+  {
+    std::string cache_dir = cs + "/.idroid-cache";
+    std::string stale_evict = cache_dir + "/.evict-999-stale";
+    std::string stale_meta = cache_dir + "/stale.meta.new";
+    mkdir(stale_evict.c_str(), 0700);
+    put_file(stale_evict + "/partial", 8);
+    put_file(stale_meta, 8);
+    diskimage::boot();
+    check(!exists(stale_evict) && !exists(stale_meta),
+          "boot() cleans interrupted .evict-* directories and *.meta.new files");
+  }
+
+  // Detached alias + mount point reuse on an open directory descriptor:
+  // open a directory through Verification alias B while Runtime alias A shares the backing,
+  // detach B, mount a DIFFERENT image C at B's old path, and verify the descriptor still
+  // resolves through surviving alias A (never C) and becomes stale (-1) once A also detaches.
+  {
+    std::string img_ab = root + "/ab_shared.dmg";
+    std::string img_c = root + "/c_replace.dmg";
+    {
+      FILE* f = fopen(img_ab.c_str(), "wb");
+      fprintf(f, "IMAGE-AB-PAYLOAD\n");
+      fclose(f);
+      f = fopen(img_c.c_str(), "wb");
+      fprintf(f, "IMAGE-C-REPLACEMENT\n");
+      fclose(f);
+    }
+    std::string g_a = "/Library/Developer/CoreSimulator/Volumes/AliasA";
+    std::string g_b = "/Library/Developer/CoreSimulator/Images/mnt/AliasB";
+    mkdir((root + "/Library/Developer/CoreSimulator/Images").c_str(), 0755);
+    mkdir((root + "/Library/Developer/CoreSimulator/Images/mnt").c_str(), 0755);
+    mkdir((root + g_a).c_str(), 0755);
+    mkdir((root + g_b).c_str(), 0755);
+    char lon[path::kMax] = {}, lerr[256] = {};
+    check(diskimage::attach("/ab_shared.dmg", g_a.c_str(), false, lon, sizeof lon, lerr, sizeof lerr,
+                            "/dev/disk18s1s1") == 0,
+          "detached-alias test: attach A");
+    check(diskimage::attach("/ab_shared.dmg", g_b.c_str(), false, lon, sizeof lon, lerr, sizeof lerr,
+                            "/dev/disk19s1s1") == 0,
+          "detached-alias test: attach B sharing backing with A");
+    const int32_t fsid_a = trap::volume_dev_for_guest(g_a.c_str());
+    const int32_t fsid_b = trap::volume_dev_for_guest(g_b.c_str());
+    char b_host[path::kMax] = {};
+    check(path::resolve(g_b.c_str(), true, b_host) == 0, "detached-alias test: resolve B");
+    int dirfd = open(b_host, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    check(dirfd >= 0, "detached-alias test: open directory via B");
+    if (dirfd >= 0) {
+      trap::note_fd_volume(dirfd, g_b.c_str());
+      check(diskimage::detach(g_b.c_str(), false) == 0,
+            "detached-alias test: detach B while A remains mounted");
+      mkdir((root + g_b).c_str(), 0755);
+      check(diskimage::attach("/c_replace.dmg", g_b.c_str(), false, lon, sizeof lon, lerr,
+                              sizeof lerr, "/dev/disk20s1s1") == 0,
+            "detached-alias test: mount replacement image C at B's old path");
+      const int32_t fsid_c = trap::volume_dev_for_guest(g_b.c_str());
+      char mapped[path::kMax] = {};
+      int32_t stale = -1;
+      int vres = path::g_fd_volume_host_to_guest
+                     ? path::g_fd_volume_host_to_guest(dirfd, b_host, mapped, &stale)
+                     : 0;
+      char fd_gp[path::kMax] = {};
+      int fd_gp_e = path::fd_guest_path(dirfd, fd_gp);
+      check(vres == 1 && strcmp(mapped, g_a.c_str()) == 0 &&
+                fd_gp_e == 0 && strcmp(fd_gp, g_a.c_str()) == 0 &&
+                trap::volume_dev(dirfd) == fsid_a && trap::volume_dev(dirfd) != fsid_c,
+            "detached-alias dirfd resolves to surviving alias A, never replacement mount C");
+
+      // Now detach A too: no live mount of AB's backing remains, so dirfd reports stale (-1)
+      // with its original fsid and fd_guest_path fails with EBADF rather than falling through to C.
+      check(diskimage::detach(g_a.c_str(), true) == 0,
+            "detached-alias test: force-detach last surviving alias A");
+      stale = -1;
+      mapped[0] = 0;
+      vres = path::g_fd_volume_host_to_guest
+                 ? path::g_fd_volume_host_to_guest(dirfd, b_host, mapped, &stale)
+                 : 0;
+      check(vres == -1 && stale == fsid_b && path::fd_guest_path(dirfd, fd_gp) == darwin::EBADF_ &&
+                trap::volume_dev(dirfd) == fsid_b && trap::volume_dev(dirfd) != fsid_c,
+            "detached-alias dirfd returns stale (-1) with original fsid once all aliases are gone");
+      trap::forget_fd_volume(dirfd);
+      close(dirfd);
+    }
+    check(diskimage::detach(g_b.c_str(), true) == 0, "detached-alias test: detach replacement C");
+  }
+
+  // Concurrent detach / remount: a detach waiting for lock_list must re-read the mount's
+  // backing AFTER acquiring lock_list so a busy replacement mount at the same path is not
+  // erroneously detached using the previous mount's idle backing.
+  {
+    std::string img1 = root + "/remount1.dmg";
+    std::string img2 = root + "/remount2.dmg";
+    {
+      FILE* f = fopen(img1.c_str(), "wb");
+      fprintf(f, "REMOUNT-IMG-ONE\n");
+      fclose(f);
+      f = fopen(img2.c_str(), "wb");
+      fprintf(f, "REMOUNT-IMG-TWO\n");
+      fclose(f);
+    }
+    std::string g_mp = "/Library/Developer/CoreSimulator/Volumes/RemountSlot";
+    std::string g_seed = "/Library/Developer/CoreSimulator/Volumes/RemountSeed2";
+    mkdir((root + g_mp).c_str(), 0755);
+    mkdir((root + g_seed).c_str(), 0755);
+    char lon[path::kMax] = {}, lerr[256] = {};
+    check(diskimage::attach("/remount1.dmg", g_mp.c_str(), false, lon, sizeof lon, lerr,
+                            sizeof lerr, "/dev/disk18s1s1") == 0,
+          "concurrent detach/remount: attach initial image 1");
+    check(diskimage::attach("/remount2.dmg", g_seed.c_str(), false, lon, sizeof lon, lerr,
+                            sizeof lerr, "/dev/disk19s1s1") == 0,
+          "concurrent detach/remount: seed cached backing for image 2");
+    char backing2[diskimage::kMountPointMax] = {};
+    check(trap::volume_backing(g_seed.c_str(), backing2, sizeof backing2),
+          "concurrent detach/remount: capture image 2 cached backing");
+    check(diskimage::detach(g_seed.c_str(), true) == 0,
+          "concurrent detach/remount: detach seed mount for image 2");
+
+    std::string lockf = root + "/../attached-volumes.lock";
+    int lfd = open(lockf.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    check(lfd >= 0 && flock(lfd, LOCK_EX) == 0, "concurrent detach/remount: hold list lock");
+    if (lfd >= 0) {
+      std::atomic<int> det_rc{0};
+      std::thread det([&] { det_rc.store(diskimage::detach(g_mp.c_str(), false)); });
+      usleep(30000);  // allow det to block on lock_list()
+      // Swap g_mp from image 1 to image 2 while det waits on lock_list, and hold an open file
+      // on image 2's backing so image 2 is busy.
+      trap::remove_volume(g_mp.c_str());
+      int32_t fsid2 = trap::add_volume(g_mp.c_str(), "/dev/disk19s1s1", "SimVol2", 0x1001,
+                                       "/remount2.dmg", 1, 9992, 8192, 1024, true, "c:tok2",
+                                       backing2);
+      if (fsid2 >= 0) trap::publish_volume(fsid2);
+      std::string busy_file = root + backing2 + "/runtime.txt";
+      int busy_fd = open(busy_file.c_str(), O_RDONLY | O_CLOEXEC);
+      check(fsid2 >= 0 && busy_fd >= 0, "concurrent detach/remount: install busy replacement mount");
+      close(lfd);  // release list lock -> det wakes and inspects g_mp
+      det.join();
+      check(det_rc.load() == darwin::EBUSY_ && trap::is_volume(g_mp.c_str()),
+            "concurrent detach/remount: detach sees replacement backing and refuses with EBUSY");
+      if (busy_fd >= 0) close(busy_fd);
+      check(diskimage::detach(g_mp.c_str(), true) == 0,
+            "concurrent detach/remount: clean up replacement mount");
+    }
+  }
+
+  // Pathname replacement while waiting for the cache lock: hashing occurs under the cache
+  // lock and is re-verified after unpack, so replacing the image before lock acquisition
+  // neither publishes NEW under OLD's digest nor corrupts a later attach of OLD.
+  {
+    std::string swap_path = root + "/swap_target.dmg";
+    std::string swap_new_tmp = root + "/swap_new.tmp";
+    std::string swap_old_copy = root + "/swap_old_orig.dmg";
+    {
+      FILE* f = fopen(swap_path.c_str(), "wb");
+      fprintf(f, "OLD-DIGEST-CONTENT\n");
+      fclose(f);
+      f = fopen(swap_old_copy.c_str(), "wb");
+      fprintf(f, "OLD-DIGEST-CONTENT\n");
+      fclose(f);
+      f = fopen(swap_new_tmp.c_str(), "wb");
+      fprintf(f, "NEW-DIGEST-CONTENT\n");
+      fclose(f);
+    }
+    std::string cache_lock_path = cs + "/.idroid-cache/.cache.lock";
+    int cfd = open(cache_lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    check(cfd >= 0 && flock(cfd, LOCK_EX) == 0, "cache-lock swap test: hold cache lock");
+    if (cfd >= 0) {
+      std::string g_swap = "/Library/Developer/CoreSimulator/Volumes/SwapMount";
+      mkdir((root + g_swap).c_str(), 0755);
+      std::atomic<int> rc{-1};
+      std::thread t([&] {
+        char lon[path::kMax] = {}, lerr[256] = {};
+        rc.store(diskimage::attach("/swap_target.dmg", g_swap.c_str(), false, lon, sizeof lon,
+                                   lerr, sizeof lerr, "/dev/disk20s1s1"));
+      });
+      usleep(30000);  // worker is waiting on .cache.lock
+      check(rename(swap_new_tmp.c_str(), swap_path.c_str()) == 0,
+            "cache-lock swap test: atomically replace image while worker waits for cache lock");
+      close(cfd);  // release cache lock
+      t.join();
+      char ph[path::kMax] = {};
+      std::string got_new;
+      if (rc.load() == 0 && path::resolve((g_swap + "/payload.txt").c_str(), true, ph) == 0) {
+        FILE* pf = fopen(ph, "re");
+        if (pf) {
+          char buf[64] = {};
+          if (fgets(buf, sizeof buf, pf)) got_new = buf;
+          fclose(pf);
+        }
+      }
+      check(rc.load() == 0 && got_new == "NEW-DIGEST-CONTENT\n",
+            "cache-lock swap test: mounted volume reflects replacement image");
+      check(diskimage::detach(g_swap.c_str(), true) == 0, "cache-lock swap test: detach NEW");
+
+      // Now attach the original OLD content: it must not hit NEW's cache entry.
+      std::string g_old = "/Library/Developer/CoreSimulator/Volumes/SwapOldCheck";
+      mkdir((root + g_old).c_str(), 0755);
+      char lon[path::kMax] = {}, lerr[256] = {};
+      int rc_old = diskimage::attach("/swap_old_orig.dmg", g_old.c_str(), false, lon, sizeof lon,
+                                     lerr, sizeof lerr, "/dev/disk21s1s1");
+      std::string got_old;
+      if (rc_old == 0 && path::resolve((g_old + "/payload.txt").c_str(), true, ph) == 0) {
+        FILE* pf = fopen(ph, "re");
+        if (pf) {
+          char buf[64] = {};
+          if (fgets(buf, sizeof buf, pf)) got_old = buf;
+          fclose(pf);
+        }
+      }
+      check(rc_old == 0 && got_old == "OLD-DIGEST-CONTENT\n",
+            "cache-lock swap test: original OLD image is not poisoned by NEW extraction");
+      check(diskimage::detach(g_old.c_str(), true) == 0, "cache-lock swap test: detach OLD");
+    }
+  }
+
+  // Identical image bytes with different user.com.apple.quarantine metadata must produce
+  // distinct cache keys and never share an extracted backing.
+  {
+    std::string q0 = root + "/quar_none.dmg";
+    std::string q1 = root + "/quar_one.dmg";
+    std::string q2 = root + "/quar_two.dmg";
+    const char kSameBytes[] = "IDENTICAL-QUARANTINE-IMAGE-BYTES\n";
+    for (const std::string& p : {q0, q1, q2}) {
+      FILE* f = fopen(p.c_str(), "wb");
+      fwrite(kSameBytes, 1, sizeof kSameBytes - 1, f);
+      fclose(f);
+    }
+    const char kQ1[] = "0081;65a00000;Safari;11111111-1111-1111-1111-111111111111";
+    const char kQ2[] = "0081;65a00000;Chrome;22222222-2222-2222-2222-222222222222";
+    int x1 = setxattr(q1.c_str(), "user.com.apple.quarantine", kQ1, sizeof kQ1 - 1, 0);
+    int x2 = setxattr(q2.c_str(), "user.com.apple.quarantine", kQ2, sizeof kQ2 - 1, 0);
+    if (x1 == 0 && x2 == 0) {
+      std::string m0 = "/Library/Developer/CoreSimulator/Volumes/Quar0";
+      std::string m1 = "/Library/Developer/CoreSimulator/Volumes/Quar1";
+      std::string m2 = "/Library/Developer/CoreSimulator/Volumes/Quar2";
+      mkdir((root + m0).c_str(), 0755);
+      mkdir((root + m1).c_str(), 0755);
+      mkdir((root + m2).c_str(), 0755);
+      struct stat c0{}, c3{};
+      stat(count_file.c_str(), &c0);
+      char lon[path::kMax] = {}, lerr[256] = {};
+      char b0[diskimage::kMountPointMax] = {}, b1[diskimage::kMountPointMax] = {},
+           b2[diskimage::kMountPointMax] = {};
+      check(diskimage::attach("/quar_none.dmg", m0.c_str(), false, lon, sizeof lon, lerr,
+                              sizeof lerr, "/dev/disk18s1s1") == 0 &&
+                trap::volume_backing(m0.c_str(), b0, sizeof b0),
+            "quarantine cache test: attach unquarantined image");
+      check(diskimage::attach("/quar_one.dmg", m1.c_str(), false, lon, sizeof lon, lerr,
+                              sizeof lerr, "/dev/disk19s1s1") == 0 &&
+                trap::volume_backing(m1.c_str(), b1, sizeof b1),
+            "quarantine cache test: attach quarantined image 1");
+      check(diskimage::attach("/quar_two.dmg", m2.c_str(), false, lon, sizeof lon, lerr,
+                              sizeof lerr, "/dev/disk20s1s1") == 0 &&
+                trap::volume_backing(m2.c_str(), b2, sizeof b2),
+            "quarantine cache test: attach quarantined image 2");
+      stat(count_file.c_str(), &c3);
+      check(strcmp(b0, b1) != 0 && strcmp(b0, b2) != 0 && strcmp(b1, b2) != 0 &&
+                c3.st_size >= c0.st_size + 6,
+            "quarantine cache test: identical bytes with different quarantine metadata use distinct cache entries");
+      diskimage::detach(m0.c_str(), true);
+      diskimage::detach(m1.c_str(), true);
+      diskimage::detach(m2.c_str(), true);
+    } else if (errno == ENOTSUP || errno == EOPNOTSUPP) {
+      printf("skip quarantine cache test (xattr unsupported)\n");
+    } else {
+      check(false, "quarantine cache test: setxattr user.com.apple.quarantine");
+    }
+  }
+
+  // ENOSPC during cached unpack reclaims unreferenced cached entries in LRU order while
+  // preserving mounted backings, then retries extraction cleanly.
+  {
+    std::string u_img = root + "/enospc_unused.dmg";
+    std::string m_img = root + "/enospc_mounted.dmg";
+    std::string n_img = root + "/enospc_new.dmg";
+    {
+      FILE* f = fopen(u_img.c_str(), "wb");
+      fprintf(f, "ENOSPC-UNUSED-CACHE\n");
+      fclose(f);
+      f = fopen(m_img.c_str(), "wb");
+      fprintf(f, "ENOSPC-MOUNTED-CACHE\n");
+      fclose(f);
+      f = fopen(n_img.c_str(), "wb");
+      fprintf(f, "ENOSPC-NEW-RUNTIME\n");
+      fclose(f);
+    }
+    std::string g_u = "/Library/Developer/CoreSimulator/Volumes/EnospcUnused";
+    std::string g_m = "/Library/Developer/CoreSimulator/Volumes/EnospcMounted";
+    std::string g_n = "/Library/Developer/CoreSimulator/Volumes/EnospcNew";
+    mkdir((root + g_u).c_str(), 0755);
+    mkdir((root + g_m).c_str(), 0755);
+    mkdir((root + g_n).c_str(), 0755);
+    char lon[path::kMax] = {}, lerr[256] = {};
+    char bu[diskimage::kMountPointMax] = {}, bm[diskimage::kMountPointMax] = {};
+    check(diskimage::attach("/enospc_unused.dmg", g_u.c_str(), false, lon, sizeof lon, lerr,
+                            sizeof lerr, "/dev/disk18s1s1") == 0 &&
+              trap::volume_backing(g_u.c_str(), bu, sizeof bu),
+          "ENOSPC reclaim: seed unused cached runtime");
+    check(diskimage::attach("/enospc_mounted.dmg", g_m.c_str(), false, lon, sizeof lon, lerr,
+                            sizeof lerr, "/dev/disk19s1s1") == 0 &&
+              trap::volume_backing(g_m.c_str(), bm, sizeof bm),
+          "ENOSPC reclaim: mount active runtime that must be preserved");
+    check(diskimage::detach(g_u.c_str(), true) == 0,
+          "ENOSPC reclaim: detach unused runtime (keeping it cached)");
+    std::string u_cache_host = root + bu;
+    std::string m_cache_host = root + bm;
+    check(exists(u_cache_host) && exists(m_cache_host),
+          "ENOSPC reclaim: both unused and mounted backings exist before ENOSPC");
+    {
+      FILE* gf = fopen(enospc_guard_file.c_str(), "w");
+      fprintf(gf, "%s\n", u_cache_host.c_str());
+      fclose(gf);
+    }
+    int nrc = diskimage::attach("/enospc_new.dmg", g_n.c_str(), false, lon, sizeof lon, lerr,
+                                sizeof lerr, "/dev/disk20s1s1");
+    unlink(enospc_guard_file.c_str());
+    char mh[path::kMax] = {};
+    check(nrc == 0 && !exists(u_cache_host) && exists(m_cache_host) &&
+              path::resolve((g_m + "/runtime.txt").c_str(), true, mh) == 0 && exists(mh),
+          "ENOSPC reclaim: evicts unused cache entry, keeps mounted backing intact, and succeeds on retry");
+    diskimage::detach(g_n.c_str(), true);
+    diskimage::detach(g_m.c_str(), true);
+  }
+
+  // Temporary pathname replacement and restoration DURING extraction: because ensure_cached_volume
+  // passes the pinned source fd (/proc/self/fd/3) directly to fwprep, replacing the pathname with
+  // another file while fwprep is opening/reading and restoring it before verification can never
+  // poison the cache with the temporary file's contents.
+  {
+    std::string pin_path = root + "/pin_orig.dmg";
+    std::string pin_backup = root + "/pin_orig.bak";
+    std::string pin_evil = root + "/pin_temp_evil.dmg";
+    {
+      FILE* f = fopen(pin_path.c_str(), "wb");
+      fprintf(f, "PINNED-FD-ORIGINAL\n");
+      fclose(f);
+      f = fopen(pin_evil.c_str(), "wb");
+      fprintf(f, "TEMP-REPLACED-EVIL\n");
+      fclose(f);
+    }
+    std::string g_pin = "/Library/Developer/CoreSimulator/Volumes/PinnedFdMount";
+    mkdir((root + g_pin).c_str(), 0755);
+    put_file(pause_flag_file, 1);
+    unlink(pause_entered_file.c_str());
+    std::atomic<int> pin_rc{-1};
+    std::thread t([&] {
+      char lon[path::kMax] = {}, lerr[256] = {};
+      pin_rc.store(diskimage::attach("/pin_orig.dmg", g_pin.c_str(), false, lon, sizeof lon, lerr,
+                                     sizeof lerr, "/dev/disk21s1s1"));
+    });
+    for (int w = 0; w < 300 && !exists(pause_entered_file); ++w) usleep(10000);
+    check(exists(pause_entered_file), "pinned-fd swap test: fake fwprep entered unpack");
+    // Temporarily swap pathname to evil file while fwprep is about to read $2 (/proc/self/fd/3).
+    check(rename(pin_path.c_str(), pin_backup.c_str()) == 0 &&
+              rename(pin_evil.c_str(), pin_path.c_str()) == 0,
+          "pinned-fd swap test: replace pathname with temporary file during unpack");
+    unlink(pause_flag_file.c_str());  // let fwprep read $2 while pathname points to evil
+    usleep(50000);
+    // Restore original pathname before post-unpack verification.
+    (void)rename(pin_path.c_str(), pin_evil.c_str());
+    (void)rename(pin_backup.c_str(), pin_path.c_str());
+    t.join();
+    unlink(pause_entered_file.c_str());
+    char ph[path::kMax] = {};
+    std::string got_pin;
+    if (pin_rc.load() == 0 && path::resolve((g_pin + "/payload.txt").c_str(), true, ph) == 0) {
+      FILE* pf = fopen(ph, "re");
+      if (pf) {
+        char buf[64] = {};
+        if (fgets(buf, sizeof buf, pf)) got_pin = buf;
+        fclose(pf);
+      }
+    }
+    check(pin_rc.load() == 0 && got_pin == "PINNED-FD-ORIGINAL\n",
+          "pinned-fd swap test: fwprep read pinned source fd rather than temporary replacement");
+    diskimage::detach(g_pin.c_str(), true);
+  }
+
+  // Ejection + slot reuse while mount_apfs extraction is in flight: publication must be
+  // cancelled and the replacement device's volume label must not be overwritten.
+  {
+    std::string ej_img = root + "/eject_inflight.dmg";
+    {
+      FILE* f = fopen(ej_img.c_str(), "wb");
+      fprintf(f, "EJECT-INFLIGHT-IMAGE\n");
+      fclose(f);
+    }
+    std::string g_ej = "/Library/Developer/CoreSimulator/Volumes/EjectRaceMount";
+    mkdir((root + g_ej).c_str(), 0755);
+    {
+      std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+      iokit::g_test_disk_img = "/eject_inflight.dmg";
+      iokit::g_test_disk_gen = 10;
+      iokit::g_test_disk_vol_name = "InitialLabel";
+    }
+    diskimage::ExecRequest ej_req{};
+    const char* ej_argv[] = {"/sbin/mount_apfs", "-o", "nobrowse,rdonly",
+                             "/dev/disk16s1s1", g_ej.c_str(), nullptr};
+    check(diskimage::plan_exec("/sbin/mount_apfs", ej_argv, ej_req) && ej_req.mount_apfs,
+          "in-flight eject test: plan_exec mount_apfs");
+    put_file(pause_flag_file, 1);
+    unlink(pause_entered_file.c_str());
+    std::atomic<bool> failed_cleanly{false};
+    std::thread t([&] {
+      char** sh_argv = diskimage::run_exec(ej_req);
+      // answer() returns {"sh", "-c", script, "sh", out, err, code, notice, nullptr}.
+      int argc = 0;
+      while (sh_argv && sh_argv[argc]) ++argc;
+      bool is_err = argc >= 8 && strcmp(sh_argv[6], "1") == 0 && sh_argv[7][0] == '\0' &&
+                    strstr(sh_argv[5], "device ejected") != nullptr;
+      failed_cleanly.store(is_err);
+      if (sh_argv) {
+        for (int i = 0; sh_argv[i]; ++i) free(sh_argv[i]);
+        free(sh_argv);
+      }
+    });
+    for (int w = 0; w < 300 && !exists(pause_entered_file); ++w) usleep(10000);
+    check(exists(pause_entered_file), "in-flight eject test: mount_apfs entered extraction");
+    // Eject slot 0 and immediately reuse it with generation 11 + a distinct label.
+    {
+      std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+      iokit::g_test_disk_gen = 11;
+      iokit::g_test_disk_vol_name = "ReplacementDeviceLabel";
+    }
+    unlink(pause_flag_file.c_str());
+    t.join();
+    unlink(pause_entered_file.c_str());
+    std::string label_after;
+    {
+      std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+      label_after = iokit::g_test_disk_vol_name;
+    }
+    check(failed_cleanly.load() && !trap::is_volume(g_ej.c_str()) &&
+              label_after == "ReplacementDeviceLabel",
+          "in-flight eject + slot reuse cancels mount publication and preserves replacement label");
+  }
+
+  // Synchronized pre-publication ejection on BOTH cached and ordinary extraction paths:
+  // eject + reuse the slot immediately before commit_disk_image_mount acquires the device lock
+  // (after add_volume created the pending reservation). The mount must be cancelled without
+  // publishing, without touching the replacement label, without losing an empty mount point,
+  // and without advancing any EVFILT_FS counter (neither VQ_MOUNT nor VQ_UNMOUNT).
+  {
+    kevent::FsEvents* fe = trap::fs_events();
+    check(fe != nullptr, "pre-pub eject test: fs_events available");
+    std::string prepub_img = root + "/eject_prepub.dmg";
+    {
+      FILE* f = fopen(prepub_img.c_str(), "wb");
+      fprintf(f, "EJECT-PREPUB-IMAGE\n");
+      fclose(f);
+    }
+    auto run_prepub_case = [&](const std::string& mp_guest, uint32_t gen0, const char* tag,
+                               bool expect_no_mark) {
+      std::string mp_host = root + mp_guest;
+      mkdir(mp_host.c_str(), 0755);
+      {
+        std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+        iokit::g_test_disk_img = "/eject_prepub.dmg";
+        iokit::g_test_disk_gen = gen0;
+        iokit::g_test_disk_vol_name = "InitialPrePubLabel";
+      }
+      diskimage::ExecRequest req{};
+      const char* argv[] = {"/sbin/mount_apfs", "-o", "nobrowse,rdonly",
+                            "/dev/disk16s1s1", mp_guest.c_str(), nullptr};
+      check(diskimage::plan_exec("/sbin/mount_apfs", argv, req) && req.mount_apfs,
+            (std::string("pre-pub eject (") + tag + "): plan_exec").c_str());
+
+      const uint32_t seq0 = fe->seq.load(std::memory_order_acquire);
+      const uint32_t mounts0 = fe->mounts.load(std::memory_order_acquire);
+      const uint32_t unmounts0 = fe->unmounts.load(std::memory_order_acquire);
+      const uint32_t updates0 = fe->updates.load(std::memory_order_acquire);
+
+      struct Sync {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool at_commit = false;
+        bool ejected = false;
+        bool hook_ran = false;
+        bool unpublished_at_hook = false;
+        const char* mp = nullptr;
+      } sync;
+      sync.mp = mp_guest.c_str();
+
+      iokit::g_before_commit_ctx = &sync;
+      iokit::g_before_commit_hook = [](void* p) {
+        auto* s = static_cast<Sync*>(p);
+        std::unique_lock<std::mutex> lk(s->mu);
+        s->hook_ran = true;
+        s->unpublished_at_hook = !trap::is_volume(s->mp);
+        s->at_commit = true;
+        s->cv.notify_one();
+        s->cv.wait(lk, [&] { return s->ejected; });
+      };
+
+      std::thread ejector([&] {
+        std::unique_lock<std::mutex> lk(sync.mu);
+        sync.cv.wait(lk, [&] { return sync.at_commit; });
+        {
+          std::lock_guard<std::mutex> dhold(iokit::g_test_disk_mu);
+          iokit::g_test_disk_gen = gen0 + 1;
+          iokit::g_test_disk_vol_name = "ReplacementPrePubLabel";
+        }
+        sync.ejected = true;
+        sync.cv.notify_one();
+      });
+
+      char** sh_argv = diskimage::run_exec(req);
+      iokit::g_before_commit_hook = nullptr;
+      iokit::g_before_commit_ctx = nullptr;
+      ejector.join();
+
+      int argc = 0;
+      while (sh_argv && sh_argv[argc]) ++argc;
+      bool is_err = argc >= 8 && strcmp(sh_argv[6], "1") == 0 && sh_argv[7][0] == '\0' &&
+                    strstr(sh_argv[5], "device ejected") != nullptr;
+      if (sh_argv) {
+        for (int i = 0; sh_argv[i]; ++i) free(sh_argv[i]);
+        free(sh_argv);
+      }
+
+      std::string label_after;
+      {
+        std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+        label_after = iokit::g_test_disk_vol_name;
+      }
+      bool mark_clean = true;
+      if (expect_no_mark) {
+        char mbuf[64];
+        ssize_t mr = lgetxattr(mp_host.c_str(), diskimage::kMarkAttr, mbuf, sizeof mbuf);
+        mark_clean = (mr < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP));
+      }
+      check(sync.hook_ran && sync.unpublished_at_hook && is_err &&
+                !trap::is_volume(mp_guest.c_str()) &&
+                label_after == "ReplacementPrePubLabel" &&
+                fe->seq.load(std::memory_order_acquire) == seq0 &&
+                fe->mounts.load(std::memory_order_acquire) == mounts0 &&
+                fe->unmounts.load(std::memory_order_acquire) == unmounts0 &&
+                fe->updates.load(std::memory_order_acquire) == updates0 &&
+                exists(mp_host) && mark_clean,
+            (std::string("pre-pub eject (") + tag +
+             "): cancels pending mount with zero EVFILT_FS events, keeps label and empty mount dir")
+                .c_str());
+
+      // Confirm no pending reservation leaked at mp_guest by attaching cleanly right afterward.
+      char lon[path::kMax] = {}, lerr[256] = {};
+      int rc_follow = diskimage::attach("/eject_prepub.dmg", mp_guest.c_str(), false, lon,
+                                        sizeof lon, lerr, sizeof lerr, "/dev/disk19s1s1");
+      check(rc_follow == 0 && trap::is_volume(mp_guest.c_str()),
+            (std::string("pre-pub eject (") + tag + "): mount point remains immediately reusable")
+                .c_str());
+      if (rc_follow == 0) diskimage::detach(mp_guest.c_str(), true);
+    };
+    run_prepub_case("/Library/Developer/CoreSimulator/Volumes/EjectCachedPrePub", 20, "cached", true);
+    run_prepub_case("/Volumes/EjectPlainPrePub", 30, "ordinary", false);
+  }
+
+  // Incomplete cache entry for the requested image (directory exists without valid .meta, e.g.
+  // interrupted between rename and save_cache_meta):
+  // 1) When unreferenced, it must be reclaimed to satisfy the space check and allow extraction.
+  // 2) When still referenced by an active mount, it must be preserved (never evicted).
+  // 3) On boot(), incomplete cache directories without valid .meta are cleaned up while valid
+  //    cached directories remain intact.
+  {
+    std::string inc_img = root + "/incomplete_key.dmg";
+    {
+      FILE* f = fopen(inc_img.c_str(), "wb");
+      fprintf(f, "INCOMPLETE-CACHE-KEY-IMAGE\n");
+      fclose(f);
+    }
+    std::string g_inc1 = "/Library/Developer/CoreSimulator/Volumes/IncKey1";
+    std::string g_inc2 = "/Library/Developer/CoreSimulator/Volumes/IncKey2";
+    mkdir((root + g_inc1).c_str(), 0755);
+    mkdir((root + g_inc2).c_str(), 0755);
+    char lon[path::kMax] = {}, lerr[256] = {};
+    char b_inc[diskimage::kMountPointMax] = {};
+    check(diskimage::attach("/incomplete_key.dmg", g_inc1.c_str(), false, lon, sizeof lon, lerr,
+                            sizeof lerr, "/dev/disk18s1s1") == 0 &&
+              trap::volume_backing(g_inc1.c_str(), b_inc, sizeof b_inc),
+          "incomplete cache entry: seed initial cached entry");
+    check(diskimage::detach(g_inc1.c_str(), true) == 0,
+          "incomplete cache entry: detach initial mount");
+
+    std::string inc_dir = root + b_inc;
+    std::string inc_meta = inc_dir + ".meta";
+    std::string stale_marker = inc_dir + "/stale_incomplete_marker";
+    put_file(stale_marker, 8);
+    check(unlink(inc_meta.c_str()) == 0 && exists(inc_dir) && !exists(inc_meta),
+          "incomplete cache entry: remove .meta leaving unreferenced incomplete directory");
+
+    // Require reclaiming `inc_dir` itself to satisfy the ENOSPC space check.
+    {
+      FILE* gf = fopen(enospc_guard_file.c_str(), "w");
+      fprintf(gf, "%s\n", inc_dir.c_str());
+      fclose(gf);
+    }
+    mkdir((root + g_inc1).c_str(), 0755);
+    int rc_recover = diskimage::attach("/incomplete_key.dmg", g_inc1.c_str(), false, lon,
+                                       sizeof lon, lerr, sizeof lerr, "/dev/disk18s1s1");
+    unlink(enospc_guard_file.c_str());
+    check(rc_recover == 0 && exists(inc_dir) && exists(inc_meta) && !exists(stale_marker),
+          "incomplete cache entry: unreferenced incomplete destination is reclaimed and re-unpacked");
+
+    // While g_inc1 still actively mounts inc_dir, remove .meta again and require inc_dir to
+    // trigger ENOSPC: the active backing must NOT be evicted.
+    check(unlink(inc_meta.c_str()) == 0,
+          "incomplete cache entry: remove .meta while active mount holds reference");
+    {
+      FILE* gf = fopen(enospc_guard_file.c_str(), "w");
+      fprintf(gf, "%s\n", inc_dir.c_str());
+      fclose(gf);
+    }
+    int rc_active = diskimage::attach("/incomplete_key.dmg", g_inc2.c_str(), false, lon,
+                                      sizeof lon, lerr, sizeof lerr, "/dev/disk19s1s1");
+    unlink(enospc_guard_file.c_str());
+    char live_rt[path::kMax] = {};
+    check(rc_active == darwin::ENOSPC_ && exists(inc_dir) &&
+              path::resolve((g_inc1 + "/runtime.txt").c_str(), true, live_rt) == 0 &&
+              exists(live_rt),
+          "incomplete cache entry: actively referenced backing is never reclaimed");
+    diskimage::detach(g_inc1.c_str(), true);
+
+    // Re-attach once to leave a valid cached entry, plant a second incomplete cache dir, and
+    // verify boot() removes the incomplete dir while preserving the valid cached entry.
+    mkdir((root + g_inc1).c_str(), 0755);
+    check(diskimage::attach("/incomplete_key.dmg", g_inc1.c_str(), false, lon, sizeof lon, lerr,
+                            sizeof lerr, "/dev/disk18s1s1") == 0,
+          "incomplete cache entry: restore valid cache entry before boot check");
+    diskimage::detach(g_inc1.c_str(), true);
+    std::string orphan_incomplete = cs + "/.idroid-cache/deadbeef-incomplete";
+    std::string orphan_meta = cs + "/.idroid-cache/cafebabe-orphan.meta";
+    mkdir(orphan_incomplete.c_str(), 0755);
+    put_file(orphan_incomplete + "/partial", 8);
+    put_file(orphan_meta, 8);
+    diskimage::boot();
+    check(!exists(orphan_incomplete) && !exists(orphan_meta) && exists(inc_dir) && exists(inc_meta),
+          "boot() removes incomplete cache directories and orphan .meta files while keeping valid cache");
+  }
+
   diskimage::g_fwprep = nullptr;
-  iokit::g_test_disk_img.clear();
+  {
+    std::lock_guard<std::mutex> hold(iokit::g_test_disk_mu);
+    iokit::g_test_disk_img.clear();
+    iokit::g_test_disk_gen = 0;
+  }
   darwin::g_macos_ssv = was_mac;
 }
 

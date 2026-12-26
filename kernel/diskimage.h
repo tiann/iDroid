@@ -3,38 +3,35 @@
 // Disk images (.dmg) for macOS guests: attached by unpacking their volume on the host.
 //
 // macOS attaches an image through a kernel driver (IOHDIXController for hdiutil's
-// diskimages-helper, AppleDiskImagesController for DiskImages2: DiskImageMounter, diskutil
-// image) that makes a disk of it, which diskarbitrationd then mounts with the volume's file
-// system. ikernel has neither the drivers nor block devices or HFS+/APFS file systems: an
-// IOServiceGetMatchingService of either class finds nothing, and the attach fails
-// (hdiutil: "unable to load disk image driver - 0xE00002C0 ... Device not configured",
-// kIOReturnNoDevice; DiskImageMounter's alert: "Disk image operation failed with error
-// code 153").
+// diskimages-helper, AppleDiskImagesController for DiskImages2: diskimagescontroller /
+// diskimagesiod / simdiskimaged / DiskImageMounter / diskutil image) that publishes a
+// virtual block device, which diskarbitrationd or mount_apfs then mounts. ikernel has no
+// block device or HFS+/APFS filesystem driver, so it provides two paths backed by fwprep:
 //
-// What is done instead: fwprep (the app's libfwprep.so; tools/fwprep/hfs.go, "fwprep dmg")
-// reads the image (UDIF of any compression, a sparse image or bundle, or raw; HFS+ or APFS;
-// files compressed by the file system decompressed, extended attributes and resource forks
-// kept as ikernel keeps xattrs) and unpacks its volume into the guest's /Volumes, after
-// checking that it fits on the host. That folder becomes a volume of the mount table
-// (bsd_fs.cpp: add_volume): read-only (every write, create, unlink, rename or setattr under it
-// fails with EROFS: darwin::is_read_only_host_path), local, nosuid, nodev, its fsid its own,
-// its size the image's, so statfs, getfsstat and getattrlist see a mounted volume. It is
-// typed apfs, as the other volumes here: LaunchServices refuses the apps of one typed hfs.
-// The process that asked then posts com.apple.system.kernel.mount (notifyutil, as root:
-// root_exec), as KernelEventAgent would, and diskarbitrationd and Finder take the volume up.
-// unmount(2) of it (Finder's eject, umount, hdiutil detach) takes it away again, files and
-// all, unless a process still has one of its files open or mapped (EBUSY, as a busy volume;
-// MNT_FORCE, hdiutil detach -force, detaches it anyway). A boot removes what an earlier one
-// left attached (the volumes' list: attached-volumes beside the root), and the attaches and
-// ejects it cut short (their hidden folders in /Volumes). fwprep ends with the thread that
-// runs it, so no extraction goes on after the guest is powered off.
+// 1. Direct shortcuts for hdiutil (attach/detach/info via plan_exec) and DiskImageMounter
+//    (Finder double-click via opening()): fwprep ("fwprep dmg", tools/fwprep/hfs.go) unpacks
+//    the image into a staging folder under /Volumes and renames it atomically onto an empty
+//    mount point.
+// 2. Virtual DiskImages2 controller path (iokit.cpp AppleDiskImagesController /
+//    AppleDiskImageDevice publishing disk16..disk23) paired with /sbin/mount_apfs
+//    interception (plan_exec): used by CoreSimulator (simdiskimaged) and other DiskImages2
+//    clients. Regular-file images mounted under /Library/Developer/CoreSimulator/ are
+//    unpacked once into a content-addressed shared backing cache
+//    (/Library/Developer/CoreSimulator/.idroid-cache/<size>-<sha256>, up to 2 entries LRU)
+//    so concurrent runtime and verification mounts share one read-only backing while keeping
+//    distinct fsids, mount points, and deterministic volume UUIDs; sparse bundles and /Volumes
+//    mounts bypass the persistent cache.
 //
-// Who asks for it: hdiutil attach/detach (its exec is answered here: plan_exec) and
-// DiskImageMounter (a double-click on an image in Finder, `open X.dmg`): its open of the
-// image attaches it, and then it becomes a shell that announces the volume and opens it.
-// hdiutil info lists the images attached. Encrypted images are refused with a message.
+// Every attached volume is added to the shared mount table (bsd_fs.cpp: add_volume): read-only
+// (darwin::is_read_only_host_path -> EROFS), local, nosuid, nodev, typed apfs, with its own
+// monotonic fsid, size, and EVFILT_FS VQ_MOUNT/VQ_UNMOUNT notifications. unmount(2) detaches
+// it (EBUSY while open or mapped unless MNT_FORCE). On reboot, boot() cleans up any attached
+// volumes left behind (using remove_tree for unpacked /Volumes folders and rmdir-only for
+// cached mount placeholders marked with "c:<token>"), stale .idroid-attach-/.idroid-detach-
+// hidden folders, and interrupted cache .staging-/.evict-/.meta.new directories.
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string>
 
@@ -136,10 +133,13 @@ extern const char* g_fwprep;
 
 // Attaches the image at guest path `image`. `mount_point`: where (a guest path), or null for
 // /Volumes/NAME. `from_override`: explicit f_mntfromname (e.g. /dev/disk16s1s1 for mount_apfs).
+// When `disk_slot >= 0 && disk_gen != 0`, coordinates publication and volume-label updates
+// against that DiskImages2 device generation so an ejected or reused slot is never published.
 // 0 and the mount point in `on` (an image attached already gives its volume's), or a Darwin
 // errno and a message in `error`.
 int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
-           size_t error_cap, const char* from_override = nullptr, std::string* vol_name_out = nullptr);
+           size_t error_cap, const char* from_override = nullptr, std::string* vol_name_out = nullptr,
+           int disk_slot = -1, uint32_t disk_gen = 0);
 
 // Detaches the volume mounted at guest path `on`: 0 or a Darwin errno (EBUSY while a process
 // has one of its files open or mapped, unless forced).
