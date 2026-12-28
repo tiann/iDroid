@@ -344,7 +344,7 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
                               size_t client_id_len, uint8_t* buffer, size_t buffer_size)
     __asm__("_necp_client_action");
 
-#define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
+#define DEFAULT_SERVICE_ID "dev.idroid.en0"
 #define PROXY_KEY "State:/Network/Global/Proxies"
 
 enum {
@@ -616,6 +616,86 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
                             &kCFTypeDictionaryValueCallBacks);
 }
 
+static CFStringRef copy_service_key(CFStringRef service_id, CFStringRef entity) {
+  return CFStringCreateWithFormat(NULL, NULL, CFSTR("State:/Network/Service/%@/%@"), service_id, entity);
+}
+
+#if defined(IDROID_DNS_MAC)
+
+// The real en0 service ID in macOS preferences.plist. Publishing IPv4/DNS under
+// this UUID makes configd elect it as PrimaryService instead of a synthetic ID,
+// so SystemConfiguration clients (e.g. sysproxy-rs / Clash Verge) can match
+// PrimaryService back to SCPreferences.
+static CFStringRef mac_en0_service_id(CFDictionaryRef doc) {
+  CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
+  if (!services || CFGetTypeID(services) != CFDictionaryGetTypeID()) return NULL;
+  CFStringRef cur_set = CFDictionaryGetValue(doc, CFSTR("CurrentSet"));
+  if (!cur_set || CFGetTypeID(cur_set) != CFStringGetTypeID()) return NULL;
+  CFStringRef prefix = CFSTR("/Sets/");
+  CFIndex start = CFStringGetLength(prefix), length = CFStringGetLength(cur_set);
+  if (!CFStringHasPrefix(cur_set, prefix) || start == length) return NULL;
+  CFStringRef set_id = CFStringCreateWithSubstring(NULL, cur_set, CFRangeMake(start, length - start));
+  if (!set_id) return NULL;
+  CFDictionaryRef sets = CFDictionaryGetValue(doc, CFSTR("Sets"));
+  CFDictionaryRef set = sets && CFGetTypeID(sets) == CFDictionaryGetTypeID()
+                            ? CFDictionaryGetValue(sets, set_id) : NULL;
+  CFRelease(set_id);
+  if (!set || CFGetTypeID(set) != CFDictionaryGetTypeID()) return NULL;
+  CFDictionaryRef network = CFDictionaryGetValue(set, CFSTR("Network"));
+  CFDictionaryRef global = network && CFGetTypeID(network) == CFDictionaryGetTypeID()
+                               ? CFDictionaryGetValue(network, CFSTR("Global")) : NULL;
+  CFDictionaryRef ipv4 = global && CFGetTypeID(global) == CFDictionaryGetTypeID()
+                             ? CFDictionaryGetValue(global, CFSTR("IPv4")) : NULL;
+  CFArrayRef order = ipv4 && CFGetTypeID(ipv4) == CFDictionaryGetTypeID()
+                         ? CFDictionaryGetValue(ipv4, CFSTR("ServiceOrder")) : NULL;
+  if (!order || CFGetTypeID(order) != CFArrayGetTypeID()) return NULL;
+  for (CFIndex i = 0; i < CFArrayGetCount(order); ++i) {
+    CFStringRef id = CFArrayGetValueAtIndex(order, i);
+    if (!id || CFGetTypeID(id) != CFStringGetTypeID()) return NULL;
+    if (CFEqual(id, CFSTR(DEFAULT_SERVICE_ID))) continue;
+    CFDictionaryRef service = CFDictionaryGetValue(services, id);
+    if (!service) continue;
+    if (CFGetTypeID(service) != CFDictionaryGetTypeID()) return NULL;
+    CFDictionaryRef iface = CFDictionaryGetValue(service, CFSTR("Interface"));
+    if (!iface) continue;
+    if (CFGetTypeID(iface) != CFDictionaryGetTypeID()) return NULL;
+    // A service turned off in Settings stays in ServiceOrder with this key, and is never primary.
+    if (CFDictionaryContainsKey(service, CFSTR("__INACTIVE__"))) continue;
+    CFStringRef device = CFDictionaryGetValue(iface, CFSTR("DeviceName"));
+    if (!device) continue;
+    if (CFGetTypeID(device) != CFStringGetTypeID()) return NULL;
+    if (!CFEqual(device, CFSTR("en0"))) continue;
+    return (CFStringRef)CFRetain(id);
+  }
+  return NULL;
+}
+
+static CFStringRef read_mac_en0_service_id(void) {
+  CFStringRef found = NULL;
+  CFURLRef url = CFURLCreateWithFileSystemPath(
+      NULL, CFSTR("/Library/Preferences/SystemConfiguration/preferences.plist"),
+      kCFURLPOSIXPathStyle, false);
+  if (url) {
+    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+    CFRelease(url);
+    if (stream) {
+      if (CFReadStreamOpen(stream)) {
+        CFPropertyListRef plist = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+        CFReadStreamClose(stream);
+        if (plist) {
+          if (CFGetTypeID(plist) == CFDictionaryGetTypeID())
+            found = mac_en0_service_id((CFDictionaryRef)plist);
+          CFRelease(plist);
+        }
+      }
+      CFRelease(stream);
+    }
+  }
+  return found ? found : (CFStringRef)CFRetain(CFSTR(DEFAULT_SERVICE_ID));
+}
+
+#endif  // defined(IDROID_DNS_MAC)
+
 static bool store_matches(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef expected) {
   CFPropertyListRef current = store_copy(store, key);
   if (!current) return !expected;
@@ -624,15 +704,20 @@ static bool store_matches(SCDynamicStoreRef store, CFStringRef key, CFPropertyLi
   return matches;
 }
 
-// Publish the current service and withdraw the other family in one transaction.
+// Publish the current service and withdraw the other family in one transaction, and the service
+// published before, `stale_id`, if its ID is another.
 // Recheck the actual dictionaries so configd restarts and lost routes are repaired.
-static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list) {
-  CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), ipv6_key = CFSTR(SERVICE_KEY "IPv6");
-  CFStringRef dns_key = CFSTR(SERVICE_KEY "DNS");
+static int publish(SCDynamicStoreRef store, CFStringRef service_id, CFStringRef stale_id,
+                   const struct Lease* lease, const struct DnsServers* dns_list) {
+  CFStringRef keys[6];  // the service's, then the one's before it
+  const CFIndex count = CFEqual(service_id, stale_id) ? 3 : 6;
+  for (CFIndex i = 0; i < count; ++i)
+    keys[i] = copy_service_key(i < 3 ? service_id : stale_id,
+                               i % 3 == 0 ? CFSTR("IPv4") : i % 3 == 1 ? CFSTR("IPv6") : CFSTR("DNS"));
+  CFStringRef ipv4_key = keys[0], ipv6_key = keys[1], dns_key = keys[2];
   Boolean done;
   if (!lease) {
-    const void* keys[] = {ipv4_key, ipv6_key, dns_key};
-    CFArrayRef gone = CFArrayCreate(NULL, keys, 3, &kCFTypeArrayCallBacks);
+    CFArrayRef gone = CFArrayCreate(NULL, (const void**)keys, count, &kCFTypeArrayCallBacks);
     done = store_set(store, NULL, gone, NULL);
     CFRelease(gone);
   } else {
@@ -662,12 +747,14 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease, const str
     CFStringRef stale = v6 ? ipv4_key : ipv6_key;
     done = store_matches(store, active, ip) && store_matches(store, dns_key, dns) &&
            store_matches(store, stale, NULL);
+    for (CFIndex i = 3; done && i < count; ++i) done = store_matches(store, keys[i], NULL);
     if (!done) {
-      const void* keys[] = {active, dns_key};
+      const void* set[] = {active, dns_key};
       const void* values[] = {ip, dns};
-      CFDictionaryRef both = dictionary(keys, values, 2);
-      const void* remove = stale;
-      CFArrayRef gone = CFArrayCreate(NULL, &remove, 1, &kCFTypeArrayCallBacks);
+      CFDictionaryRef both = dictionary(set, values, 2);
+      const void* remove[4] = {stale};
+      for (CFIndex i = 3; i < count; ++i) remove[i - 2] = keys[i];
+      CFArrayRef gone = CFArrayCreate(NULL, remove, count - 2, &kCFTypeArrayCallBacks);
       done = store_set(store, both, gone, NULL);
       CFRelease(gone);
       CFRelease(both);
@@ -675,6 +762,7 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease, const str
     CFRelease(ip);
     CFRelease(dns);
   }
+  for (CFIndex i = 0; i < count; ++i) CFRelease(keys[i]);
   if (!done) fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", sc_error_string(sc_error()));
   return done;
 }
@@ -869,6 +957,7 @@ static void publish_service(void) {
   // The session is the queue's: one that failed (configd gone, or back without it) is let go,
   // and the next look opens another and publishes again.
   __block SCDynamicStoreRef store = NULL;
+  __block CFStringRef last_service_id = (CFStringRef)CFRetain(CFSTR(DEFAULT_SERVICE_ID));
   __block bool withdrawn = false;
   __block unsigned necp_routed_ifindex = 0;
   void (^sync_now)(void) = ^{
@@ -894,12 +983,21 @@ static void publish_service(void) {
     if (up < 0 || (!up && withdrawn)) return;
     struct DnsServers dns = {0};
     if (now.addr.s_addr) read_host_dns4(&dns);
-    if (!publish(store, up ? &now : NULL, &dns)) {
+#if defined(IDROID_DNS_MAC)
+    CFStringRef service_id = read_mac_en0_service_id();
+#else
+    CFStringRef service_id = (CFStringRef)CFRetain(CFSTR(DEFAULT_SERVICE_ID));
+#endif
+    if (!publish(store, service_id, last_service_id, up ? &now : NULL, &dns)) {
+      CFRelease(service_id);
       CFRelease(store);
       store = NULL;
       withdrawn = false;
       return;
     }
+    // Remembered only once the store has it, so a refused change is made again next time.
+    CFRelease(last_service_id);
+    last_service_id = service_id;
     withdrawn = !up;
   };
 

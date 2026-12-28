@@ -58,6 +58,62 @@ int main(void) {
             del wifi["Proxies"]
             check(0)
 
+    def test_mac_service_id_selection(self):
+        source = (Path(__file__).resolve().parents[2] / "guest/dns/idroid-dns.c").read_text()
+        reader = source[source.index("static CFStringRef mac_en0_service_id("):source.index("#endif  // defined(IDROID_DNS_MAC)")]
+        path = "/Library/Preferences/SystemConfiguration/preferences.plist"
+        self.assertEqual(reader.count(path), 1)
+        with tempfile.TemporaryDirectory() as folder:
+            prefs = Path(folder) / "preferences.plist"
+            exe = Path(folder) / "dns-mac-service-id"
+            program = (
+                '#include <CoreFoundation/CoreFoundation.h>\n'
+                '#include <stdio.h>\n'
+                '#define DEFAULT_SERVICE_ID "dev.idroid.en0"\n'
+                + reader.replace(path, str(prefs))
+                + r"""
+int main(void) {
+    CFStringRef id = read_mac_en0_service_id();
+    char buf[128] = {0};
+    if (!id || !CFStringGetCString(id, buf, sizeof buf, kCFStringEncodingUTF8)) return 1;
+    CFRelease(id);
+    printf("%s\n", buf);
+    return 0;
+}
+"""
+            )
+            subprocess.run(["cc", "-fblocks", "-x", "c", "-", "-framework", "CoreFoundation", "-o", exe],
+                           input=program, text=True, check=True)
+            services = {
+                "E7D79B97-E677-4384-8837-16B54F605CA4": {"Interface": {"DeviceName": "en0"}},
+                "cell": {"Interface": {"DeviceName": "pdp_ip0"}},
+                "dev.idroid.en0": {"Interface": {"DeviceName": "en0"}},
+            }
+            order = ["dev.idroid.en0", "missing", "cell", "E7D79B97-E677-4384-8837-16B54F605CA4"]
+
+            def check(expected, current="/Sets/home", service_order=order):
+                ipv4 = {"ServiceOrder": service_order}
+                prefs.write_bytes(plistlib.dumps({
+                    "CurrentSet": current, "NetworkServices": services,
+                    "Sets": {"home": {"Network": {"Global": {"IPv4": ipv4}}}},
+                }, fmt=plistlib.FMT_BINARY))
+                result = subprocess.check_output([exe], text=True, timeout=5).strip()
+                self.assertEqual(result, expected, (current, service_order))
+
+            check("E7D79B97-E677-4384-8837-16B54F605CA4")
+            check("dev.idroid.en0", current=42)
+            check("dev.idroid.en0", current="/Sets/unknown")
+            check("dev.idroid.en0", service_order="wifi")
+            check("dev.idroid.en0", service_order=[42])
+            check("dev.idroid.en0", current="bad/Sets/home")
+            check("dev.idroid.en0", service_order=["cell"])
+            check("dev.idroid.en0", service_order=[])
+            services["off"] = {"Interface": {"DeviceName": "en0"}, "__INACTIVE__": 1}
+            check("E7D79B97-E677-4384-8837-16B54F605CA4", service_order=["off", *order])
+            check("dev.idroid.en0", service_order=["off"])
+            prefs.unlink()
+            self.assertEqual(subprocess.check_output([exe], text=True, timeout=5).strip(), "dev.idroid.en0")
+
 
 if __name__ == "__main__":
     unittest.main()
