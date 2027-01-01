@@ -26,7 +26,7 @@ app and links are structured, and where everything lives in the repository.
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off, so signed pointers behave as plain pointers.
   CPUs with PAuth need Linux 5.13+ or a kernel with PAC key control backported, such as
-  Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
+  Android 5.10 GKI. The minimum without PAuth is Linux 4.14. Where a processor lacks
   Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent, atomics to
   branches to LL/SC loops when LSE is); remaining

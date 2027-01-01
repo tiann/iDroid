@@ -122,7 +122,7 @@ The in-app setup guide checks your device automatically. See
 | Requirement | Details |
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
+| **Kernel** | Linux 4.14+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 6 GB RAM minimum (8 GB recommended). Devices with 4 GB or less are not supported. |
 | **Free storage** | 50 GB free for iOS (less when using a local IPSW file), 24 to 65 GB for [the other systems](#supported-systems) |
 | **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |

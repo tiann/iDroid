@@ -17,7 +17,7 @@ with its logs.
 | Requirement | Notes |
 | --- | --- |
 | LSE atomics | Older cores such as Cortex-A73/A53 (the Snapdragon 685's) lack them and are refused (#17). iDroid can replace these instructions since v0.15.0 (#6232), but iOS also needs FP16, which those cores lack too, and no phone without LSE has run it yet. |
-| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI). Linux 4.19+ where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
+| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI). Linux 4.14+ where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
 | 6 GB of memory (8 GB recommended) | Devices with 4 GB or less are not supported: iOS runs ~100 processes whose unswappable kernel page tables, DMA-BUFs and GPU memory trigger Android's low-memory killer on 4 GB devices even with swap or memory expansion enabled. On 6 GB devices, turning on memory expansion if available can still help. |
 | 50 GB of free storage | For the iPhone. Less with an IPSW file already on the phone, and 24 to 65 GB for the [other systems](README.md#supported-systems). |
 | Android 11 or later, and a supported GPU | See below. |
