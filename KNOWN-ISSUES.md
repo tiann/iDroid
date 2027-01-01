@@ -3,7 +3,7 @@
 Read this before reporting. Please don't open a new issue for what is listed here; if you have
 something new about one, add it with your logs to the issue named.
 
-This page describes v0.15.1 (2026-12-31). Install the
+This page describes v0.15.2 (2027-01-01). Install the
 [latest release](https://github.com/tiann/iDroid/releases/latest) first: it installs over any
 release from v0.2 on and keeps the iOS system. What each release fixed is in
 [its notes](https://github.com/tiann/iDroid/releases).
@@ -46,10 +46,10 @@ GPU is not there, rather than opening an issue.
 
 What is known to draw wrong, crash or run slowly:
 
-- **Adreno 650 and 660** (Snapdragon 865, 870 and 888): icons are torn or flicker since v0.13.0.
-  #6308 fixes it, tested on a 650 only. It came after v0.15.1, so it is in the
-  [beta](https://github.com/tiann/iDroid/releases/tag/beta) until the next release. On v0.15.1,
-  **Safe (No UBWC)** or the other GPU driver (see below) has helped some people.
+- **Adreno 650 and 660** (Snapdragon 865, 870 and 888): icons were torn or flickered from v0.13.0
+  to v0.15.1. v0.15.2 fixes it on a Snapdragon 870 (#6308); the 865 and the 888 have not been tried.
+  If it stays there, **Safe (No UBWC)** or the other GPU driver (see below) has helped some people,
+  and a report with the logs helps.
 - **Adreno 710**: black flicker, damaged icons and a low frame rate (#5873, #3862).
 - **Other Adreno with flicker or black blocks**: try the other choice in **Settings → Display and
   graphics → GPU Driver**, and with Turnip, **Turnip GPU Mode → Safe (No UBWC)**. If it stays,
@@ -93,6 +93,18 @@ Reported on phones with a Snapdragon 8 Elite or 8 Elite Gen 5
 [#5452](https://github.com/tiann/iDroid/issues/5452)). v0.14.1 fixed one way it could happen
 (#5853) and v0.15.0 two more (#5574, #5622), but whether they are the cause there is not known. If
 it still happens, share the logs before you restart iOS, and say what you were doing.
+
+## iOS 18.6.2
+
+It is newer here than iOS 27.2.1 and less complete:
+
+- Bluetooth, CarPlay, the Apple Watch link, AirDrop to Quick Share, packages and tweaks, the
+  Dynamic Island and other screen sizes than the iPhone 14's are made for iOS 27.2.1 and not
+  offered.
+- The Weather widget can stay at "Weather Unavailable".
+- iOS restarted itself once, minutes into a first boot, for a reason not found.
+- It is not faster everywhere: a phone that holds its full frame rate with 27.2.1 shows no
+  difference.
 
 ## Apple Account sign-in fails
 
