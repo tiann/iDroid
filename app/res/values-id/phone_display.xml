@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">Layar</string>
+    <string name="phone_zoom">Ukuran tampilan</string>
+    <string name="phone_quality">Kualitas render</string>
+    <string name="phone_immersive">Immersive</string>
+    <string name="phone_immersive_detail">Mengisi ponsel lebih tinggi dari 21:9 (sampai 22.5:9) alih-alih memberi batas hitam di atas dan bawah gambar.</string>
+    <string name="phone_pixel_perfect">Tampilan pixel-perfect</string>
+    <string name="phone_pixel_perfect_detail">Menampilkan gambar iPhone 1:1 saat muat, dengan batas hitam di sekitarnya.</string>
+    <string name="phone_points_iphone14">iPhone 14 · 390 × 844 pt untuk aplikasi yang tumpang tindah keyboard</string>
+    <string name="phone_zoom_detail">Poin lebih sedikit membuat tampilan lebih besar</string>
+    <string name="phone_points_native">Lebar %1$d pt · cocok dengan resolusi layar ini pada 3×</string>
+    <string name="phone_points_auto">Otomatis · %1$d pt (%2$s pada %3$d×, muat layar)</string>
+    <string name="phone_points_auto_native">Otomatis · %1$d pt (%2$s pada %3$d×, native 1:1)</string>
+    <string name="phone_points_auto_min">Otomatis · %1$d pt (%2$s pada %3$d×, lebar terkecil)</string>
+    <string name="phone_points_auto_fallback">Otomatis · %1$d pt (%2$s pada %3$d×)</string>
+    <string name="phone_points_auto_cpu">Otomatis · jika memakai CPU, %1$d pt (%2$s pada 2×)</string>
+    <string name="settings_dynamic_island">Dynamic Island</string>
+    <string name="settings_dynamic_island_off">Mati</string>
+    <string name="settings_dynamic_island_activities">Dengan Live Activities</string>
+    <string name="settings_dynamic_island_always">Selalu</string>
+    <string name="settings_lock_screen">Lock Screen</string>
+    <string name="settings_lock_screen_detail">Mengunci iOS saat Anda meninggalkan iDroid atau layar Android mati. Tidak ada kode sandi, jadi ini bukan perlindungan; kunci Android yang begitu.</string>
+</resources>

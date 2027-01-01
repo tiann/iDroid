@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Kirim teks ke iOS</string>
+    <string name="clip_get">Salin teks dari iOS</string>
+    <string name="clip_send_mac">Salin teks Android ke clipboard Mac</string>
+    <string name="clip_get_mac">Salin teks Mac ke clipboard Android</string>
+    <string name="clip_ok">Teks disalin</string>
+    <string name="clip_failed">Tidak ada teks atau clipboard tidak tersedia</string>
+    <string name="clip_long">Teks melebihi 4087 byte UTF-8</string>
+    <string name="clip_long_mac">Teks melebihi 65.534 byte UTF-8</string>
+    <string name="clip_title">Clipboard</string>
+</resources>

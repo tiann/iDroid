@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_mac_mouse">Sentuh sebagai mouse</string>
+    <string name="settings_mac_mouse_detail">Dalam Sentuh sebagai mouse, tap untuk klik atau geser untuk drag. Tap dengan dua jari untuk klik-kanan atau geser untuk menggulir. Tahan tombol tombol di bar tombol untuk memilih mode.</string>
+    <string name="mac_command_key">Command dan pintas Mac</string>
+    <string name="mac_shortcut_undo">Batalkan</string>
+    <string name="mac_shortcut_redo">Ulangi</string>
+    <string name="mac_shortcut_find">Cari</string>
+    <string name="mac_shortcut_save">Simpan</string>
+    <string name="mac_shortcut_full_screen">Layar penuh</string>
+    <string name="mac_unicode_input">Ketik dengan metode masukan Android. Sementara itu gunakan Unicode Hex Input di Mac.</string>
+    <string name="mac_unicode_unavailable">Masukan Unicode tidak tersedia. Masuk ke Mac dan coba lagi.</string>
+    <string name="mac_unicode_modifier">Tidak ada yang terkirim. Lepas tombol modifikasi sebelum mengetik teks.</string>
+    <string name="mac_unicode_unsupported">Tidak ada yang terkirim. Teks ini mengandung karakter yang tidak didukung. Gunakan Clipboard untuk menyalinnya ke Mac.</string>
+    <string name="mac_unicode_retry">Teks tidak terkirim. Tunggu ketikan selesai, lalu coba hingga 256 karakter sekaligus.</string>
+    <string name="mac_desktop_title">Desktop di komputer</string>
+    <string name="mac_desktop_summary_off">Gunakan macOS layar penuh di komputer melalui scrcpy atau layar eksternal</string>
+
+    <string name="mac_desktop_status_heading">Pemeriksaan lingkungan</string>
+    <string name="mac_desktop_check_android">Android &amp; masukan UHID</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): layar virtual + mouse &amp; keyboard UHID didukung</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): Mirror + UHID atau Layar Eksternal disarankan (perlu Android 15+ untuk mouse UHID layar virtual)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): mode layar virtual SDK atau Layar Eksternal (perlu Android 11+ untuk UHID &amp; audio)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): Mirror (SDK) atau mode Layar Eksternal (perlu Android 10+ untuk layar virtual, Android 11+ untuk UHID &amp; audio)</string>
+    <string name="mac_desktop_check_dev">Opsi pengembang</string>
+    <string name="mac_desktop_check_dev_off">Mati: nyalakan di About phone (tap Build number 7 kali) agar ADB dan scrcpy dapat dipakai</string>
+    <string name="mac_desktop_check_adb">Debugging USB</string>
+    <string name="mac_desktop_check_adb_off">Mati: nyalakan debugging USB di Opsi pengembang agar scrcpy dapat terhubung dari komputer</string>
+    <string name="mac_desktop_check_display">Layar eksternal</string>
+    <string name="mac_desktop_check_display_found">Tersambung: %1$s</string>
+    <string name="mac_desktop_check_display_none">Belum ada yang tersambung — colok USB-C HDMI/DP atau jalankan scrcpy di komputer Anda</string>
+
+    <string name="mac_desktop_setup_body">Pasang scrcpy (disarankan v3.3 atau lebih baru) dan ADB di komputer Anda, lalu sambungkan ponsel lewat USB atau ADB nirkonek. Aktifkan Desktop di komputer atau tap Start sebelum menjalankan perintah resolusi kustom.</string>
+    <string name="mac_desktop_setup_install_label">Pasang scrcpy</string>
+    <string name="mac_desktop_setup_linux_note">Jika distribusi Linux Anda memuat scrcpy lebih lama (&lt; 3.3), unduh rilis terbaru dari GitHub.</string>
+    <string name="mac_desktop_setup_releases">Buka rilis scrcpy</string>
+    <string name="mac_desktop_setup_reopen">Panduan setelan komputer</string>
+
+    <string name="mac_desktop_launch_heading">Peluncuran &amp; perintah</string>
+    <string name="mac_desktop_launch_cmd_label">Perintah peluncuran</string>
+    <string name="mac_desktop_launch_tip_macos">Memakai Right Option sebagai tombol pintas milik scrcpy sehingga Cmd, Ctrl, dan Left Option pergi ke macOS. Jika scrcpy melaporkan beberapa perangkat ADB (mis. USB + nirkonek), tambahkan -d (USB) atau -e (nirkonek).</string>
+    <string name="mac_desktop_launch_tip_pc">Memakai Right Ctrl sebagai tombol pintas milik scrcpy sehingga Ctrl, Alt, dan Super/Win pergi ke macOS. Jika scrcpy melaporkan beberapa perangkat ADB (mis. USB + nirkonek), tambahkan -d (USB) atau -e (nirkonek).</string>
+    <string name="mac_desktop_launch_external_note">Sambungkan monitor USB-C HDMI/DP atau aktifkan DeX / mode desktop, lalu tap Start. macOS berpindah otomatis ke layar eksternal dan mengubah layar ponsel ini menjadi trackpad.</string>
+    <string name="mac_desktop_copy">Salin</string>
+    <string name="mac_desktop_copied">Tersalin</string>
+    <string name="mac_desktop_share">Bagikan</string>
+    <string name="mac_desktop_share_title">Bagikan perintah scrcpy</string>
+    <string name="mac_desktop_start">Mulai</string>
+    <string name="mac_desktop_restarting">Merestart macOS…</string>
+
+    <string name="mac_desktop_options_heading">Layar &amp; masukan</string>
+    <string name="mac_desktop_enable">Aktifkan Desktop di komputer</string>
+    <string name="mac_desktop_resolution">Resolusi &amp; rasio aspek</string>
+    <string name="mac_desktop_resolution_auto_detail">Otomatis · cocok dengan layar target (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">Kustom · %1$s</string>
+    <string name="mac_desktop_custom_title">Resolusi kustom</string>
+    <string name="mac_desktop_custom_hint">Piksel lanskap (lebar 640–3840, tinggi 480–2560, dibulatkan ke nilai genap)</string>
+    <string name="mac_desktop_custom_width">Lebar (px)</string>
+    <string name="mac_desktop_custom_height">Tinggi (px)</string>
+
+    <string name="mac_desktop_mode">Mode koneksi</string>
+    <string name="mac_desktop_mode_virtual_uhid">Layar Virtual + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">Jendela komputer layar penuh dengan rasio aspek tepat dan keyboard &amp; mouse UHID perangkat keras (Android 15+)</string>
+    <string name="mac_desktop_mode_mirror_uhid">Mirror + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Keyboard &amp; mouse UHID penuh di Android 11–14 (mematikan layar ponsel)</string>
+    <string name="mac_desktop_mode_virtual_sdk">Layar Virtual (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">Jendela komputer virtual dengan mouse &amp; keyboard SDK (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Mirror (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Pemantauan layar yang cocok dengan masukan SDK untuk Android 8.0–9</string>
+    <string name="mac_desktop_mode_external">Layar Eksternal / DeX</string>
+    <string name="mac_desktop_mode_external_desc">USB-C HDMI/DP langsung, DeX, atau layar desktop pengembang tanpa scrcpy</string>
+
+    <string name="mac_desktop_video_codec">Kodek video</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Efisiensi kompresi lebih tinggi untuk teks dan gradien lebih tajam (disarankan bila didukung)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">Kompatibilitas encoder terluas untuk perangkat lebih lama</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">Efisiensi kompresi tertinggi pada perangkat dengan encoder AV1 perangkat keras</string>
+
+    <string name="mac_desktop_video_bitrate">Bit rate video</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Bandwidth lebih rendah — baik untuk ADB nirkonek</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Keseimbangan detail dan kejelasan warna (disarankan)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">Kualitas tinggi untuk QHD / WQXGA lewat USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">Ketepatan maksimum lewat USB</string>
+
+    <string name="mac_desktop_full_range_color">Warna BT.709 rentang penuh</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Tukar Alt ↔ Cmd</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt berperan sebagai Command (⌘) dan Meta/Win berperan sebagai Option (⌥) — nyaman di keyboard Windows/Linux</string>
+    <string name="mac_desktop_natural_scroll">Gulir alami</string>
+    <string name="mac_desktop_hide_overlay">Sembunyikan tombol keyboard di layar</string>
+    <string name="mac_desktop_forward_audio">Kirim audio ke komputer</string>
+    <string name="mac_desktop_turn_screen_off">Matikan layar ponsel</string>
+
+    <string name="mac_desktop_restart_title">Restart macOS pada %1$s?</string>
+    <string name="mac_desktop_restart_body">macOS sedang berjalan pada %1$s. Restart sekarang agar resolusi dan rasio aspek baru berlaku?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS sudah berjalan dari sesi sebelumnya. Restart sekarang agar %1$s berlaku?</string>
+    <string name="mac_desktop_restart_now">Restart &amp; Mulai</string>
+    <string name="mac_desktop_open_without_restart">Buka sesi sekarang</string>
+    <string name="mac_external_display">Eksternal</string>
+    <string name="mac_use_external_display">Pakai eksternal</string>
+</resources>

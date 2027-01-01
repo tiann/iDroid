@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">Grafis lanjutan</string>
+    <string name="settings_developer_diagnostics">Diagnostik pengembang</string>
+    <string name="settings_mac_resolution_help">Menurunkan resolusi mengurangi beban GPU dan memori. Hanya untuk layar bawaan perangkat ini.</string>
+    <string name="settings_turnip_help">Hanya untuk driver Turnip. Pilih Aman (Tanpa UBWC) jika ada titik hitam atau grafis rusak.</string>
+    <string name="rebuild_icons">Bangun ulang ikon aplikasi</string>
+    <string name="rebuild_icons_detail">Untuk ikon kosong atau salah. Start berikutnya memakan waktu lebih lama beberapa menit. Aplikasi dan datanya tetap.</string>
+</resources>

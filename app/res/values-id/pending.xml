@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_points_short">%1$d poin</string>
+    <plurals name="settings_waiting">
+        <item quantity="one">%1$d perubahan menunggu</item>
+        <item quantity="other">%1$d perubahan menunggu</item>
+    </plurals>
+    <string name="settings_waiting_detail">Berlaku setelah iOS dimulai ulang</string>
+    <string name="settings_waiting_restart">Mulai ulang</string>
+    <string name="settings_waiting_restart_detail">Aplikasi yang berjalan di %1$s akan tertutup, dan pekerjaan yang belum disimpan di dalamnya hilang.</string>
+</resources>

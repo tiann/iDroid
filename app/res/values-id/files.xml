@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Berkas iOS di aplikasi Files Android (IosFiles), dan berkas yang dikirim ke kedua arah (SendActivity, SendToAndroid). -->
+<resources>
+    <string name="files_root_files">Di iPhone saya</string>
+    <string name="files_mac_downloads">Unduhan Mac</string>
+    <string name="files_mac_downloads_summary">Folder Unduhan di Finder</string>
+    <string name="mac_downloads_detail">Buka Unduhan di Android Files untuk memindahkan file antara Android dan Finder</string>
+    <string name="mac_downloads_help">Setelah macOS diatur, buka daftar lokasi di Android Files dan pilih Mac Downloads.</string>
+    <string name="mac_dmg">Ekstrak aplikasi dari DMG</string>
+    <string name="mac_dmg_detail">Pilih citra disk di Unduhan Mac. Aplikasi masuk ke folder baru di sebelah citra.</string>
+    <string name="mac_dmg_pick">Pilih citra untuk diekstrak. Aplikasi akan tetap di Unduhan sampai Anda memindahkannya atau membukanya di Finder.</string>
+    <string name="mac_dmg_none">Simpan file .dmg di Unduhan di Mac, atau salin satu ke Mac Downloads di Android Files.</string>
+    <string name="mac_dmg_busy">Citra disk sedang diekstrak. Coba lagi setelah selesai.</string>
+    <string name="mac_dmg_working">Mengekstrak aplikasi dari %1$s…</string>
+    <string name="mac_dmg_done">Buka Unduhan › %1$s di Finder dan klik dua kali aplikasi untuk membukanya.</string>
+    <string name="mac_dmg_exists">Unduhan sudah berisi “%1$s”. Ganti nama citra disk atau pindahkan item yang ada, lalu coba lagi.</string>
+    <string name="mac_dmg_no_apps">Tidak ada folder .app di level teratas citra disk ini. Penginstal paket tidak didukung.</string>
+    <string name="mac_dmg_unsupported">Citra ini atau salah satu file tidak didukung. Pilih citra disk HFS+ atau APFS tanpa enkripsi dengan bundel aplikasi di level teratas.</string>
+    <string name="mac_dmg_space">Penyimpanan tidak cukup untuk mengekstrak aplikasi. Lepas sebagian ruang di Android dan coba lagi.</string>
+    <string name="mac_dmg_failed">Aplikasi tidak dapat diekstrak. Periksa bahwa unduhan selesai dan citra disk utuh.</string>
+    <string name="files_root_files_summary">Penyimpanan aplikasi Files iOS</string>
+    <string name="files_root_mobile">Folder pengguna iOS</string>
+    <string name="files_root_mobile_summary">Semua data pengguna iOS: ubah dengan hati-hati</string>
+    <string name="send_target">Kirim ke iOS</string>
+    <string name="send_no_files_app">Buka aplikasi Files di iOS sekali dulu, lalu kirim lagi.</string>
+    <string name="send_folder">Dari Android</string>
+    <plurals name="send_files_done">
+        <item quantity="one">%1$d dari %2$d file di Di iPhone saya › Dari Android</item>
+        <item quantity="other">%1$d dari %2$d file di Di iPhone saya › Dari Android</item>
+    </plurals>
+    <string name="send_to_android_channel">File dari iOS</string>
+    <string name="send_to_android_received">Diterima dari iOS (Download/iOS)</string>
+</resources>

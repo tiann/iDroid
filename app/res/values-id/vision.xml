@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="vision_gpu_required">visionOS butuh driver Vulkan yang dapat menggambar seluruh layar. Coba driver GPU lain di Setelan. Render CPU tidak tersedia.</string>
+    <string name="vision_intro">Layar tunggal eksperimental 1920 × 1080. Tap atau klik untuk memilih, drag untuk menggulir, dan dua jari untuk zoom serta geser. Tombol di kanan membuka Beranda, mengatur zoom, memutar layar, dan menampilkan keyboard ringkas.</string>
+    <string name="vision_prepare_failed">Tidak dapat menyiapkan visionOS 27.2.1 (24N124). Periksa firmware dan log persiapan.</string>
+    <string name="vision_home">Beranda</string>
+    <string name="vision_home_hint">Tap aplikasi saat ikon Beranda muncul. Scene pertama bisa memakan waktu untuk digambar.</string>
+    <string name="vision_zoom">Perbesar atau pasang penuh layar</string>
+    <string name="vision_rotate">Putar layar Android</string>
+    <string name="vision_keys">Tampilkan keyboard ringkas</string>
+    <string name="vision_hide_keys">Sembunyikan keyboard ringkas</string>
+    <string name="vision_space">Spasi</string>
+    <string name="vision_keys_busy">Tidak ada slot keyboard. Coba lagi saat layar tersambung atau lepas keyboard eksternal.</string>
+    <string name="vision_wait">Menunggu layar visionOS</string>
+    <string name="vision_wait_detail">Start pertama bisa memakan beberapa menit. Jika layar tetap kosong, periksa log boot dan GPU.</string>
+</resources>

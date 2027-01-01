@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="cellular_status">Sinyal seluler</string>
+    <string name="cellular_status_detail">Menampilkan sinyal, operator, dan jenis jaringan ponsel ini di bar status iOS. Hanya tampilan.</string>
+    <string name="cellular_status_denied">Izinkan izin Telepon untuk iDroid di setelan Android, lalu kembali ke sini dan nyalakan Sinyal seluler.</string>
+</resources>

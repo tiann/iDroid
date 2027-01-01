@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">Mulai dengan safe mode</string>
+    <string name="safe_detail">Simpan pekerjaan Anda dulu. Start ini memakai render CPU, melewati setup kamera, dan mengabaikan argumen kernel serta perintah startup kustom. Start berikutnya memakai setelan normal Anda.</string>
+    <string name="safe_failed">Tidak dapat memulai safe mode.</string>
+    <string name="safe_setup">Selesaikan setup iDroid sebelum memulai dengan safe mode.</string>
+</resources>

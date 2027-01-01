@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS butuh GPU yang dapat menggambar untuknya, dan perangkat ini tidak. Yang terpasang tetap dipertahankan.</string>
+    <string name="gpu_unsupported">GPU tidak dapat menggambar untuk iOS.</string>
+    <string name="device_unsupported_title">Perangkat ini tidak didukung</string>
+    <string name="gpu_start_failed">Render GPU tidak bisa start untuk iOS. Aplikasi dan data yang terpasang tetap.</string>
+    <string name="gpu_check_failed">Pemeriksaan GPU tidak selesai. Coba cek lagi.</string>
+    <string name="gpu_required_before">Versi sebelumnya menggambar iOS di prosesor sini tanpa bertanya. Sekarang itu pilihan Anda, di bawah halaman ini. Yang terpasang tetap.</string>
+    <string name="gpu_required_android">Render hardware butuh Android 11 atau lebih baru: perangkat ini tidak didukung.</string>
+    <string name="gpu_required_build">Build aplikasi ini tanpa dukungan GPU.</string>
+    <string name="gpu_required_report">Sertakan detail saat melaporkan GPU perangkat ini.</string>
+    <string name="gpu_cpu_anyway">Tetap pakai render CPU</string>
+    <string name="gpu_cpu_title">Pakai render CPU?</string>
+    <string name="gpu_cpu_detail">Dikerjakan di prosesor bukan GPU, iOS tersendat dan frame rate-nya rendah, dan beberapa layar/aplikasi tidak menggambar benar.\n\nIni normal, bukan bug: masalah kecepatan atau gambar di perangkat ini tidak akan diteliti.</string>
+    <string name="gpu_cpu_confirm">Tetap pakai</string>
+    <string name="gpu_cpu_wait">Tetap pakai (%1$d)</string>
+    <string name="settings_cpu_rendering">Izinkan fallback CPU (tidak didukung)</string>
+    <string name="settings_cpu_rendering_detail">Jika render GPU tidak tersedia, iOS bisa start memakai CPU. Render CPU lambat dan bisa menyebabkan masalah tampilan.</string>
+    <string name="settings_cpu_rendering_lighter">Saat CPU merender layar iPhone, iOS memakai resolusi 2× dan mengaktifkan Reduce Transparency.</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- Pembaruan aplikasi sendiri: batas laju GitHub untuk pemeriksaan alamat (UpdateCheck). -->
+    <string name="update_rate_limited">GitHub sudah menjawab sebanyak pemeriksaan dari jaringan ini secepat yang diberikan dalam satu jam (dibagi banyak yang berbagi satu alamat, seperti di VPN). Coba lagi nanti.</string>
+</resources>

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_restart">Tahan untuk restart iOS</string>
+    <string name="nav_unavailable">Pintasan tidak tersedia</string>
+    <string name="nav_control_hint">Tap untuk Control Center, tahan untuk Notification Center</string>
+    <string name="nav_title">Tindakan cepat tamu</string>
+    <string name="nav_button">Tombol tindakan cepat mengapung</string>
+    <string name="nav_button_detail">Tap untuk membuka tindakan cepat tamu. Tahan untuk pindah Home di iOS. Drag untuk memindahkan tombol.</string>
+    <string name="nav_home_cores">Dorongan sentuh Beranda (eksperimental)</string>
+    <string name="nav_home_cores_detail">Mulai start iOS berikutnya, sebentar lebih suka inti CPU yang lebih cepat untuk Beranda saat menyentuh layar. Ini juga berlaku untuk sentuhan di aplikasi dan bisa memakai lebih banyak daya.</string>
+    <string name="nav_confirm_restart">Restart tamu iOS yang sedang berjalan?</string>
+    <string name="nav_back">Kembali</string>
+    <string name="nav_switcher">Pengalih aplikasi</string>
+    <string name="nav_pin">Kunci layar</string>
+    <string name="nav_unpin">Buka kunci layar</string>
+    <string name="nav_pin_unavailable">Aktifkan App Pinning di setelan keamanan Android dulu</string>
+    <string name="companion_auto_float">Buka Apple Watch dengan iPhone</string>
+    <string name="companion_auto_float_detail">Mengapung jam saat iPhone start. Menjalankan kedua sistem memakai memori dan baterai lebih banyak.</string>
+    <string name="companion_open">Buka Apple Watch</string>
+    <string name="companion_remote">Remote</string>
+    <string name="companion_return">iPhone</string>
+    <string name="companion_failed">Tidak dapat memulai jam pendamping. Pastikan iPhone berjalan dan watchOS sudah disetel.</string>
+    <string name="companion_crown">Tekan Digital Crown</string>
+    <string name="companion_home">Pindah ke Beranda</string>
+    <string name="companion_refresh">Perbarui</string>
+    <string name="companion_sending">Menunggu perangkat lain…</string>
+    <string name="companion_received">Panel remote menerima penekanan tombol. %1$s.</string>
+    <string name="companion_unconfirmed">Penekanan tombol belum terkonfirmasi. Periksa perangkat lain sebelum mencoba lagi.</string>
+    <string name="companion_connecting">Memeriksa layar…</string>
+    <string name="companion_on">Layar menyala</string>
+    <string name="companion_off">Layar mati</string>
+    <string name="companion_unavailable">Tidak tersambung. Buka kedua sistem dulu.</string>
+    <string name="companion_switch">Pindah sistem akan mematikan iPhone dan Apple Watch. Simpan pekerjaan di kedua perangkat dulu. Sistem tanpa firmware akan mengunduhnya.</string>
+    <string name="companion_restart">Restart iPhone dan matikan Apple Watch? Simpan pekerjaan di kedua perangkat dulu.</string>
+    <string name="companion_pip">Mengapung</string>
+    <string name="companion_pip_failed">Picture-in-picture tidak tersedia. Periksa izin Android untuk iDroid.</string>
+    <string name="companion_alarms">Selaraskan alarm Apple Watch baru</string>
+    <string name="companion_alarms_detail">Alarm sekali baru tetap sinkron saat kedua perangkat tersambung. Setelah restart, buka daftar alarm di masing-masing dulu. Mematikan salah satu di menit pertama bisa mematikan keduanya.</string>
+</resources>
