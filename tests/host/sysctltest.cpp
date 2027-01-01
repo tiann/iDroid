@@ -504,6 +504,13 @@ static void test_nis_domain() {
   check(e && !read_value(*e, reinterpret_cast<uint64_t>(buf), reinterpret_cast<uint64_t>(&len)).err &&
             len == 1 && buf[0] == 0 && buf[1] == 'y',
         "empty NIS domain writes just the terminator");
+  Ctx ctx{};
+  char value[] = "example";
+  uint64_t args[] = {reinterpret_cast<uint64_t>(mib), 2, 0, 0, reinterpret_cast<uint64_t>(value), sizeof value};
+  check(sysctl(ctx, args).err == d::EPERM_, "NIS domain rejects numeric writes");
+  args[0] = reinterpret_cast<uint64_t>(name);
+  args[1] = sizeof name - 1;
+  check(sysctlbyname(ctx, args).err == d::EPERM_, "NIS domain rejects named writes");
   idroid::vm::g_guest_hi = old_hi;
 }
 
