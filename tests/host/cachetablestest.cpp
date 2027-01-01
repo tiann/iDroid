@@ -13,13 +13,14 @@
 
 #include "../../kernel/ipc.h"
 
-extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
+extern "C" void* __real_mremap(void*, size_t, size_t, int, void*);
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
 
 namespace {
 
-// The next g_fail file mappings over others fail; a late failure has unmapped the range by then.
-std::atomic<int> g_fail{0};
-std::atomic<bool> g_fail_late{false};
+std::atomic<int> g_fail{0};        // the next calls of mremap to fail
+std::atomic<bool> g_late{false};   // the next one comes long after the drop's last look
+std::atomic<bool> g_slept{false};  // the phone slept a minute, as the other threads see it
 
 const uint64_t kHostPage = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
 const uint64_t kTable = kHostPage / 8 * kHostPage;  // what one table of pages maps
@@ -62,6 +63,16 @@ bool map(uint64_t at, int prot, int flags, int fd) {
   return mmap(reinterpret_cast<void*>(at), kSize, prot, flags | MAP_FIXED, fd, 0) != MAP_FAILED;
 }
 
+// Whether this Linux can move a file's mapping and leave it there (5.13).
+bool takes_tables(int fd) {
+  void* from = mmap(nullptr, kHostPage, PROT_READ, MAP_PRIVATE, fd, 0);
+  void* to = mmap(nullptr, kHostPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  const bool can = mremap(from, kHostPage, kHostPage, MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, to) == to;
+  munmap(from, kHostPage);
+  munmap(to, kHostPage);
+  return can;
+}
+
 int wrong_numbers(uint64_t base) {
   int wrong = 0;
   for (uint64_t at = 0; at < kSize; at += kTable)
@@ -79,14 +90,20 @@ int asked(int want) {
 
 }  // namespace
 
-extern "C" void* __wrap_mmap(void* at, size_t len, int prot, int flags, int fd, off_t off) {
-  if (fd >= 0 && (flags & MAP_FIXED) && g_fail > 0) {
+extern "C" void* __wrap_mremap(void* at, size_t len, size_t new_len, int flags, void* to) {
+  if (g_fail > 0) {
     --g_fail;
-    if (g_fail_late) munmap(at, len);
     errno = ENOMEM;
     return MAP_FAILED;
   }
-  return __real_mmap(at, len, prot, flags, fd, off);
+  if (g_late.exchange(false)) usleep(50000);
+  return __real_mremap(at, len, new_len, flags, to);
+}
+
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* ts) {
+  const int r = __real_clock_gettime(clock, ts);
+  if (clock == CLOCK_BOOTTIME && g_slept && gettid() != getpid()) ts->tv_sec += 60;
+  return r;
 }
 
 int main() {
@@ -97,6 +114,10 @@ int main() {
   if (fd < 0) {
     perror("cache");
     return 1;
+  }
+  if (!takes_tables(fd)) {
+    printf("skipped: this Linux cannot take a file mapping's tables\n");
+    return finish();
   }
   // kBetween lies between two ranges of the cache, as the gaps between its files do.
   enum { kClean, kWritten, kWritable, kShared, kBetween, kLast, kMaps };
@@ -119,7 +140,7 @@ int main() {
 
   for (int i = 0; i < kMaps; ++i) expect("numbers before", wrong_numbers(at(i)), 0);
   const long before = table_kb();
-  expect("mappings replaced", vm::drop_cache_tables(), 1);
+  expect("mappings emptied", vm::drop_cache_tables(), 1);
   const long freed = before - table_kb();
   // The tables of the clean mapping, but for what the process used meanwhile.
   const long want = static_cast<long>(kTables * kHostPage / 1024);
@@ -130,27 +151,23 @@ int main() {
   for (int i = 0; i < kMaps; ++i) expect("numbers after", wrong_numbers(at(i)), 0);
   expect("rewritten word", *rewritten, 42);
 
-  // Threads that read the mapping meanwhile see the file's bytes all along.
+  // Threads that read the mapping meanwhile see the file's bytes all along, also where Linux
+  // refuses: then the mapping stays as it was, and the drop ends there.
   std::atomic<bool> stop{false};
   std::atomic<int> wrong{0};
   std::thread readers[3];
   for (auto& t : readers)
     t = std::thread([&] { while (!stop) wrong += wrong_numbers(at(kClean)); });
-  for (int i = 0; i < 200; ++i) expect("replaced under readers", vm::drop_cache_tables(), 1);
+  for (int i = 0; i < 200; ++i) {
+    const bool refuse = i % 4 == 3;
+    if (refuse) g_fail = 1;
+    expect("emptied under readers", vm::drop_cache_tables(), refuse ? 0 : 1);
+    expect("refusals used", g_fail, 0);
+    if (perms(at(kClean)) != "r--p") ++wrong;
+  }
   stop = true;
   for (auto& t : readers) t.join();
   expect("wrong reads", wrong, 0);
-
-  // mmap fails, with the range as it was or unmapped by then: the bytes are there after.
-  for (const bool late : {false, true}) {
-    g_fail_late = late;
-    g_fail = 3;
-    expect("replaced after a failure", vm::drop_cache_tables(), late ? 1 : 0);
-    expect("failures used", g_fail, late ? 0 : 2);
-    g_fail = 0;
-    expect("numbers after a failure", wrong_numbers(at(kClean)), 0);
-    expect("protection after a failure", perms(at(kClean)) == "r--p", true);
-  }
 
   // While other threads change the cache, in whatever order, a drop undoes nothing of it.
   stop = false;
@@ -196,24 +213,37 @@ int main() {
   expect("held", vm::drop_cache_tables(), -1);
   vm::allow_cache_drops();
 
-  // A renamed file is still the same one. Another file at the path smaps gives is not put in
-  // its place: a deleted file's path ends in " (deleted)", and a file can have that name.
-  expect("map again", map(at(kClean), PROT_READ, MAP_PRIVATE, fd), true);
-  const std::string old = path + ".old";
-  expect("rename", rename(path.c_str(), old.c_str()), 0);
-  expect("a renamed file", vm::drop_cache_tables(), 1);
-  expect("unlink", unlink(old.c_str()), 0);
-  expect("a deleted file", vm::drop_cache_tables(), 0);
-  const int other = open((old + " (deleted)").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  expect("another file", other >= 0 && ftruncate(other, static_cast<off_t>(kSize)) == 0, true);
-  expect("another file at the path", vm::drop_cache_tables(), 0);
-  expect("numbers of the deleted file", wrong_numbers(at(kClean)), 0);
-  close(other);
+  // Nor is a word lost that comes between a drop's last look and its move: it waits for the move.
+  auto word_amid_drop = [&](uint64_t value, auto&& make_writable) {
+    g_late = true;
+    std::thread drop([] { vm::drop_cache_tables(); });
+    for (int i = 0; i < 1000 && g_late; ++i) usleep(1000);
+    expect("a drop under way", g_late.exchange(false), false);
+    make_writable();
+    auto* word = reinterpret_cast<volatile uint64_t*>(at(kClean) + 8);
+    *word = value;
+    drop.join();
+    expect("a word amid a drop", *word, value);
+  };
+  expect("map for an exec", map(at(kClean), PROT_READ, MAP_PRIVATE, fd), true);
+  word_amid_drop(43, [&] {
+    vm::hold_cache_drops();
+    expect("an exec's map", map(at(kClean), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd), true);
+  });
+  vm::allow_cache_drops();
 
-  // A program wrote on the cache itself: everything stays.
+  // The file's name does not matter: the mapping stays the one it is.
+  expect("map again", map(at(kClean), PROT_READ, MAP_PRIVATE, fd), true);
+  expect("unlink", unlink(path.c_str()), 0);
+  expect("a deleted file", vm::drop_cache_tables(), 1);
+  expect("numbers of the deleted file", wrong_numbers(at(kClean)), 0);
+
+  // A program wrote on the cache itself: everything stays. Between its ranges is not on it.
   vm::note_ro_cache_write(at(kBetween), vm::kPage);
-  expect("a write between the ranges", vm::drop_cache_tables(), 0);
-  vm::note_ro_cache_write(at(kClean), vm::kPage);
+  expect("a write between the ranges", vm::drop_cache_tables(), 1);
+  word_amid_drop(44, [&] {
+    expect("mprotect to write", result(call(B_mprotect, at(kClean), kSize, PROT_READ | PROT_WRITE)), 0);
+  });
   expect("a cache written on", vm::drop_cache_tables(), -1);
 
   // Only a process with a watcher can be asked.
@@ -225,6 +255,13 @@ int main() {
   expect("nothing left to do", g_asked, 0);
   expect("asked", ipc::ask_drop_tables(pid), true);
   expect("done once", asked(1), 1);
+  g_slept = true;
+  expect("asked before the phone slept", ipc::ask_drop_tables(pid), true);
+  usleep(50000);
+  expect("a request too old", g_asked, 1);
+  g_slept = false;
+  expect("asked again", ipc::ask_drop_tables(pid), true);
+  expect("done again", asked(2), 2);
   expect("no such process", ipc::ask_drop_tables(pid + 1000), false);
   return finish();
 }

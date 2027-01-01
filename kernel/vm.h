@@ -114,15 +114,15 @@ void set_cache_data(const Range* ranges, int nranges);
 void note_cache_data_change(uint64_t addr, uint64_t len);
 // Whether the range set_cache_data had at `index` still is as the loader mapped it.
 bool cache_data_plain(int index);
-// Gives back the page tables behind the shared cache's read-only file mappings, as each of them
-// is mapped again over itself. Linux takes a clean page away when memory is short but keeps the
-// table that held it, and a table cannot be swapped. Only mappings within the ranges of
+// Gives back the page tables behind the shared cache's read-only file mappings; the mappings
+// stay. Linux takes a clean page away when memory is short but keeps the table that held it, and
+// a table cannot be swapped. Only mappings within the ranges of
 // set_ro_cache_ranges, and none with pages of this process's own. Nothing is lost: the next
-// access finds the file's page again. Returns how many mappings it replaced, or -1 if somebody
+// access finds the file's page again. Returns how many mappings gave theirs, or -1 if somebody
 // changes the cache or has written on it. Not from a signal handler.
 int drop_cache_tables();
 // Held by whoever changes the protection or the code of a range, which may be of the shared
-// cache: drop_cache_tables maps with the protection and the file it read before.
+// cache: a page of this process's own that came after drop_cache_tables looked would go with the tables.
 class CacheChange {
  public:
   CacheChange(uint64_t addr, uint64_t len);

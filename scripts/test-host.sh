@@ -426,7 +426,7 @@ if [ -x "$CXX" ]; then
     "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o" "$OBJ/darwin.o" "$OBJ/commpage.o"
   link_test vmfixedclaimtest tests/host/vmfixedclaimtest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_syscall_test mmapfixedtest -Wl,--wrap=_ZN6idroid8identity3macEv
-  link_syscall_test cachetablestest -Wl,--wrap=mmap
+  link_syscall_test cachetablestest -Wl,--wrap=mremap,--wrap=clock_gettime
   link_syscall_test specialporttest
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"

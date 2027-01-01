@@ -293,7 +293,7 @@ struct Task {
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
   bool watched;                 // its watch_main runs
-  uint64_t drop_asked_ns;       // when pid 1 asked for the shared cache's page tables, 0: it does not
+  uint64_t drop_asked_ns;       // when (boot_now_ns) pid 1 asked for the shared cache's page tables, 0: it does not
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
@@ -2504,6 +2504,13 @@ uint64_t mono_now_ns() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+// With the time the phone slept.
+uint64_t boot_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 uint64_t abs_to_ns(uint64_t ticks) {
   return static_cast<uint64_t>((static_cast<__uint128_t>(ticks) * commpage::kTimebaseNumer) /
                                commpage::kTimebaseDenom);
@@ -2602,14 +2609,13 @@ void* watch_main(void*) {
     uint32_t seq = 0;
     bool sleep_now = false;
     bool collect = false;
-    bool drop_tables = false;
+    uint64_t drop_asked_ns = 0;
     {
       IpcHold h;
       const uint32_t tgen = t.gen;
       collect = t.fileports_pending;
       t.fileports_pending = false;
-      // Asked while it slept with the phone or was stopped, it may be at work by now.
-      drop_tables = t.drop_asked_ns && mono_now_ns() - t.drop_asked_ns < 5000000000ULL;
+      drop_asked_ns = t.drop_asked_ns;
       t.drop_asked_ns = 0;
       if (t.ring_overflow) {
         t.ring_overflow = false;
@@ -2656,7 +2662,8 @@ void* watch_main(void*) {
       for (uint64_t c : overflow) hook(c);
       for (int i = 0; i < nbatch; ++i) hook(batch[i]);
     }
-    if (drop_tables) {
+    // Asked before the phone slept or the process was stopped, it may be at work by now.
+    if (drop_asked_ns && boot_now_ns() - drop_asked_ns < 5000000000ULL) {
       if (auto* drop = g_drop_tables.load(std::memory_order_acquire)) drop();
     }
     if (sleep_now) {
@@ -2756,7 +2763,7 @@ bool ask_drop_tables(int32_t pid) {
     Task& t = g->tasks[i];
     if (!t.used || t.pid != pid) continue;
     if (!t.watched) return false;
-    t.drop_asked_ns = mono_now_ns();
+    t.drop_asked_ns = boot_now_ns();
     wake_watch(t);
     return true;
   }

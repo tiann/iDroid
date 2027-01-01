@@ -10,9 +10,7 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -391,72 +389,37 @@ bool within_ro_cache(uint64_t lo, uint64_t hi) {
 }
 
 struct FileMap {
-  uint64_t lo, hi, off;
-  unsigned major, minor;
-  unsigned long ino;
-  int prot;
+  uint64_t lo, hi;
   bool clean;  // a private read-only mapping of a file, as far as its entry has been read
-  char path[512];
 };
 
-// Opened while the guest may be at anything: kept off the numbers it gives its own files.
-int open_private(const char* path) {
-  const int fd = open(path, O_RDONLY | O_CLOEXEC);
-  const int high = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  if (high < 0) return fd;
-  close(fd);
-  return high;
-}
-
 // The address line of a /proc/self/smaps entry.
-bool parse_file_map(char* line, FileMap* m) {
-  unsigned long long lo, hi, off;
+bool parse_file_map(const char* line, FileMap* m) {
+  unsigned long long lo, hi;
+  unsigned long ino;
   char perms[5];
-  int at = 0;
-  if (sscanf(line, "%llx-%llx %4s %llx %x:%x %lu %n", &lo, &hi, perms, &off, &m->major, &m->minor,
-             &m->ino, &at) < 7)
-    return false;
+  if (sscanf(line, "%llx-%llx %4s %*x %*x:%*x %lu", &lo, &hi, perms, &ino) != 4) return false;
   m->lo = lo;
   m->hi = hi;
-  m->off = off;
-  m->prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
-  line[strcspn(line, "\n")] = 0;
-  const char* path = at > 0 ? line + at : "";
-  m->clean = m->ino && *path == '/' && perms[1] == '-' && perms[3] == 'p' && m->prot &&
-             strlen(path) < sizeof m->path;
-  if (m->clean) strcpy(m->path, path);
+  m->clean = ino && perms[1] == '-' && perms[3] == 'p';
   return true;
 }
 
-// Whether every page of the range is mapped.
-bool all_mapped(uint64_t addr, uint64_t len) {
+// Takes the page tables from a file's mapping [lo, hi): what they hold moves to a spare range,
+// which goes, and they with it. The mapping itself is there all along, unlike with a MAP_FIXED over
+// it: whoever reads it meanwhile waits and has the file's page again, and where this fails nothing
+// has changed. The spare range lies as [lo, hi) does on a table, so whole tables move and not
+// their entries one by one. Before Linux 5.13 only anonymous memory can be moved so (EINVAL).
+bool take_tables(uint64_t lo, uint64_t hi) {
   static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-  unsigned char in_core[1024];
-  while (len) {
-    const uint64_t n = std::min<uint64_t>(len, sizeof in_core * page);
-    if (mincore(reinterpret_cast<void*>(addr), n, in_core) != 0 && errno == ENOMEM) return false;
-    addr += n;
-    len -= n;
-  }
-  return true;
-}
-
-// Maps m again over itself. A MAP_FIXED that fails late has already unmapped the range (the
-// loader's TSD runs, patch_tsd_reads): it is tried until the file is back. False if the first
-// try failed: memory is too short to go on.
-bool map_again(const FileMap& m, int fd, int* replaced) {
-  for (int tries = 0; tries < 1000; ++tries) {
-    if (mmap(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.prot, MAP_PRIVATE | MAP_FIXED, fd,
-             static_cast<off_t>(m.off)) != MAP_FAILED) {
-      ++*replaced;
-      return tries == 0;
-    }
-    if (all_mapped(m.lo, m.hi - m.lo)) return false;
-    const timespec ts{0, 1000000};
-    nanosleep(&ts, nullptr);
-  }
-  fatal("shared cache: %#llx+%#llx of %s is lost", (unsigned long long)m.lo,
-        (unsigned long long)(m.hi - m.lo), m.path);
+  const uint64_t len = hi - lo, table = page / 8 * page;
+  void* spare = mmap(nullptr, len + table, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (spare == MAP_FAILED) return false;
+  const uint64_t start = reinterpret_cast<uint64_t>(spare);
+  const bool moved = mremap(reinterpret_cast<void*>(lo), len, len, MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
+                            reinterpret_cast<void*>(start + ((lo - start) & (table - 1)))) != MAP_FAILED;
+  munmap(spare, len + table);
+  return moved;
 }
 
 }  // namespace
@@ -495,15 +458,19 @@ int drop_cache_tables() {
     ~Done() { g_dropper.store(0); }
   } done;
   if (cache_changes()) return -1;
-  const int smaps = open_private("/proc/self/smaps");
+  // Opened while the guest may be at anything: kept off the numbers it gives its own files.
+  int smaps = open("/proc/self/smaps", O_RDONLY | O_CLOEXEC);
+  if (const int high = smaps < 0 ? -1 : fcntl(smaps, F_DUPFD_CLOEXEC, fileport::kPrivate); high >= 0) {
+    close(smaps);
+    smaps = high;
+  }
   FILE* f = smaps < 0 ? nullptr : fdopen(smaps, "r");
   if (!f) {
     if (smaps >= 0) close(smaps);
     return -1;
   }
   FileMap m{};
-  int fd = -1, replaced = 0;
-  char opened[sizeof m.path] = "";
+  int emptied = 0;
   char line[768];
   // An entry is its address line, its counters, and VmFlags last: there the mapping is judged.
   while (fgets(line, sizeof line, f)) {
@@ -521,21 +488,11 @@ int drop_cache_tables() {
     if (strncmp(line, "VmFlags:", 8) != 0) continue;
     m.clean = false;
     if (cache_changes()) break;  // somebody waits
-    if (strcmp(opened, m.path) != 0) {
-      if (fd >= 0) close(fd);
-      fd = open_private(m.path);
-      strcpy(opened, m.path);
-    }
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_ino != m.ino || major(st.st_dev) != m.major ||
-        minor(st.st_dev) != m.minor)
-      continue;  // the path names another file by now
-    if (!map_again(m, fd, &replaced)) break;
+    if (!take_tables(m.lo, m.hi)) break;
+    ++emptied;
   }
-  if (fd >= 0) close(fd);
   fclose(f);
-  memobj::bump_maps_gen();
-  return replaced;
+  return emptied;
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
