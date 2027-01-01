@@ -40,6 +40,9 @@ void map_shared_cache(const char* guest_dir);
 // remaps the writable subcache data segments; otherwise performs a full vm::reset +
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
+// vm::drop_cache_tables for this process's cache: what pid 1 asks of an idle process
+// (ipc::ask_drop_tables).
+void drop_cache_tables();
 // A PACGA in the shared cache's code that trapped (a host without FEAT_PAuth, which
 // ikernel then emulates): rewrites it to a branch into a stub that computes the same code
 // without a signal (kernel/pacga.h). Called from the SIGILL handler; does nothing where no

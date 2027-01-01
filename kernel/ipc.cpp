@@ -292,6 +292,7 @@ struct Task {
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
+  bool drop_tables;             // pid 1 asks for the shared cache's page tables (ask_drop_tables)
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
@@ -2533,6 +2534,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
 std::atomic<bool> g_watch_started{false};
 std::atomic<ReadyHook> g_hook{nullptr};
 std::atomic<ReadyBatchHook> g_batch_hook{nullptr};
+std::atomic<void (*)()> g_drop_tables{nullptr};
 
 void* timer_main(void*) {
   while (true) {
@@ -2599,11 +2601,14 @@ void* watch_main(void*) {
     uint32_t seq = 0;
     bool sleep_now = false;
     bool collect = false;
+    bool drop_tables = false;
     {
       IpcHold h;
       const uint32_t tgen = t.gen;
       collect = t.fileports_pending;
       t.fileports_pending = false;
+      drop_tables = t.drop_tables;
+      t.drop_tables = false;
       if (t.ring_overflow) {
         t.ring_overflow = false;
         for (uint32_t id = 1; id < g->port_hi; ++id) {
@@ -2648,6 +2653,9 @@ void* watch_main(void*) {
     } else if (ReadyHook hook = g_hook.load(std::memory_order_acquire)) {
       for (uint64_t c : overflow) hook(c);
       for (int i = 0; i < nbatch; ++i) hook(batch[i]);
+    }
+    if (drop_tables) {
+      if (auto* drop = g_drop_tables.load(std::memory_order_acquire)) drop();
     }
     if (sleep_now) {
       shm::wait(&t.events, seq, -1);
@@ -2736,6 +2744,20 @@ void init(int32_t pid) {
 int current_task() { return g_task; }
 
 int watch_fileports() { return start_watch() ? g_task : -1; }
+
+void on_drop_tables(void (*drop)()) { g_drop_tables.store(drop, std::memory_order_release); }
+
+bool ask_drop_tables(int32_t pid) {
+  IpcHold h;
+  for (uint32_t i = 0; i < g->task_hi; ++i) {
+    Task& t = g->tasks[i];
+    if (!t.used || t.pid != pid) continue;
+    t.drop_tables = true;
+    wake_watch(t);
+    return true;
+  }
+  return false;
+}
 
 void notify_fileport_drop(int task) {
   IpcHold h;

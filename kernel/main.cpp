@@ -430,6 +430,7 @@ int main(int argc, char** argv) {
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
+  ipc::on_drop_tables(loader::drop_cache_tables);
   proc::init_first(first_pid);
   sysv_msg::init();
   sysv_sem::init();

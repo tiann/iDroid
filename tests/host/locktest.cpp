@@ -847,6 +847,25 @@ int main() {
       failures++;
     }
   }
+  // The shared cache's page tables: asked for from an idle process that has enough of them.
+  constexpr int64_t kSec = 1000000000LL;
+  const proc::TableUse idle{2600, 0, 40 * kSec, INT64_MAX};
+  const struct { const char* what; proc::TableUse use; bool draws, want; } drops[] = {
+      {"idle", idle, false, true},
+      {"draws", idle, true, false},
+      {"few tables", {900, 0, 40 * kSec, INT64_MAX}, false, false},
+      {"first look", {2600, 0, 0, INT64_MAX}, false, false},
+      {"at work", {2600, kSec, 40 * kSec, INT64_MAX}, false, false},
+      {"a timer now and then", {2600, kSec / 10, 40 * kSec, INT64_MAX}, false, true},
+      {"asked a minute ago", {2600, 0, 40 * kSec, 60 * kSec}, false, false},
+      {"asked ten minutes ago", {2600, 0, 40 * kSec, 600 * kSec}, false, true},
+  };
+  for (const auto& d : drops) {
+    if (proc::should_drop_tables(d.use, d.draws) != d.want) {
+      printf("should_drop_tables(%s): FAILED\n", d.what);
+      failures++;
+    }
+  }
   // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
       !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||

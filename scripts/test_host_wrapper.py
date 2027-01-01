@@ -154,6 +154,7 @@ EXPECTED_HOST_ORDER = [
     "dirstatstest",
     "methodreplytest",
     "mmapfixedtest",
+    "cachetablestest",
     "mmaptailtest",
     "workermasktest",
     "workqueue_pending",

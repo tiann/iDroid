@@ -2543,6 +2543,13 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   return -1;
 }
 
+bool should_drop_tables(const TableUse& use, bool draws) {
+  constexpr long kWorthKb = 1024;
+  constexpr int64_t kLookNs = 20000000000LL, kAgainNs = 600000000000LL;
+  return !draws && use.table_kb >= kWorthKb && use.looked_for_ns >= kLookNs &&
+         use.cpu_ns <= use.looked_for_ns / 200 && use.since_asked_ns >= kAgainNs;
+}
+
 int oom_score_adj(const char* path, bool suspended) {
   if (!path || !*path || is_protected_daemon(path)) return 0;
   const std::string_view gp(path);
@@ -3022,6 +3029,82 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
   return false;
 }
 
+bool draws_on_screen(const char* path, bool held) {
+  const std::string_view gp(path);
+  if (gp.find(".app/") != std::string_view::npos) return !held;
+  const std::string_view base = gp.substr(gp.rfind('/') + 1);
+  return base == "backboardd" || base == "wakeboardd" || base == "WindowServer";
+}
+
+// VmPTE and the processor time of a host process. False if it is gone.
+bool read_table_use(pid_t host, long* table_kb, int64_t* cpu_ns) {
+  char path[64], buf[1024];
+  snprintf(path, sizeof path, "/proc/%d/stat", host);
+  FILE* f = fopen(path, "re");
+  if (!f) return false;
+  const size_t n = fread(buf, 1, sizeof buf - 1, f);
+  fclose(f);
+  buf[n] = 0;
+  // comm can hold spaces and parentheses: the fields are counted from its last one. utime and
+  // stime are fields 14 and 15.
+  const char* p = strrchr(buf, ')');
+  unsigned long long user, system;
+  if (!p || sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &user, &system) != 2)
+    return false;
+  *cpu_ns = static_cast<int64_t>((user + system) * (1000000000ULL / sysconf(_SC_CLK_TCK)));
+  snprintf(path, sizeof path, "/proc/%d/status", host);
+  if (!(f = fopen(path, "re"))) return false;
+  *table_kb = -1;
+  while (*table_kb < 0 && fgets(buf, sizeof buf, f)) sscanf(buf, "VmPTE: %ld", table_kb);
+  fclose(f);
+  return *table_kb >= 0;
+}
+
+// Linux keeps a page table when it takes the pages it held, and a table cannot be swapped. With
+// over a hundred processes that map the shared cache, each most of the time idle, that comes to
+// hundreds of megabytes. So while memory is short pid 1 looks at a few processes a second and has
+// the idle ones give those tables back (ipc::ask_drop_tables).
+void drop_idle_tables(int64_t now, long pct) {
+  constexpr long kShortPct = 35;
+  constexpr int kLooksPerTick = 4;
+  struct Look {
+    pid_t host;
+    int64_t at_ns, cpu_ns, asked_ns;
+  };
+  static Look looks[kMaxProcs];
+  static int next = 0;
+  static std::mutex lock;
+  if (pct >= kShortPct) return;
+  std::unique_lock<std::mutex> only(lock, std::try_to_lock);
+  if (!only) return;
+  for (int scanned = 0, looked = 0; scanned < kMaxProcs && looked < kLooksPerTick; ++scanned) {
+    const int slot = next;
+    next = (next + 1) % kMaxProcs;
+    int32_t pid = 0;
+    pid_t host = 0;
+    bool draws = false;
+    {
+      shm::Hold h(g->lock);
+      const Proc& p = g->procs[slot];
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      pid = p.pid;
+      host = p.host_pid;
+      draws = draws_on_screen(p.path, __atomic_load_n(&p.hold.held, __ATOMIC_ACQUIRE) != 0);
+    }
+    ++looked;
+    long table_kb;
+    int64_t cpu_ns;
+    if (!read_table_use(host, &table_kb, &cpu_ns)) continue;
+    Look& last = looks[slot];
+    if (last.host != host) last = {host, 0, 0, 0};
+    const TableUse use{table_kb, cpu_ns - last.cpu_ns, last.at_ns ? now - last.at_ns : 0,
+                       last.asked_ns ? now - last.asked_ns : INT64_MAX};
+    last.at_ns = now;
+    last.cpu_ns = cpu_ns;
+    if (should_drop_tables(use, draws) && ipc::ask_drop_tables(pid)) last.asked_ns = now;
+  }
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3060,6 +3143,7 @@ void shed_under_pressure() {
   const bool is_mac = identity::mac();
 
   const long pct = pressure.level;
+  if (past_boot_grace) drop_idle_tables(now, pct);
   const int64_t hidden_since = g->panel_hidden_since_ns.load(std::memory_order_acquire);
   const int64_t hidden_for = (hidden_since > 0 && now > hidden_since) ? (now - hidden_since) : 0;
 

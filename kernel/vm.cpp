@@ -10,14 +10,18 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <mutex>
 #include <new>
+#include <optional>
 
 #include "commpage.h"
+#include "fileport.h"
 #include "identity.h"
 #include "lock.h"
 #include "log.h"
@@ -361,10 +365,133 @@ bool cache_data_protect(uint64_t addr, uint64_t len, int prot) {
   return false;
 }
 
+namespace {
+
+// drop_cache_tables against whoever writes on the cache's code. The dropper puts its process's
+// id in g_dropper and gives up if a writer is there; a writer says it is there first and then
+// waits for the dropper to end. An id of another process came with a fork and holds nobody.
+std::atomic<int32_t> g_dropper{0};
+std::atomic<int32_t> g_cache_writers{0};
+
+void await_dropper() {
+  while (const int32_t pid = g_dropper.load()) {
+    if (pid != getpid()) break;
+    const timespec ts{0, 200000};
+    nanosleep(&ts, nullptr);
+  }
+}
+
+struct CacheWriter {
+  CacheWriter() {
+    g_cache_writers.fetch_add(1);
+    await_dropper();
+  }
+  ~CacheWriter() { g_cache_writers.fetch_sub(1); }
+};
+
+struct FileMap {
+  uint64_t lo, hi, off;
+  unsigned major, minor;
+  unsigned long ino;
+  int prot;
+  bool clean;  // a private read-only mapping of a file, as far as its entry has been read
+  char path[512];
+};
+
+// Opened while the guest may be at anything: kept off the numbers it gives its own files.
+int open_private(const char* path) {
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  const int high = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  if (high < 0) return fd;
+  close(fd);
+  return high;
+}
+
+// The address line of a /proc/self/smaps entry.
+bool parse_file_map(char* line, FileMap* m) {
+  unsigned long long lo, hi, off;
+  char perms[5];
+  int at = 0;
+  if (sscanf(line, "%llx-%llx %4s %llx %x:%x %lu %n", &lo, &hi, perms, &off, &m->major, &m->minor,
+             &m->ino, &at) < 7)
+    return false;
+  m->lo = lo;
+  m->hi = hi;
+  m->off = off;
+  m->prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
+  line[strcspn(line, "\n")] = 0;
+  const char* path = at > 0 ? line + at : "";
+  m->clean = m->ino && *path == '/' && perms[1] == '-' && perms[3] == 'p' && m->prot &&
+             strlen(path) < sizeof m->path;
+  if (m->clean) strcpy(m->path, path);
+  return true;
+}
+
+}  // namespace
+
+void reset_cache_writers() {
+  g_cache_writers.store(0);
+  g_dropper.store(0);
+}
+
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
   note_cache_data_change(addr, len);
-  if (overlaps_ro_cache(addr, len) && !g_ro_dirty.exchange(true, std::memory_order_relaxed))
+  if (!overlaps_ro_cache(addr, len)) return;
+  if (!g_ro_dirty.exchange(true))
     ILOG(kLoad, "shared cache written on at %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
+  await_dropper();
+}
+
+int drop_cache_tables(uint64_t lo, uint64_t hi) {
+  const int32_t self = getpid();
+  int32_t holder = g_dropper.load();
+  if (holder == self || !g_dropper.compare_exchange_strong(holder, self)) return -1;
+  struct Done {
+    ~Done() { g_dropper.store(0); }
+  } done;
+  if (g_cache_writers.load() || g_ro_dirty.load()) return -1;
+  const int smaps = open_private("/proc/self/smaps");
+  FILE* f = smaps < 0 ? nullptr : fdopen(smaps, "r");
+  if (!f) {
+    if (smaps >= 0) close(smaps);
+    return -1;
+  }
+  FileMap m{};
+  int fd = -1, replaced = 0;
+  char opened[sizeof m.path] = "";
+  char line[768];
+  // An entry is its address line, its counters, and VmFlags last: there the mapping is judged.
+  while (fgets(line, sizeof line, f)) {
+    if (parse_file_map(line, &m)) {
+      if (m.lo >= hi) break;
+      if (m.lo < lo || m.hi > hi) m.clean = false;
+      continue;
+    }
+    if (!m.clean) continue;
+    unsigned long kb;
+    if (sscanf(line, "Anonymous: %lu", &kb) == 1 || sscanf(line, "Swap: %lu", &kb) == 1) {
+      if (kb) m.clean = false;  // rewritten code: this process has the only copy
+      continue;
+    }
+    if (strncmp(line, "VmFlags:", 8) != 0) continue;
+    m.clean = false;
+    if (strcmp(opened, m.path) != 0) {
+      if (fd >= 0) close(fd);
+      fd = open_private(m.path);
+      strcpy(opened, m.path);
+    }
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_ino != m.ino || major(st.st_dev) != m.major ||
+        minor(st.st_dev) != m.minor)
+      continue;  // the path names another file by now
+    if (mmap(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.prot, MAP_PRIVATE | MAP_FIXED, fd,
+             static_cast<off_t>(m.off)) != MAP_FAILED)
+      ++replaced;
+  }
+  if (fd >= 0) close(fd);
+  fclose(f);
+  memobj::bump_maps_gen();
+  return replaced;
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
@@ -841,6 +968,8 @@ int protect(uint64_t a, uint64_t size, int prot) {
   if (!range_in_guest(addr, len)) return 1;
   if (cache_data_protect(addr, len, prot)) return 0;
   const bool ro_hit = overlaps_ro_cache(addr, len);
+  std::optional<CacheWriter> changing;  // drop_cache_tables maps with the protection it read
+  if (ro_hit) changing.emplace();
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   const bool check_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) && len <= (4ull << 20);
   memobj::Region cur_reg{};
@@ -884,6 +1013,7 @@ int deallocate(uint64_t a, uint64_t size) {
 
 bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
+  CacheWriter writing;
   memobj::prepare_write(page, len);
   if (!cache_kept) note_ro_cache_write(page, len);
   void* at = reinterpret_cast<void*>(page);

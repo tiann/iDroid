@@ -114,6 +114,15 @@ void set_cache_data(const Range* ranges, int nranges);
 void note_cache_data_change(uint64_t addr, uint64_t len);
 // Whether the range set_cache_data had at `index` still is as the loader mapped it.
 bool cache_data_plain(int index);
+// Gives back the page tables behind the shared cache's read-only file mappings in [lo, hi), as
+// each of them is mapped again over itself. Linux takes a clean page away when memory is short
+// but keeps the table that held it, and a table cannot be swapped. A mapping with pages of this
+// process's own, or one somebody can write, stays as it is. Nothing is lost: the next access
+// finds the file's page again. Returns how many mappings it replaced, or -1 if something may
+// be writing on the cache. Not from a signal handler.
+int drop_cache_tables(uint64_t lo, uint64_t hi);
+// An exec has one thread: no writer of before it counts any more.
+void reset_cache_writers();
 // Whether `prot` (host bits) on this range is already granted. A store to a constant dyld
 // turned read-only then succeeds where XNU faults: nothing but a stray one does it.
 bool cache_data_protect(uint64_t addr, uint64_t len, int prot);
