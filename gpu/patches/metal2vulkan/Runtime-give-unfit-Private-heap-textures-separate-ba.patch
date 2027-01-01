@@ -1,0 +1,570 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yk5fp2w9bf-commits
+ <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:46:36 +0800
+Subject: [PATCH] Runtime: give unfit Private heap textures separate backing
+ with HeapOwn
+
+Where a Private texture's image asks for dedicated memory or excludes the
+heap's Private memory type, heap_fit refuses an in-block placement. Answer
+the real image size and alignment in a separate logical query,
+logical_heap_texture_size_and_align, for guest MTLHeap capacity accounting,
+and give such an image its own pooled backing through HeapOwn in
+heap_source. Keep heap_texture_size_and_align itself strict to in-block
+placement, so internal callers that take a Private block only after a
+successful query (placed_image_for_views) get the original refusal and
+keep their ordinary-image fallback without reserving an unused block. The
+Stencil8 branch of heap_source also queries the logical size so Stencil8
+HeapOwn placement keeps working for shapes that need separate backing.
+
+Only shapes that fail heap_fit take HeapOwn; fitting shapes keep Source::Heap
+and their exact placement and aliasing, and their placement reuses a small
+per-device cache of the size query's compatibility answer instead of
+querying the driver again. Each HeapOwn placement is checked with heap_place
+against the compatibility answer (alignment, heap range and block bounds).
+Zeroed image requirements on either plane or for any storage mode from a
+failed adapter query are answered as Vulkan query errors rather than
+successful sizes. Advance RUNTIME_VERSION from 2753 to 2754
+because heap_source placements and the new logical query's answers accept
+shapes that previously failed.
+
+Upstream-Status: Pending
+Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md        |  12 +-
+ crates/metal2vulkan-runtime/src/device.rs    |   4 +
+ crates/metal2vulkan-runtime/src/texture.rs   | 377 ++++++++++++++++++-
+ crates/metal2vulkan/src/cache/mod.rs         |   2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv |   1 +
+ 5 files changed, 391 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index e3e0cfd0cb63f4111960b389cf832416780eb310..151a6ee7077e13b1ef37ca37f843394ee780a6d0 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3283,7 +3283,17 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   storage mode. An image the device requires an allocation of its own for, or whose memory types
+   leave out the heap's (`VkMemoryRequirements::memoryTypeBits`), is `Gap::HeapTexture`: at the
+   size query, the Private type; at placement in a pooled Shared heap whose type is excluded,
+-  the Private type as well, using the separate image below.
++  the Private type as well, using the separate image below. For a `Private` texture in a `Private`
++  heap that needs its own allocation or excludes the `Private` type (with non-zero size and
++  alignment), placement makes it an image of its own in the heap (`HeapOwn`, below): separate
++  pooled memory rather than the block's bytes, still recording `heap_id` in hazard sets and holding
++  the block, checked with `heap_place`. Guest `MTLHeap` sizing (`logical_heap_texture_size_and_align`,
++  also used by the `Stencil8` `HeapOwn` branch) answers its raw image size and alignment, while
++  `heap_texture_size_and_align` keeps its strict in-block semantics (`Gap::HeapTexture` here, used by
++  callers that bind into the block's bytes). The cost of `HeapOwn` is a separate image allocation while
++  the heap block's memory stays held for the texture's life; overlapping `Placement` textures that
++  both fall back to `HeapOwn` have separate backing rather than aliasing bytes. Zeroed requirements
++  (`size == 0` or `alignment == 0`) are never accepted as separate-backing sizes.
+   `Device::new_heap_texture(descriptor, index, heap, offset)` binds the texture's image at that
+   offset in the heap, where the consumer's own placement put it: no allocation and no texture
+   block, the bytes those the memory holds, as Metal does not zero heap textures. In a Shared
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b14acdbf225315b31dc0291f999a2784af7a5698..1a2b3226f78d3aebe4c8f308411ab065424f2ff6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -309,6 +309,9 @@ pub(crate) struct Core {
+     /// `PROTECTED`, one bit each: a standalone transient `Memoryless` attachment takes a dedicated
+     /// allocation from one of these, preferring `device_local`.
+     pub(crate) lazily_allocated: u32,
++    /// Per-device cache of recent Private `HeapOwn` decisions `(descriptor, (size, align), needs_own)`
++    /// so placement after a size query reuses the size query's answer instead of asking the driver again.
++    pub(crate) private_heap_own_fit: Mutex<Vec<(crate::texture::TextureDescriptor, (u64, u64), bool)>>,
+     unified_memory: bool,
+     /// The completion side's threads beside its two, each until one after it starts or the teardown
+     /// joins it ([`stand_by`]).
+@@ -1251,6 +1254,7 @@ impl Device {
+             coherence,
+             device_local,
+             lazily_allocated,
++            private_heap_own_fit: Mutex::new(Vec::new()),
+             unified_memory,
+             standbys: Mutex::new(Vec::new()),
+             render_area_granularity,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 529bd971a4fb8e41f6e7f986efe994f987f0f680..f816a8e56609ecb3b5890ddec9180923c247c71d 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3013,6 +3013,8 @@ impl Device {
+     /// texture buffer, as [`Buffer::new_texture`], but for the index and the buffer's layout;
+     /// [`Gap::HeapTexture`] for an image the device requires an allocation of its own for, or
+     /// that does not take the Private memory type.
++    /// For guest `MTLHeap` logical sizing that also accounts separate-backed (`HeapOwn`) images,
++    /// see [`Device::logical_heap_texture_size_and_align`]; this method answers strict in-block fit.
+     pub fn heap_texture_size_and_align(
+         &self,
+         descriptor: &TextureDescriptor,
+@@ -3025,10 +3027,54 @@ impl Device {
+         heap_fit(self.core(), descriptor, private, &requirements, dedicated)
+     }
+ 
++    /// Logical size and alignment a guest `MTLHeap` accounts for a texture of `descriptor`,
++    /// where an image that needs an allocation of its own is backed separately (`HeapOwn`) and
++    /// still counts real capacity. [`Device::heap_texture_size_and_align`] stays strict to
++    /// placement in the block's own bytes; callers placing inside a taken block's bytes (such as
++    /// rt's placed images for views) keep using it.
++    ///
++    /// For a `Private` texture whose image asks for dedicated memory or excludes the heap's
++    /// `Private` memory type, answers its real image size and alignment (the image takes its
++    /// own allocation in the heap rather than the heap block's memory). [`Gap::HeapTexture`]
++    /// for another heap image the device cannot fit. Remembers the Private compatibility answer
++    /// for [`Device::new_heap_texture`]'s placement.
++    ///
++    /// Err: as [`Device::new_texture`], but for the index and allocation errors, and, for a
++    /// texture buffer, as [`Buffer::new_texture`], but for the index and the buffer's layout;
++    /// [`Gap::HeapTexture`] for a heap image the device cannot fit; a transient `Error::Vulkan`
++    /// where an adapter's requirements query fails and yields zeroed requirements.
++    pub fn logical_heap_texture_size_and_align(
++        &self,
++        descriptor: &TextureDescriptor,
++    ) -> Result<SizeAndAlign, Error> {
++        if descriptor.texture_type == TextureType::TextureBuffer {
++            return self.heap_texels_fit(descriptor);
++        }
++        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++        let private = MemoryClass::Private;
++        if !valid_image_requirements(&requirements) {
++            return Err(transient_image_requirements_error());
++        }
++        if descriptor.storage_mode == StorageMode::Private {
++            let fit = SizeAndAlign {
++                size: requirements.size,
++                align: requirements.alignment,
++            };
++            let private_bit = 1u32 << self.core().memory_type(private);
++            let needs_own = private_heap_image_needs_own(&requirements, dedicated, private_bit);
++            self.remember_private_heap_own(descriptor, fit, needs_own);
++            if needs_own {
++                return Ok(fit);
++            }
++        }
++        heap_fit(self.core(), descriptor, private, &requirements, dedicated)
++    }
++
+     /// The memory requirements of the device's image of `descriptor`, and whether the device
+     /// requires an allocation of its own for it.
+     ///
+-    /// Err: as [`Device::heap_texture_size_and_align`], but for [`Gap::HeapTexture`].
++    /// Err: as [`Device::heap_texture_size_and_align`], but for [`Gap::HeapTexture`]; a transient
++    /// `Error::Vulkan` where an adapter's requirements query yields zeroed requirements.
+     fn heap_image_requirements(
+         &self,
+         descriptor: &TextureDescriptor,
+@@ -3037,12 +3083,18 @@ impl Device {
+         plane_read(descriptor, &plan)?;
+         let core = self.core();
+         let (own, dedicated) = image_requirements(core, descriptor, &shape, &plan);
++        if !valid_image_requirements(&own) {
++            return Err(transient_image_requirements_error());
++        }
+         // A texture with a second plane lies in the heap with it, after its own image
+         // ([`plane_offset`]).
+         let Some(second) = plan.second_of(descriptor) else {
+             return Ok((own, dedicated));
+         };
+         let (plane, apart) = image_requirements(core, descriptor, &shape, &second);
++        if !valid_image_requirements(&plane) {
++            return Err(transient_image_requirements_error());
++        }
+         let both = vk::MemoryRequirements {
+             size: plane_offset(&own, &plane) + plane.size,
+             alignment: own.alignment.max(plane.alignment),
+@@ -3461,6 +3513,13 @@ impl Device {
+     /// aligned there as the device requires ([`Device::heap_texture_size_and_align`]). A
+     /// `Memoryless` descriptor's texture, an image of its own whose place is not checked, takes
+     /// none of these but [`Error::NoSuchBlock`].
++    ///
++    /// For a `Private` texture in a heap of `Private` memory that needs an allocation of its own
++    /// or excludes the `Private` memory type, placement uses an image of its own in the heap
++    /// (`HeapOwn`: separate pooled memory, not the block's bytes, still recording the heap in
++    /// hazard sets and holding its block), checked at `offset` with the compatibility answer (the logical size query's answer, or the same computation cached on the device). It
++    /// costs a separate allocation and keeps the heap block's memory reserved; two overlapping
++    /// `Placement` textures that both take `HeapOwn` do not share bytes.
+     pub fn new_heap_texture(
+         &self,
+         descriptor: &TextureDescriptor,
+@@ -3514,7 +3573,7 @@ impl Device {
+     /// image of its own in any heap, at any offset, its place unchecked, as plain Metal's takes
+     /// none of its heap.
+     ///
+-    /// Err: [`Error::NoSuchBlock`]; for an image of its own, [`Device::heap_texture_size_and_align`]'s
++    /// Err: [`Error::NoSuchBlock`]; for a Private or Stencil8 image of its own, [`Device::logical_heap_texture_size_and_align`]'s
+     /// errors and [`Refusal::HeapTexturePlace`]; else [`Gap::HeapTexture`] for an exported block,
+     /// whose memory is dedicated to its buffer (`VUID-vkBindImageMemory-memory-10926`), or an
+     /// imported one, a Shared block of memory the consumer brought, which reaches here only on a
+@@ -3532,7 +3591,7 @@ impl Device {
+             return Ok(Source::HeapOwn(block, heap));
+         }
+         if descriptor.pixel_format == PixelFormat::Stencil8 {
+-            let fit = self.heap_texture_size_and_align(descriptor)?;
++            let fit = self.logical_heap_texture_size_and_align(descriptor)?;
+             heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
+             return Ok(Source::HeapOwn(block, heap));
+         }
+@@ -3565,9 +3624,70 @@ impl Device {
+                 pixel_format: descriptor.pixel_format,
+             }));
+         }
++        if descriptor.storage_mode == StorageMode::Private {
++            let (fit, needs_own) = match self.cached_private_heap_own(descriptor) {
++                Some(cached) => cached,
++                None => {
++                    let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++                    if !valid_image_requirements(&requirements) {
++                        return Err(transient_image_requirements_error());
++                    }
++                    let fit = SizeAndAlign {
++                        size: requirements.size,
++                        align: requirements.alignment,
++                    };
++                    let private_bit = 1u32 << core.memory_type(MemoryClass::Private);
++                    let needs_own =
++                        private_heap_image_needs_own(&requirements, dedicated, private_bit);
++                    self.remember_private_heap_own(descriptor, fit, needs_own);
++                    (fit, needs_own)
++                }
++            };
++            if needs_own {
++                // Separate image backing in the heap (`HeapOwn`): keeps the heap's hazard
++                // tracking and block lifetime, without binding into the heap's memory. Its
++                // place in the heap is checked with the size query's answer (`heap_place`).
++                heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
++                return Ok(Source::HeapOwn(block, heap));
++            }
++            // Fitting image: original `Source::Heap` placement and aliasing below.
++        }
+         Ok(Source::Heap(block, heap, offset))
+     }
+ 
++    /// The cached Private `HeapOwn` decision for `descriptor` on this device, when a size query
++    /// or placement already computed it.
++    fn cached_private_heap_own(
++        &self,
++        descriptor: &TextureDescriptor,
++    ) -> Option<(SizeAndAlign, bool)> {
++        let guard = crate::device::lock(&self.core().private_heap_own_fit);
++        guard
++            .iter()
++            .find(|(d, _, _)| d == descriptor)
++            .map(|(_, (size, align), own)| (SizeAndAlign { size: *size, align: *align }, *own))
++    }
++
++    /// Remember a Private `HeapOwn` decision on this device, keeping only recent descriptors.
++    fn remember_private_heap_own(
++        &self,
++        descriptor: &TextureDescriptor,
++        fit: SizeAndAlign,
++        needs_own: bool,
++    ) {
++        const KEPT: usize = 512;
++        let mut guard = crate::device::lock(&self.core().private_heap_own_fit);
++        if let Some(entry) = guard.iter_mut().find(|(d, _, _)| d == descriptor) {
++            entry.1 = (fit.size, fit.align);
++            entry.2 = needs_own;
++        } else {
++            if guard.len() >= KEPT {
++                guard.remove(0);
++            }
++            guard.push((*descriptor, (fit.size, fit.align), needs_own));
++        }
++    }
++
+     /// A descriptor's checks, as Metal makes them, and what its texture is made of: the shape,
+     /// the plan, and the usage taken.
+     fn prepare(
+@@ -8417,6 +8537,31 @@ fn image_info<'a, 'b: 'a>(
+     }
+ }
+ 
++/// Whether Vulkan's image memory requirements carry a usable size and alignment.
++fn valid_image_requirements(requirements: &vk::MemoryRequirements) -> bool {
++    requirements.size != 0 && requirements.alignment != 0
++}
++
++/// The transient Vulkan error returned when an adapter's temporary image query failed.
++fn transient_image_requirements_error() -> Error {
++    Error::Vulkan {
++        call: "vkGetDeviceImageMemoryRequirements",
++        result: vk::Result::ERROR_UNKNOWN,
++    }
++}
++
++/// Whether a Private texture in a heap needs an image allocation of its own rather than a
++/// binding into the heap's Private memory: dedicated memory required, or the image's memory
++/// types exclude the heap's Private memory type. Zero size or alignment never takes this path.
++fn private_heap_image_needs_own(
++    requirements: &vk::MemoryRequirements,
++    dedicated: bool,
++    private_bit: u32,
++) -> bool {
++    valid_image_requirements(requirements)
++        && (dedicated || requirements.memory_type_bits & private_bit == 0)
++}
++
+ /// A heap texture's size and alignment from its image's `requirements`, in a heap of `class`:
+ /// rounded to the device's buffer-image granularity, so that no buffer shares a granularity page
+ /// with the image, the alignment at least the device's `nonCoherentAtomSize` ([`Core::atom`]).
+@@ -15965,6 +16110,181 @@ mod memoryless_transient_tests;
+ mod explicit_in_block_tests {
+     use super::*;
+ 
++    fn own_req(size: u64, align: u64, bits: u32) -> vk::MemoryRequirements {
++        vk::MemoryRequirements {
++            size,
++            alignment: align,
++            memory_type_bits: bits,
++        }
++    }
++
++    #[test]
++    fn private_heap_own_decision_matches_dedicated_and_memory_types() {
++        // Bit 2 is the heap's Private memory type.
++        let private_bit = 1u32 << 2;
++        assert!(!private_heap_image_needs_own(
++            &own_req(4096, 256, 0b0100),
++            false,
++            private_bit
++        ));
++        assert!(!private_heap_image_needs_own(
++            &own_req(4096, 256, 0b1101),
++            false,
++            private_bit
++        ));
++        assert!(private_heap_image_needs_own(
++            &own_req(4096, 256, 0b0100),
++            true,
++            private_bit
++        ));
++        assert!(private_heap_image_needs_own(
++            &own_req(4096, 256, 0b1001),
++            false,
++            private_bit
++        ));
++        assert!(private_heap_image_needs_own(
++            &own_req(4096, 256, 0),
++            false,
++            private_bit
++        ));
++    }
++
++    #[test]
++    fn either_plane_zero_requirements_rejected_before_combining() {
++        // One surviving plane must not mask a failed plane's zero requirements.
++        let surviving = own_req(4096, 256, 0b0100);
++        let failed = own_req(0, 0, 0);
++        assert!(valid_image_requirements(&surviving));
++        assert!(!valid_image_requirements(&failed));
++        let planes = [surviving, failed];
++        assert!(!planes.iter().all(valid_image_requirements));
++    }
++
++    #[test]
++    fn shared_storage_zero_requirements_also_invalid() {
++        assert!(!valid_image_requirements(&own_req(0, 0, 0b0010)));
++        assert!(!valid_image_requirements(&own_req(0, 256, 0b0010)));
++        assert!(!valid_image_requirements(&own_req(4096, 0, 0b0010)));
++        assert!(valid_image_requirements(&own_req(4096, 256, 0b0010)));
++    }
++
++    #[test]
++    fn private_heap_own_rejects_zeroed_adapter_requirements() {
++        let private_bit = 1u32 << 2;
++        assert!(!private_heap_image_needs_own(
++            &own_req(0, 0, 0),
++            false,
++            private_bit
++        ));
++        assert!(!private_heap_image_needs_own(
++            &own_req(0, 256, 0b1001),
++            false,
++            private_bit
++        ));
++        assert!(!private_heap_image_needs_own(
++            &own_req(4096, 0, 0b1001),
++            false,
++            private_bit
++        ));
++    }
++
++    fn own_heap(offset: u64, len: u64) -> HeapRange {
++        HeapRange {
++            block: BlockId(1),
++            offset,
++            len,
++        }
++    }
++
++    fn own_fit(size: u64) -> SizeAndAlign {
++        SizeAndAlign { size, align: 256 }
++    }
++
++    fn refused_place(result: Result<u64, Error>) -> bool {
++        matches!(
++            result,
++            Err(Error::Refused(Refusal::HeapTexturePlace { .. }))
++        )
++    }
++
++    #[test]
++    fn private_heap_own_place_accepts_aligned_range_in_block() {
++        assert!(matches!(
++            heap_place(own_heap(0, 1024), 256, own_fit(256), 4096, 4096),
++            Ok(4352)
++        ));
++        assert!(matches!(
++            heap_place(own_heap(256, 512), 256, own_fit(256), 0, 1024),
++            Ok(512)
++        ));
++    }
++
++    #[test]
++    fn private_heap_own_place_rejects_misaligned_offset_or_base() {
++        for offset in [1, 255, 257, 511] {
++            assert!(refused_place(heap_place(
++                own_heap(0, 1024),
++                offset,
++                own_fit(256),
++                4096,
++                4096
++            )));
++        }
++        assert!(refused_place(heap_place(
++            own_heap(1, 1024),
++            0,
++            own_fit(256),
++            0,
++            2048
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(0, 1024),
++            0,
++            own_fit(256),
++            128,
++            4096
++        )));
++    }
++
++    #[test]
++    fn private_heap_own_place_rejects_past_heap_end_outside_block_and_overflow() {
++        assert!(refused_place(heap_place(
++            own_heap(0, 1024),
++            768,
++            own_fit(512),
++            0,
++            4096
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(0, 2048),
++            0,
++            own_fit(256),
++            0,
++            1024
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(768, 512),
++            256,
++            own_fit(256),
++            0,
++            1024
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(0, u64::MAX),
++            u64::MAX - 255,
++            own_fit(256),
++            0,
++            u64::MAX
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(u64::MAX - 255, 512),
++            0,
++            own_fit(256),
++            0,
++            u64::MAX
++        )));
++    }
++
+     fn bind_in_block(
+         at: u64,
+         block_len: u64,
+@@ -16132,3 +16452,54 @@ mod explicit_in_block_tests {
+         assert!(in_reach(&layout, required, Some(verified_span.min(taller_rest))));
+     }
+ }
++
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++mod private_heap_own_device_tests {
++    use super::Source;
++    use crate::tests::command::on_device::each_device;
++    use crate::{
++        Block, Device, HeapRange, MemoryClass, PixelFormat, StorageMode, TextureDescriptor,
++        TextureType, TextureUsage,
++    };
++
++    fn heap(device: &Device) -> (Block, HeapRange) {
++        let len = MemoryClass::Private.block_len();
++        let block =
++            (device.take_block(MemoryClass::Private, len)).unwrap_or_else(|error| panic!("{error}"));
++        let heap = HeapRange {
++            block: block.id,
++            offset: 0,
++            len,
++        };
++        (block, heap)
++    }
++
++    #[test]
++    fn every_device_private_heap_own_agrees_with_size_query() {
++        each_device(|name, _, device| {
++            let (block, heap) = heap(&device);
++            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
++            d.usage = TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Private;
++            let fit = (device.logical_heap_texture_size_and_align(&d))
++                .unwrap_or_else(|e| panic!("{name}: private size query answers: {e}"));
++            assert!(fit.size > 0 && fit.align > 0, "{name}: positive fit");
++            let source = (device.heap_source(&d, heap, 0))
++                .unwrap_or_else(|e| panic!("{name}: private heap_source at 0: {e}"));
++            if matches!(source, Source::HeapOwn(..)) {
++                if fit.align > 1 {
++                    assert!(
++                        (device.heap_source(&d, heap, 1)).is_err(),
++                        "{name}: misaligned offset refused on HeapOwn path"
++                    );
++                }
++            } else {
++                assert!(matches!(source, Source::Heap(..)), "{name}: Heap source variant");
++            }
++            let made = (device.new_heap_texture_for_views(&d, heap, 0))
++                .unwrap_or_else(|e| panic!("{name}: private heap texture made: {e}"));
++            drop(made);
++            (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++        });
++    }
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..bbbeb9be2c642eacf033e3acf9351cd6ab41eea0 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 9851f2185b5bb67684fa74ab1f581392b4fa6b6e..d461ad1a5f503269ed1268c825210d925305192f 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6486,6 +6486,7 @@ method	metal2vulkan-runtime::Device::import_dma_bufs_replayed	#[cfg(unix)] pub f
+ method	metal2vulkan-runtime::Device::import_host_memory	pub unsafe fn import_host_memory(&self, pointer: NonNull<u8>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::indirect_command_buffer_size_and_align	pub fn indirect_command_buffer_size_and_align(&self, descriptor: &IndirectCommandBufferDescriptor, max_command_count: u32) -> Result<SizeAndAlign, Error>
+ method	metal2vulkan-runtime::Device::indirect_command_zeros	pub fn indirect_command_zeros(&self) -> Result<Option<BlockCaptureInfo>, Error>
++method	metal2vulkan-runtime::Device::logical_heap_texture_size_and_align	pub fn logical_heap_texture_size_and_align(&self, descriptor: &TextureDescriptor) -> Result<SizeAndAlign, Error>
+ method	metal2vulkan-runtime::Device::loss	pub fn loss(&self) -> Option<DeviceLoss>
+ method	metal2vulkan-runtime::Device::loss_timing	pub fn loss_timing(&self) -> Option<LossTiming>
+ method	metal2vulkan-runtime::Device::max_threadgroup_memory_length	pub fn max_threadgroup_memory_length(&self) -> u32
