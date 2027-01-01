@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <potatoheros@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:27:07 +0800
+Subject: [PATCH] AIR: accept the interpolation key on output attributes
+
+Fish Tycoon, an OpenGL ES app that reaches Metal through AppleMetalGLRenderer
+(GL-on-Metal), has every render pipeline refused with
+InvalidInput(InputError { kind: Abi(UnknownKey), at: Metadata { entry:
+Some(_), arg: None, key: Some(_) } }) and stays black. The key is the
+interpolation one (air.perspective) that the GL translator puts on output
+attributes.
+
+Allow INTERPOLATION in the output-attribute key list of the simple output
+branch and beside Shared and Invariant in the position branch. With the
+library built from this tree Fish Tycoon's pipeline is created and its title
+screen draws; gpu-host's "pipeline refused" count is 0.
+
+Upstream-Status: Pending
+
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+ crates/metal2vulkan-air/src/abi/args.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+index 1945a200fc416627bafd4aa606cc662e63d0ce2d..bc3f3f38d10e77ef0f309abcf1dddec8ea4ae5ac 100644
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -1158,12 +1158,16 @@ impl<'m> Cx<'m, '_> {
+         let a = &n.attrs;
+         let site = &n.site;
+         let simple = |meter: &mut Meter, role: OutputRole| -> Result<OutputRole, Error> {
+-            a.allow(meter, site, &[&[Key::Shared]])?;
++            a.allow(meter, site, &[&[Key::Shared], INTERPOLATION])?;
+             Ok(role)
+         };
+         Ok(match n.role {
+             Key::Position => {
+-                a.allow(self.meter, site, &[&[Key::Invariant, Key::Shared]])?;
++                a.allow(
++                    self.meter,
++                    site,
++                    &[&[Key::Invariant, Key::Shared], INTERPOLATION],
++                )?;
+                 OutputRole::Position {
+                     invariant: a.invariant,
+                 }
