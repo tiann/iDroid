@@ -18,7 +18,7 @@ vertex 19fec4d805ad26ed.metallib #0 #main, fragment 0caf08f0fb7c8406.metallib #0
 ```
 
 followed by 64 `gpu-host: pipeline refused: client 22895 Fish Tycoon, render pipeline #main:
-status 1` lines (the log's cap; `status 1` is `RGFX_STATUS_REFUSED`). Every refusal in that run
+status 1` lines (the log's cap; `status 1` is `RGFX_PIPELINE_REFUSED`). Every refusal in that run
 belongs to Fish Tycoon, while SpringBoard and the other system processes keep drawing.
 `pipeline_refused()` in `gpu/host/gpu-host.cpp` describes the outcome: what draws with the
 pipeline stays blank or garbled.
