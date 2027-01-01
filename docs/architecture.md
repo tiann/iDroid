@@ -909,26 +909,31 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for A and AAAA lookups
   through `net.idroid.resolve4` and `net.idroid.resolve6`. It sends the two families
   independently to `Network.framework` on `com.apple.dnssd.service`, so a slow query
-  does not delay the other family. For libc's `getaddrinfo`, it answers
+  does not delay the other family. The bridge omits link-local IPv6 answers because
+  its address list carries no interface index. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
   libc lookup can be the first request. If the private UDP listener fails to start,
   the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
-- Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
+- Once that socket is listening, the daemon publishes `en0`'s IP and DNS service keys
   in configd's store. On iOS it also publishes the real en0 service's enabled proxy
   settings from `preferences.plist` to `State:/Network/Global/Proxies` for CFNetwork.
   When the user clears the proxy, `fwprep` mirrors the disabled dictionary to the
   synthetic service and `idroid-dns` removes the global key. A failed read or invalid
   service order leaves the previous value in place. The daemon's entitlement allows
-  writes to all three keys. With a gateway, configd can select the primary service. On a
-  direct default route (cellular, 464XLAT CLAT, full-tunnel VPN) or an NECP-routed
-  split-exclusion VPN, the daemon publishes `en0`'s own IPv4 address as `Router` so
-  configd still elects `dev.idroid.en0` primary and builds a default DNS configuration;
-  it falls back to a supplemental root-domain resolver without an IPv4 route. With only
-  a non-link-local unicast IPv6 address, it keeps the local resolver and removes any stale
-  IPv4 lease. This does not change NECP reachability or establish a primary service.
-  It checks the link, IPv4, DNS and proxy keys every 10 seconds, including after a configd
-  restart. Proxy publication is independent of IPv4/DNS publication. The macOS daemon
-  leaves proxy management to macOS.
+  writes to the IPv4, IPv6, DNS and proxy keys. With an IPv4 gateway, configd can
+  select the primary service. On a direct default route (cellular, 464XLAT CLAT,
+  full-tunnel VPN) or an NECP-routed split-exclusion VPN, the daemon publishes
+  `en0`'s own IPv4 address as `Router` so configd can elect `dev.idroid.en0` primary.
+  An IPv4 lease without a default route keeps a supplemental root-domain resolver.
+- Without an IPv4 lease, a UDP connect to `2001:db8::1` checks which IPv6 source
+  the host would use without sending a packet. If the source belongs to `en0`, the
+  daemon publishes its IPv6 address, prefix length and on-link `Router` together
+  with the local resolver. This lets configd elect an IPv6 primary and use the
+  loopback server at `127.0.0.1`. The same transaction removes the stale IPv4
+  service. Returning to IPv4 removes the IPv6 service. Going offline removes both
+  families and DNS. NECP reachability remains IPv4-based. The daemon rechecks the
+  service every 10 seconds, including after configd restarts. Proxy publication
+  is independent of IP and DNS. The macOS daemon leaves proxy management to macOS.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
@@ -962,9 +967,17 @@ a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
 `/usr/local/bin/dnslookup example.com. 20`. The last argument delays the test by
 20 seconds for configd. With network access it should print an IPv4 address and
 `done`. To require an IPv6 answer, use a hostname with an AAAA record and append
-`6` after the delay. The test calls libc first, then checks the local DNS server's
-AAAA answer for `localhost.` and malformed names. A standalone guest does not run
-the system daemons.
+`6` after the delay. The test calls libc before checking the local DNS server's
+AAAA answer for `localhost.` and malformed names.
+
+To test an IPv4-to-IPv6-only transition, switch the host to a routed IPv6-only
+network without CLAT. After the next service refresh, run
+`/usr/local/bin/dnslookup example.com. 0 6-only` with an uncached AAAA hostname.
+This mode requires configd's global IPv6 primary to be `dev.idroid.en0` and
+only `127.0.0.1` in the global resolver. It fails if an IPv4 primary is present
+or an IPv4 lease remains on that service.
+It then requires a non-loopback IPv6 result from libc. Switch back and repeat the
+IPv4 check. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 

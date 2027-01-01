@@ -3627,9 +3627,11 @@ int main() {
           if (n != 12 + sizeof question || memcmp(buf + 12, question, sizeof question)) return;
           valid = true;
           buf[2] |= 0x80;
-          buf[7] = 2;
+          buf[7] = 3;
           const uint8_t records[] = {
               0xc0,12,0,1,0,1,0,0,0,60,0,4, 192,0,2,1,
+              // No interface index can accompany this address in a DNS answer.
+              0xc0,12,0,28,0,1,0,0,0,60,0,16, 0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,1,
               0xc0,12,0,28,0,1,0,0,0,60,0,16, 0x20,1,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,0x53};
           memcpy(buf + n, records, sizeof records);
           sendto(server, buf, n + sizeof records, 0, reinterpret_cast<sockaddr*>(&client), clen);
@@ -3739,6 +3741,13 @@ int main() {
     rr = trap::resolve4(rargs);
     check("resolve4 returns no address for an IPv6 literal", !rr.err && !*P<size_t>(kLen));
 
+    constexpr char kScoped[] = "fe80::1";
+    memcpy(gmem + kPeer, kScoped, sizeof kScoped - 1);
+    rargs[5] = sizeof kScoped - 1;
+    *P<size_t>(kLen) = 16;
+    rr = trap::resolve6(rargs);
+    check("resolve6 omits a link-local literal without an interface", !rr.err && !*P<size_t>(kLen));
+
     int dpair[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, dpair) == 0) {
       uint8_t wire[512] = {};
@@ -3752,6 +3761,17 @@ int main() {
         append_bytes(&be, 4);
       };
       append_bytes("222", 4);  // "222\0"
+      // A scoped Bonjour reply must not fill the only slot before the usable address.
+      sockaddr_in6 scoped{};
+      scoped.sin6_family = AF_INET6;
+      scoped.sin6_scope_id = 7;
+      inet_pton(AF_INET6, "fe80::1234", &scoped.sin6_addr);
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET6); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof scoped);
+      append_bytes(&scoped, sizeof scoped);
+      append_be32(0);
+
       // Record 1: AF_INET6 with non-empty ai_canonname
       sockaddr_in6 sa6{};
       sa6.sin6_family = AF_INET6;
@@ -3821,7 +3841,7 @@ int main() {
                   send(pair[1], wire, wlen, 0) == static_cast<ssize_t>(wlen) &&
                   trap::query_dnsproxyd_stream(pair[0], "box.local.", 10, out_ips, cap, &out_bytes, AF_INET6) &&
                   recv(pair[1], got, sizeof got - 1, 0) > 0;
-        check("dnsproxyd AF_INET6 request selects complete IPv6 records only",
+        check("dnsproxyd omits scoped fe80:: and returns only complete global IPv6 records",
               ok && !strcmp(got, "getaddrinfo box.local ^ 0 10 1 6 0") &&
               out_bytes == (cap == 16 ? 16 : 0) &&
               !memcmp(out_ips, cap == 16 ? &sa6.sin6_addr : &in6addr_any, 16));

@@ -5964,7 +5964,8 @@ void resolve_linux_dns(int family, const char* name, size_t name_len, uint8_t* o
       uint16_t rdlen = static_cast<uint16_t>((resp[off + 8] << 8) | resp[off + 9]);
       off += 10;
       if (off + rdlen > rlen) break;
-      if (rtype == qtype && rclass == 1 && rdlen == width) {
+      if (rtype == qtype && rclass == 1 && rdlen == width &&
+          !(family == AF_INET6 && is_ipv6_link_scoped(resp + off))) {
         memcpy(out + *len, resp + off, width);
         *len += width;
       }
@@ -6347,8 +6348,12 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
     if (canon_len > 1024 || (canon_len && !discard_exact(canon_len))) break;
     if (sa.ss_family != family) continue;
     if (family == AF_INET6 && addr_len >= sizeof(sockaddr_in6) && *out_len + 16 <= stage_cap) {
-      memcpy(stage + *out_len, &reinterpret_cast<const sockaddr_in6*>(&sa)->sin6_addr, 16);
-      *out_len += 16;
+      // resolve6 returns bare addresses. A link-local answer needs an interface
+      // index, which neither this ABI nor an AAAA record can carry.
+      const auto& addr = reinterpret_cast<const sockaddr_in6*>(&sa)->sin6_addr;
+      if (is_ipv6_link_scoped(addr.s6_addr)) continue;
+      memcpy(stage + *out_len, &addr, sizeof addr);
+      *out_len += sizeof addr;
     } else if (family == AF_INET && addr_len >= sizeof(sockaddr_in) && *out_len + 4 <= stage_cap) {
       memcpy(stage + *out_len, &reinterpret_cast<const sockaddr_in*>(&sa)->sin_addr, 4);
       *out_len += 4;
@@ -6382,6 +6387,7 @@ static Sys resolve_address(const uint64_t* a, int family) {
     memcpy(trimmed, name, tlen);
     uint8_t literal[sizeof(in6_addr)];
     if (inet_pton(family, trimmed, literal) == 1) {
+      if (family == AF_INET6 && is_ipv6_link_scoped(literal)) return Sys::ok();
       const size_t width = family == AF_INET6 ? sizeof(in6_addr) : sizeof(in_addr);
       if (cap >= width) {
         out_len = width;
