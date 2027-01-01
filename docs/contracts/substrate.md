@@ -83,7 +83,9 @@ Clauses are numbered so that tests and pull requests can cite them.
   flag), for waits across processes.
 - **S15. Memory calls**: `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `MAP_NORESERVE`, `mremap`,
   `mprotect`, and `madvise` with `MADV_DONTNEED`, `MADV_FREE`, `MADV_REMOVE`,
-  `MADV_WIPEONFORK`.
+  `MADV_WIPEONFORK`. A range must be reservable at an exact address. A kernel
+  older than `MAP_FIXED_NOREPLACE` (Linux 4.17) may take the flag for a hint:
+  `reserve_exact()` (`kernel/vm.cpp`) checks the address it got.
 - **S16. `/proc/self` and `/proc/PID`** for the process's own maps, and those of its
   children; `process_vm_readv` between processes of the same user.
 - **S17. Process control**: `PR_SET_CHILD_SUBREAPER`, `PR_SET_PDEATHSIG`, `tgkill`.
