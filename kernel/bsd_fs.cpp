@@ -255,10 +255,13 @@ bool fixed_volume_uuid(const Mount& mnt, uint8_t out[16]) {
 }
 
 const Mount& mount_of(const char* guest) {
-  if (firmlink_mount(guest)) return kMacData;
+  // A firmlink such as /private is on Data unless a more specific mount
+  // wins, e.g. a disk image mounted in /private/tmp.
+  const bool linked = d::g_macos_ssv && path::firmlink_root(guest);
+  if (linked && !g_fold_len && !volumes_attached()) return kMacData;
   int n_mounts = 0;
   const Mount* ms = active_mounts(&n_mounts);
-  const Mount* best = &ms[0];
+  const Mount* best = linked ? &kMacData : &ms[0];
   size_t best_len = 1;
   for (int i = 0; i < n_mounts; ++i) {
     const auto& m = ms[i];
@@ -1456,10 +1459,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       }
     }
   }
+  const bool firmlink = (ext & (kCmnExtRelPath | kCmnExtNoFirmlinkPath)) &&
+                        d::g_macos_ssv && mnt.fsid == kMacData.fsid && path::firmlink_root(guest_path);
   if (ext & kCmnExtRelPath) {
     // revisiond uses the leading slash even on a non-root volume. Object 2
     // names the mount itself, whose relative path is always "/".
-    const bool strip = mnt.on[1] && !firmlink_mount(guest_path);
+    const bool strip = mnt.on[1] && !firmlink;
     const char* rel = vol_root ? "/" : guest_path + (strip ? strlen(mnt.on) : 0);
     size_t len = strlen(rel) + 1;
     if (len > path::kMax) return Sys::fail(d::ENAMETOOLONG_);
@@ -1467,10 +1472,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   if (ext & kCmnExtLinkId) o.put64(st.st_ino);
   if (ext & kCmnExtNoFirmlinkPath) {
-    const char* prefix = firmlink_mount(guest_path);
+    const char* prefix = firmlink ? kMacData.on : "";
     // A valid guest path can grow past MAXPATHLEN when expanded.
     char full[path::kMax + sizeof "/System/Volumes/Data"];
-    int n = snprintf(full, sizeof full, "%s%s", prefix ? prefix : "", guest_path);
+    int n = snprintf(full, sizeof full, "%s%s", prefix, guest_path);
     if (n < 0 || static_cast<size_t>(n) >= sizeof full) return Sys::fail(d::ENAMETOOLONG_);
     o.ref(full, n + 1);
   }
@@ -2309,7 +2314,11 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       v.generation = ++g_volumes->next_generation;
       snprintf(v.on, sizeof v.on, "%s", on);
       snprintf(v.from, sizeof v.from, "%s", from);
-      snprintf(v.name, sizeof v.name, "%s", name);
+      // An explicit mount point can be shorter than the volume name.
+      // Keep the name valid UTF-8 for getattrlist and diskutil's plist.
+      size_t len = strnlen(name, sizeof v.name - 1);
+      while (len && (static_cast<unsigned char>(name[len]) & 0xc0) == 0x80) --len;
+      memcpy(v.name, name, len);  // the slot was zeroed above
       snprintf(v.image, sizeof v.image, "%s", image);
       v.size = size;
       v.free = free;
@@ -2509,27 +2518,29 @@ VolumeAccess::~VolumeAccess() {
   if (v.used && v.generation == generation_) v.access_tid[slot_] = 0;
 }
 
-bool is_volume(const char* on) {
+bool is_volume(const char* on, uint64_t generation) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
   settle_stale();
   for (const Volume& v : g_volumes->v)
-    if (v.used && !v.pending && strcmp(v.on, on) == 0) return true;
+    if (v.used && !v.pending && (!generation || v.generation == generation) && !strcmp(v.on, on)) return true;
   return false;
 }
 
-int list_volumes(AttachedVolume* out, int cap) {
+int list_volumes(AttachedVolume* out, int cap, bool settle_pending) {
   if (!g_volumes) return 0;
   int n = 0;
   shm::Hold h(g_volumes->lock);
-  settle_stale();
+  if (settle_pending) settle_stale();
   for (const Volume& v : g_volumes->v) {
     if (!v.used || v.pending || n >= cap) continue;
     AttachedVolume& a = out[n++];
     snprintf(a.on, sizeof a.on, "%s", v.on);
     snprintf(a.image, sizeof a.image, "%s", v.image);
+    snprintf(a.name, sizeof a.name, "%s", v.name);
     a.fsid = v.fsid;
     a.size = v.size;
+    a.generation = v.generation;
   }
   return n;
 }
@@ -2997,10 +3008,8 @@ const char* mount_point(int32_t fsid) {
 }
 
 const char* firmlink_mount(const char* guest) {
-  if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
-  if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
-      (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;
-  return path::firmlink_root(guest) ? kMacData.on : nullptr;
+  if (!d::g_macos_ssv || !guest || !path::firmlink_root(guest)) return nullptr;
+  return mount_of(guest).fsid == kMacData.fsid ? kMacData.on : nullptr;
 }
 
 static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {

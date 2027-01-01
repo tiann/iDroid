@@ -43,7 +43,12 @@ namespace d = idroid::darwin;
 // mounted (owners ignored: its files are the user's). MNT_DONTBROWSE for -nobrowse.
 constexpr uint32_t kVolumeFlags = 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x200000;
 constexpr uint32_t kDontBrowse = 0x100000;
-constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volumes attached
+constexpr int kMaxListed = 16;
+constexpr char kPlistHeader[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\">\n<dict>\n";
 
 bool make_token(char* out, size_t cap) {
   unsigned char raw[kTokenBytes];
@@ -338,13 +343,28 @@ char** make_argv(std::initializer_list<std::string> args) {
   return v;
 }
 
-// The device the volume pretends to be on (hdiutil prints one): disk4 onwards, by its slot.
-int disk_number(const char* on) {
-  char host[path::kMax];
-  struct stat st;
-  if (path::resolve(on, true, host) != 0 || stat(host, &st) != 0) return 4;
-  int32_t fsid = trap::volume_dev(host);
-  return fsid >= 0x1000010 ? 4 + (fsid - 0x1000010) : 4;
+// Homebrew saves DeviceNode, calls umount, then ejects that device. umount
+// alone can free the slot, so give each attachment a fresh name for this boot.
+std::string disk_name(const trap::AttachedVolume& v) {
+  return "disk" + std::to_string(3 + v.generation);
+}
+
+// Only the names hdiutil reports: disk4s2 and disk4suffix must not eject disk4.
+const trap::AttachedVolume* find_volume(std::string_view target, std::vector<trap::AttachedVolume>& vols,
+                                        bool planning = false) {
+  if (!trap::volumes_attached()) return nullptr;
+  vols.resize(kMaxListed);  // keep the snapshots off the signal stack
+  int count = trap::list_volumes(vols.data(), kMaxListed, !planning);
+  std::string_view dev = target;
+  if (dev.starts_with("/dev/")) dev.remove_prefix(5);
+  for (int i = 0; i < count; ++i) {
+    const auto& v = vols[i];
+    if (target == v.on) return &v;
+    if (!dev.starts_with("disk")) continue;
+    const std::string disk = disk_name(v);
+    if (dev == disk || dev == disk + "s1") return &v;
+  }
+  return nullptr;
 }
 
 // Whether a process has a file of the volume at host path `host` open or mapped (a program
@@ -622,7 +642,7 @@ const char* g_fwprep = nullptr;
   return 0;
 }
 
-[[gnu::noinline]] int detach(const char* on, bool force) {
+[[gnu::noinline]] int detach(const char* on, bool force, uint64_t generation) {
   char host[path::kMax];
   if (path::resolve(on, false, host) != 0) return d::EINVAL_;
   // All under the list's lock (lock_list): what is mounted at `on`, whether it is busy, its
@@ -633,7 +653,7 @@ const char* g_fwprep = nullptr;
   // cut short (the guest powered off).
   int list = lock_list();
   if (list < 0) return d::EIO_;
-  if (!trap::is_volume(on)) {
+  if (!trap::is_volume(on, generation)) {
     unlock_list(list);
     return d::EINVAL_;
   }
@@ -710,22 +730,18 @@ char** answer(const std::string& out, const std::string& err, int code, const ch
 
 // hdiutil info: the images attached, as hdiutil lists them (text, or -plist).
 std::string info(bool plist) {
-  std::vector<trap::AttachedVolume> vols(kMaxListed);  // not on the signal stack: 1.3 KB each
+  std::vector<trap::AttachedVolume> vols(kMaxListed);
   int n = trap::list_volumes(vols.data(), kMaxListed);
   std::string out;
   if (plist) {
-    out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-          "<plist version=\"1.0\">\n<dict>\n\t<key>framework</key>\n\t<string>idroid</string>\n"
+    out = std::string(kPlistHeader) + "\t<key>framework</key>\n\t<string>idroid</string>\n"
           "\t<key>images</key>\n\t<array>\n";
   } else {
     out = "framework       : idroid (ikernel disk images: unpacked, read-only)\n";
   }
   for (int i = 0; i < n; ++i) {
     const trap::AttachedVolume& v = vols[i];
-    int disk = 4 + (v.fsid - 0x1000010);
-    std::string d = "/dev/disk" + std::to_string(disk);
+    std::string d = "/dev/" + disk_name(v);
     if (plist) {
       out += "\t\t<dict>\n\t\t\t<key>image-path</key>\n\t\t\t<string>" + xml_escape(v.image) +
              "</string>\n\t\t\t<key>image-type</key>\n\t\t\t<string>read-only disk image</string>\n"
@@ -752,6 +768,20 @@ std::string info(bool plist) {
   return out;
 }
 
+// Homebrew asks for DeviceNode at the mount point before ejecting a cask's
+// disk. The volume's name comes from the image, even at a random mount point.
+std::string diskutil_info(const trap::AttachedVolume& v) {
+  const std::string disk = disk_name(v);
+  return std::string(kPlistHeader) +
+         "\t<key>DeviceIdentifier</key>\n\t<string>" + disk + "s1</string>\n"
+         "\t<key>DeviceNode</key>\n\t<string>/dev/" + disk + "s1</string>\n"
+         "\t<key>ParentWholeDisk</key>\n\t<string>" + disk + "</string>\n"
+         "\t<key>MountPoint</key>\n\t<string>" + xml_escape(v.on) + "</string>\n"
+         "\t<key>VolumeName</key>\n\t<string>" + xml_escape(v.name) + "</string>\n"
+         "\t<key>Mounted</key>\n\t<true/>\n\t<key>Writable</key>\n\t<false/>\n"
+         "</dict>\n</plist>\n";
+}
+
 // diskarbitrationd's probes of the internal disk's APFS volumes, which no tool here can read
 // (there is no /dev/rdisk): "apfs.util -p disk0s1s1 removable readonly" (the volume's name,
 // FSUR_RECOGNIZED), "apfs.util -k disk0s1s1" (its UUID, FSUR_IO_SUCCESS) and "fsck_apfs -q
@@ -776,14 +806,35 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
     request.target = dev;
     return true;
   }
-  if (strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
   if (!argv[0] || !argv[1]) return false;
+  if (!strcmp(exe, "/usr/sbin/diskutil")) {
+    if (!argv[2] || path::chrooted()) return false;
+    std::string_view verb = argv[1];
+    bool query = verb == "info" && !strcmp(argv[2], "-plist");
+    bool unmount = verb == "unmount" || verb == "unmountDisk";
+    bool force = unmount && !strcmp(argv[2], "force");
+    if (!query && !unmount && verb != "eject") return false;
+    int i = query || force ? 3 : 2;
+    if (!argv[i] || argv[i + 1]) return false;
+    std::vector<trap::AttachedVolume> vols;
+    const auto* v = find_volume(argv[i], vols, true);
+    if (!v) return false;
+    request = {};
+    request.verb = argv[1];
+    request.target = argv[i];
+    request.plist = query;
+    request.force = force;
+    request.diskutil_generation = v->generation;
+    return true;
+  }
+  if (strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
   std::string verb = argv[1];
   bool attaching = verb == "attach" || verb == "mount";
   bool detaching = verb == "detach" || verb == "eject" || verb == "unmount";
   if (verb == "info") {
     bool plist = false;
     for (int i = 2; argv[i]; ++i) plist |= strcmp(argv[i], "-plist") == 0;
+    request = {};
     request.verb = argv[1];
     request.plist = plist;
     return true;
@@ -824,8 +875,8 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
 }
 
 [[gnu::noinline]] char** run_exec(const ExecRequest& request) {
-  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force, mount_random] = request;
-  if (strcmp(verb, "info") == 0) return answer(info(plist), "", 0, nullptr);
+  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force, mount_random, generation] = request;
+  if (!generation && strcmp(verb, "info") == 0) return answer(info(plist), "", 0, nullptr);
   if (verb[0] == '-') {  // apfs_probe
     std::string name, uuid;
     iokit::apfs_volume(target, &name, &uuid);
@@ -863,49 +914,41 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
       code = 1;
     } else {
       notice = "com.apple.system.kernel.mount";
-      int n = disk_number(on);
+      std::vector<trap::AttachedVolume> vols;
+      const auto* v = find_volume(on, vols);
+      if (!v) return answer("", "hdiutil: attach failed - No such volume\n", 1, nullptr);
+      const std::string dev = "/dev/" + disk_name(*v);
       if (plist) {
-        out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-              "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-              "<plist version=\"1.0\">\n<dict>\n\t<key>system-entities</key>\n\t<array>\n\t\t<dict>\n"
+        out = std::string(kPlistHeader) + "\t<key>system-entities</key>\n\t<array>\n\t\t<dict>\n"
               "\t\t\t<key>content-hint</key>\n\t\t\t<string>Apple_HFS</string>\n"
-              "\t\t\t<key>dev-entry</key>\n\t\t\t<string>/dev/disk" + std::to_string(n) + "s1</string>\n"
+              "\t\t\t<key>dev-entry</key>\n\t\t\t<string>" + dev + "s1</string>\n"
               "\t\t\t<key>mount-point</key>\n\t\t\t<string>" + xml_escape(on) + "</string>\n"
               "\t\t\t<key>potentially-mountable</key>\n\t\t\t<true/>\n"
               "\t\t\t<key>volume-kind</key>\n\t\t\t<string>hfs</string>\n"
               "\t\t</dict>\n\t</array>\n</dict>\n</plist>\n";
       } else if (!quiet) {
-        char line[path::kMax + 128];
-        snprintf(line, sizeof line, "/dev/disk%d          \tApple_partition_scheme         \t\n"
-                 "/dev/disk%ds1        \tApple_HFS                      \t%s\n", n, n, on);
-        out = line;
+        out = dev + "          \tApple_partition_scheme         \t\n" +
+              dev + "s1        \tApple_HFS                      \t" + on + "\n";
       }
     }
   } else {
-    char host[path::kMax], canonical[path::kMax] = "";
-    // By device (/dev/disk4, disk4s1: what attach printed) or by mount point.
-    int dn = -1;
-    if (sscanf(target, "/dev/disk%d", &dn) == 1 || sscanf(target, "disk%d", &dn) == 1) {
-      if (dn >= 0) {
-        std::vector<trap::AttachedVolume> vols(kMaxListed);
-        int count = trap::list_volumes(vols.data(), kMaxListed);
-        for (int i = 0; i < count; ++i)
-          if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
-      }
-    } else if (path::resolve(target, false, host, canonical) != 0) {
-      canonical[0] = 0;
+    std::vector<trap::AttachedVolume> vols;
+    const auto* v = find_volume(target, vols);
+    if (!v && !generation) {
+      // hdiutil also accepts relative paths and aliases of a mount point.
+      char host[path::kMax], canonical[path::kMax];
+      if (!path::resolve(target, false, host, canonical)) v = find_volume(canonical, vols);
     }
-    if (!canonical[0] || !trap::is_volume(canonical))
-      return answer("", std::string("hdiutil: ") + verb + " failed - No such volume\n", 1, nullptr);
-    int n = disk_number(canonical);
-    if (int e = detach(canonical, force)) {
-      err = std::string("hdiutil: ") + verb + " failed - " +
-            (e == d::EBUSY_ ? "Resource busy" : canonical) + "\n";
+    const std::string tool = generation ? "diskutil: " : "hdiutil: ";
+    if (!v || (generation && v->generation != generation))
+      return answer("", tool + verb + " failed - No such volume\n", 1, nullptr);
+    if (generation && plist) return answer(diskutil_info(*v), "", 0, nullptr);
+    if (int e = detach(v->on, force, v->generation)) {
+      err = tool + verb + " failed - " + (e == d::EBUSY_ ? "Resource busy" : v->on) + "\n";
       code = 1;
     } else {
       notice = "com.apple.system.kernel.unmount";
-      if (!quiet) out = "\"disk" + std::to_string(n) + "\" ejected.\n";
+      if (!quiet) out = "\"" + disk_name(*v) + "\" ejected.\n";
     }
   }
   return answer(out, err, code, notice);

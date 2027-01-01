@@ -33,9 +33,11 @@
 // Who asks for it: hdiutil attach/detach (its exec is answered here: plan_exec) and
 // DiskImageMounter (a double-click on an image in Finder, `open X.dmg`): its open of the
 // image attaches it, and then it becomes a shell that announces the volume and opens it.
-// hdiutil info lists the images attached. Encrypted images are refused with a message.
+// hdiutil info lists the images attached. diskutil can query and eject those volumes.
+// Encrypted images are refused with a message.
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 namespace idroid::diskimage {
@@ -128,14 +130,17 @@ int attach(const char* image, const char* mount_point, bool browse, char* on, si
            size_t error_cap);
 
 // Detaches the volume mounted at guest path `on`: 0 or a Darwin errno (EBUSY while a process
-// has one of its files open or mapped, unless forced).
-int detach(const char* on, bool force);
+// has one of its files open or mapped, unless forced). A nonzero generation
+// requires the same attachment even if its mount point has since been reused.
+int detach(const char* on, bool force, uint64_t generation = 0);
 
-// Parse only, borrowing the saved argv strings. No disk operation or lookup until
-// the replacement image has loaded and a START_SUSPENDED child has resumed.
+// Borrow the saved argv strings. diskutil checks the in-memory table to leave
+// other disks to macOS. No file lookup or disk operation until the replacement
+// image has loaded and a START_SUSPENDED child has resumed.
 struct ExecRequest {
   const char *verb = nullptr, *target = nullptr, *mount_point = nullptr, *mount_root = nullptr;
   bool attaching = false, plist = false, quiet = false, browse = true, force = false, mount_random = false;
+  uint64_t diskutil_generation = 0;
 };
 bool plan_exec(const char* path, const char* const* argv, ExecRequest& request);
 char** run_exec(const ExecRequest& request);  // argv for /bin/sh to print the result
