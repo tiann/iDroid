@@ -4189,7 +4189,9 @@ uint32_t hid_report_ios18(const void* data, uint32_t size, uint8_t* out, uint32_
   if (size < sizeof h || room < sizeof h) return 0;
   memcpy(&h, in, sizeof h);
   memcpy(out, in, sizeof h);
-  const auto fixed = [](double v) { return static_cast<int32_t>(v * 65536.0); };
+  const auto fixed = [](double v) {
+    return std::isfinite(v) ? static_cast<int32_t>(std::clamp(v * 65536.0, -2147483648.0, 2147483647.0)) : 0;
+  };
   uint32_t from = 0, to = sizeof h;
   for (uint32_t k = 0; k < h.event_count; ++k) {
     from += sizeof h;

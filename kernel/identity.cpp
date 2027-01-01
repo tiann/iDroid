@@ -22,6 +22,7 @@ char g_root_machine[32] = "iPhone14,7";
 bool g_loaded = false;
 bool g_model_overridden = false;
 unsigned g_scale = 3;
+char g_release[16] = "27.2.0";
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
 
@@ -67,6 +68,8 @@ const Identity& get() {
     }
     line = nl ? nl + 1 : nullptr;
   }
+  // "Darwin Kernel Version 24.6.0: ..."
+  sscanf(g_id.kern_version, "Darwin Kernel Version %15[0-9.]", g_release);
   if (!g_id.panel_width || !g_id.panel_height || !g_id.panel_ppi) {
     Identity phone;
     g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
@@ -75,14 +78,8 @@ const Identity& get() {
 }
 
 const char* os_release() {
-  static char release[16] = "27.2.0";
-  static bool read = false;
-  if (!read) {
-    // "Darwin Kernel Version 24.6.0: ..."
-    sscanf(get().kern_version, "Darwin Kernel Version %15[0-9.]", release);
-    read = true;
-  }
-  return release;
+  get();
+  return g_release;
 }
 
 unsigned display_scale() { return vision() ? 2 : g_scale; }

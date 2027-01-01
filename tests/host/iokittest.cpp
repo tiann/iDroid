@@ -919,6 +919,14 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
   expect("side buttons preserve a drag, ignore unknown bits and release on unplug", mouse_masks({25, 17, 1, 0}), 1);
 
+  // For iOS 18 a move is in 16.16: one that does not fit ends at the limit.
+  g_test_older = true;
+  const uint32_t* far = mouse + 3 + mouse[2] / 4;
+  hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .motion = {1e6f, -1e6f}});
+  expect("iOS 18 mouse's x at its limit", far[1 + 28 / 4 + 4], 0x7fffffff);
+  expect("iOS 18 mouse's y at its limit", far[1 + 28 / 4 + 5], 0x80000000);
+  g_test_older = false;
+
   // A stalled reader: the mouse's own reports (a boot mouse's, no connection's) and the host
   // pointer's (kPointer) wait in the same slot. Past the burst the mouse's release must not
   // merge into the pointer's report, nor the pointer's into the mouse's (submit_report).
