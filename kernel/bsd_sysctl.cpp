@@ -28,6 +28,7 @@
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
+#include "mac_about.h"
 #include "motion_socket.h"
 #include "path.h"
 #include "proc.h"
@@ -300,7 +301,10 @@ const Entry kEntries[] = {
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},
-    {"machdep.cpu.brand_string", {0}, [] { return str(loader::is_macos() ? "Apple M1" : "Apple Silicon"); }},
+    {"machdep.cpu.brand_string", {0}, [] {
+      if (!loader::is_macos()) return str("Apple Silicon");
+      return str(mac_about::g_chip[0] && mac_about::shows_chip(g_exe_path) ? mac_about::g_chip : "Apple M1");
+    }},
     {"machdep.cpu.features", {0}, [] { return str(""); }},
     {"machdep.cpu.leaf7_features", {0}, [] { return str(""); }},
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},

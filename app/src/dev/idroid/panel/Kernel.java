@@ -279,6 +279,7 @@ final class Kernel {
             // override in ikernel.args, before guestPrep runs.
             macPanelSpec = effectiveMacPanelSpec(c, extra);
             saveMacPanelSpec(c, macPanelSpec);
+            MacAbout.saveName(c, home);  // as above, for fwprep job
         }
         String islandOverride = device == Device.PHONE ? BootStats.dynamicIslandOverride(extra) : null;
         String islandMode = device == Device.PHONE
@@ -344,6 +345,13 @@ final class Kernel {
                 cmd.add("--lan-listen-ports");
                 cmd.add(lanPorts);
             }
+            String chip = MacAbout.chip();
+            if (!chip.isEmpty()) {
+                cmd.add("--mac-chip");
+                cmd.add(chip);
+            }
+            cmd.add("--mac-name");
+            cmd.add(MacAbout.name(c));
         }
         if (device == Device.MAC || device == Device.VISION) {
             cmd.add("--touch-rotate");

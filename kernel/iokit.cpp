@@ -55,6 +55,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "mac_about.h"
 #include "object_list.h"
 #include "open_guard.h"
 #include "path.h"
@@ -1801,6 +1802,21 @@ void load() {
   if (product)
     if (const Value* v = product->props.get("island-notch-location"))
       g_native_island = v->s.find_first_not_of('\0') != std::string::npos;
+  // /product's names are for people to read (About This Mac). What programs tell the Mac by,
+  // hw.model and the tree's model and compatible, stays the firmware's.
+  if (product && identity::mac()) {
+    auto name = [product](const char* key, const std::string& text) {
+      if (text.empty() || !product->props.get(key)) return;
+      Value d;
+      d.t = Value::kData;
+      d.s = text;
+      d.s.push_back('\0');
+      set_prop(product->props, key, std::move(d));
+    };
+    name("product-name", mac_about::product_name());
+    name("product-description", mac_about::product_name());
+    name("product-soc-name", mac_about::g_chip);
+  }
   if (product && identity::phone() && (g_dynamic_island || g_native_island)) {
     // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
     // around it, the corners) follows /product's artwork-device-subtype and
