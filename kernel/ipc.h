@@ -33,7 +33,7 @@ int current_task();
 // Subscribe the current task to remote fileport releases. Returns its slot or -1.
 int watch_fileports();
 // Has the watcher thread of pid's task run what on_drop_tables gave there. False if there is no
-// such task.
+// such task or it has no watcher.
 bool ask_drop_tables(int32_t pid);
 void on_drop_tables(void (*drop)());
 void notify_fileport_drop(int task);

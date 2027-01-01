@@ -16,9 +16,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <mutex>
 #include <new>
-#include <optional>
 
 #include "commpage.h"
 #include "fileport.h"
@@ -367,11 +367,12 @@ bool cache_data_protect(uint64_t addr, uint64_t len, int prot) {
 
 namespace {
 
-// drop_cache_tables against whoever writes on the cache's code. The dropper puts its process's
-// id in g_dropper and gives up if a writer is there; a writer says it is there first and then
+// drop_cache_tables against whoever changes the cache. The dropper puts its process's id in
+// g_dropper and gives up if somebody is at it; who changes the cache says so first and then
 // waits for the dropper to end. An id of another process came with a fork and holds nobody.
 std::atomic<int32_t> g_dropper{0};
-std::atomic<int32_t> g_cache_writers{0};
+std::atomic<int32_t> g_cache_changes{0};
+std::atomic<bool> g_drops_held{false};
 
 void await_dropper() {
   while (const int32_t pid = g_dropper.load()) {
@@ -381,13 +382,13 @@ void await_dropper() {
   }
 }
 
-struct CacheWriter {
-  CacheWriter() {
-    g_cache_writers.fetch_add(1);
-    await_dropper();
-  }
-  ~CacheWriter() { g_cache_writers.fetch_sub(1); }
-};
+bool cache_changes() { return g_drops_held.load() || g_cache_changes.load() || g_ro_dirty.load(); }
+
+bool within_ro_cache(uint64_t lo, uint64_t hi) {
+  const Range *begin = g_ro_ranges, *end = begin + g_nro_ranges;
+  const Range* r = std::upper_bound(begin, end, lo, [](uint64_t at, const Range& x) { return at < x.hi; });
+  return r != end && r->lo <= lo && hi <= r->hi;
+}
 
 struct FileMap {
   uint64_t lo, hi, off;
@@ -427,12 +428,56 @@ bool parse_file_map(char* line, FileMap* m) {
   return true;
 }
 
+// Whether every page of the range is mapped.
+bool all_mapped(uint64_t addr, uint64_t len) {
+  static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  unsigned char in_core[1024];
+  while (len) {
+    const uint64_t n = std::min<uint64_t>(len, sizeof in_core * page);
+    if (mincore(reinterpret_cast<void*>(addr), n, in_core) != 0 && errno == ENOMEM) return false;
+    addr += n;
+    len -= n;
+  }
+  return true;
+}
+
+// Maps m again over itself. A MAP_FIXED that fails late has already unmapped the range (the
+// loader's TSD runs, patch_tsd_reads): it is tried until the file is back. False if the first
+// try failed: memory is too short to go on.
+bool map_again(const FileMap& m, int fd, int* replaced) {
+  for (int tries = 0; tries < 1000; ++tries) {
+    if (mmap(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.prot, MAP_PRIVATE | MAP_FIXED, fd,
+             static_cast<off_t>(m.off)) != MAP_FAILED) {
+      ++*replaced;
+      return tries == 0;
+    }
+    if (all_mapped(m.lo, m.hi - m.lo)) return false;
+    const timespec ts{0, 1000000};
+    nanosleep(&ts, nullptr);
+  }
+  fatal("shared cache: %#llx+%#llx of %s is lost", (unsigned long long)m.lo,
+        (unsigned long long)(m.hi - m.lo), m.path);
+}
+
 }  // namespace
 
-void reset_cache_writers() {
-  g_cache_writers.store(0);
-  g_dropper.store(0);
+CacheChange::CacheChange(uint64_t addr, uint64_t len) : held_(overlaps_ro_cache(addr, len)) {
+  if (!held_) return;
+  g_cache_changes.fetch_add(1);
+  await_dropper();
 }
+
+CacheChange::~CacheChange() {
+  if (held_) g_cache_changes.fetch_sub(1);
+}
+
+void hold_cache_drops() {
+  g_drops_held.store(true);
+  await_dropper();
+  g_cache_changes.store(0);
+}
+
+void allow_cache_drops() { g_drops_held.store(false); }
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
   note_cache_data_change(addr, len);
@@ -442,14 +487,14 @@ void note_ro_cache_write(uint64_t addr, uint64_t len) {
   await_dropper();
 }
 
-int drop_cache_tables(uint64_t lo, uint64_t hi) {
+int drop_cache_tables() {
   const int32_t self = getpid();
   int32_t holder = g_dropper.load();
   if (holder == self || !g_dropper.compare_exchange_strong(holder, self)) return -1;
   struct Done {
     ~Done() { g_dropper.store(0); }
   } done;
-  if (g_cache_writers.load() || g_ro_dirty.load()) return -1;
+  if (cache_changes()) return -1;
   const int smaps = open_private("/proc/self/smaps");
   FILE* f = smaps < 0 ? nullptr : fdopen(smaps, "r");
   if (!f) {
@@ -463,8 +508,8 @@ int drop_cache_tables(uint64_t lo, uint64_t hi) {
   // An entry is its address line, its counters, and VmFlags last: there the mapping is judged.
   while (fgets(line, sizeof line, f)) {
     if (parse_file_map(line, &m)) {
-      if (m.lo >= hi) break;
-      if (m.lo < lo || m.hi > hi) m.clean = false;
+      if (m.lo >= g_ro_hi) break;
+      if (!within_ro_cache(m.lo, m.hi)) m.clean = false;
       continue;
     }
     if (!m.clean) continue;
@@ -475,6 +520,7 @@ int drop_cache_tables(uint64_t lo, uint64_t hi) {
     }
     if (strncmp(line, "VmFlags:", 8) != 0) continue;
     m.clean = false;
+    if (cache_changes()) break;  // somebody waits
     if (strcmp(opened, m.path) != 0) {
       if (fd >= 0) close(fd);
       fd = open_private(m.path);
@@ -484,9 +530,7 @@ int drop_cache_tables(uint64_t lo, uint64_t hi) {
     if (fd < 0 || fstat(fd, &st) != 0 || st.st_ino != m.ino || major(st.st_dev) != m.major ||
         minor(st.st_dev) != m.minor)
       continue;  // the path names another file by now
-    if (mmap(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.prot, MAP_PRIVATE | MAP_FIXED, fd,
-             static_cast<off_t>(m.off)) != MAP_FAILED)
-      ++replaced;
+    if (!map_again(m, fd, &replaced)) break;
   }
   if (fd >= 0) close(fd);
   fclose(f);
@@ -968,8 +1012,7 @@ int protect(uint64_t a, uint64_t size, int prot) {
   if (!range_in_guest(addr, len)) return 1;
   if (cache_data_protect(addr, len, prot)) return 0;
   const bool ro_hit = overlaps_ro_cache(addr, len);
-  std::optional<CacheWriter> changing;  // drop_cache_tables maps with the protection it read
-  if (ro_hit) changing.emplace();
+  CacheChange change(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   const bool check_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) && len <= (4ull << 20);
   memobj::Region cur_reg{};
@@ -1013,7 +1056,7 @@ int deallocate(uint64_t a, uint64_t size) {
 
 bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
-  CacheWriter writing;
+  CacheChange change(page, len);
   memobj::prepare_write(page, len);
   if (!cache_kept) note_ro_cache_write(page, len);
   void* at = reinterpret_cast<void*>(page);

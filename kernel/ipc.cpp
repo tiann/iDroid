@@ -292,7 +292,8 @@ struct Task {
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
-  bool drop_tables;             // pid 1 asks for the shared cache's page tables (ask_drop_tables)
+  bool watched;                 // its watch_main runs
+  uint64_t drop_asked_ns;       // when pid 1 asked for the shared cache's page tables, 0: it does not
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
@@ -2607,8 +2608,9 @@ void* watch_main(void*) {
       const uint32_t tgen = t.gen;
       collect = t.fileports_pending;
       t.fileports_pending = false;
-      drop_tables = t.drop_tables;
-      t.drop_tables = false;
+      // Asked while it slept with the phone or was stopped, it may be at work by now.
+      drop_tables = t.drop_asked_ns && mono_now_ns() - t.drop_asked_ns < 5000000000ULL;
+      t.drop_asked_ns = 0;
       if (t.ring_overflow) {
         t.ring_overflow = false;
         for (uint32_t id = 1; id < g->port_hi; ++id) {
@@ -2673,6 +2675,7 @@ bool start_watch() {
   if (create_host_thread(&th, nullptr, watch_main, nullptr)) return false;
   pthread_detach(th);
   g_watch_started = true;
+  g->tasks[g_task].watched = true;
   return true;
 }
 
@@ -2752,7 +2755,8 @@ bool ask_drop_tables(int32_t pid) {
   for (uint32_t i = 0; i < g->task_hi; ++i) {
     Task& t = g->tasks[i];
     if (!t.used || t.pid != pid) continue;
-    t.drop_tables = true;
+    if (!t.watched) return false;
+    t.drop_asked_ns = mono_now_ns();
     wake_watch(t);
     return true;
   }

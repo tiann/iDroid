@@ -383,16 +383,17 @@ bool is_protected_daemon(const char* path);
 // shed early under ZRAM swap pressure (12-35% MemAvailable) without disrupting interactive
 // extensions such as Share.appex or Folder.appex.
 bool is_early_shed_appex(const char* path);
-// Whether pid 1 asks a process for the page tables of its shared cache (drop_idle_tables): it has
-// enough of them to be worth it, used next to no processor time since pid 1 last looked, and was
-// not asked lately. draws: it puts pictures on the screen, and a fault there can cost a frame.
-struct TableUse {
-  long table_kb;           // VmPTE
-  int64_t cpu_ns;          // processor time used between the two looks
-  int64_t looked_for_ns;   // time between them (0: this is the first)
-  int64_t since_asked_ns;  // INT64_MAX: never
+// What pid 1 knows of a process from its last look at it (drop_idle_tables).
+struct TableLook {
+  int64_t at_ns;     // 0: none yet
+  int64_t cpu_ns;    // the processor time it had used by then
+  int64_t asked_ns;  // when it was last asked for its tables, 0: never
 };
-bool should_drop_tables(const TableUse& use, bool draws);
+// Whether pid 1 asks a process for the page tables of its shared cache: it has enough of them to
+// be worth it, used next to no processor time in the 20 seconds or more since `look`, and was not
+// asked lately. Looks that come sooner leave `look` as it is. draws: it puts pictures on the
+// screen, and a fault there can cost a frame.
+bool should_drop_tables(TableLook* look, long table_kb, int64_t cpu_ns, bool draws, int64_t now);
 
 // When the guest sheds under host memory pressure, by how much memory the host has: below
 // each level of MemAvailable (a share of MemTotal) a wider set of processes is shed. Each is

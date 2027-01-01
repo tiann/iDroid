@@ -849,22 +849,33 @@ int main() {
   }
   // The shared cache's page tables: asked for from an idle process that has enough of them.
   constexpr int64_t kSec = 1000000000LL;
-  const proc::TableUse idle{2600, 0, 40 * kSec, INT64_MAX};
-  const struct { const char* what; proc::TableUse use; bool draws, want; } drops[] = {
-      {"idle", idle, false, true},
-      {"draws", idle, true, false},
-      {"few tables", {900, 0, 40 * kSec, INT64_MAX}, false, false},
-      {"first look", {2600, 0, 0, INT64_MAX}, false, false},
-      {"at work", {2600, kSec, 40 * kSec, INT64_MAX}, false, false},
-      {"a timer now and then", {2600, kSec / 10, 40 * kSec, INT64_MAX}, false, true},
-      {"asked a minute ago", {2600, 0, 40 * kSec, 60 * kSec}, false, false},
-      {"asked ten minutes ago", {2600, 0, 40 * kSec, 600 * kSec}, false, true},
+  const struct { const char* what; int64_t at, cpu, asked, now, cpu_now; long kb; bool draws, want; } drops[] = {
+      {"idle", 100, 5, 0, 140, 5, 2600, false, true},
+      {"draws", 100, 5, 0, 140, 5, 2600, true, false},
+      {"few tables", 100, 5, 0, 140, 5, 900, false, false},
+      {"first look", 0, 0, 0, 140, 5, 2600, false, false},
+      {"too soon", 100, 5, 0, 115, 5, 2600, false, false},
+      {"at work", 100, 5, 0, 140, 6, 2600, false, false},
+      {"an old look", 100, 5, 0, 400, 5, 2600, false, false},
+      {"another process's look", 100, 5, 0, 140, 1, 2600, false, false},
+      {"asked a minute ago", 700, 5, 680, 740, 5, 2600, false, false},
+      {"asked ten minutes ago", 700, 5, 140, 740, 5, 2600, false, true},
   };
   for (const auto& d : drops) {
-    if (proc::should_drop_tables(d.use, d.draws) != d.want) {
+    proc::TableLook look{d.at * kSec, d.cpu * kSec, d.asked * kSec};
+    if (proc::should_drop_tables(&look, d.kb, d.cpu_now * kSec, d.draws, d.now * kSec) != d.want) {
       printf("should_drop_tables(%s): FAILED\n", d.what);
       failures++;
     }
+  }
+  // Few processes: each is looked at every few seconds, and still gets its turn.
+  proc::TableLook often{};
+  int64_t first_drop = 0;
+  for (int64_t now = 100; now <= 160 && !first_drop; now += 7)
+    if (proc::should_drop_tables(&often, 2600, 5 * kSec, false, now * kSec)) first_drop = now;
+  if (first_drop != 121) {
+    printf("should_drop_tables: looks every 7 s: first at %lld: FAILED\n", static_cast<long long>(first_drop));
+    failures++;
   }
   // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||

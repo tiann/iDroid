@@ -835,6 +835,7 @@ void kill_others() {
     if (stop_exec_siblings() && !g_starting_workers.load() && stop_exec_siblings()) {
       Hold h(g_wq_lock);
       reset_workers();
+      vm::hold_cache_drops();
       return;
     }
     usleep(2000);

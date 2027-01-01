@@ -114,15 +114,30 @@ void set_cache_data(const Range* ranges, int nranges);
 void note_cache_data_change(uint64_t addr, uint64_t len);
 // Whether the range set_cache_data had at `index` still is as the loader mapped it.
 bool cache_data_plain(int index);
-// Gives back the page tables behind the shared cache's read-only file mappings in [lo, hi), as
-// each of them is mapped again over itself. Linux takes a clean page away when memory is short
-// but keeps the table that held it, and a table cannot be swapped. A mapping with pages of this
-// process's own, or one somebody can write, stays as it is. Nothing is lost: the next access
-// finds the file's page again. Returns how many mappings it replaced, or -1 if something may
-// be writing on the cache. Not from a signal handler.
-int drop_cache_tables(uint64_t lo, uint64_t hi);
-// An exec has one thread: no writer of before it counts any more.
-void reset_cache_writers();
+// Gives back the page tables behind the shared cache's read-only file mappings, as each of them
+// is mapped again over itself. Linux takes a clean page away when memory is short but keeps the
+// table that held it, and a table cannot be swapped. Only mappings within the ranges of
+// set_ro_cache_ranges, and none with pages of this process's own. Nothing is lost: the next
+// access finds the file's page again. Returns how many mappings it replaced, or -1 if somebody
+// changes the cache or has written on it. Not from a signal handler.
+int drop_cache_tables();
+// Held by whoever changes the protection or the code of a range, which may be of the shared
+// cache: drop_cache_tables maps with the protection and the file it read before.
+class CacheChange {
+ public:
+  CacheChange(uint64_t addr, uint64_t len);
+  ~CacheChange();
+  CacheChange(const CacheChange&) = delete;
+  CacheChange& operator=(const CacheChange&) = delete;
+
+ private:
+  const bool held_;
+};
+// An exec in place keeps the host's helper threads, and with them one that may be in
+// drop_cache_tables. hold_cache_drops waits for it and lets none begin until the new image is
+// ready and allow_cache_drops is called. No other guest thread runs: no CacheChange is held.
+void hold_cache_drops();
+void allow_cache_drops();
 // Whether `prot` (host bits) on this range is already granted. A store to a constant dyld
 // turned read-only then succeeds where XNU faults: nothing but a stray one does it.
 bool cache_data_protect(uint64_t addr, uint64_t len, int prot);

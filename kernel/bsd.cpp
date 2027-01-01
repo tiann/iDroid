@@ -5412,6 +5412,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!vm::mprotect_range(addr, a[1], &len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
       if (vm::cache_data_protect(addr, len, prot)) return Sys::ok();
+      vm::CacheChange change(addr, len);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
       Sys r = host(mprotect(reinterpret_cast<void*>(addr), len, prot));

@@ -2069,6 +2069,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
     launch_boost::begin_with(cpu_topo::info());
     if (gpu::frame_thread(false, true)) g_frame_thread_sent = true;
   }
+  vm::allow_cache_drops();
   idroid_enter_guest_regs(&r.x[0]);
 }
 
@@ -2543,11 +2544,18 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   return -1;
 }
 
-bool should_drop_tables(const TableUse& use, bool draws) {
+bool should_drop_tables(TableLook* look, long table_kb, int64_t cpu_ns, bool draws, int64_t now) {
   constexpr long kWorthKb = 1024;
-  constexpr int64_t kLookNs = 20000000000LL, kAgainNs = 600000000000LL;
-  return !draws && use.table_kb >= kWorthKb && use.looked_for_ns >= kLookNs &&
-         use.cpu_ns <= use.looked_for_ns / 200 && use.since_asked_ns >= kAgainNs;
+  constexpr int64_t kSec = 1000000000LL;
+  constexpr int64_t kLookNs = 20 * kSec, kOldNs = 180 * kSec, kAgainNs = 600 * kSec;
+  const int64_t since = now - look->at_ns, used = cpu_ns - look->cpu_ns;
+  // A look of before memory was short last says little of the process now.
+  const bool first = !look->at_ns || since > kOldNs || used < 0;
+  if (!first && since < kLookNs) return false;
+  look->at_ns = now;
+  look->cpu_ns = cpu_ns;
+  return !first && !draws && table_kb >= kWorthKb && used <= since / 200 &&
+         (!look->asked_ns || now - look->asked_ns >= kAgainNs);
 }
 
 int oom_score_adj(const char* path, bool suspended) {
@@ -3069,7 +3077,7 @@ void drop_idle_tables(int64_t now, long pct) {
   constexpr int kLooksPerTick = 4;
   struct Look {
     pid_t host;
-    int64_t at_ns, cpu_ns, asked_ns;
+    TableLook table;
   };
   static Look looks[kMaxProcs];
   static int next = 0;
@@ -3096,12 +3104,9 @@ void drop_idle_tables(int64_t now, long pct) {
     int64_t cpu_ns;
     if (!read_table_use(host, &table_kb, &cpu_ns)) continue;
     Look& last = looks[slot];
-    if (last.host != host) last = {host, 0, 0, 0};
-    const TableUse use{table_kb, cpu_ns - last.cpu_ns, last.at_ns ? now - last.at_ns : 0,
-                       last.asked_ns ? now - last.asked_ns : INT64_MAX};
-    last.at_ns = now;
-    last.cpu_ns = cpu_ns;
-    if (should_drop_tables(use, draws) && ipc::ask_drop_tables(pid)) last.asked_ns = now;
+    if (last.host != host) last = {host, {}};
+    if (should_drop_tables(&last.table, table_kb, cpu_ns, draws, now) && ipc::ask_drop_tables(pid))
+      last.table.asked_ns = now;
   }
 }
 
