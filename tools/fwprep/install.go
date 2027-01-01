@@ -72,7 +72,7 @@ var firmwares = map[string]firmwareSet{
 		deviceTree: "DeviceTree.n301ap.im4p", deviceTreeSize: 47079,
 	},
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, appCryptexImage, appCryptexSize, deviceTree, deviceTreeSize, "", 0},
-	// iOS 18.6.2 (22G100), the last iOS 18 for this iPhone. An experiment.
+	// iOS 18.6.2 (22G100), the last iOS 18 for this iPhone.
 	phone18: {9178153651, "043-19442-102.dmg.aea", 6979321856, "043-19195-102.dmg.aea", 1677721600,
 		"043-18958-102.dmg", 16777216, deviceTree, 50862, "", 0},
 	"Watch7,1": {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613, "", 0},
