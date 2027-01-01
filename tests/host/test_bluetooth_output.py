@@ -143,6 +143,7 @@ STUBS = {
     """,
     "android.os.SystemClock": """
         public static long elapsedRealtime() { return 0; }
+        public static long uptimeMillis() { return System.nanoTime() / 1_000_000L; }
     """,
     "android.system.ErrnoException": """
         extends Exception
@@ -155,6 +156,9 @@ STUBS = {
     """,
     "android.system.OsConstants": """
         public static final int POLLIN = 1;
+        public static final int POLLOUT = 4;
+        public static final int POLLERR = 8;
+        public static final int POLLHUP = 16;
     """,
     "android.system.StructPollfd": """
         public java.io.FileDescriptor fd;
