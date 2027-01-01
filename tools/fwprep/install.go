@@ -287,7 +287,7 @@ func install(args []string) error {
 		systemCache = iosCacheDir
 	}
 	if fw.ota != "" {
-		err = extractOTA(im, fw.deviceTree, treePath, *root, otaInstallOptions(*root), progressBytes)
+		err = extractOTA(im, fw.deviceTree, treePath, *root, otaInstallOptions(*root, *host), progressBytes)
 	} else {
 		err = extract(im, "", *root, installOptions(*root, true, systemCache, *host), progressBytes)
 	}
