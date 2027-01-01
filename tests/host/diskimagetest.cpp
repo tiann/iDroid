@@ -1548,6 +1548,10 @@ static void test_mount_outside_volumes(const std::string& top) {
               darwin::is_read_only_host_path((host_mp + "/App.app/file").c_str()) &&
               trap::on_attached_volume((host_mp + "/new").c_str()),
           "volume mounted outside /Volumes is listed and read-only");
+    const std::string moved = ptmp + "/moved";
+    check(trap::rename_files(mrand.c_str(), moved.c_str(), 0).err == darwin::EBUSY_ &&
+              trap::rename_files(moved.c_str(), mrand.c_str(), 2).err == darwin::EBUSY_ && exists(host_mp),
+          "a rename or exchange cannot move a mounted volume's parent");
     char on[path::kMax] = {}, msg[1024] = {};
     // Another image at a path inside the attached read-only volume is refused before unpacking.
     put_file(ptmp + "/Inner.dmg", 4096);
@@ -1573,6 +1577,9 @@ static void test_mount_outside_volumes(const std::string& top) {
           "volume mounted outside /Volumes detaches cleanly via /Volumes");
   }
   trap::remove_volume("/Volumes/First");
+  const std::string moved = ptmp + "/moved";
+  check(!trap::rename_files(mrand.c_str(), moved.c_str(), 0).err &&
+            !trap::rename_files(moved.c_str(), mrand.c_str(), 0).err, "the parent can move after eject");
 
   // Nonexistent and non-directory -mountrandom fail before unpacking.
   const char* bad_missing[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/no-such-dir",
@@ -1622,7 +1629,8 @@ static void test_mount_outside_volumes(const std::string& top) {
   rmdir(keep.c_str());
 
   // Rejected mount points: root, /Volumes, hidden/nested /Volumes, single-segment, sealed.
-  for (const char* bad : {"/", "/Volumes", "/Volumes/.hidden", "/Volumes/a/b", "/tmp", "/System/Library/Test"}) {
+  for (const char* bad : {"/", "/Volumes", "/Volumes/.hidden", "/Volumes/a/b", "/tmp", "/System/Library/Test",
+                          "/dev/test", "/private/tmp/line\nbreak"}) {
     msg[0] = 0;
     e = diskimage::attach("/private/tmp/Warp.dmg", bad, false, on, sizeof on, msg, sizeof msg);
     check(e == darwin::EINVAL_ && strstr(msg, "not allowed") != nullptr,

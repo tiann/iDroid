@@ -1679,17 +1679,25 @@ Sys unlink_file(const char* name) {
   return r;
 }
 
-// The configured mount is tied to its pathname. Keep that name and its
-// parents stable until shutdown, including both sides of an exchange.
-bool holds_fold_mount(const char* host) {
-  if (!g_fold_len) return false;
+// A directory mount is tied to its pathname. Moving a parent of a temporary
+// mount would lose its read-only checks and leave its contents behind on eject.
+bool holds_mount(const char* host) {
+  if (!g_fold_len && !volumes_attached()) return false;
   const size_t root = path::root_len();
   if (strncmp(host, path::root(), root)) return false;
   const char* guest = host + root;
   size_t n = strlen(guest);
   while (n && guest[n - 1] == '/') --n;
-  return n <= g_fold_len && !strncmp(guest, g_fold_mount, n) &&
-         (n == g_fold_len || g_fold_mount[n] == '/');
+  auto holds = [&](const char* on) {
+    return !strncmp(guest, on, n) && (!on[n] || on[n] == '/');
+  };
+  if (g_fold_len && holds(g_fold_mount)) return true;
+  if (!volumes_attached()) return false;
+  if (g_volumes->pending.load(std::memory_order_acquire)) settle_stale_locked();
+  shm::Hold h(g_volumes->lock);
+  for (const Volume& v : g_volumes->v)
+    if (v.used && holds(v.on)) return true;
+  return false;
 }
 
 bool crosses_fold_mount(const char* from, const char* to) {
@@ -1743,7 +1751,7 @@ void event_created(const char* host) {
 // the contents behind an existing name: NSData uses rename, NSFileVersion
 // swaps a temporary file with the document. Keep the ID at that name.
 Sys rename_files(const char* from, const char* to, unsigned flags) {
-  if (holds_fold_mount(from) || holds_fold_mount(to)) return Sys::fail(d::EBUSY_);
+  if (holds_mount(from) || holds_mount(to)) return Sys::fail(d::EBUSY_);
   if (crosses_fold_mount(from, to)) return Sys::fail(d::EXDEV_);
   auto perform = [&] {
     struct stat over;
@@ -3510,7 +3518,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       {
         const EventFile gone(fsevents::kDelete, hp);
-        *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+        *out = holds_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
         if (!out->err) {
           path::maybe_invalidate_sys_cache_host(hp);
           gone.post();
@@ -3529,7 +3537,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
+      if (holds_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       const EventFile gone(fsevents::kDelete, hp);
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       if (!out->err) {

@@ -30,6 +30,7 @@
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "sandbox.h"
 #include "trap.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -426,6 +427,8 @@ bool volumes_child(const char* guest) {
 // such as Homebrew that pass -mountrandom/-mountpoint under /private/tmp).
 bool valid_mount_point(const char* guest) {
   if (!guest || guest[0] != '/' || guest[1] == 0) return false;
+  // /dev paths refer to host devices. The boot list is one attachment per line.
+  if (!strncmp(guest, "/dev/", 5) || strpbrk(guest, "\r\n")) return false;
   size_t len = strlen(guest);
   if (guest[len - 1] == '/') return false;
   if (strstr(guest, "/./") || strstr(guest, "/../")) return false;
@@ -500,7 +503,8 @@ const char* g_fwprep = nullptr;
   if (mount_point) {
     // Refuse sealed paths, root-level folders, and nested /Volumes paths before unpacking.
     char mp_host[path::kMax], mp_guest[path::kMax];
-    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !valid_mount_point(mp_guest)) {
+    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !valid_mount_point(mp_guest) ||
+        sandbox::host_path_denied(mp_host, true)) {
       snprintf(error, error_cap, "%s: mount point not allowed", mount_point);
       return d::EINVAL_;
     }
@@ -577,8 +581,14 @@ const char* g_fwprep = nullptr;
     }
     char canonical[path::kMax];
     if (path::resolve(target_guest, false, target_host, canonical) != 0) continue;
-    if (!valid_mount_point(canonical)) break;
+    if (!valid_mount_point(canonical) || sandbox::host_path_denied(target_host, true)) break;
     if (trap::is_volume(canonical)) continue;
+    // Another attach may have taken a parent while fwprep was unpacking.
+    if (trap::on_attached_volume(target_host)) {
+      failure = "mount point is on a read-only disk image volume";
+      failure_code = d::EROFS_;
+      break;
+    }
     if (strlen(canonical) >= kMountPointMax) {
       failure = "the volume's name is too long";
       failure_code = d::ENAMETOOLONG_;
@@ -648,7 +658,7 @@ const char* g_fwprep = nullptr;
   // All under the list's lock (lock_list): what is mounted at `on`, whether it is busy, its
   // leaving its mount point and the mount table, and the list changed to match. No attach
   // takes the mount point in the middle, and nothing opened while this waited for the lock
-  // is missed. Then its files are deleted: in a hidden folder of /Volumes beside it (the
+  // is missed. Then its files are deleted in a hidden folder of /Volumes (the
   // guest's root: a system's deletion takes it too), which the next boot removes if this is
   // cut short (the guest powered off).
   int list = lock_list();
