@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mateus-simbiose <317093103+mateus-simbiose@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:38:14 -0300
+Subject: [PATCH] Runtime: keep a transient image's memory for the next one
+
+A Memoryless colour target with TRANSIENT_ATTACHMENT usage takes a fresh
+vkAllocateMemory of lazily allocated memory, dedicated to its image, and
+frees it with the image. Core Animation makes such targets every frame, and
+Arm's driver maps lazily allocated memory anew each time: in a session of
+iOS on a Mali-G720 MC8, 105,100 of these calls took about 119 us each, some
+7.6 a frame.
+
+Where the image's requirements do not require a dedicated allocation, allocate
+without one, and give the memory to Pool::keep_transient when the image goes.
+The next transient image takes the shortest kept allocation of its memory type
+that holds it and is at most twice its size. At most 32 are kept. They go to
+the block-maker thread as loose memory once no image took them for the idle
+age, when the device is quiet, for a call short of memory, and at the
+device's end. They are counted as given back only from then on.
+
+An image that requires a dedicated allocation, and every other image, allocates
+as before. What a run records and submits is unchanged, so RUNTIME_VERSION
+stays.
+
+Upstream-Status: Pending
+
+Signed-off-by: mateus-simbiose <317093103+mateus-simbiose@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     | 133 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/reaper.rs     |   4 +
+ .../src/tests/memoryless.rs                   |  50 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    |  42 +++++-
+ 4 files changed, 224 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 710d0799018d9336eb1b3f25189403ca7cfa77cf..58a97814a8f7aead7c969f32c908ffde38075878 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1954,6 +1954,33 @@ impl Loose {
+     }
+ }
+ 
++/// The most transient images' allocations kept for the next ones ([`Pool::keep_transient`]): a
++/// frame of Core Animation's has some ten.
++const TRANSIENTS: usize = 32;
++
++/// Lazily allocated memory a transient image had, kept for the next one.
++struct Transient {
++    memory: vk::DeviceMemory,
++    took: Took,
++    memory_type: u32,
++    /// When it was given back, on the idle rule's clock ([`Pool::clock`]).
++    at: u64,
++}
++
++/// The one of `kept`, each its memory type and bytes in the order they were given back, that an
++/// image of `size` bytes takes in `memory_type`: the shortest that holds it, the last given back of
++/// equals, and none longer than twice the image, whose pages a longer image may still need.
++fn transient_for(
++    kept: impl Iterator<Item = (u32, u64)>,
++    memory_type: u32,
++    size: u64,
++) -> Option<usize> {
++    kept.enumerate()
++        .filter(|&(_, (of, bytes))| of == memory_type && bytes >= size && bytes / 2 <= size)
++        .min_by_key(|&(index, (_, bytes))| (bytes, std::cmp::Reverse(index)))
++        .map(|(index, _)| index)
++}
++
+ /// What the block-maker thread is doing ([`run`]).
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum Maker {
+@@ -1996,6 +2023,9 @@ struct State {
+     /// Memory of its own other threads' objects held, given back for the block-maker thread to
+     /// free, each with when it was given back, on the idle rule's clock ([`Pool::clock`]).
+     loose: VecDeque<(Loose, u64)>,
++    /// Transient images' memory for the next ones, the oldest first, at most [`TRANSIENTS`]: loose
++    /// once idle for [`IDLE_AGE_NANOS`], once the device is quiet, and for a call short of memory.
++    transients: VecDeque<Transient>,
+     /// The releases of imports freed on another thread than the block-maker, in an allocation's
+     /// own pass ([`free_idle_inline`]), for that thread to run: each counts as a release waiting
+     /// until it returned.
+@@ -2306,6 +2336,7 @@ impl Pool {
+                 allocations: Default::default(),
+                 owned: VecDeque::new(),
+                 loose: VecDeque::new(),
++                transients: VecDeque::new(),
+                 releases: VecDeque::new(),
+                 held: VecDeque::new(),
+                 handing_off_release: false,
+@@ -3740,6 +3771,59 @@ impl Pool {
+         self.wake(&mut state);
+     }
+ 
++    /// Keeps a transient image's memory for the next one: a driver may cache what it frees of
++    /// other memory but map lazily allocated memory anew each time, as Arm's does, for some 100 us
++    /// an image at a frame's pace.
++    ///
++    /// # Safety
++    ///
++    /// As [`give_back_loose`](Self::give_back_loose); `memory` is of `memory_type` and dedicated to
++    /// no image.
++    pub(crate) unsafe fn keep_transient(
++        &self,
++        memory: vk::DeviceMemory,
++        took: Took,
++        memory_type: u32,
++    ) {
++        let mut state = self.lock();
++        let at = self.clock();
++        state.transients.push_back(Transient {
++            memory,
++            took,
++            memory_type,
++            at,
++        });
++        if state.transients.len() > TRANSIENTS {
++            state.loosen_transients(|_, left| left > TRANSIENTS);
++        }
++        // The thread looks at the oldest when it is due: it need not wake for a later one.
++        if state.transients.len() == 1 || !state.loose.is_empty() {
++            self.wake(&mut state);
++        }
++    }
++
++    /// Kept memory ([`keep_transient`](Self::keep_transient)) of `memory_type` for a transient image
++    /// of `size` bytes. What it held is undefined, as a new allocation's is.
++    pub(crate) fn take_transient(
++        &self,
++        memory_type: u32,
++        size: u64,
++    ) -> Option<(vk::DeviceMemory, Took, u32)> {
++        let mut state = self.lock();
++        let kept = (state.transients.iter()).map(|kept| (kept.memory_type, kept.took.bytes));
++        let index = transient_for(kept, memory_type, size)?;
++        let kept = state.transients.remove(index)?;
++        Some((kept.memory, kept.took, kept.memory_type))
++    }
++
++    /// For the device tests: gives all kept memory up, so the next transient image allocates.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn give_up_transients(&self) {
++        let mut state = self.lock();
++        state.loosen_transients(|_, _| true);
++        self.wake(&mut state);
++    }
++
+     /// Wakes the block-maker thread to weigh what another part of the device made idle: a
+     /// preprocess region ([`crate::indirect`]), or a parameter ring block ([`crate::ring`]).
+     pub(crate) fn nudge(&self) {
+@@ -3816,6 +3900,25 @@ impl Pool {
+ }
+ 
+ impl State {
++    /// Gives the block-maker thread the oldest of the transient images' memory to free, while
++    /// `goes` of it and of how many are kept. It counts as given back from then on.
++    fn loosen_transients(&mut self, goes: impl Fn(&Transient, usize) -> bool) {
++        while let Some(kept) = self.transients.front() {
++            if !goes(kept, self.transients.len()) {
++                break;
++            }
++            let Some(Transient {
++                memory, took, at, ..
++            }) = self.transients.pop_front()
++            else {
++                break;
++            };
++            self.counters.rise(Gauge::ReleasesWaiting);
++            self.counters.given_back(took.bytes);
++            self.loose.push_back((Loose::Texture { memory, took }, at));
++        }
++    }
++
+     /// Moves the sum of `store`'s shares as one of its allocations goes from `out` to `in_`, and sets
+     /// the gauges that show it, with no walk of the allocations: its idle allocations' bytes and the
+     /// bytes of its long allocations that hold a block of a later take; the allocations that hold a
+@@ -4417,6 +4520,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         // moment was given back.
+         let mut polling = false;
+         let mut waiting: Option<u64> = None;
++        // Transient images' memory no image took for the idle age goes the same way.
++        state.loosen_transients(|kept, _| quiet || clock >= kept.at.saturating_add(IDLE_AGE_NANOS));
+         let moment = core.submit_calls.moment();
+         let full = core.counters.live(Gauge::UnfreedBytes) > MOMENT_BYTES
+             || state.owned.len() + state.loose.len() > MOMENT_PIECES;
+@@ -4487,6 +4592,12 @@ pub(crate) fn run(core: Arc<Core>) {
+                 events: None,
+             });
+         }
++        if let Some(oldest) = state.transients.front() {
++            wake = wake.min(Wake {
++                at: Some(oldest.at.saturating_add(IDLE_AGE_NANOS)),
++                events: None,
++            });
++        }
+         if polling {
+             wake = wake.min(Wake {
+                 at: Some(clock.saturating_add(BIND_POLL_NANOS)),
+@@ -4999,6 +5110,8 @@ fn given_back_step<'a>(
+     state: MutexGuard<'a, State>,
+     held: &mut bool,
+ ) -> (MutexGuard<'a, State>, bool) {
++    let mut state = state;
++    state.loosen_transients(|_, _| true);
+     let (mut state, freed) = loose_step(core, state);
+     if freed {
+         return (state, true);
+@@ -6426,6 +6539,7 @@ pub(crate) fn free_all(core: &mut Core) {
+     run_releases(core);
+     let (owned, loose): (Vec<Given>, Vec<Loose>) = {
+         let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);
++        state.loosen_transients(|_, _| true);
+         (
+             state.owned.drain(..).map(|(own, _)| own).collect(),
+             state.loose.drain(..).map(|(loose, _)| loose).collect(),
+@@ -6818,3 +6932,22 @@ mod dmabuf_fit_tests {
+         assert!(!dma_heap_memory_type_compatible(32, u32::MAX, u32::MAX));
+     }
+ }
++
++#[cfg(test)]
++mod transient_memory_tests {
++    use super::transient_for;
++
++    #[test]
++    fn a_transient_image_takes_the_shortest_kept_memory_that_holds_it() {
++        let kept = [(3, 400), (3, 100), (2, 100), (3, 120), (3, 100)];
++        let of = |memory_type, size| transient_for(kept.into_iter(), memory_type, size);
++        assert_eq!(of(3, 100), Some(4));
++        assert_eq!(of(3, 101), Some(3));
++        assert_eq!(of(2, 90), Some(2));
++        // 400 is more than twice 121, and not more than twice 200.
++        assert_eq!(of(3, 121), None);
++        assert_eq!(of(3, 200), Some(0));
++        assert_eq!(of(3, 401), None);
++        assert_eq!(of(1, 100), None);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 9ed841dad801dc6299e656b398a9923fa24eb2fd..23a3573cef69dc5c28f52330979f7a3458e2c3ad 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -249,6 +249,10 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
+             // SAFETY: the caller's contract: no work uses the memory, and its image is destroyed.
+             unsafe { core.pool.give_back_loose(loose) };
+         }
++        // SAFETY: as above.
++        Backing::Transient(memory, took, memory_type) => unsafe {
++            core.pool.keep_transient(memory, took, memory_type);
++        },
+         Backing::Import(memory, bytes) => {
+             // SAFETY: as above.
+             unsafe {
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index e6e693e1f7eb616c8051c482c02a7c28d49bd944..6793cacbe18d3c66da2e6e4c59f6a1012c7c5126 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -1133,6 +1133,56 @@ mod on_device {
+         });
+     }
+ 
++    #[test]
++    fn a_memoryless_texture_takes_the_memory_of_the_one_before_it() {
++        use crate::{LoadAction, RenderPassDescriptor, StoreAction};
++        use std::sync::atomic::Ordering;
++        use std::time::{Duration, Instant};
++
++        each_device(|name, _, device| {
++            let simulated = &device.core().stands.simulate_lazily_allocated;
++            simulated.store(true, Ordering::Relaxed);
++            let queue = device.new_command_queue(4).unwrap();
++            let mut d = target(StorageMode::Memoryless, 1);
++            (d.width, d.height) = (1170, 2532);
++            const FRAMES: u64 = 120;
++            // A frame each 60th of a second, first with the memory kept, then given up each time.
++            for kept in [true, false] {
++                let mut seen = std::collections::HashSet::new();
++                let mut nanos = 0;
++                for frame in 0..FRAMES {
++                    let next = Instant::now() + Duration::from_micros(16_667);
++                    let began = host_time();
++                    let texture = device.new_texture_for_views(&d).unwrap();
++                    // The first has none to take.
++                    nanos += if frame == 0 { 0 } else { host_time() - began };
++                    let Some(memory) = texture.transient_memory() else {
++                        return println!("transient memory: {name}: each image needs its own");
++                    };
++                    seen.insert(memory);
++                    let mut p = RenderPassDescriptor::default();
++                    p.color_attachments[0].texture = Some(texture);
++                    p.color_attachments[0].load_action = LoadAction::Clear;
++                    p.color_attachments[0].store_action = StoreAction::DontCare;
++                    let cmd = queue.command_buffer().unwrap();
++                    cmd.render_command_encoder(&p).unwrap().end_encoding();
++                    drop(p);
++                    ran(name, &cmd);
++                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
++                    if !kept {
++                        device.core().pool.give_up_transients();
++                    }
++                }
++                let (count, each) = (seen.len(), nanos / (FRAMES - 1) / 1000);
++                println!(
++                    "transient memory: {name}: kept {kept}: {count} handles, {each} us a texture"
++                );
++                // One may be in the GPU's or the reaper's hands as the next is made.
++                assert!(!kept || count <= 4, "{name}: {count} allocations");
++            }
++        });
++    }
++
+     #[test]
+     fn transient_memoryless_fetches_in_place_and_falls_back_past_bound_or_without_own_inputs() {
+         use crate::floor::DriverBug;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 529bd971a4fb8e41f6e7f986efe994f987f0f680..c9d200717eec722ce3901df8a23d7a885b7edec8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2685,6 +2685,10 @@ pub(crate) enum Backing {
+     Placed(Place),
+     /// An allocation of its own and what it took, counted in the textures' own bytes gauge.
+     Own(vk::DeviceMemory, Took),
++    /// Lazily allocated memory of a transient image, of this memory type and not dedicated to it:
++    /// the next transient image may take it ([`Pool::take_transient`](crate::memory::Pool)).
++    /// Counted as an allocation of its own is.
++    Transient(vk::DeviceMemory, Took, u32),
+     /// A place in a block the image holds: a heap's range ([`Device::new_heap_texture`]), or a
+     /// buffer's bytes ([`Buffer::new_texture`]).
+     InBlock,
+@@ -8710,6 +8714,16 @@ impl Parts {
+                 block.device_memory(),
+                 block.base() + place.offset,
+             )
++        } else if let Some((memory, took, memory_type)) = match bind {
++            Bind::Transient if !own => choose_lazily_allocated_memory_type(
++                bits,
++                effective_lazily_allocated(core),
++                core.device_local,
++            )
++            .and_then(|t| core.pool.take_transient(t, requirements.size)),
++            _ => None,
++        } {
++            (Backing::Transient(memory, took, memory_type), memory, 0)
+         } else {
+             let is_transient = matches!(bind, Bind::Transient);
+             let (memory_type, allowed) = if is_transient {
+@@ -8726,11 +8740,16 @@ impl Parts {
+                 // device-local type.
+                 (memory::local_first(bits, core.device_local), bits)
+             };
++            // A transient image's is not dedicated to it where the device does not require that, so
++            // that the next one can take it.
++            let reusable = is_transient && !own;
+             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+-            let allocate = vk::MemoryAllocateInfo::default()
++            let mut allocate = vk::MemoryAllocateInfo::default()
+                 .allocation_size(requirements.size)
+-                .memory_type_index(memory_type)
+-                .push_next(&mut dedicated);
++                .memory_type_index(memory_type);
++            if !reusable {
++                allocate = allocate.push_next(&mut dedicated);
++            }
+             // SAFETY: the type, and each a spill takes, is one the image's requirements allow, and
+             // the allocation its own. Its first type is device-local, or lazily allocated for a
+             // transient image, which never spills.
+@@ -8745,7 +8764,11 @@ impl Parts {
+                 )
+             }?;
+             took.texture_made(&core.counters);
+-            (Backing::Own(memory, took), memory, 0)
++            let backing = match reusable {
++                true => Backing::Transient(memory, took, memory_type),
++                false => Backing::Own(memory, took),
++            };
++            (backing, memory, 0)
+         };
+         self.backing = Some(backing);
+         // SAFETY: the place or allocation holds the image's size at its alignment, in memory of a
+@@ -8821,7 +8844,7 @@ impl Parts {
+                 device.destroy_image(image, None);
+             }
+             match self.backing {
+-                Some(Backing::Own(memory, took)) => {
++                Some(Backing::Own(memory, took) | Backing::Transient(memory, took, _)) => {
+                     device.free_memory(memory, None);
+                     took.texture_freed(&core.counters);
+                 }
+@@ -15932,6 +15955,15 @@ impl Texture {
+         })
+     }
+ 
++    /// The memory of a transient image that the next one may take, for the device tests.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn transient_memory(&self) -> Option<vk::DeviceMemory> {
++        match self.object().imaged().backing {
++            Backing::Transient(memory, ..) => Some(memory),
++            _ => None,
++        }
++    }
++
+     /// For the device tests: the image it shares, once a pass rendered it.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn transient_shared_image(&self) -> Option<vk::Image> {
