@@ -109,6 +109,7 @@ bool sensor_interval_of(Sensor, uint32_t*) { return false; }
 void sensor_interval(Sensor, uint32_t) {}
 }
 namespace trap {
+Sys resolve6(const uint64_t*) { return Sys::ok(6); }
 Sys resolve4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys dns4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }
@@ -517,6 +518,25 @@ static void test_nis_domain() {
   idroid::vm::g_guest_hi = old_hi;
 }
 
+static void test_resolve6() {
+  using namespace idroid;
+  const uint64_t old_hi = vm::g_guest_hi;
+  vm::g_guest_hi = UINT64_MAX;
+  trap::Ctx ctx{};
+  char key[] = "net.idroid.resolve6";
+  int mib[] = {0, 3}, oid = 0;
+  uint64_t len = sizeof oid;
+  uint64_t lookup[6] = {reinterpret_cast<uint64_t>(mib), 2, reinterpret_cast<uint64_t>(&oid),
+                        reinterpret_cast<uint64_t>(&len), reinterpret_cast<uint64_t>(key), sizeof key - 1};
+  check(!trap::sysctl(ctx, lookup).err && oid == trap::kResolve6Oid && len == sizeof oid,
+        "net.idroid.resolve6 has a dedicated OID");
+  uint64_t by_name[6] = {reinterpret_cast<uint64_t>(key), sizeof key - 1};
+  uint64_t by_oid[6] = {reinterpret_cast<uint64_t>(&oid), 1};
+  check(trap::sysctlbyname(ctx, by_name).v0 == 6 && trap::sysctl(ctx, by_oid).v0 == 6,
+        "both net.idroid.resolve6 paths dispatch to the IPv6 resolver");
+  vm::g_guest_hi = old_hi;
+}
+
 static void test_grade_cputype() {
   using namespace idroid;
   const uint64_t old_hi = vm::g_guest_hi;
@@ -821,6 +841,7 @@ int main() {
   check_guest_copy();
   check_procargs();
   check_name_and_format();
+  test_resolve6();
   test_grade_cputype();
   if (failures) return 1;
   printf("all sysctltest checks passed\n");

@@ -248,11 +248,24 @@ int main(void) {
   assert(parse_default_router(bad_rt, sizeof bad_rt, 4, en0_addr.sin_addr, &r) == 0);
   assert(r.s_addr == 0);
 
-  // 9. Offline (no AF_INET on en0) returns 0 even if NECP still reports routed (grace period).
+  // 9. Offline (no usable addresses on en0) returns 0 even if NECP still reports routed (grace period).
   g_ifaddrs = NULL;
   assert(read_lease(&lease, 4) == 0);
 
-  // 10. Transient sysctl failure returns -1 so the caller preserves the current service.
+  // 10. Only a usable IPv6 address keeps DNS without an IPv4 lease. IPv4 wins on dual stack.
+  struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6};
+  struct ifaddrs en6 = {.ifa_name = en0_name, .ifa_addr = (struct sockaddr*)&addr6};
+  g_ifaddrs = &en6;
+  assert(inet_pton(AF_INET6, "fe80::1", &addr6.sin6_addr) == 1);
+  assert(read_lease(&lease, 4) == 0);
+  assert(inet_pton(AF_INET6, "2001:db8::1", &addr6.sin6_addr) == 1);
+  g_sysctl_calls = 0;
+  assert(read_lease(&lease, 4) == 1 && !lease.addr.s_addr && !lease.router.s_addr);
+  assert(!g_sysctl_calls);
+  en6.ifa_next = &en0;
+  assert(read_lease(&lease, 4) == 1 && lease.addr.s_addr == ip4("10.20.30.40"));
+
+  // 11. Transient sysctl failure returns -1 so the caller preserves the current service.
   g_ifaddrs = &en0;
   g_sysctl_rc = -1;
   assert(read_lease(&lease, 4) == -1);
@@ -286,9 +299,11 @@ struct Lease { struct in_addr addr, mask, router; };
 struct DnsServers { size_t count; struct in_addr addrs[2]; };
 
 static CFDictionaryRef g_last_set;
+static CFArrayRef g_last_remove;
 static Boolean store_set(SCDynamicStoreRef store, CFDictionaryRef keys, CFArrayRef remove, CFArrayRef notify) {
   (void)store;
-  (void)remove;
+  if (g_last_remove) CFRelease(g_last_remove);
+  g_last_remove = remove ? (CFArrayRef)CFRetain(remove) : NULL;
   (void)notify;
   if (g_last_set) CFRelease(g_last_set);
   g_last_set = keys ? (CFDictionaryRef)CFRetain(keys) : NULL;
@@ -324,7 +339,19 @@ int main(void) {
   assert(CFDictionaryGetValue(ipv4, CFSTR("Router")) == NULL);
   assert(CFDictionaryGetValue(dns_dict, CFSTR("SupplementalMatchDomains")) != NULL);
 
-  if (g_last_set) CFRelease(g_last_set);
+  // IPv6-only en0 keeps a local-only DNS bridge while removing the stale IPv4 service.
+  struct Lease v6 = {0};
+  assert(publish(NULL, &v6, &dns) == 1 && g_last_set && g_last_remove);
+  assert(!CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4")));
+  assert(CFArrayGetCount(g_last_remove) == 1 &&
+         CFEqual(CFArrayGetValueAtIndex(g_last_remove, 0), CFSTR(SERVICE_KEY "IPv4")));
+  dns_dict = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "DNS"));
+  assert(dns_dict && CFDictionaryGetValue(dns_dict, CFSTR("SupplementalMatchDomains")));
+  CFArrayRef servers = CFDictionaryGetValue(dns_dict, CFSTR("ServerAddresses"));
+  assert(servers && CFArrayGetCount(servers) == 1 && CFEqual(CFArrayGetValueAtIndex(servers, 0), CFSTR("127.0.0.1")));
+
+  assert(publish(NULL, NULL, NULL) == 1 && !g_last_set && CFArrayGetCount(g_last_remove) == 2);
+  CFRelease(g_last_remove);
   return 0;
 }
 """

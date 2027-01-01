@@ -906,8 +906,10 @@ the app's network access:
 - A socket's low-water marks (`SO_SNDLOWAT`, `SO_RCVLOWAT`) are kept as XNU keeps them, at
   most the buffer's size. Linux refuses to set the send mark, which `Network.framework` sets to
   a datagram's size when the datagram would block, before it waits to send it again.
-- The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
-  `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
+- The optional `idroid-dns` daemon uses Android's resolver for A and AAAA lookups
+  through `net.idroid.resolve4` and `net.idroid.resolve6`. It sends the two families
+  independently to `Network.framework` on `com.apple.dnssd.service`, so a slow query
+  does not delay the other family. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
   libc lookup can be the first request. If the private UDP listener fails to start,
   the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
@@ -921,8 +923,10 @@ the app's network access:
   direct default route (cellular, 464XLAT CLAT, full-tunnel VPN) or an NECP-routed
   split-exclusion VPN, the daemon publishes `en0`'s own IPv4 address as `Router` so
   configd still elects `dev.idroid.en0` primary and builds a default DNS configuration;
-  it falls back to a supplemental root-domain resolver only when no route is present. It
-  checks the link, IPv4, DNS and proxy keys every 10 seconds, including after a configd
+  it falls back to a supplemental root-domain resolver without an IPv4 route. With only
+  a non-link-local unicast IPv6 address, it keeps the local resolver and removes any stale
+  IPv4 lease. This does not change NECP reachability or establish a primary service.
+  It checks the link, IPv4, DNS and proxy keys every 10 seconds, including after a configd
   restart. Proxy publication is independent of IPv4/DNS publication. The macOS daemon
   leaves proxy management to macOS.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
@@ -957,8 +961,10 @@ To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
 `/usr/local/bin/dnslookup example.com. 20`. The last argument delays the test by
 20 seconds for configd. With network access it should print an IPv4 address and
-`done`. It calls libc first, then checks the local DNS server's empty AAAA answer
-and malformed names. A standalone guest does not run the system daemons.
+`done`. To require an IPv6 answer, use a hostname with an AAAA record and append
+`6` after the delay. The test calls libc first, then checks the local DNS server's
+AAAA answer for `localhost.` and malformed names. A standalone guest does not run
+the system daemons.
 
 ## Host links (panel & audio)
 
@@ -1005,7 +1011,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/daemon/` | unified root guest daemon (`idroid-daemon`) for iOS, iPadOS, and tvOS: HTTP/WebSocket RPC API, Irisin RootHide/Rootless bootstrap management, and embedded DNS/location/cellular/installer bridges (`scripts/build-daemon.sh`) |
 | `guest/hooks/` | `launchdhook-idroid.dylib` and `SystemHook-idroid.dylib` for PID 1 / process-tree hook injection, RootHide loader links, and `kern.idroid.tweaks`-gated tweak loading (`scripts/build-hooks.sh`) |
-| `guest/dns/` | IPv4 DNS bridge (`idroid-dns-mac` standalone on macOS, embedded in `idroid-daemon` on iOS/tvOS; `scripts/build-dns.sh`) |
+| `guest/dns/` | IPv4 and IPv6 DNS bridge (`idroid-dns-mac` standalone on macOS, embedded in `idroid-daemon` on iOS/tvOS; `scripts/build-dns.sh`) |
 | `guest/gamepad/` | GameController HID feedback plugin (haptics, lights, sensors) (`scripts/build-gamepad.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
