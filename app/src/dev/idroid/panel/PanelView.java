@@ -105,11 +105,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final VisionPointer vision;
     private int visionFinger = -1;
     private boolean visionReading;  // guarded by lock, cleared by a manual pinch
-    private volatile boolean visionSceneStarted;
+    private volatile boolean visionSceneStarted;  // may uncover the panel, even after a timeout
     private volatile boolean visionCold;
     private View visionHint;
     private long visionFirstFrame, visionChromeAt;
     private final Runnable visionCheck = this::checkVisionScene;
+    private final Runnable visionProbe = this::probeVisionScene;
     /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
     private final PenState pen;
     /** pen.mouse() and pen.pencil(), read on every sample. */
@@ -474,6 +475,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onDetachedFromWindow() {
         removeCallbacks(visionCheck);
+        removeCallbacks(visionProbe);
         dismissVisionHint();
         if (remote != null) cancelTvRemote(true);
         cancelContacts(SystemClock.uptimeMillis() * 1000000L, true);
@@ -1840,6 +1842,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (splashStart == 0 && up(now)) {
             // The panel disappears several seconds before launchd finishes Power Off.
             // Replaying the intro here makes the shutdown look like another boot.
+            if (vision != null && !bootShown) postDelayed(visionProbe, 2000);
             if (!mac && !watch) bootShown = true;
             if (stats != null) stats.show(); else Kernel.shown();
         }
@@ -2264,9 +2267,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (vision != null) {
             cancelVisionInput();
             removeCallbacks(visionCheck);
+            removeCallbacks(visionProbe);
             if (connection != 0 && !visionSceneStarted) {
                 visionFirstFrame = visionChromeAt = 0;
                 post(visionCheck);
+            } else if (connection != 0) {
+                postDelayed(visionProbe, 2000);
             }
         }
         mouseHasLast = false;
@@ -2289,6 +2295,37 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // The ordinary panel client opts out of direct-display copies. Check the
+    // actual guest picture off the UI thread, at most three times per boot.
+    private void probeVisionScene() {
+        final BootStats boot;
+        final PanelLink source;
+        final long since;
+        boolean layer = DisplayLink.onScreen(this);
+        synchronized (lock) {
+            boot = stats;
+            source = link;
+            since = connectedAt;
+            if (!connected || failed || !panelOn || source == null || (!layer && frame == null)
+                    || !visionSceneStarted || splashStart != 0 || (!surfaceReady && externalHolder == null)
+                    || boot == null || boot != Kernel.stats || !boot.beginVisionProbe()) return;
+        }
+        java.io.File home = Device.VISION.home(getContext());
+        new Thread(() -> {
+            boolean visible = VisionScene.visible(home);
+            post(() -> {
+                boolean onScreen = DisplayLink.onScreen(this);
+                synchronized (lock) {
+                    if (!connected || failed || !panelOn || source != link || since != connectedAt
+                            || boot != stats || boot != Kernel.stats || splashStart != 0
+                            || (!surfaceReady && externalHolder == null) || (!onScreen && frame == null)) return;
+                    if (visible) boot.confirmVisionScene();
+                    else postDelayed(visionProbe, 5000);
+                }
+            });
+        }, "vision-scene").start();
+    }
+
     // Main thread, once per half second during startup only. SurfBoard
     // sometimes starts a session with no window open. Ask for Home once
     // after the chrome and compositor are running, never on a normal resume.
@@ -2303,8 +2340,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (visionFirstFrame == 0) visionFirstFrame = now;
             java.io.File dir = new java.io.File(Kernel.home(getContext()), ".ikernel-shm");
             java.io.File launcher = new java.io.File(dir, "vision-launcher");
-            // Custom programs and a missing marker must still show their frames.
-            if (launcher.isFile() || now - visionFirstFrame >= 30000) {
+            if (VisionScene.mayUncover(launcher.isFile(), now - visionFirstFrame)) {
                 visionSceneStarted = true;
                 // Backboard can be presenting black while the launcher
                 // compiles its first scene. Don't cover a fast guest or

@@ -40,6 +40,7 @@ package android.content;
 import android.content.pm.PackageManager;
 public class Context {
     public static final int MODE_PRIVATE = 0;
+    public Context getApplicationContext() { return this; }
     public SharedPreferences getSharedPreferences(String name, int mode) { return null; }
     public ContentResolver getContentResolver() { return new ContentResolver(); }
     public String getPackageName() { return "dev.idroid.panel"; }
@@ -170,10 +171,13 @@ final class BatteryPrompt {
 package dev.idroid.panel;
 import android.content.Context;
 enum Device {
-    PHONE, MAC;
+    PHONE, MAC, VISION;
     final long storageNeeded = 0L;
     final long storageNeededLocal = 0L;
-    static Device current(Context c) { return PHONE; }
+    static Device selected = PHONE;
+    static Device current(Context c) { return selected; }
+    java.io.File home(Context c) { return Kernel.home(c); }
+    boolean wifiBridge() { return false; }
     static Device[] listed() { return values(); }
     boolean installed(Context c) { return false; }
     boolean ios() { return this == PHONE; }
@@ -381,13 +385,13 @@ public class SetupPropertyTest {
 """
 
 
-def main_compile_check(setup_java: Path, driver_src: str) -> subprocess.CompletedProcess:
+def main_compile_check(setup_java: Path, driver_src: str, stubs=STUBS) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         src = root / "src"
         out = root / "out"
         out.mkdir()
-        for rel, body in STUBS.items():
+        for rel, body in stubs.items():
             p = src / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body, encoding="utf-8")
@@ -404,6 +408,7 @@ def main_compile_check(setup_java: Path, driver_src: str) -> subprocess.Complete
             return comp
         return subprocess.run(
             ["java", "-cp", str(out), "dev.idroid.panel.SetupPropertyTest"],
+            cwd=root,
             capture_output=True,
             text=True,
             timeout=15,

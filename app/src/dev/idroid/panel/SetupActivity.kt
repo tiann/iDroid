@@ -130,6 +130,7 @@ class SetupActivity : ScreenActivity() {
             s.hasFirmware && s.phantom == Setup.Phantom.ON -> Step.BACKGROUND
             bootRefused() -> Step.CHECK
             Setup.needsMacGuide(this) -> Step.READY
+            Setup.needsVisionGuide(this) && !Setup.needed(this) -> Step.READY
             else -> Step.WELCOME
         }
         super.onCreate(savedInstanceState)
@@ -1044,7 +1045,7 @@ class SetupActivity : ScreenActivity() {
             ),
             listOfNotNull(Section(tips).takeIf { tips.isNotEmpty() }),
             GuideAction(words(R.string.first_boot_start).toString(), seen.hasFirmware) {
-                Setup.markDone(this)
+                Setup.markDone(this, device)
                 openApp()
             },
             note = getString(R.string.vision_start_warning).takeIf { device == Device.VISION },

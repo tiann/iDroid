@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit;
 final class Setup {
     private static final String PREFS = "setup";
     private static final String DONE = "done", PHANTOM_ADB = "phantom-adb",
-            BATTERY_PROMPT_DISMISSED = "battery-prompt-dismissed";
+            VISION_WARNING_SEEN = "vision-warning-seen", BATTERY_PROMPT_DISMISSED = "battery-prompt-dismissed";
 
     /**
      * Free storage the whole installation needs, measured where the firmware goes: the
@@ -68,6 +68,12 @@ final class Setup {
         return Device.current(c) == Device.MAC && Kernel.hasFirmware(c) && !macGuideSeenFile(c).exists();
     }
 
+    /** Older versions could finish setup without showing the visionOS startup warning. */
+    static boolean needsVisionGuide(Context c) {
+        return Device.current(c) == Device.VISION && Kernel.hasFirmware(c)
+                && !prefs(c).getBoolean(VISION_WARNING_SEEN, false);
+    }
+
     /**
      * Should the app open the guide instead of booting? Not where a computer set the device
      * up (scripts/demo.sh, which leaves `setup-by-script` beside the root): it did what the
@@ -80,8 +86,10 @@ final class Setup {
         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
     }
 
-    static void markDone(Context c) {
-        prefs(c).edit().putBoolean(DONE, true).apply();
+    static void markDone(Context c, Device shown) {
+        SharedPreferences.Editor edit = prefs(c).edit().putBoolean(DONE, true);
+        if (shown == Device.VISION) edit.putBoolean(VISION_WARNING_SEEN, true);
+        edit.apply();
         if (Device.current(c) == Device.MAC) {
             try {
                 macGuideSeenFile(c).createNewFile();

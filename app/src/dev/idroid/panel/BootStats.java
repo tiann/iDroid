@@ -276,7 +276,23 @@ final class BootStats {
         if (ready < 0) ready = now;
     }
 
-    private boolean shown;
+    private boolean shown, visionScene;
+    private int visionProbes;
+
+    // Budget and result belong to the boot, not to a particular Activity or link.
+    synchronized boolean beginVisionProbe() {
+        if (!shown || visionScene || visionProbes >= 3 || ended()) return false;
+        ++visionProbes;
+        return true;
+    }
+
+    synchronized void confirmVisionScene() {
+        if (shown && !ended()) visionScene = true;
+    }
+
+    synchronized boolean visionSceneShown() {
+        return visionScene;
+    }
 
     /** The panel gave up its boot screen for this boot's iOS (PanelView). */
     synchronized void show() {

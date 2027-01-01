@@ -1778,11 +1778,11 @@ public class MainActivity extends Activity {
                     end.onFailure(failure.ran, false, failure.detail);
                     return;
                 }
-                if (Kernel.needsSetup(app)) {
+                Kernel.State state = Kernel.needsSetup(app) ? Kernel.State.NEEDS_SETUP : Kernel.boot(app);
+                if (state == Kernel.State.NEEDS_SETUP) {
                     runOnUiThread(() -> openSetup(startLink, generation));
                     return;
                 }
-                Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
                     BackgroundService.stop();
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
