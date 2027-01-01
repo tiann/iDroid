@@ -1,0 +1,446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wanhear <154573758+wanhear@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:30:14 +0800
+Subject: [PATCH] graphics: probe hardware sRGB views before taking display
+ colour shortcut
+
+On Adreno 840 (V@0842.37) an optimal BGRA8_UNORM image with a
+VkImageFormatListCreateInfo can return encoded bytes when sampled
+through its sRGB view. The 1:1 display path then encodes the same
+values again. A dark grey near 28 comes out near 93 under a warm
+display colour matrix. RGBA8 on the same device decoded correctly.
+
+Check an offscreen sRGB read and write before using the hardware path.
+Cache the decision per 8-bit format until device recovery, including
+when setup fails. Keep the existing LUT path for an unverified format.
+This leaves image creation and compression policy alone.
+
+Exercise both formats on Vulkan. A test that only preloads a negative
+cache entry would miss a probe that cannot read back ordinary textures.
+
+Upstream-Status: Pending
+Signed-off-by: wanhear <154573758+wanhear@users.noreply.github.com>
+---
+ .../src/core/platform/device.rs               |   6 +
+ .../src/rt_platform/device.rs                 |   4 +
+ crates/reims-vgpu/src/graphics/sink.rs        | 330 +++++++++++++++++-
+ 3 files changed, 339 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+index 21b54a4a0fcf6a0d5bf3631f4a8a15e089c0a486..64dacc4335fdbb63c8cd888fb37fb1b48a1d5bfe 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -528,4 +528,10 @@ pub trait GpuDevice<P: Platform>: Handle {
+     fn write_standalone_buffer(&self, _buffer: &P::Buffer, _data: &[u8]) -> bool {
+         false
+     }
++
++    /// Whether hardware sRGB sibling views (`UNORM` -> `SRGB`) should be verified with a one-time
++    /// GPU round-trip probe before enabling the hardware sRGB display colour shortcut.
++    fn needs_srgb_view_probe(&self) -> bool {
++        false
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index bb734ab074acd72877e60a82220a7cd2a9db670c..e15d4a603cd8bd4f08a3fe30e26f303eb1e0f391 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3003,6 +3003,10 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         })
+         .is_some()
+     }
++
++    fn needs_srgb_view_probe(&self) -> bool {
++        true
++    }
+ }
+ 
+ /// What the read and the write of a standalone buffer name their refusals by (no selector of
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 3be4d37c99319deb677bd31f312dbdced1d9e606..c3133f40f3ac65e5c38eb6d1eb61a3771cb46d53 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -214,7 +214,7 @@ use reims_vgpu_vulkan::core::platform::os::vm::HostVm as _;
+ use reims_vgpu_vulkan::core::platform::render::{RenderCmd, RenderEncoder as _};
+ use reims_vgpu_vulkan::core::platform::resource::Texture as _;
+ use reims_vgpu_vulkan::core::platform::types::{
+-    CommandBufferStatus, MtlOrigin, MtlRegion, MtlSize,
++    ClearColor, CommandBufferStatus, MtlOrigin, MtlRegion, MtlSize,
+ };
+ use reims_vgpu_vulkan::core::platform::values::{
+     AttachmentDesc, PagesAccess, RenderPassDesc, TextureDesc,
+@@ -268,6 +268,41 @@ const LOAD_ACTION_DONT_CARE: u32 = 0;
+ const LOAD_ACTION_LOAD: u32 = 1;
+ /// `MTLLoadActionClear`.
+ const LOAD_ACTION_CLEAR: u32 = 2;
++/// Edge length in texels of the offscreen sRGB view verification probe.
++/// Must be large enough for GPU tile compression (such as Adreno UBWC) to engage.
++const SRGB_PROBE_DIM: u64 = 64;
++/// Row pitch in bytes for copying out each 64×64 probe target.
++const SRGB_PROBE_BYTES_PER_ROW: u64 = SRGB_PROBE_DIM * 4;
++/// Stride in bytes reserved per 64-row copy region in the probe readback buffer.
++const SRGB_PROBE_PASS_BYTES: u64 = SRGB_PROBE_BYTES_PER_ROW * SRGB_PROBE_DIM;
++/// Unorm channel byte written verbatim to the probe source (`0x80` = 128).
++const SRGB_PROBE_INPUT_BYTE: u8 = 0x80;
++/// Acceptable hardware sRGB-to-linear decode range for `0x80` (`~0.21586 * 255 ≈ 55`).
++const SRGB_PROBE_LINEAR_MIN: u8 = 45;
++const SRGB_PROBE_LINEAR_MAX: u8 = 65;
++/// Acceptable linear-to-sRGB re-encode range back near `0x80` (128).
++const SRGB_PROBE_ENCODED_MIN: u8 = 118;
++const SRGB_PROBE_ENCODED_MAX: u8 = 138;
++
++/// Maps an 8-bit colour format to its probe cache slot (`[BGRA8, RGBA8]`) and unorm base format.
++fn srgb_probe_slot(pixel_format: u64) -> Option<(usize, u64)> {
++    match pixel_format {
++        80 | 81 => Some((0, 80)),
++        70 | 71 => Some((1, 70)),
++        _ => None,
++    }
++}
++
++/// Verifies that hardware sRGB sampling decoded `0x80` to linear (`~55`) and hardware sRGB
++/// attachment encoding converted that linear sample back near `0x80` (`~128`).
++fn srgb_probe_pixels_ok(decoded: [u8; 4], encoded: [u8; 4]) -> bool {
++    decoded[..3]
++        .iter()
++        .all(|&b| (SRGB_PROBE_LINEAR_MIN..=SRGB_PROBE_LINEAR_MAX).contains(&b))
++        && encoded[..3]
++            .iter()
++            .all(|&b| (SRGB_PROBE_ENCODED_MIN..=SRGB_PROBE_ENCODED_MAX).contains(&b))
++}
+ 
+ /// Whether drawing a presented surface of `frame` texels into a `drawable`-sized target at
+ /// `place` maps each fragment 1:1 to a single source texel center without scaling. Hardware sRGB
+@@ -345,6 +380,8 @@ pub(crate) struct ScanoutDraw<P: Platform> {
+     color_buffers: Mutex<Option<((u64, bool), ColorBuffers<P>)>>,
+     /// Cached result of [`DisplayColor::is_linear_srgb_matrix`] for `changes`.
+     color_linear_srgb: Mutex<Option<(u64, Option<Arc<DisplayColor>>)>>,
++    /// Cached per-base-format outcome of [`Self::probe_srgb_view_roundtrip`]: `[BGRA8, RGBA8]`.
++    srgb_view_ok: Mutex<[Option<bool>; 2]>,
+     /// The colour's table last drawn (the module doc).
+     color_table: Mutex<Option<ColorTable<P>>>,
+     /// The ramps the tables are drawn from, by pixel format, made at their first use.
+@@ -950,6 +987,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             converter: Kept::new(),
+             color_buffers: Mutex::default(),
+             color_linear_srgb: Mutex::default(),
++            srgb_view_ok: Mutex::new([None, None]),
+             color_table: Mutex::new(None),
+             ramps: Mutex::default(),
+             cursor: Mutex::new(CursorPass::cursor()),
+@@ -985,6 +1023,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         self.converter.forget();
+         *self.color_buffers.lock() = None;
+         *self.color_linear_srgb.lock() = None;
++        *self.srgb_view_ok.lock() = [None, None];
+         *self.color_table.lock() = None;
+         self.ramps.lock().clear();
+         if let Some(import) = self.import.lock().as_mut() {
+@@ -1655,6 +1694,10 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                     .flatten()
+             });
+             let srgb = matrix.as_ref().and_then(|matrix| {
++                self.srgb_view_supported(surface.pixel_format())
++                    .then_some(())?;
++                self.srgb_view_supported(texture.pixel_format())
++                    .then_some(())?;
+                 Some((
+                     matrix,
+                     view.srgb_of(&surface)?,
+@@ -1761,6 +1804,165 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         Some(command_buffer)
+     }
+ 
++    /// Whether hardware sRGB views for `pixel_format`'s base format actually apply the transfer
++    /// curves on this device; runs a one-time offscreen 64×64 GPU round-trip probe when needed.
++    fn srgb_view_supported(&self, pixel_format: u64) -> bool {
++        let Some((slot, base_format)) = srgb_probe_slot(pixel_format) else {
++            return false;
++        };
++        if let Some(ok) = self.srgb_view_ok.lock()[slot] {
++            return ok;
++        }
++        if !self.device.needs_srgb_view_probe() {
++            return true;
++        }
++        // A refused allocation or view must not turn the probe into work on every frame.
++        // Device recovery clears this decision along with the display's other cached state.
++        let ok = self.probe_srgb_view_roundtrip(base_format).unwrap_or_else(|| {
++            log::warn!(
++                "sRGB view probe could not complete for format {base_format}, using display LUTs"
++            );
++            false
++        });
++        self.srgb_view_ok.lock()[slot] = Some(ok);
++        ok
++    }
++
++    /// Runs a 64×64 GPU round-trip verifying both sRGB view read decoding and sRGB view write
++    /// encoding for `base_format`. `None` when the probe cannot complete.
++    fn probe_srgb_view_roundtrip(&self, base_format: u64) -> Option<bool> {
++        let srgb_format = super::srgb_view_format(base_format)?;
++        let make_tex = || {
++            let desc = self.platform.texture_descriptor(&TextureDesc {
++                pixel_format: base_format,
++                width: SRGB_PROBE_DIM,
++                height: SRGB_PROBE_DIM,
++                usage: TABLE_USAGE,
++                resource_options: Some(PRIVATE),
++                ..TextureDesc::default()
++            });
++            self.device.new_texture(&desc)
++        };
++        let src = make_tex()?;
++        let dst_linear = make_tex()?;
++        let dst_encoded = make_tex()?;
++        let src_srgb = src.new_texture_view(srgb_format)?;
++        // Both are ordinary textures. Only a mutable swapchain image supplies
++        // srgb_drawable_view(), so asking for one here would always abort the probe.
++        let dst_srgb = dst_encoded.new_texture_view(srgb_format)?;
++        let readback_len = SRGB_PROBE_PASS_BYTES * 2;
++        let readback = self.device.new_buffer_of_length(readback_len, 0)?;
++
++        let converter = self.converter()?;
++        let pipe_linear = converter.pipeline(&self.device, Drawn::Frame, base_format)?;
++        let pipe_srgb = converter.pipeline(&self.device, Drawn::Frame, dst_srgb.pixel_format())?;
++        let command_buffer = self.queue.command_buffer()?;
++
++        let channel = f64::from(SRGB_PROBE_INPUT_BYTE) / 255.0;
++        let pass1 = RenderPassDesc::of_color(AttachmentDesc {
++            load_action: LOAD_ACTION_CLEAR,
++            clear: ClearColor {
++                red: channel,
++                green: channel,
++                blue: channel,
++                alpha: 1.0,
++            },
++            ..AttachmentDesc::color(&src)
++        });
++        let enc1 = command_buffer.render_encoder(&pass1)?;
++        let mut recorded = Encoded::RECORDED;
++        fold(&mut recorded, enc1.encode(RenderCmd::EndEncoding));
++
++        let probe_place = ImagePlace::from(PixelRect {
++            x: 0,
++            y: 0,
++            width: SRGB_PROBE_DIM,
++            height: SRGB_PROBE_DIM,
++        });
++        self.strip_pass(
++            &command_buffer,
++            &dst_linear,
++            probe_place,
++            Strip {
++                converter: &converter,
++                pipeline: &pipe_linear,
++                binds: vec![RenderCmd::SetFragmentTexture {
++                    texture: Some(&src_srgb),
++                    index: 0,
++                }],
++            },
++            &mut recorded,
++        )?;
++        self.strip_pass(
++            &command_buffer,
++            &dst_srgb,
++            probe_place,
++            Strip {
++                converter: &converter,
++                pipeline: &pipe_srgb,
++                binds: vec![RenderCmd::SetFragmentTexture {
++                    texture: Some(&dst_linear),
++                    index: 0,
++                }],
++            },
++            &mut recorded,
++        )?;
++
++        let blit = command_buffer.blit_encoder()?;
++        let blit = Open::new(blit, end_blit::<P>);
++        for (tex, offset) in [(&dst_linear, 0), (&dst_encoded, SRGB_PROBE_PASS_BYTES)] {
++            fold(
++                &mut recorded,
++                blit.get().encode(BlitCmd::CopyTextureToBuffer {
++                    source_texture: Some(tex),
++                    source_slice: 0,
++                    source_level: 0,
++                    source_origin: MtlOrigin::new(0, 0, 0),
++                    source_size: MtlSize::new(SRGB_PROBE_DIM, SRGB_PROBE_DIM, 1),
++                    destination_buffer: Some(&readback),
++                    destination_offset: offset,
++                    destination_bytes_per_row: SRGB_PROBE_BYTES_PER_ROW,
++                    destination_bytes_per_image: SRGB_PROBE_PASS_BYTES,
++                    options: None,
++                }),
++            );
++        }
++        blit.end();
++        if !recorded.recorded() {
++            return None;
++        }
++        command_buffer.commit().ok()?;
++        command_buffer.wait_until_completed();
++        if command_buffer.status() != CommandBufferStatus::COMPLETED {
++            return None;
++        }
++
++        let contents: *const u8 = readback.contents().as_ptr();
++        if contents.is_null() {
++            return None;
++        }
++        let total = usize::try_from(readback_len).ok()?;
++        // SAFETY: `readback` holds `total` shared bytes mapped while alive, and the completed
++        // command buffer finished writing before `wait_until_completed` returned.
++        let bytes = unsafe { std::slice::from_raw_parts(contents, total) };
++        let px_offset =
++            usize::try_from((SRGB_PROBE_DIM / 2) * (SRGB_PROBE_BYTES_PER_ROW + 4)).ok()?;
++        let pass_bytes = usize::try_from(SRGB_PROBE_PASS_BYTES).ok()?;
++        let decoded: [u8; 4] = bytes.get(px_offset..px_offset + 4)?.try_into().ok()?;
++        let encoded: [u8; 4] = bytes
++            .get(pass_bytes + px_offset..pass_bytes + px_offset + 4)?
++            .try_into()
++            .ok()?;
++        let ok = srgb_probe_pixels_ok(decoded, encoded);
++        if !ok {
++            log::warn!(
++                "hardware sRGB display shortcut disabled for pixel format {base_format}: \
++                 probe decoded={decoded:?}, encoded={encoded:?}, falling back to LUT path"
++            );
++        }
++        Some(ok)
++    }
++
+     /// Cache the matrix without the transfer tables while hardware applies the sRGB curves.
+     fn linear_srgb_matrix(
+         &self,
+@@ -5702,4 +5904,130 @@ mod tests {
+         });
+         assert!(!texel_aligned_1to1(frame, (1170, 2544), clamped));
+     }
++
++    #[test]
++    fn on_vulkan_the_srgb_probe_reads_back_both_formats() {
++        let platform = crate::rt_test_end::platform();
++        crate::entry::run(|| {
++            let region = Arc::new(crate::platform::test_region(
++                &*platform,
++                reims_vgpu_graphics::REGION_SIZE as usize,
++            ));
++            let shown = Arc::new(Shown::default());
++            let presented = Arc::new(Presented::default());
++            let draw =
++                ScanoutDraw::new(Arc::clone(&platform), &region, &shown, &presented).unwrap();
++            for (slot, format) in [80, 70].into_iter().enumerate() {
++                // A broken transfer curve is a valid result. A missing readback is not.
++                let ok = draw
++                    .probe_srgb_view_roundtrip(format)
++                    .expect("sRGB readback");
++                assert_eq!(draw.srgb_view_supported(format), ok);
++                assert_eq!(draw.srgb_view_ok.lock()[slot], Some(ok));
++                assert_eq!(draw.srgb_view_supported(format + 1), ok);
++            }
++        });
++    }
++
++    #[test]
++    fn srgb_probe_threshold_accepts_roundtrip_and_rejects_unconverted_bytes() {
++        assert!(srgb_probe_pixels_ok(
++            [55, 55, 55, 255],
++            [128, 128, 128, 255]
++        ));
++        // Undecoded source view on Adreno 840: linear target retains 128 and sRGB target over-encodes.
++        assert!(!srgb_probe_pixels_ok(
++            [128, 128, 128, 255],
++            [188, 188, 188, 255]
++        ));
++        // Unencoded sRGB write target: encoded stays near linear 55.
++        assert!(!srgb_probe_pixels_ok([55, 55, 55, 255], [55, 55, 55, 255]));
++        // Zeroed / cancelled readback fails safely.
++        assert!(!srgb_probe_pixels_ok([0, 0, 0, 255], [0, 0, 0, 255]));
++    }
++
++    #[test]
++    fn disabled_srgb_view_falls_back_to_lut_without_allocating_srgb_views() {
++        let (platform, draw, presented, drawable) = rig();
++        let surface = texture(&draw, 80);
++        let view = Arc::<ShownView<FakePlatform>>::default();
++        *presented.texture.lock() = Some(ShownTexture {
++            texture: surface,
++            view,
++            hold: Arc::new(DisplayHold {
++                span: None,
++                answers: Mutex::default(),
++                queued: false,
++                stamps: Default::default(),
++                handed: Default::default(),
++            }),
++        });
++        let srgb_lut = |len: usize, f: fn(f64) -> f64| -> Table {
++            Arc::from(
++                (0..len)
++                    .map(|k| {
++                        let denom = f64::from(u32::try_from(len - 1).unwrap());
++                        let y = f(f64::from(u32::try_from(k).unwrap()) / denom);
++                        #[expect(clippy::as_conversions, reason = "test LUT scalar cast")]
++                        let y = y as f32;
++                        [y, y, y, 0.0]
++                    })
++                    .collect::<Vec<_>>(),
++            )
++        };
++        let mut stages: [Option<Table>; 4] = Default::default();
++        stages[usize::try_from(RGFX_COLOR_PRE_GAMMA).unwrap()] = Some(srgb_lut(256, |x| {
++            if x <= 0.04045 {
++                x / 12.92
++            } else {
++                ((x + 0.055) / 1.055).powf(2.4)
++            }
++        }));
++        stages[usize::try_from(RGFX_COLOR_MATRIX).unwrap()] = Some(Arc::from(vec![
++            [0.9, 0.05, 0.05, 0.0],
++            [0.0, 0.85, 0.0, 0.0],
++            [0.0, 0.0, 0.7, 0.0],
++        ]));
++        stages[usize::try_from(RGFX_COLOR_POST_GAMMA).unwrap()] = Some(srgb_lut(1024, |x| {
++            if x <= 0.0031308 {
++                12.92 * x
++            } else {
++                1.055 * x.powf(1.0 / 2.4) - 0.055
++            }
++        }));
++        assert!(
++            DisplayColor {
++                stages: stages.clone()
++            }
++            .is_linear_srgb_matrix()
++        );
++        set_color(&presented, 1, stages);
++        *draw.srgb_view_ok.lock() = [Some(false), Some(false)];
++        draw.without_tables();
++
++        let mark = platform.call_log().mark();
++        let (cb, presents) = draw
++            .encode(&drawable, WHOLE, None, None)
++            .expect("LUT fallback draw");
++        presents.after(&cb);
++        no_catch(cb.commit());
++        assert_eq!(committed(&platform, 1), [cb.id()]);
++        assert!(platform.world().complete(
++            cb.id(),
++            CommandBufferStatus::COMPLETED,
++            None,
++            CompleteOn::Thread
++        ));
++        assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
++
++        let made_srgb_view = platform
++            .call_log()
++            .since(mark)
++            .iter()
++            .any(|c| c.sel == NEW_VIEW && c.args.first().and_then(|a| a.as_u64()) == Some(81));
++        assert!(
++            !made_srgb_view,
++            "sRGB view must not be allocated when probe failed"
++        );
++    }
+ }
