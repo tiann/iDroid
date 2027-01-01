@@ -19,7 +19,6 @@ final class VisionScene {
     // A separate, read-only panel client gets the current guest front buffer even
     // when Vulkan presents directly. Never count the Android splash, hint or cursor.
     static boolean visible(File home) {
-        if (!new File(home, ".ikernel-shm/vision-launcher").isFile()) return false;
         try (HostSocket socket = HostSocket.connect(new File(home, "panel.sock"))) {
             socket.setSoTimeout(1500);
             return picture(socket.getInputStream());

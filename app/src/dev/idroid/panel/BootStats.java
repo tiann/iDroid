@@ -278,10 +278,22 @@ final class BootStats {
 
     private boolean shown, visionScene;
     private int visionProbes;
+    private long visionWaitStart = -1;
 
-    // Budget and result belong to the boot, not to a particular Activity or link.
+    // A reconnect keeps both the wait window and the remaining picture reads.
+    synchronized boolean canProbeVisionScene() {
+        return shown && !visionScene && visionProbes < 3 && !ended();
+    }
+
+    // Bound polling for a missing launcher. A later reconnect can still find it.
+    synchronized boolean waitForVisionLauncher(long now) {
+        if (!canProbeVisionScene()) return false;
+        if (visionWaitStart < 0) visionWaitStart = now;
+        return now - visionWaitStart < 60_000;
+    }
+
     synchronized boolean beginVisionProbe() {
-        if (!shown || visionScene || visionProbes >= 3 || ended()) return false;
+        if (!canProbeVisionScene()) return false;
         ++visionProbes;
         return true;
     }

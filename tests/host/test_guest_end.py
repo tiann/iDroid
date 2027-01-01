@@ -53,7 +53,8 @@ STUBS = {
         }""",
     "android/os/SystemClock.java": """package android.os;
         public class SystemClock {
-            public static long elapsedRealtime() { return System.nanoTime() / 1000000; }
+            public static volatile long now = -1;
+            public static long elapsedRealtime() { return now >= 0 ? now : System.nanoTime() / 1000000; }
             public static volatile boolean held;  // a watcher between two looks
             public static void sleep(long ms) {
                 try { do Thread.sleep(Math.min(ms, 5)); while (held); } catch (InterruptedException e) { throw new AssertionError(e); }
@@ -77,7 +78,8 @@ STUBS = {
         }
         class HostSocket implements java.io.Closeable {
             static byte[] reply;
-            static HostSocket connect(java.io.File path) { return new HostSocket(); }
+            static int opens;
+            static HostSocket connect(java.io.File path) { opens++; return new HostSocket(); }
             void setSoTimeout(int millis) {}
             java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(reply); }
             public void close() {}
@@ -226,16 +228,35 @@ final class Kernel {
         static class DisplayLink { static boolean onScreen(Panel p) { return true; } }
         Context getContext() { return new Context(); }
         void post(Runnable r) { callbacks.add(r); }
-        void postDelayed(Runnable r, long delay) {}
+        Runnable retry;
+        void postDelayed(Runnable r, long delay) {
+            check(retry == null && delay == 5000, "unexpected launcher poll");
+            retry = r;
+        }
         __PROBE__
 
+        void poll() {
+            Runnable next = retry;
+            retry = null;
+            if (next == null) probeVisionScene();
+            else {
+                SystemClock.now += 5000;
+                next.run();
+            }
+        }
+
         void reply(byte[] packet, boolean stale) {
+            reply(packet, () -> { if (stale) connectedAt++; });
+        }
+
+        void reply(byte[] packet, Runnable beforeDelivery) {
             HostSocket.reply = packet;
-            probeVisionScene();
+            poll();
+            if (retry != null) return;  // launcher absent, no scanout worker
             try {
                 Runnable done = callbacks.poll(5, java.util.concurrent.TimeUnit.SECONDS);
                 check(done != null, "panel probe never finished");
-                if (stale) connectedAt++;
+                beforeDelivery.run();
                 done.run();
             } catch (InterruptedException e) { throw new AssertionError(e); }
         }
@@ -400,7 +421,54 @@ final class Kernel {
             stats.show();
             new Panel().reply(scene, false);  // timeout, no launcher
         }, "saved", "kill true false", "await", "did not start, host (137) · lost");
-        mark(launcher, "");
+        // Missing launcher checks stop when the boot ends or their minute expires.
+        SystemClock.now = 31_000;
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            panel.poll();
+            check(panel.retry != null, "missing launcher not checked again");
+            stats.failed = true;
+            panel.poll();
+            check(panel.retry == null && HostSocket.opens == 0, "polling an ended boot");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            for (int i = 0; i < 12; i++) {
+                panel.poll();
+                check(panel.retry != null && HostSocket.opens == 0, "launcher miss consumed a frame probe");
+            }
+            panel.poll();
+            check(panel.retry == null && HostSocket.opens == 0, "unbounded launcher polling");
+            stats.resume(SystemClock.now, 100);
+            Panel resumed = new Panel();
+            resumed.poll();
+            check(resumed.retry == null, "reconnect reset the launcher deadline");
+            mark(launcher, "");
+            new Panel().reply(scene, false);
+            check(stats.visionSceneShown(), "reconnect after the deadline ignored a running launcher");
+        }, "saved", "shutdown, the companion too", "await", "restarted");
+        displayRecovery.clear();
+        Files.delete(launcher.toPath());
+
+        // The splash timeout can precede the launcher by more than three poll intervals.
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            int before = HostSocket.opens;
+            for (int i = 0; i < 5; i++) {
+                panel.poll();
+                check(panel.retry != null && HostSocket.opens == before, "waiting opened a panel socket");
+            }
+            mark(launcher, "");
+            panel.reply(picture(false), false);
+            panel.reply(picture(false), false);
+            check(!stats.visionSceneShown() && panel.retry != null, "black frames confirmed a scene");
+            panel.reply(scene, false);
+            check(HostSocket.opens == before + 3 && stats.visionSceneShown(), "late launcher lost third picture");
+        }, "saved", "shutdown, the companion too", "await", "restarted");
+        displayRecovery.clear();
         check(VisionScene.mayUncover(true, 0), "launcher did not uncover the panel");
         byte[] flat = scene.clone();
         java.util.Arrays.fill(flat, 48, flat.length, (byte) 255);
@@ -416,6 +484,34 @@ final class Kernel {
             panel.reply(java.util.Arrays.copyOf(scene, scene.length - 1), false);  // short read
             panel.reply(scene, true);  // previous panel connection
             check(!stats.beginVisionProbe(), "unbounded scanout reads");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        // Reconnecting after two black pictures leaves just one read for this boot.
+        display(marker, () -> {
+            stats.show();
+            int before = HostSocket.opens;
+            Panel panel = new Panel();
+            panel.reply(picture(false), false);
+            panel.reply(picture(false), false);
+            stats.resume(SystemClock.now, 100);
+            Panel resumed = new Panel();
+            resumed.reply(picture(false), false);
+            check(HostSocket.opens == before + 3 && resumed.retry == null && !stats.beginVisionProbe(),
+                    "third black picture allowed another read");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        // A picture delivered after the boot ended or was replaced cannot authorize recovery.
+        display(marker, () -> {
+            stats.show();
+            new Panel().reply(scene, () -> stats.failed = true);
+            check(!stats.visionSceneShown(), "ended boot accepted a late picture");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        display(marker, () -> {
+            BootStats old = stats;
+            old.show();
+            new Panel().reply(scene, () -> {
+                stats = new BootStats(SystemClock.now, 0);
+                stats.show();
+            });
+            check(!old.visionSceneShown() && !stats.visionSceneShown(), "stale picture survived a new boot");
         }, "saved", "kill true false", "await", "did not start, host (137) · lost");
         // The same protection holds when the panel has gone into the background.
         onEnd = null;

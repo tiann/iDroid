@@ -224,6 +224,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (fresh || stats != boot) {
                 bootShown = false;
                 if (vision != null) {
+                    removeCallbacks(visionProbe);
                     visionSceneStarted = false;
                     visionCold = fresh;
                 }
@@ -500,6 +501,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         status = line;
         statusDetail = detail;
         failed = true;  // the layer stays the guest's: failed hides it in draw and placeLayer
+        if (vision != null) removeCallbacks(visionProbe);
         draw();
     }
 
@@ -2308,9 +2310,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             since = connectedAt;
             if (!connected || failed || !panelOn || source == null || (!layer && frame == null)
                     || !visionSceneStarted || splashStart != 0 || (!surfaceReady && externalHolder == null)
-                    || boot == null || boot != Kernel.stats || !boot.beginVisionProbe()) return;
+                    || boot == null || boot != Kernel.stats || !boot.canProbeVisionScene()) return;
         }
         java.io.File home = Device.VISION.home(getContext());
+        // The splash can time out well before RealityLauncher starts. Only
+        // reserve a picture read once its per-boot marker actually exists.
+        if (!new java.io.File(home, ".ikernel-shm/vision-launcher").isFile()) {
+            if (boot.waitForVisionLauncher(SystemClock.elapsedRealtime())) postDelayed(visionProbe, 5000);
+            return;
+        }
+        if (!boot.beginVisionProbe()) return;
         new Thread(() -> {
             boolean visible = VisionScene.visible(home);
             post(() -> {
@@ -2320,7 +2329,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             || boot != stats || boot != Kernel.stats || splashStart != 0
                             || (!surfaceReady && externalHolder == null) || (!onScreen && frame == null)) return;
                     if (visible) boot.confirmVisionScene();
-                    else postDelayed(visionProbe, 5000);
+                    else if (boot.canProbeVisionScene()) postDelayed(visionProbe, 5000);
                 }
             });
         }, "vision-scene").start();
