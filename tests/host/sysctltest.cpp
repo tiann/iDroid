@@ -487,6 +487,26 @@ static void test_hw_packages() {
   idroid::vm::g_guest_hi = old_hi;
 }
 
+// Darwin getdomainname(3) uses the numeric MIB even when no NIS domain is set.
+static void test_nis_domain() {
+  using namespace idroid::trap;
+  const uint64_t old_hi = idroid::vm::g_guest_hi;
+  idroid::vm::g_guest_hi = UINT64_MAX;
+  constexpr char name[] = "kern.nisdomainname";
+  const int mib[] = {1, 22};
+  const Entry* e = by_oid(mib, 2);
+  check(e && e == by_name(name, sizeof name - 1), "NIS domain resolves by name and MIB");
+  uint64_t len = 0;
+  check(e && !read_value(*e, 0, reinterpret_cast<uint64_t>(&len)).err && len == 1,
+        "empty NIS domain needs one byte");
+  char buf[2] = {'x', 'y'};
+  len = sizeof buf;
+  check(e && !read_value(*e, reinterpret_cast<uint64_t>(buf), reinterpret_cast<uint64_t>(&len)).err &&
+            len == 1 && buf[0] == 0 && buf[1] == 'y',
+        "empty NIS domain writes just the terminator");
+  idroid::vm::g_guest_hi = old_hi;
+}
+
 static void test_grade_cputype() {
   using namespace idroid;
   const uint64_t old_hi = vm::g_guest_hi;
@@ -681,6 +701,7 @@ int main() {
   test_hw_optional_features();
   test_read_only_system_volume();
   test_hw_packages();
+  test_nis_domain();
   test_dyn_table_full_and_null_deref();
   auto make_copy_in = [](GuestMem* m) {
     return [m](void* dst, uint64_t src, size_t n) -> bool {
