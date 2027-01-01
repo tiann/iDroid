@@ -43,6 +43,9 @@ public class BluetoothAdapter {
     public static final String ACTION_STATE_CHANGED = "android.bluetooth.adapter.action.STATE_CHANGED";
     public static final String ACTION_REQUEST_DISCOVERABLE = "android.bluetooth.adapter.action.REQUEST_DISCOVERABLE";
     public static final String EXTRA_DISCOVERABLE_DURATION = "android.bluetooth.adapter.extra.DISCOVERABLE_DURATION";
+    public static final String EXTRA_CONNECTION_STATE = "android.bluetooth.adapter.extra.CONNECTION_STATE";
+    public static final int STATE_DISCONNECTED = 0;
+    public static final int STATE_DISCONNECTING = 3;
     public static final int SCAN_MODE_CONNECTABLE = 21;
     public static final int SCAN_MODE_CONNECTABLE_DISCOVERABLE = 23;
     public int cancelDiscoveryCalls;
@@ -87,6 +90,7 @@ public class BluetoothDevice {
     public static final String EXTRA_BOND_STATE = "android.bluetooth.device.extra.BOND_STATE";
     public static final int DEVICE_TYPE_UNKNOWN = 0;
     public static final int DEVICE_TYPE_CLASSIC = 1;
+    public static final int DEVICE_TYPE_LE = 2;
     public static final int DEVICE_TYPE_DUAL = 3;
     public static final int TRANSPORT_AUTO = 0;
     public static final int TRANSPORT_BREDR = 1;
@@ -120,6 +124,8 @@ public interface BluetoothProfile {
     int GATT = 7;
     int GATT_SERVER = 8;
     int STATE_DISCONNECTED = 0;
+    int STATE_CONNECTING = 1;
+    int STATE_DISCONNECTING = 3;
     int STATE_CONNECTED = 2;
 }
 """,
@@ -168,6 +174,7 @@ public class Context {
     public int checkSelfPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
     public <T> T getSystemService(Class<T> cls) {
         if (cls == BluetoothManager.class) return (T) new BluetoothManager();
+        if (cls == android.media.AudioManager.class) return (T) new android.media.AudioManager();
         return null;
     }
 }
@@ -176,6 +183,25 @@ public class Context {
 package android.content.pm;
 public class PackageManager {
     public static final int PERMISSION_GRANTED = 0;
+}
+""",
+    "android/media/AudioDeviceInfo.java": """
+package android.media;
+public class AudioDeviceInfo {
+    public static final int TYPE_BLE_HEADSET = 26;
+    public static final int TYPE_BLE_SPEAKER = 27;
+    public static final int TYPE_HEARING_AID = 23;
+    public int getType() { return 0; }
+}
+""",
+    "android/media/AudioManager.java": """
+package android.media;
+public class AudioManager {
+    public static final int MODE_NORMAL = 0;
+    public static final int GET_DEVICES_OUTPUTS = 2;
+    public int getMode() { return MODE_NORMAL; }
+    public boolean isMusicActive() { return false; }
+    public AudioDeviceInfo[] getDevices(int flags) { return new AudioDeviceInfo[0]; }
 }
 """,
     "android/net/LocalSocket.java": """
@@ -371,6 +397,7 @@ final class BluetoothDiscovery {
         boolean sawClassicLink(T d) { return false; }
     }
     boolean tryStart(long now, BooleanSupplier start) { return start.getAsBoolean(); }
+    String startFailure(long now, BooleanSupplier start) { return start.getAsBoolean() ? null : "startDiscovery"; }
     static int accessoryWait(long req, long now) { return 0; }
     static byte[] accessory(byte[] mac, int cod, int rssi, String name) { return new byte[1]; }
     static byte[] bond(byte[] mac, int cod, String name) { return new byte[1]; }

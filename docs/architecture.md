@@ -604,14 +604,18 @@ limit and the guest's deadline all close the inquiry socket.
 
 Android Classic discovery is system-wide. A foreground search can run with
 an existing watch, HID or GATT connection. Another discovery, a call, a
-changing audio profile or Bluetooth playback keeps it from starting. A new
-Classic connection ends the search. An LE reconnect can proceed alongside it.
+changing audio profile or Bluetooth playback (including hearing aids) keeps
+it from starting. A new Classic connection ends the search. An LE reconnect
+can proceed alongside it.
 Visibility offers and new outgoing bonds still require an idle adapter.
 With one active A2DP output on Android 17 or later, the panel reports
 that encrypted output separately, with a local RSSI placeholder of zero.
 It waits one inquiry interval so Settings can subscribe on its first visit.
 The radio can search for other accessories during that interval. The panel
 checks the route again before sending it and suppresses radio duplicates.
+If Android reports A2DP connected before the output is ready, the panel
+holds early results for that interval and then forwards the other devices.
+A pending CarPlay candidate waits for the same check.
 Closing the socket cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
 opening **Settings → Bluetooth**. Close Android's Bluetooth settings first.

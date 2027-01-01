@@ -43,17 +43,17 @@ STUBS = {
     """,
     "android.content.IntentFilter": "public IntentFilter(String action) {} public void addAction(String action) {}",
     "android.media.AudioDeviceInfo": """
-        public static final int TYPE_BLE_HEADSET=26, TYPE_BLE_SPEAKER=27;
-        public int getType() { return TYPE_BLE_HEADSET; }
+        public static final int TYPE_HEARING_AID=23, TYPE_BLE_HEADSET=26, TYPE_BLE_SPEAKER=27;
+        public int getType() { return AudioManager.outputType; }
     """,
     "android.media.AudioManager": """
         public static final int MODE_NORMAL=0, MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3, GET_DEVICES_OUTPUTS=2;
-        public static int mode;
-        public static boolean music, leAudio;
+        public static int mode, outputType;
+        public static boolean music;
         public int getMode() { return mode; }
         public boolean isMusicActive() { return music; }
         public AudioDeviceInfo[] getDevices(int flags) {
-            return leAudio ? new AudioDeviceInfo[]{new AudioDeviceInfo()} : new AudioDeviceInfo[0];
+            return outputType == 0 ? new AudioDeviceInfo[0] : new AudioDeviceInfo[]{new AudioDeviceInfo()};
         }
     """,
     "android.bluetooth.BluetoothManager": """
@@ -157,15 +157,17 @@ STUBS = {
     """,
     "dev.idroid.panel.Kernel": "static boolean carPlay=true; static boolean carPlayBluetooth() { return carPlay; }",
     "dev.idroid.panel.BluetoothLink": """
+        static boolean unavailable;
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) {
-            return new android.bluetooth.BluetoothAdapter();
+            return unavailable ? null : new android.bluetooth.BluetoothAdapter();
         }
     """,
     "dev.idroid.panel.BluetoothOutput": """
         static boolean routed=true;
         static boolean drop;
+        static long availableAt;
         static android.bluetooth.BluetoothDevice active(android.content.Context c, android.bluetooth.BluetoothAdapter a) {
-            if (!routed) return null;
+            if (!routed || android.os.SystemClock.now < availableAt) return null;
             if (drop) routed = false;
             return new android.bluetooth.BluetoothDevice();
         }
@@ -180,7 +182,8 @@ STUBS = {
     "dev.idroid.panel.BluetoothPairing": """
         BluetoothDiscovery.AudioPeers<android.bluetooth.BluetoothDevice> audio = new BluetoothDiscovery.AudioPeers<>();
         BluetoothCarPlay.Candidate candidate;
-        BluetoothCarPlay.Candidate carCandidate() { return android.os.SystemClock.now >= 3100 ? candidate : null; }
+        long carAt = 3100;
+        BluetoothCarPlay.Candidate carCandidate() { return android.os.SystemClock.now >= carAt ? candidate : null; }
     """,
 }
 
@@ -189,6 +192,7 @@ import android.bluetooth.*;
 import static android.bluetooth.BluetoothDevice.*;
 import android.content.Context;
 import android.content.Intent;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.SystemClock;
 import android.system.*;
@@ -357,10 +361,72 @@ public class InquiryReplay {
         BluetoothAdapter.connected = 0;
         AudioManager.music = false;
     }
+    private static void earlyCar() throws Exception {
+        Kernel.carPlay = true;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        SystemClock.now = 350; // The inquiry worker starts after BluetoothLink's debounce.
+        Os.ended = Os.acl = Os.shortWrite = false;
+        Os.packets.clear();
+        BluetoothPairing pairing = new BluetoothPairing();
+        pairing.carAt = 1300; // Eligible before the headset delay expires at 1630.
+        pairing.candidate = new BluetoothCarPlay.Candidate();
+        BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()},
+                new BluetoothDiscovery(), pairing, 0);
+        check(Os.packets.size() == 2 && Os.packets.get(0)[5] == 6 && pairing.candidate.sent);
+        check(Os.written >= 1630 && Os.written < 5120 && Context.listener == null);
+        BluetoothAdapter.connected = 0;
+    }
+    private static void lateRoute(boolean playing, boolean resolves) throws Exception {
+        Kernel.carPlay = false;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothOutput.availableAt = resolves ? 1500 : Long.MAX_VALUE;
+        AudioManager.music = playing;
+        SystemClock.now = 350;
+        Os.ended = Os.acl = Os.shortWrite = false;
+        Os.packets.clear();
+        BluetoothAdapter.started = -1;
+        BluetoothDevice headset = new BluetoothDevice();
+        BluetoothDevice other = new BluetoothDevice("01:02:03:04:05:07");
+        Intent early = new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, headset);
+        if (!playing) java.util.Collections.addAll(Os.broadcasts, early, early,
+                new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, other),
+                new Intent(BluetoothAdapter.ACTION_DISCOVERY_FINISHED));
+        BluetoothPairing pairing = new BluetoothPairing();
+        BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()},
+                new BluetoothDiscovery(), pairing, 0);
+        check(BluetoothAdapter.started == (playing ? -1 : 350));
+        check(Os.packets.size() == (playing ? 1 : 2));
+        check(Os.written >= 1630 && Os.written < 5120 && Context.listener == null);
+        if (!playing) {
+            check(android.util.Log.last.endsWith("forwarded=" + (resolves ? 1 : 2)));
+            check(Os.packets.get(1)[5] == 7);
+        }
+        int headsets = 0;
+        for (byte[] packet : Os.packets) if (packet[5] == 6) ++headsets;
+        check(headsets == 1);
+        byte[] select = {'C',1,2,3,4,5,6};
+        pairing.audio.input(SystemClock.now + 1);
+        check(pairing.audio.routed(select, SystemClock.now + 2) == resolves);
+        if (resolves) {
+            check(pairing.audio.take(select, SystemClock.now + 2) == null);
+            if (!playing) {
+                select[6] = 7;
+                check(other.equals(pairing.audio.take(select, SystemClock.now + 2)));
+            }
+        } else {
+            check(headset.equals(pairing.audio.take(select, SystemClock.now + 2)));
+        }
+        BluetoothOutput.availableAt = 0;
+        BluetoothAdapter.connected = 0;
+        AudioManager.music = false;
+    }
     private static void guards() throws Exception {
         Kernel.carPlay = false;
         Os.ended = Os.shortWrite = Os.acl = false;
         BluetoothDiscovery limit = new BluetoothDiscovery();
+        BluetoothLink.unavailable = true;
+        expectSkip(limit, "adapter unavailable", false);
+        BluetoothLink.unavailable = false;
         BluetoothAdapter.disabled = true;
         expectSkip(limit, "adapter off", false);
         BluetoothAdapter.disabled = false;
@@ -377,9 +443,12 @@ public class InquiryReplay {
         expectSkip(limit, "audio profile changing", false);
         BluetoothAdapter.profileState = BluetoothProfile.STATE_CONNECTED;
         BluetoothAdapter.connected = 0;
-        AudioManager.leAudio = AudioManager.music = true;
+        AudioManager.music = true;
+        AudioManager.outputType = AudioDeviceInfo.TYPE_BLE_HEADSET;
         expectSkip(limit, "Bluetooth playback", false);
-        AudioManager.leAudio = false;
+        AudioManager.outputType = AudioDeviceInfo.TYPE_HEARING_AID;
+        expectSkip(limit, "Bluetooth playback", false);
+        AudioManager.outputType = 0;
         BluetoothAdapter.connected = BluetoothProfile.A2DP;
         BluetoothOutput.routed = false;
         expectSkip(limit, "Bluetooth playback", false);
@@ -409,6 +478,10 @@ public class InquiryReplay {
         activeRoute(true, false, false);
         activeRoute(false, true, false);
         activeRoute(false, false, true);
+        earlyCar();
+        lateRoute(false, true);
+        lateRoute(true, true);
+        lateRoute(false, false);
         guards();
     }
 }
