@@ -602,16 +602,22 @@ devices can be ambiguous. The controller constructs the HCI events locally, incl
 the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
 limit and the guest's deadline all close the inquiry socket.
 
-Android Classic discovery is system-wide. The panel skips it during another
-discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
-checks bonded devices for active links. It stops its own request when Android
-reports a connection. With one active A2DP output on Android 17 or later,
-the panel can instead report just that encrypted output to the guest, with
-a local RSSI placeholder of zero. It waits one inquiry interval so Settings
-can subscribe on its first visit. Closing the socket cancels the wait.
+Android Classic discovery is system-wide. A foreground search can run with
+an existing watch, HID or GATT connection. Another discovery, a call, a
+changing audio profile or Bluetooth playback keeps it from starting. A new
+Classic connection ends the search. An LE reconnect can proceed alongside it.
+Visibility offers and new outgoing bonds still require an idle adapter.
+With one active A2DP output on Android 17 or later, the panel reports
+that encrypted output separately, with a local RSSI placeholder of zero.
+It waits one inquiry interval so Settings can subscribe on its first visit.
+The radio can search for other accessories during that interval. The panel
+checks the route again before sending it and suppresses radio duplicates.
+Closing the socket cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
-opening **Settings → Bluetooth** with Android idle. Look for its name under
-Devices. Leave and reopen the page for another scan. After each radio search,
+opening **Settings → Bluetooth**. Close Android's Bluetooth settings first.
+Keep a band and a phone sync service connected and look for the accessory
+under Devices. Leave and reopen the page for another scan. A skipped
+search logs its reason under `iDroidBluetooth`. After each radio search,
 the `iDroidBluetooth` log counts discovery broadcasts, Classic or dual-mode
 results, those missing RSSI and records sent to the guest. It omits names
 and addresses.
