@@ -536,6 +536,8 @@ class SetupActivity : ScreenActivity() {
             },
             // The check runs without a display. Keep a way out if full boots keep failing.
             byCpu,
+            note = getString(R.string.vision_start_warning).takeIf { failed && s.device == Device.VISION },
+            warns = true,
         ) { HeroTile(Signs.Shield, Hue.Blue) }
     }
 
@@ -1045,6 +1047,8 @@ class SetupActivity : ScreenActivity() {
                 Setup.markDone(this)
                 openApp()
             },
+            note = getString(R.string.vision_start_warning).takeIf { device == Device.VISION },
+            warns = true,
         ) { DevicePicture(device) }
     }
 

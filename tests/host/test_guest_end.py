@@ -72,7 +72,7 @@ STUBS = {
         class ExitReport { static void finish() {} }
         class TorchLink { static void turnOff() {} }
         class HomeReady { static volatile boolean marker; static boolean isSince(Context c, long ms) { return marker; } }
-        enum Device { PHONE, WATCH; static Device now = PHONE; static Device current(Context c) { return now; }
+        enum Device { PHONE, WATCH, VISION; static Device now = PHONE; static Device current(Context c) { return now; }
             boolean iphone() { return this == PHONE; } }""",
 }
 
@@ -323,6 +323,18 @@ final class Kernel {
         displayRecovery.clear();
         display(marker, nothing, "saved", "shutdown, the companion too", "await", "boot");
         check(!BackgroundService.running, "failed background restart retained service");
+
+        // A GPU host lost before visionOS shows a scene must not start another boot (#6324).
+        Device.now = Device.VISION;
+        bootResult = State.RUNNING;
+        display(marker, nothing, "saved", "kill true false", "await");
+        check(!BackgroundService.running && displayFailure() != null, "background visionOS failure lost");
+        onEnd = activity;
+        display(marker, nothing, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        check(!BackgroundService.running, "service outlived a failed visionOS boot");
+        // A session that did show a scene still gets the usual one recovery.
+        display(marker, () -> stats.show(), "saved", "shutdown, the companion too", "await", "restarted");
+        display(marker, () -> stats.show(), "saved", "kill true false", "await", "stopped, host (137) · lost");
         System.out.println("guest end OK");
     }
 }

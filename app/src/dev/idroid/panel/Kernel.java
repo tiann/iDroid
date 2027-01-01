@@ -1064,11 +1064,14 @@ final class Kernel {
             ++generation;  // retire the launchd watcher before stopping this boot
         }
         Device device = Device.current(app);
-        boolean restart = displayRecovery.computeIfAbsent(device, d -> new BootWait.DisplayRecovery())
-                .restart(android.os.SystemClock.elapsedRealtime());
+        boolean ran = stats != null && stats.wasShown();
+        // A phone froze on a second visionOS start after a black screen (#6324).
+        // Do not repeat a boot that never got past the splash screen.
+        boolean restart = (device != Device.VISION || ran)
+                && displayRecovery.computeIfAbsent(device, d -> new BootWait.DisplayRecovery())
+                        .restart(android.os.SystemClock.elapsedRealtime());
         Log.e(TAG, "GPU host exited with status " + status + (restart ? ", restarting" : ", stopping"));
         LogShare.saveTail(home(app), "gpu-host.log", LogShare.LOST_GPU);
-        boolean ran = stats != null && stats.wasShown();
         // A background restart cannot count on an Activity to start the
         // foreground service again. Keep it until the replacement boot fails.
         // Giving up ends this device alone, leaving its companion running.

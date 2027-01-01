@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS a besoin d’un pilote Vulkan capable de dessiner tout l’écran. Essaie un autre pilote GPU dans les paramètres d’iDroid. Le rendu sur le processeur n’est pas disponible.</string>
+    <string name="vision_start_warning">Si visionOS plante au démarrage ou si ton téléphone chauffe, force l’arrêt d’iDroid. Ne réessaie pas. Le téléphone risque de se bloquer.</string>
     <string name="vision_intro">Écran unique expérimental en 1920 × 1080. Touche ou clique pour sélectionner, fais glisser pour défiler et utilise deux doigts pour zoomer et déplacer. Les boutons à droite ouvrent l’accueil, basculent le zoom, tournent l’écran et affichent un clavier compact.</string>
     <string name="vision_prepare_failed">Impossible de préparer visionOS 27.2.1 (24N124). Vérifie le firmware et les journaux de préparation.</string>
     <string name="vision_home">Accueil</string>

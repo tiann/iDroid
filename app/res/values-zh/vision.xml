@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS 需要能绘制完整画面的 Vulkan 驱动。可在设置中切换 GPU 驱动，暂不支持 CPU 渲染。</string>
+    <string name="vision_start_warning">如果 visionOS 启动时闪退或手机发烫，请强行停止 iDroid，不要重试，以免整部手机卡死。</string>
     <string name="vision_intro">实验性单屏模式，分辨率 1920 × 1080。轻点或单击选中，拖动滚动，双指缩放和平移画面。右侧按钮依次为主屏幕、放大或还原、旋转、小键盘。</string>
     <string name="vision_prepare_failed">无法准备 visionOS 27.2.1（24N124）。请检查固件和准备日志。</string>
     <string name="vision_home">主屏幕</string>

@@ -1744,7 +1744,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         android.text.StaticLayout detail = android.text.StaticLayout.Builder
                 .obtain(said, 0, said.length(), line, (int) room)
                 .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                .setMaxLines(3)
+                .setMaxLines(vision != null ? 5 : 3)
                 .setEllipsize(android.text.TextUtils.TruncateAt.END)
                 .build();
         c.save();
@@ -1898,8 +1898,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             c.drawText(status, screen.centerX(), y, textPaint);
             textPaint.setTextSize(scale * 0.03f);
             // The detail is a line of the log: a boot's failure can be longer than the panel is
-            // wide, and its start - the process and its signal - is what is looked for. Two
-            // lines, the second cut short, rather than one that loses both ends.
+            // wide, and its start - the process and its signal - is what is looked for.
+            // Leave room on the visionOS display for the warning above the usual detail.
             float room = screen.width() * 0.92f;
             String said = statusDetail;  // one read: a boot's word can land meanwhile
             android.text.TextPaint line = new android.text.TextPaint(textPaint);
@@ -1907,7 +1907,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             android.text.StaticLayout detail = android.text.StaticLayout.Builder
                     .obtain(said, 0, said.length(), line, (int) room)
                     .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                    .setMaxLines(2)
+                    .setMaxLines(vision != null ? 4 : 2)
                     .setEllipsize(android.text.TextUtils.TruncateAt.END)
                     .build();
             c.save();
