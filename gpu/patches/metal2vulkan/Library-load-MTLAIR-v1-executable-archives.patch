@@ -13,12 +13,12 @@ Upstream-Status: Pending
 Signed-off-by: zmnsQ <19320212+zmnsQ@users.noreply.github.com>
 ---
  README.md                                     |   2 +-
- crates/metal2vulkan/src/library/function.rs   |  58 +++++----
- .../src/library/function/mtlair.rs            | 117 ++++++++++++++++++
+ crates/metal2vulkan/src/library/function.rs   |  58 +++++---
+ .../src/library/function/mtlair.rs            | 120 ++++++++++++++++
  crates/metal2vulkan/src/library/mod.rs        |   2 +-
- .../metal2vulkan/src/tests/library_modules.rs |  92 ++++++++++++++
+ .../metal2vulkan/src/tests/library_modules.rs | 129 ++++++++++++++++++
  docs/API.md                                   |   6 +-
- 6 files changed, 251 insertions(+), 26 deletions(-)
+ 6 files changed, 291 insertions(+), 26 deletions(-)
  create mode 100644 crates/metal2vulkan/src/library/function/mtlair.rs
 
 diff --git a/README.md b/README.md
@@ -157,10 +157,10 @@ index 4eadbdb668918f13b05e1cf43e8d76a85c894c9b..85d6e9e780d14e395c99a9ff38453119
  impl FunctionEntry {
 diff --git a/crates/metal2vulkan/src/library/function/mtlair.rs b/crates/metal2vulkan/src/library/function/mtlair.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..91e7d1f1bebbf6dcf6e44996766a88ace07e6860
+index 0000000000000000000000000000000000000000..13c08d23b2b59a5a4f7334c93257a566fba9a34c
 --- /dev/null
 +++ b/crates/metal2vulkan/src/library/function/mtlair.rs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,120 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! MTLAIR v1 executable archives. The layout observed in tiann/iDroid#2653 and #5302
 +//! has a version word, a function table and a section of length-prefixed AIR wrappers.
@@ -217,7 +217,9 @@ index 0000000000000000000000000000000000000000..91e7d1f1bebbf6dcf6e44996766a88ac
 +
 +    // Eight header bytes, a count and variable records. Each record needs
 +    // three u64 fields, a u32 marker, a nonempty name and its terminator.
-+    let count = word(table, 8)?;
++    // Read in archive coordinates, stopping at the declared end of the table.
++    let through_table = &bytes[..list.end];
++    let count = word(through_table, list.start + 8)?;
 +    let mut tail = &table[12..];
 +    if count == 0 || count > tail.len() / 30 {
 +        return Err(invalid(ContainerError::BadTag, list.start + 8));
@@ -228,12 +230,13 @@ index 0000000000000000000000000000000000000000..91e7d1f1bebbf6dcf6e44996766a88ac
 +    for _ in 0..count {
 +        let at = list.end - tail.len();
 +        let bad_record = || invalid(ContainerError::BadTag, at);
-+        let stage = u8::try_from(u64::from_le_bytes(field(tail, 0)?)).map_err(|_| bad_record())?;
++        let stage = u8::try_from(u64::from_le_bytes(field(through_table, at)?))
++            .map_err(|_| bad_record())?;
 +        let stage = FunctionStage::from_type_tag(stage);
 +        let bad_offset = || invalid(ContainerError::BadOffset, at + 16);
-+        let offset =
-+            usize::try_from(u64::from_le_bytes(field(tail, 16)?)).map_err(|_| bad_offset())?;
-+        if word(tail, 24)? != 0xfc {
++        let offset = usize::try_from(u64::from_le_bytes(field(through_table, at + 16)?))
++            .map_err(|_| bad_offset())?;
++        if word(through_table, at + 24)? != 0xfc {
 +            return Err(bad_record());
 +        }
 +        let names = &tail[28..];
@@ -246,7 +249,7 @@ index 0000000000000000000000000000000000000000..91e7d1f1bebbf6dcf6e44996766a88ac
 +
 +        // The offset is relative to the data section. Include the length word in the
 +        // overlap check before hashing or decoding any part of a module again.
-+        let size = word(data, offset)?;
++        let size = word(data, offset).map_err(|_| bad_offset())?;
 +        let wrapper = data[offset + 4..].get(..size).ok_or_else(bad_offset)?;
 +        let end = offset + 4 + size;
 +        if ranges
@@ -291,7 +294,7 @@ index 82d92a48824316082279f9413af91524a576ffb5..72f80ae3177617c8f6442bd351c85257
  //! is not an input: assemble `.ll` with `llvm-as` first. A library is cheap to clone and keeps no
  //! decoded IR. [`Library::functions`] lists its functions ([`FunctionInfo`]: name, stage, content
 diff --git a/crates/metal2vulkan/src/tests/library_modules.rs b/crates/metal2vulkan/src/tests/library_modules.rs
-index 42fe6b533d33e00b96a5f4af3281afe3dc9fccee..0687872d26361d33d552cc959fcf9d1173ed5628 100644
+index 42fe6b533d33e00b96a5f4af3281afe3dc9fccee..8679c4063cd07c7a7afacb4cb14538da4e206f7f 100644
 --- a/crates/metal2vulkan/src/tests/library_modules.rs
 +++ b/crates/metal2vulkan/src/tests/library_modules.rs
 @@ -139,6 +139,10 @@ fn a_function_holds_its_own_module_and_not_its_library() {
@@ -305,7 +308,7 @@ index 42fe6b533d33e00b96a5f4af3281afe3dc9fccee..0687872d26361d33d552cc959fcf9d11
      let hash = *library.content_hash();
      drop((library, twice, other));
      assert_eq!(kernel.library(), None, "a function keeps no library");
-@@ -146,3 +150,91 @@ fn a_function_holds_its_own_module_and_not_its_library() {
+@@ -146,3 +150,128 @@ fn a_function_holds_its_own_module_and_not_its_library() {
      assert_eq!(kernel.library_content_hash(), &hash);
      assert!(compile(&kernel) == before, "it compiles as it did");
  }
@@ -396,6 +399,43 @@ index 42fe6b533d33e00b96a5f4af3281afe3dc9fccee..0687872d26361d33d552cc959fcf9d11
 +    let second = 64 + 12 + 28 + "pool_reach".len() + 1;
 +    overlap[second + 16..second + 24].fill(0);
 +    assert!(Library::parse(&overlap).is_err());
++}
++
++fn expect_bad_offset(bytes: &[u8], at: usize) {
++    use crate::air::error::{ContainerError, InputError, InputErrorKind, Location};
++    use crate::error::Error;
++
++    let expected = Error::InvalidInput(InputError::new(
++        InputErrorKind::Container(ContainerError::BadOffset),
++        Location::container(at as u64),
++    ));
++    for load in [Library::from_metallib, Library::parse] {
++        assert_eq!(load(bytes).unwrap_err(), expected);
++    }
++}
++
++#[test]
++fn mtlair_reports_the_invalid_module_offset_at_its_field() {
++    let reach = wrap(&module("pool_reach"));
++    let mut bytes = mtlair(&[("pool_reach", 2, &reach)]);
++    // The u64 offset at byte 92 points to a length word in the data section.
++    for offset in [u64::from(u32::MAX), u64::MAX, reach.len() as u64 + 1] {
++        bytes[92..100].copy_from_slice(&offset.to_le_bytes());
++        expect_bad_offset(&bytes, 92);
++    }
++}
++
++#[test]
++fn mtlair_reports_truncated_table_fields_in_archive_coordinates() {
++    let reach = wrap(&module("pool_reach"));
++    let mut bytes = mtlair(&[("pool_reach", 2, reach.as_slice()); 4]);
++    // Three long names leave enough bytes to pass the minimum record count
++    // check even when only three bytes of the final stage remain.
++    let last = 12 + 3 * (28 + "pool_reach".len() + 1);
++    for (start, remaining) in [(8, 2), (last, 3), (last + 16, 7), (last + 24, 3)] {
++        bytes[20..24].copy_from_slice(&((start + remaining) as u32).to_le_bytes());
++        expect_bad_offset(&bytes, 64 + start);
++    }
 +}
 diff --git a/docs/API.md b/docs/API.md
 index 3647c7dff9b93bef2d61cab8fb2737fd78e171a6..a0f9e9951f5da7f095c90b7bea4c98a1bc7b3bed 100644
