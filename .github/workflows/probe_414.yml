@@ -1,0 +1,37 @@
+  name: iDroid 4.14 Probe (arm64-v8a)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - port/kernel-4.14-nopauth
+
+jobs:
+  build-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK r25c
+        run: |
+          curl -fsSL https://dl.google.com/android/repository/android-ndk-r25c-linux.zip -o ndk.zip
+          unzip -q ndk.zip -d "$RUNNER_TEMP/ndk"
+          echo "NDK=$RUNNER_TEMP/ndk/android-ndk-r25c" >> "$GITHUB_ENV"
+
+      - name: Build p0probe and check vm.cpp
+        run: |
+          mkdir -p build
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TOOLCHAIN/aarch64-linux-android29-clang" \
+            -O2 -Wall -Wextra -I. -Ikernel \
+            spikes/p0probe.c -o build/p0probe
+
+          "$TOOLCHAIN/aarch64-linux-android29-clang++" \
+            -std=c++20 -O2 -I. -Ikernel \
+            -c kernel/vm.cpp -o build/vm.o
+
+      - name: Upload p0probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: p0probe-arm64-v8a
+          path: build/p0probe

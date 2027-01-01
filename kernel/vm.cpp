@@ -25,6 +25,8 @@
 #include "memobj.h"
 #include "shm.h"
 #include "signals.h"
+#include "compat_414.h"
+
 
 namespace idroid::vm {
 namespace {
@@ -222,15 +224,10 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 bool reserve_exact(uint64_t lo, uint64_t hi) {
   void* at = reinterpret_cast<void*>(lo);
-  void* r = mmap(at, hi - lo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r == at) return true;
-  // A host that did not recognize MAP_FIXED_NOREPLACE may have taken a hint.
-  if (r != MAP_FAILED) {
-    munmap(r, hi - lo);
-    errno = EEXIST;
-  }
-  return false;
+  void* r = idroid::compat414::mmap_compat(
+      at, hi - lo, PROT_NONE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  return r != MAP_FAILED && r == at;
 }
 
 // Also reset untracked protection changes in the low range on a cache-preserving exec.
