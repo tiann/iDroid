@@ -27,6 +27,7 @@ import java.util.Locale;
 
 /** One foreground guest link, either verified A2DP or a selected secure iAP2 socket. */
 final class BluetoothOutput implements BluetoothSink.Output, Runnable {
+    private static final long SEND_TIMEOUT_MS = 1000;  // a guest that has not read a PDU in a second is gone
     private static final AudioAttributes MEDIA = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
@@ -168,10 +169,26 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     }
 
     @Override public void send(byte[] pdu) throws IOException {
-        try {
-            if (stopped || Os.write(fd, pdu, 0, pdu.length) != pdu.length) throw new IOException();
-        } catch (ErrnoException e) {
-            throw new IOException(e);
+        if (stopped) throw new IOException();
+        // A guest that stops reading must not pin this thread: wait for room on the
+        // socket only against a deadline, then make the same write this file always made.
+        long deadline = SystemClock.uptimeMillis() + SEND_TIMEOUT_MS;
+        StructPollfd p = new StructPollfd();
+        p.fd = fd;
+        p.events = (short) OsConstants.POLLOUT;
+        StructPollfd[] fds = {p};
+        while (true) {
+            long left = deadline - SystemClock.uptimeMillis();
+            if (left <= 0) throw new IOException("guest stopped reading");
+            try {
+                if (Os.poll(fds, (int) left) == 0) continue;
+                if ((p.revents & (OsConstants.POLLERR | OsConstants.POLLHUP)) != 0) throw new IOException();
+                if ((p.revents & OsConstants.POLLOUT) == 0) continue;
+                if (Os.write(fd, pdu, 0, pdu.length) == pdu.length) return;
+            } catch (ErrnoException e) {
+                throw new IOException(e);
+            }
+            throw new IOException();
         }
     }
 
