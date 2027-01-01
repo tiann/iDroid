@@ -42,10 +42,10 @@ index 21b54a4a0fcf6a0d5bf3631f4a8a15e089c0a486..64dacc4335fdbb63c8cd888fb37fb1b4
 +    }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 7ad03b0b8a90825b07146dc8eb1c099cabee9903..c6c75e242f1d83b2374c85a59ca93bceeee35a3d 100644
+index bb734ab074acd72877e60a82220a7cd2a9db670c..e15d4a603cd8bd4f08a3fe30e26f303eb1e0f391 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2984,6 +2984,10 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+@@ -3003,6 +3003,10 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
          })
          .is_some()
      }
