@@ -1081,6 +1081,7 @@ void init_first(int32_t pid) {
   // Keep orphaned host children in this guest system, so its first process can reap
   // them and release their tasks even when their original parent has already exited.
   g = shm::make<Table>();
+  shm::g_spin_suppressed = &g->panel_hidden;
   // Snapshot host ZRAM usage before iOS daemons start so pre-existing Android swap does not
   // falsely trigger guest daemon shedding while ample ZRAM headroom remains.
   if (FILE* f = fopen("/proc/meminfo", "re")) {
