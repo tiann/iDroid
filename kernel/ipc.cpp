@@ -293,6 +293,8 @@ struct Task {
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
+  bool watched;                 // its watch_main runs
+  uint64_t drop_asked_ns;       // when (boot_now_ns) pid 1 asked for the shared cache's page tables, 0: it does not
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
@@ -2503,6 +2505,13 @@ uint64_t mono_now_ns() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+// With the time the phone slept.
+uint64_t boot_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 uint64_t abs_to_ns(uint64_t ticks) {
   return static_cast<uint64_t>((static_cast<__uint128_t>(ticks) * commpage::kTimebaseNumer) /
                                commpage::kTimebaseDenom);
@@ -2535,6 +2544,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next_latest) {
 std::atomic<bool> g_watch_started{false};
 std::atomic<ReadyHook> g_hook{nullptr};
 std::atomic<ReadyBatchHook> g_batch_hook{nullptr};
+std::atomic<void (*)()> g_drop_tables{nullptr};
 
 void* timer_main(void*) {
   while (true) {
@@ -2605,11 +2615,14 @@ void* watch_main(void*) {
     uint32_t seq = 0;
     bool sleep_now = false;
     bool collect = false;
+    uint64_t drop_asked_ns = 0;
     {
       IpcHold h;
       const uint32_t tgen = t.gen;
       collect = t.fileports_pending;
       t.fileports_pending = false;
+      drop_asked_ns = t.drop_asked_ns;
+      t.drop_asked_ns = 0;
       if (t.ring_overflow) {
         t.ring_overflow = false;
         for (uint32_t id = 1; id < g->port_hi; ++id) {
@@ -2655,6 +2668,10 @@ void* watch_main(void*) {
       for (uint64_t c : overflow) hook(c);
       for (int i = 0; i < nbatch; ++i) hook(batch[i]);
     }
+    // Asked before the phone slept or the process was stopped, it may be at work by now.
+    if (drop_asked_ns && boot_now_ns() - drop_asked_ns < 5000000000ULL) {
+      if (auto* drop = g_drop_tables.load(std::memory_order_acquire)) drop();
+    }
     if (sleep_now) {
       shm::wait(&t.events, seq, -1);
       t.waiters.fetch_sub(1, std::memory_order_relaxed);
@@ -2671,6 +2688,7 @@ bool start_watch() {
   if (create_host_thread(&th, nullptr, watch_main, nullptr)) return false;
   pthread_detach(th);
   g_watch_started = true;
+  g->tasks[g_task].watched = true;
   return true;
 }
 
@@ -2742,6 +2760,21 @@ void init(int32_t pid) {
 int current_task() { return g_task; }
 
 int watch_fileports() { return start_watch() ? g_task : -1; }
+
+void on_drop_tables(void (*drop)()) { g_drop_tables.store(drop, std::memory_order_release); }
+
+bool ask_drop_tables(int32_t pid) {
+  IpcHold h;
+  for (uint32_t i = 0; i < g->task_hi; ++i) {
+    Task& t = g->tasks[i];
+    if (!t.used || t.pid != pid) continue;
+    if (!t.watched) return false;
+    t.drop_asked_ns = boot_now_ns();
+    wake_watch(t);
+    return true;
+  }
+  return false;
+}
 
 void notify_fileport_drop(int task) {
   IpcHold h;

@@ -1508,11 +1508,17 @@ bool is_pacga_branch(uint64_t site, uint32_t insn) {
   return code && pacga::is_stub_branch(site, insn, g_pacga_regions, g_npacga_regions);
 }
 
+void drop_cache_tables() {
+  const int n = vm::drop_cache_tables();
+  ILOG(kLoad, "shared cache: %d mappings gave their page tables back", n);
+}
+
 void reset_and_map_shared_cache(const char* guest_dir) {
   g_cc_check_end = 0;
   g_cc_checked.store(false, std::memory_order_relaxed);
   // One thread now: a lock another thread held at fork is no one's.
   g_pacga_lock.clear();
+  vm::hold_cache_drops();
   if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
       !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     // The cache's data stays where it is too, unless something replaced it: only the pages
