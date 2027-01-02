@@ -21,6 +21,7 @@ PREBUILT_TESTS="
   bsdlocktest
   bsdmisctest
   bsdproctest
+  chmodauthtest
   countertest
   credtest
   darwintest
@@ -226,6 +227,7 @@ HOST_TESTS="
   disknodeopentest
   openbyidtest
   taskporttest
+  chmodauthtest
 "
 
 have_prebuilt_tests() {
@@ -316,6 +318,7 @@ if [ -x "$CXX" ]; then
   link_syscall_test chroottest -Wl,--wrap=_ZN6idroid9diskimage9plan_execEPKcPKS2_RNS0_11ExecRequestE
   link_syscall_test writenofollowtest
   link_syscall_test disknodeopentest -Wl,--wrap=_ZN6idroid5iokit9disk_nodeEPKcPbPj
+  link_syscall_test chmodauthtest
   link_test sysvmsgtest    tests/host/sysvmsgtest.cpp "$OBJ/sysv_msg.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_syscall_test openbyidtest
   link_syscall_test attributeeventtest -Wl,--wrap=fsetxattr,--wrap=removexattr

@@ -171,6 +171,7 @@ EXPECTED_HOST_ORDER = [
     "disknodeopentest",
     "openbyidtest",
     "taskporttest",
+    "chmodauthtest",
     "workqtest",
     "locktest",
 ]

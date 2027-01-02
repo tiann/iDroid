@@ -3453,11 +3453,29 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
   return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof filter) == 0;
 }
 
+// Linux keeps no owner on a socket node, so the guest owner of one this kernel binds is
+// recorded by (device, inode, type) for darwin::apply_guest_mode: the guest that bound it may
+// then set its mode, and any other guest is still refused.
+static void note_bound_socket(const Address& addr) {
+  if (addr.storage.ss_family != AF_UNIX) return;
+  // A name too long for sun_path is bound under a temporary name and renamed: the node is at
+  // rename_to then, and sun_path no longer names it.
+  const char* path = addr.rename_to.empty()
+                         ? reinterpret_cast<const sockaddr_un&>(addr.storage).sun_path
+                         : addr.rename_to.c_str();
+  if (!path[0]) return;
+  struct stat st{};
+  if (stat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return;
+  if (darwin::g_note_creator)
+    darwin::g_note_creator(st.st_dev, st.st_ino, S_IFSOCK, proc::cred().euid, proc::cred().egid, path);
+}
+
 Sys bind_guest(int fd, Address& addr) {
   const auto link = wifi::carplay_link();
   auto ordinary = [&] {
     Sys res = host(addr.bind_host(fd));
     if (!res.err && !addr.daemon_host_path.empty()) chmod(addr.daemon_host_path.c_str(), 0600);
+    if (!res.err) note_bound_socket(addr);
     return res;
   };
   const bool is_airplay = !strcmp(g_exe_path, "/usr/libexec/airplayd");

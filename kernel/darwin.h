@@ -4,6 +4,7 @@
 #pragma once
 #include <sys/types.h>
 #include <cerrno>
+#include <atomic>
 #include <cstdint>
 #include <time.h>
 
@@ -138,6 +139,26 @@ struct Owner {
   uint32_t uid, gid;
 };
 Owner default_owner(const char* host_path, int fd = -1);
+// The guest owner of a socket or a FIFO this kernel created, which Linux cannot keep on the
+// node itself (it gives those no user xattrs). Kept by (device, inode, type) with the
+// creator's uid and gid: apply_guest_mode answers with it, so the creator may set the mode of
+// its own node while any other guest is still refused. A node with no entry keeps the
+// directory-owner answer it had before.
+//
+// Every guest is its own Linux process, so the records live in the shared arena, which only
+// kernel/bsd_fs.cpp maps: it installs these three when it starts, and a program that links
+// darwin.cpp alone (a host test) leaves them null and keeps the directory-owner answer.
+extern bool (*g_creator_of)(uint64_t dev, uint64_t ino, uint32_t type, uint32_t* uid,
+                            uint32_t* gid);
+extern void (*g_note_creator)(uint64_t dev, uint64_t ino, uint32_t type, uint32_t uid,
+                              uint32_t gid, const char* path);
+extern void (*g_forget_creator)(uint64_t dev, uint64_t ino, uint32_t type);
+// Allocates the shared table and installs the three above (kernel/bsd_fs.cpp, once, before any
+// fork). A host test calls it the way the kernel does.
+void init_creator_table();
+// Takes the records' lock and returns without releasing it, so a test can kill the holder and
+// check that the next taker recovers (kernel/bsd_fs.cpp).
+extern void (*g_creator_lock_hold)();
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
 // Only default_owner's pair is left unrecorded, and on a Mac only where it is root's; any other
 // pair is recorded, so a file keeps its owner when it moves.

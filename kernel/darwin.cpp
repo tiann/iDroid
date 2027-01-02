@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <sched.h>
 #include <unistd.h>
 
 #include "path.h"
@@ -732,6 +734,11 @@ static Owner link_owner(const char* host_path, int fd) {
   return default_owner(parent, -1);
 }
 
+bool (*g_creator_of)(uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*) = nullptr;
+void (*g_note_creator)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, const char*) = nullptr;
+void (*g_forget_creator)(uint64_t, uint64_t, uint32_t) = nullptr;
+void (*g_creator_lock_hold)() = nullptr;
+
 // Whether host_path is under the installed apps' directory: at the start of the guest's path,
 // so a tree of the same names deeper down is no installed app's.
 static bool in_app_bundles(const char* host_path) {
@@ -876,9 +883,19 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       // Linux forbids user.* xattrs on symlinks, sockets, and FIFOs (set_owner ignores
       // EPERM for them), so inherit the parent directory's guest owner instead of defaulting
       // to root outside the home directory.
-      const Owner def = (S_ISLNK(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))
-                            ? link_owner(host_path, fd)
-                            : default_owner(host_path, fd);
+      Owner def;
+      uint32_t creator_uid = 0, creator_gid = 0;
+      const uint32_t type = S_ISSOCK(st.st_mode) ? S_IFSOCK : S_ISFIFO(st.st_mode) ? S_IFIFO : 0;
+      if (type && g_creator_of && g_creator_of(st.st_dev, st.st_ino, type, &creator_uid, &creator_gid)) {
+        // This kernel created the node: the guest that created it owns it, so it may set the
+        // mode of its own socket or FIFO even where Linux keeps no owner on the node.
+        def = {creator_uid, creator_gid};
+      } else if (S_ISLNK(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)) {
+        // A node created before this was recorded, or one the kernel did not create.
+        def = link_owner(host_path, fd);
+      } else {
+        def = default_owner(host_path, fd);
+      }
       st.st_uid = def.uid;
       st.st_gid = def.gid;
     }
