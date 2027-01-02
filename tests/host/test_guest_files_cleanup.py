@@ -98,6 +98,7 @@ PANEL_STUBS = {
     "FirmwareDownload": """
         public static java.io.File file(android.content.Context c, String member) { return new java.io.File(member); }
         public static java.io.File dir(android.content.Context c) { return new java.io.File("."); }
+        public static java.io.File dir(android.content.Context c, Device d) { return new java.io.File("."); }
         public static FirmwareDownload forMember(Device d, int a, int b, long deadline) { return null; }
         public boolean isStopped() { return false; }
         public boolean isTimedOut() { return false; }

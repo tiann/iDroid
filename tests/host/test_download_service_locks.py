@@ -229,6 +229,7 @@ public class SystemClock {
     "android/util/Log.java": """
 package android.util;
 public class Log {
+    public static int w(String tag, String msg) { return 0; }
     public static int w(String tag, String msg, Throwable t) { return 0; }
 }
 """,
@@ -277,6 +278,7 @@ enum Device {
     static Device current(Context c) { return PHONE; }
     String key() { return model; }
     File home(Context c) { return c.getFilesDir(); }
+    long downloadTotal() { return 100L; }
     CharSequence words(String s) { return s; }
 }
 """,
@@ -287,13 +289,16 @@ final class FirmwareDownload {
     enum Phase { IDLE, WAITING, DOWNLOADING, DONE }
     static final class Status {
         long done;
+        long total;
         double speed;
         boolean metered;
         Phase phase = Phase.IDLE;
     }
     static final Status status = new Status();
     FirmwareDownload(Context c, boolean anyNet) {}
+    FirmwareDownload(Context c, boolean anyNet, Device device) {}
     static boolean downloaded(Context c) { return true; }
+    static boolean downloaded(Context c, Device device) { return true; }
     static long total(Context c) { return 100L; }
     void run() {}
     void stop() {}
@@ -308,6 +313,8 @@ final class FirmwareInstall {
     static final Status status = new Status();
     FirmwareInstall(Context c) {}
     FirmwareInstall(Context c, Uri local) {}
+    FirmwareInstall(Context c, Device device) {}
+    FirmwareInstall(Context c, Uri local, Device device) {}
     static long total() { return 100L; }
     static String stepText(Context c, int s) { return ""; }
     static String progressDetail(Context c) { return ""; }
@@ -324,7 +331,10 @@ final class FirmwareStaging { static void clear(File home) throws IOException {}
     "dev/idroid/panel/Kernel.java": """
 package dev.idroid.panel;
 import android.content.Context;
-final class Kernel { static boolean hasFirmware(Context c) { return true; } }
+final class Kernel {
+    static boolean hasFirmware(Context c) { return true; }
+    static boolean hasFirmware(Context c, Device device) { return true; }
+}
 """,
     "dev/idroid/panel/Setup.java": """
 package dev.idroid.panel;

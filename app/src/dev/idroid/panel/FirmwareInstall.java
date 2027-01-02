@@ -60,14 +60,25 @@ final class FirmwareInstall {
     private final Uri local;
     private volatile Process process;
     private volatile boolean stopped;
+    private final Device device;  // whose root this installs, pinned by the caller
 
     FirmwareInstall(Context c) {
-        this(c, null);
+        this(c, (Uri) null);
     }
 
     FirmwareInstall(Context c, Uri local) {
+        this(c, local, Device.current(c));
+    }
+
+    /** For a caller that pinned the device already: the install is that device's. */
+    FirmwareInstall(Context c, Device device) {
+        this(c, null, device);
+    }
+
+    FirmwareInstall(Context c, Uri local, Device device) {
         context = c.getApplicationContext();
         this.local = local;
+        this.device = device;
     }
 
     static File staging(Context c) {
@@ -108,15 +119,17 @@ final class FirmwareInstall {
 
     /** Runs the install to its end; returns whether the root is in place. */
     boolean run() {
-        final Device device = Device.current(context);
+        final Device device = this.device;
         final long[] WEIGHTS = weights = device.installWeights;
         status.step = -1;
         status.done = 0;
         status.startedAt = System.nanoTime();
         status.error = null;
         status.phase = Phase.RUNNING;
-        File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
-        File firmware = FirmwareDownload.dir(context);
+        // The device pinned when this install was accepted: its home, its root, its staging and
+        // its images, whatever the app is set to by the time this runs.
+        File home = device.home(context), root = new File(home, "root"), staging = FirmwareStaging.dir(home);
+        File firmware = FirmwareDownload.dir(context, device);
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
@@ -196,7 +209,7 @@ final class FirmwareInstall {
             process = null;
             if (socketPath != null) socketPath.delete();
             if (local != null)
-                new File(FirmwareDownload.dir(context), device.deviceTree() + ".local").delete();
+                new File(firmware, device.deviceTree() + ".local").delete();
             // fwprep starts again from an empty staging, so what it unpacked is of no use once it
             // fails: free it, or the guide's storage check counts it against the retry.
             if (status.phase != Phase.DONE) deleteTree(staging);

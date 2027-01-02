@@ -98,6 +98,24 @@ public final class FirmwareInstallTest {
             Device.current = Device.PHONE;
             check(Files.readAllLines(older.files.toPath().resolve("ipad/root/sbin/launchd")).get(0).equals("18.6.2"), "no version");
 
+            // The device is pinned when the install is accepted: a switch before run() must not
+            // move the install to the other device's root, nor take that root or its images.
+            Context switched = fresh(dir, "switched");
+            Path switchedHome = switched.files.toPath();
+            Files.createDirectories(switchedHome.resolve("ipad/root/sbin"));
+            Files.write(switchedHome.resolve("ipad/root/sbin/launchd"), new byte[] {42});
+            Files.createDirectories(switchedHome.resolve("ipad/firmware"));
+            Files.write(switchedHome.resolve("ipad/firmware/os.dmg.aea"), new byte[] {42});
+            AndroidFolder.before = () -> { };
+            Device.current = Device.PHONE;
+            FirmwareInstall pinnedRun = new FirmwareInstall(switched, Device.PHONE);
+            Device.current = Device.PAD;  // the app became another device before the install ran
+            check(pinnedRun.run(), "install: " + FirmwareInstall.status.error);
+            Device.current = Device.PHONE;
+            check(Files.exists(switchedHome.resolve("root/sbin/launchd")), "no root for the pinned device");
+            check(Files.exists(switchedHome.resolve("ipad/root/sbin/launchd")), "the other device's root was replaced");
+            check(Files.exists(switchedHome.resolve("ipad/firmware/os.dmg.aea")), "the other device's images went");
+
             // The finished root cannot take its place: the next attempt still has the download.
             Context failing = fresh(dir, "failed");
             AndroidFolder.before = () -> FirmwareInstall.deleteTree(new File(failing.files, "root.new"));

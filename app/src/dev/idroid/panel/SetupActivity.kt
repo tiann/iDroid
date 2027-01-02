@@ -929,7 +929,7 @@ class SetupActivity : ScreenActivity() {
 
     @Composable
     private fun Download() {
-        val total = FirmwareDownload.total(this)
+        val total = FirmwareDownload.status.total.coerceAtLeast(1L)
         Done(
             (seen.have.toFloat() / total).coerceIn(0f, 1f),
             getString(R.string.firmware_progress, Setup.bytes(seen.have), Setup.bytes(total)),
@@ -951,7 +951,7 @@ class SetupActivity : ScreenActivity() {
             FirmwareDownload.Phase.DOWNLOADING -> if (s.speed <= 0) getString(R.string.firmware_connecting)
                 else getString(
                     R.string.firmware_speed, Setup.bytes(s.speed.toLong()),
-                    Setup.duration(this, ((FirmwareDownload.total(this) - s.have) / s.speed).toLong()),
+                    Setup.duration(this, ((FirmwareDownload.status.total - s.have) / s.speed).toLong()),
                 )
             FirmwareDownload.Phase.WAITING -> if (s.forWifi) Setup.waitingForWifi(this)
                 else getString(R.string.firmware_waiting, s.retryIn)

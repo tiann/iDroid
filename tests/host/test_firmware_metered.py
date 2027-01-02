@@ -57,6 +57,7 @@ STUBS = {
         final String[] members = {"firmware.aea"};
         final long[] sizes = {SIZE};
         static Device current(android.content.Context c) { return ONE; }
+        java.io.File home(android.content.Context c) { return Kernel.home; }
         long downloadTotal() { return SIZE; }
         boolean ota() { return true; }
     """,

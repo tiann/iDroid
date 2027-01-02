@@ -94,7 +94,12 @@ final class Kernel {
 
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
-        return new File(home(c), "root/sbin/launchd").exists();
+        return hasFirmware(c, Device.current(c));
+    }
+
+    /** The same for a device named by the caller, whatever device the app is now. */
+    static boolean hasFirmware(Context c, Device device) {
+        return new File(device.home(c), "root/sbin/launchd").exists();
     }
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */

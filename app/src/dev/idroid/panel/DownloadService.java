@@ -39,6 +39,8 @@ public final class DownloadService extends Service {
     private static volatile boolean localRun;
     private static volatile boolean cancelled;
     private static boolean cleaning;  // main thread
+    /** The device this run is for: its members, its total, its root. */
+    private volatile Device device;
     // A request sent from the guide, before onStartCommand has been dispatched.
     private static long cleanupRequestedUntil;
     static boolean cleaning() {
@@ -102,11 +104,23 @@ public final class DownloadService extends Service {
         final Uri local = intent == null ? null : intent.getData();
         final boolean cleanup = CLEAN.equals(action);
         if (cleanup) cleanupRequestedUntil = 0;
+        // Pin the device: what is downloaded and whether a root is in place are this device's
+        // files, and Device.current is the app's device now, which a switch changes under a
+        // service that keeps running.
+        final boolean starting = running == null;
+        final Device pinned = starting ? Device.current(this) : device;
+        if (starting) device = pinned;
         // The first foreground notification is built before the worker starts.
-        if (running == null) {
+        if (starting) {
             cleaning = cleanup;
             localRun = !cleanup && local != null;
         }
+        // The first notification divides by this, and it is built below, before the download
+        // exists. On the first start after the process was killed the field is still 0, so it is
+        // set here from the same read that will build the download: this is the one place where
+        // reading the current device is right, because it is the instant the device is decided.
+        if (starting && !cleanup && local == null)
+            FirmwareDownload.status.total = pinned.downloadTotal();
         try {
             // Name the manifest's type: some Android 17 phones take a foreground service started
             // without one as of type "none" and refuse it (InvalidForegroundServiceTypeException).
@@ -121,7 +135,7 @@ public final class DownloadService extends Service {
         }
         if (running != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this,
-                intent != null && intent.getBooleanExtra(ANY_NETWORK, false));
+                intent != null && intent.getBooleanExtra(ANY_NETWORK, false), pinned);
         running = d;
         cancelled = false;
         try {
@@ -141,13 +155,13 @@ public final class DownloadService extends Service {
                         int notice = clearStaging(intent.getStringExtra("model"));
                         main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
                     } else if (local != null) {
-                        installing = new FirmwareInstall(this, local);
-                        if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
+                        installing = new FirmwareInstall(this, local, pinned);
+                        if (!cancelled && !Kernel.hasFirmware(this, pinned)) installing.run();
                     } else {
-                        if (!FirmwareDownload.downloaded(this)) d.run();
+                        if (!FirmwareDownload.downloaded(this, pinned)) d.run();
                         else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;
-                        if (!cancelled && FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this)) {
-                            installing = new FirmwareInstall(this);
+                        if (!cancelled && FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this, pinned)) {
+                            installing = new FirmwareInstall(this, pinned);
                             if (!cancelled) installing.run();
                         }
                     }
@@ -212,6 +226,16 @@ public final class DownloadService extends Service {
         @Override
         public void run() {
             if (running == null) return;
+            // The app became another device while this ran: the members, the total and the root
+            // are the old device's, and Device.current now points at another home.
+            if (Device.current(DownloadService.this) != device) {
+                Log.w("iDroid", "firmware work stopped: the app became another device");
+                FirmwareDownload download = running;
+                FirmwareInstall install = installing;
+                if (download != null) download.stop();
+                if (install != null) install.stop();
+                return;
+            }
             getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
             main.postDelayed(this, 1000);
         }
@@ -236,12 +260,13 @@ public final class DownloadService extends Service {
             permille = 0;
             text = Device.current(this).words(getString(R.string.local_install)).toString();
         } else {
-            permille = (int) (s.done * 1000 / FirmwareDownload.total(this));
+            long total = s.total;
+            permille = total > 0 ? (int) (s.done * 1000 / total) : 0;
             if (s.phase == FirmwareDownload.Phase.WAITING && s.metered) text = Setup.waitingForWifi(this);
-            else text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(FirmwareDownload.total(this)));
+            else text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(total));
             if (s.phase == FirmwareDownload.Phase.DOWNLOADING && s.speed > 0)
                 text += " · " + getString(R.string.firmware_speed, Setup.bytes((long) s.speed),
-                        Setup.duration(this, (long) ((FirmwareDownload.total(this) - s.done) / s.speed)));
+                        Setup.duration(this, (long) ((total - s.done) / s.speed)));
         }
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, SetupActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP),
