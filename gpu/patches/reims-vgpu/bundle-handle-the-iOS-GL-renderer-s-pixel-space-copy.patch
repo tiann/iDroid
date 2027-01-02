@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Wed, 30 Dec 2026 09:32:32 +0000
+Subject: [PATCH] =?UTF-8?q?bundle:=20handle=20the=20iOS=20GL=20renderer?=
+ =?UTF-8?q?=E2=80=99s=20pixel-space=20copy?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On iPadOS 27.2.1 AppleMetalGLRenderer ends a single-sample copy
+with the viewport transform disabled. Rejecting that encoder loses
+the entire frame, including earlier valid draws. ReBoom reaches its
+menu with no render passes submitted to the host.
+
+Recognize the texturedVertex2D copy, convert its two triangles to
+clip space and set the corresponding viewport. Require the matching
+pipeline, geometry, bindings and final draw. All other uses still
+fail before submission. Check the viewport and both uploads on the
+wire and cover rejected variants.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ guest/bundle/src/RgfxCommandObjects.mm        | 34 ++++++-
+ guest/bundle/src/RgfxGLViewports.hpp          | 38 ++++++++
+ guest/bundle/src/RgfxMetalDevice+Pipelines.mm |  3 +
+ guest/bundle/src/RgfxRenderPipelineState.h    |  1 +
+ guest/bundle/tests/shell_tests.mm             | 91 ++++++++++++++++++-
+ 5 files changed, 163 insertions(+), 4 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 501112f45663dda5e428566d1bc79a6bd913048e..d519e13685d90df786be7875898099613811eea8 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -5241,6 +5241,7 @@ - (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __nullable [__nonnu
+ 
+ @implementation RgfxRenderCommandEncoder {
+ 	RgfxGLViewports _viewports;
++	RgfxGLBlit _glBlit;
+ 	bool _glDepth;
+ 	// A parallel pass's sub-encoder's own stream, which the pass joins into its command buffer's
+ 	// at its end (RgfxEncoder::SegmentOf); null for an encoder of its own pass.
+@@ -5430,6 +5431,8 @@ - (void)rgfxAdoptSegment:(std::unique_ptr<RgfxEncoder>)segment
+ 
+ - (void)endEncoding
+ {
++	if (_glBlit.step && !_glBlit.expects(RgfxGLBlit::End, _enc->streamBytes()))
++		[(RgfxCmdBuffer *)_commandBufferHold rgfxNoteUnsupportedViewportTransform];
+ 	if (_emitEnd) {
+ 		_enc->endEncoder();
+ 	}
+@@ -5582,7 +5585,13 @@ - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState
+ // viewport transform. Enabling it leaves the viewport and its depth range alone.
+ - (void)setViewportTransformEnabled:(BOOL)enabled
+ {
+-	if (!enabled) {
++	if (!enabled && !_glBlit.step && _emitEnd && !_openGLPass &&
++	    [_pipeline isKindOfClass:[RgfxRenderPipelineState class]] &&
++	    [(RgfxRenderPipelineState *)_pipeline rgfxGLBlit]) {
++		_glBlit = {RgfxGLBlit::Positions, _enc->streamBytes()};
++		return;
++	}
++	if (!enabled || _glBlit.step) {
+ 		RGFX_UNSUPPORTED("disabling the viewport transform; command buffer fails before submission");
+ 		[(RgfxCmdBuffer *)_commandBufferHold rgfxNoteUnsupportedViewportTransform];
+ 	}
+@@ -5856,9 +5865,13 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+ 	}
+ #endif
+ 	[self rgfxNoteDrawWrites];
++	const bool blit = _glBlit.step && _glBlit.expects(RgfxGLBlit::Draw, _enc->streamBytes()) &&
++	                  primitiveType == MTLPrimitiveTypeTriangle && vertexStart == 0 && vertexCount == 6;
+ 	_enc->put(RGFX_OP_RENDER_DRAW_PRIMITIVES,
+ 	          RgfxOpDrawPrimitives{.primitive_type = static_cast<uint64_t>(primitiveType),
+ 	                               .vertex_start = vertexStart, .vertex_count = vertexCount});
++	if (blit)
++		_glBlit = {RgfxGLBlit::End, _enc->streamBytes()};
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+            vertexStart:(NSUInteger)vertexStart
+@@ -6194,12 +6207,29 @@ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuf
+ 
+ - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+ {
++	RgfxGLBlit::Step next = RgfxGLBlit::Inactive;
++	if (_glBlit.step) {
++		const auto at = _enc->streamBytes();
++		float width, height;
++		if (_glBlit.expects(RgfxGLBlit::Positions, at) && index == 0 &&
++		    RgfxGLBlit::rectangle(bytes, length, width, height)) {
++			_enc->renderSetViewport(0, 0, width, height, 0, 1);
++			bytes = RgfxGLBlit::clip;
++			next = RgfxGLBlit::Texcoords;
++		} else if (_glBlit.expects(RgfxGLBlit::Texcoords, at) && index == 1 &&
++		           length == 6 * 2 * sizeof(float)) {
++			next = RgfxGLBlit::Draw;
++		}
++	}
+ 	__unsafe_unretained id<MTLBuffer> buffer = nil;
+ 	uint64_t offset = 0;
+-	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset))
++	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset)) {
+ 		_enc->put(RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+ 		          RgfxOpSetBuffer{.buffer_obj_id = rgfxBinds(_enc, buffer), .offset = offset,
+ 		                          .index = index});
++		if (next)
++			_glBlit = {next, _enc->streamBytes()};
++	}
+ }
+ - (void)setVertexBytes:(const void *)bytes
+                 length:(NSUInteger)length
+diff --git a/guest/bundle/src/RgfxGLViewports.hpp b/guest/bundle/src/RgfxGLViewports.hpp
+index 6039b9c024df37c2dec1a4a468a7c40df9e119b4..3cc271e03acf38e2d29fdc6e6c79ae0325487722 100644
+--- a/guest/bundle/src/RgfxGLViewports.hpp
++++ b/guest/bundle/src/RgfxGLViewports.hpp
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #import <Metal/Metal.h>
++#include <cstring>
+ #include <vector>
+ 
+ // Keep the caller's values so switching depth conventions never compounds a conversion.
+@@ -35,3 +36,40 @@ struct RgfxGLViewports {
+ 		return v;
+ 	}
+ };
++
++// AppleMetalGLRenderer's single-sample copy on iOS 27.2.1 ends a pass with two inline
++// vertex buffers and a six-vertex draw. Its texturedVertex2D reads pixel positions with
++// the viewport transform off. The host always transforms, so give it the corresponding
++// clip positions and a viewport covering the rectangle. Leave the texture coordinates alone.
++struct RgfxGLBlit {
++	enum Step { Inactive, Positions, Texcoords, Draw, End };
++	Step step = Inactive;
++	uint64_t at = 0;
++
++	// No intervening op may replace a binding, change the viewport or use the converted
++	// positions for another draw. streamBytes counts ops even across message pieces.
++	bool expects(Step next, uint64_t offset) const { return step == next && at == offset; }
++
++	static constexpr float clip[6][4] = {
++	    {-1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1},
++	    {1, -1, 0, 1}, {-1, -1, 0, 1}, {1, 1, 0, 1},
++	};
++
++	static bool rectangle(const void *bytes, size_t length, float &width, float &height)
++	{
++		if (!bytes || length != sizeof(clip))
++			return false;
++		float p[6][4];
++		std::memcpy(p, bytes, sizeof(p));
++		width = p[2][0];
++		height = p[0][1];
++		if (!(width > 0 && width <= 16384 && height > 0 && height <= 16384))
++			return false;
++		for (size_t i = 0; i < 6; ++i) {
++			if (p[i][0] != (clip[i][0] < 0 ? 0 : width) ||
++			    p[i][1] != (clip[i][1] < 0 ? height : 0) || p[i][2] != 0 || p[i][3] != 1)
++				return false;
++		}
++		return true;
++	}
++};
+diff --git a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
+index fb695f5dd5445d2237b75d06e903ba59f3af14c3..9d984ed4c75c98235235290650b594b918cee58a 100644
+--- a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
++++ b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
+@@ -863,6 +863,9 @@ - (void)rgfxOnceCompiled:(nullable id)state call:(dispatch_block_t)call
+ 	                                                         error:error];
+ #if TARGET_OS_IOS
+ 	state.rgfxGLDepth = glVertex;
++	state.rgfxGLBlit = !glVertex && !glFragment && descriptor.rasterSampleCount == 1 &&
++	                   [vertex.name isEqualToString:@"texturedVertex2D"] &&
++	                   [fragment.name isEqualToString:@"texturedFragment2DFloat"];
+ #endif
+ 	[state rgfxRegisterWithReplyReader:[self replyReader]];
+ 	return rgfxUnlessRefused(state, error);
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.h b/guest/bundle/src/RgfxRenderPipelineState.h
+index 8a5bb57820c23c717956962be8dce625bd89b335..9dd8892608726eb0789741eb16d2a3b88f4a63c2 100644
+--- a/guest/bundle/src/RgfxRenderPipelineState.h
++++ b/guest/bundle/src/RgfxRenderPipelineState.h
+@@ -45,6 +45,7 @@ NS_ASSUME_NONNULL_BEGIN
+ 
+ @interface RgfxRenderPipelineState : RgfxPipelineState <MTLRenderPipelineState>
+ @property(nonatomic) BOOL rgfxGLDepth;
++@property(nonatomic) BOOL rgfxGLBlit;
+ 
+ /// Creates a render pipeline state from `descriptor`, mapping it into
+ /// RgfxRenderPipelineParams and serialising an RGFX_CMD_RENDER_PIPELINE_CREATE.
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 2f59b7c1c21079ceb5c6e299ee579097016a32e3..73f0324d2dfcf1598cf5f0c13b8c133e4ace6cef 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -14506,8 +14506,93 @@ uint64_t nextSeqno()
+ 	}
+ };
+ 
+-// Drive the exact private selector camera sends, through the real wrappers and queue. Disabled
+-// coordinates are not implemented: no work or event from that buffer may reach the host, even
++// The GL renderer copies a rectangle in pixels, with two inline buffers. Verify the bytes
++// sent to the GPU, then make sure a different draw still fails before submission.
++void test_gl_copy_viewport()
++{
++	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + RgfxUploadArena::kUploadChunkSize);
++	RgfxRegion region(mem.data(), mem.size());
++	@autoreleasepool {
++		QueueFixture f;
++		f.queue.region = &region;
++		RgfxRenderPipelineState *pipeline = [[RgfxRenderPipelineState alloc]
++		    initWithObjId:91 seqno:1 label:nil device:nil serializer:nullptr];
++		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++		pass.renderTargetWidth = 8;
++		pass.renderTargetHeight = 6;
++		SEL transform = NSSelectorFromString(@"setViewportTransformEnabled:");
++		auto setTransform = (void (*)(id, SEL, BOOL))objc_msgSend;
++		const float uv[] = {0, 6, 0, 0, 8, 0, 8, 6, 0, 6, 8, 0};
++		enum { Copy, BadPosition, ShortBuffer, NewBinding, ShortDraw, ExtraDraw, OtherPipeline };
++		for (int which = Copy; which <= OtherPipeline; ++which) {
++			float p[][4] = {{0, 6, 0, 1}, {0, 0, 0, 1}, {8, 0, 0, 1},
++			                {8, 6, 0, 1}, {0, 6, 0, 1}, {8, 0, 0, 1}};
++			if (which == BadPosition)
++				p[3][3] = 2;
++			pipeline.rgfxGLBlit = which != OtherPipeline;
++			id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
++			[enc setRenderPipelineState:pipeline];
++			setTransform(enc, transform, NO);
++			[enc setVertexBytes:p length:which == ShortBuffer ? 16 : sizeof(p) atIndex:0];
++			[enc setVertexBytes:uv length:sizeof(uv) atIndex:1];
++			if (which == NewBinding)
++				[enc setVertexBufferOffset:16 atIndex:0];
++			[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:which == ShortDraw ? 3 : 6];
++			if (which == ExtraDraw)
++				[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++			[enc endEncoding];
++			const auto before = f.submit.producer();
++			[cb commit];
++			if (which == Copy) {
++				const float clip[][4] = {{-1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1},
++				                         {1, -1, 0, 1}, {-1, -1, 0, 1}, {1, 1, 0, 1}};
++				RgfxMsgHeader h = {};
++				std::vector<uint8_t> bytes;
++				CHECK(f.submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
++				RgfxCommandBuffer header = {};
++				std::memcpy(&header, bytes.data(), sizeof(header));
++				OpWalk walk(bytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, header.op_bytes);
++				unsigned viewports = 0, slots = 0, draws = 0;
++				while (!walk.done()) {
++					uint16_t tag;
++					uint32_t len;
++					const uint8_t *body;
++					size_t n;
++					CHECK(walk.next(&tag, &len, &body, &n));
++					if (tag == RGFX_OP_RENDER_SET_VIEWPORT) {
++						const double vp[] = {0, 0, 8, 6, 0, 1};
++						CHECK(n >= sizeof(vp) && std::memcmp(body, vp, sizeof(vp)) == 0);
++						viewports++;
++					} else if (tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER) {
++						RgfxOpSetBuffer b;
++						CHECK(n >= sizeof(b));
++						std::memcpy(&b, body, sizeof(b));
++						CHECK(b.index == slots && slots < 2);
++						const size_t size = slots ? sizeof(uv) : sizeof(clip);
++						CHECK(b.offset <= RgfxUploadArena::kUploadChunkSize - size);
++						const auto *data = mem.data() + RGFX_ALLOCATIONS_OFFSET + b.offset;
++						CHECK(std::memcmp(data, slots ? uv : clip[0], size) == 0);
++						slots++;
++					} else if (tag == RGFX_OP_RENDER_DRAW_PRIMITIVES) {
++						CHECK(viewports == 1 && slots == 2);
++						draws++;
++					}
++				}
++				CHECK(draws == 1);
++				auto done = cbComplete(h.seqno, header.cb_obj_id);
++				CHECK(f.completion.postFromHost(&done, sizeof(done)));
++			} else {
++				CHECK(f.submit.producer() == before);
++			}
++			[cb waitUntilCompleted];
++			CHECK(cb.status == (which == Copy ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError));
++		}
++	}
++}
++
++// Drive the exact private selector camera sends, through the real wrappers and queue. For
++// unsupported coordinates no work or event from that buffer may reach the host, even
+ // if an earlier draw was encoded, or a later call re-enables the normal transform.
+ void test_viewport_transform_selector()
+ {
+@@ -30402,6 +30487,7 @@ int main(int argc, char **argv)
+ {
+ 	g_self = argv[0];
+ 	if (argc == 2 && std::strcmp(argv[1], "--viewport-transform") == 0) {
++		test_gl_copy_viewport();
+ 		@autoreleasepool { test_viewport_transform_selector(); }
+ 		std::printf("viewport transform: OK (%d checks)\n", g_checks.load());
+ 		return 0;
+@@ -30562,6 +30648,7 @@ int main(int argc, char **argv)
+ 		test_library_members_as_metal();
+ 		test_library_type_and_install_name();
+ 		test_command_graph();
++		test_gl_copy_viewport();
+ 		test_viewport_transform_selector();
+ 		test_parallel_render_encoder();
+ 		test_parallel_sub_encoders_run_in_creation_order();
