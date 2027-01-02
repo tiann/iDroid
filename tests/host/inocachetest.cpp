@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -888,6 +889,26 @@ int main() {
     check(!rename((root3_s + deep).c_str(), (root3_s + deep + ".old").c_str()) && touch(root3_s + deep) &&
               !trap::find_inode_path(kPreboot, prior.st_ino, out, sizeof out),
           "the Preboot index never returns a replacement under a stale name");
+    // Mount state is per boot. Try the guest request in a child so the
+    // explicit --casefold-volume checks below keep their own mount table.
+    const std::string projects = root3_s + "/Users/darwin/CaseInsensitive";
+    auto request = [&](bool expected) {
+      pid_t pid = fork();
+      if (!pid) _exit(trap::mount_casefold_projects() == expected ? 0 : 1);
+      int status;
+      return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status);
+    };
+    constexpr char marker[] = "user.run.idroid.casefold";
+    check(!mkdir(projects.c_str(), 0700) && request(false), "unmarked project directory stays ordinary");
+    check(!setxattr(projects.c_str(), marker, "0", 1, 0) && request(false), "reject an invalid opt-in");
+    check(!setxattr(projects.c_str(), marker, "1", 1, 0) && touch(projects + "/Existing") &&
+              request(false) && !access((projects + "/Existing").c_str(), F_OK) &&
+              access((projects + "/existing").c_str(), F_OK) && !unlink((projects + "/Existing").c_str()),
+          "never convert a populated case-sensitive directory");
+    const auto project_target = projects + ".target";
+    check(!rename(projects.c_str(), project_target.c_str()) && !symlink("CaseInsensitive.target", projects.c_str()) &&
+              request(false) && !unlink(projects.c_str()) && !rename(project_target.c_str(), projects.c_str()),
+          "refuse a link to a marked empty directory");
     // Use a fresh empty directory on hosts that support per-directory casefold.
     const std::string parent = "/Users/darwin/Documents", mount = parent + "/Games";
     const std::string folder = root3_s + mount, doc = mount + "/tracked";
@@ -896,6 +917,13 @@ int main() {
     int flags = 0;
     if (dir >= 0 && !ioctl(dir, FS_IOC_GETFLAGS, &flags) &&
         (flags |= FS_CASEFOLD_FL, !ioctl(dir, FS_IOC_SETFLAGS, &flags))) {
+      struct stat upper{}, lower{};
+      check(request(true) && mkdir_p(projects + "/Assets") && touch(projects + "/Assets/MixedCase") &&
+                !stat((projects + "/Assets/MixedCase").c_str(), &upper) &&
+                !stat((projects + "/assets/mixedcase").c_str(), &lower) &&
+                upper.st_dev == lower.st_dev && upper.st_ino == lower.st_ino,
+            "guest request enables real case-insensitive lookup in new subdirectories");
+      check(request(true), "remount a populated project directory on the next boot");
       const auto nested = mount + "/Nested", temp = root3_s + "/private/var/tmp/staged";
       check(mkdir_p(root3_s + nested) && !trap::set_casefold_volume(nested.c_str()),
             "reject ambiguous spelling below a folded parent");
@@ -907,6 +935,7 @@ int main() {
         check(!chmod(ancestor.c_str(), prior.st_mode & 0777), "restore fixture permissions");
       }
       check(trap::set_casefold_volume(mount.c_str()), "configure folded directory");
+      check(!trap::mount_casefold_projects(), "explicit volume takes priority over a guest request");
       const auto dev = trap::volume_dev(folder.c_str());
       check(dev != kSystem && dev != kData && touch(root3_s + doc) && recover(dev, doc) && !recover(kSystem, doc),
             "cold bookmark on a folded volume nested under Documents");
