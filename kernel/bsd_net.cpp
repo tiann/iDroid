@@ -2252,6 +2252,7 @@ struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
   int dir = -1;  // a local address's directory or file, where its host path is too long (read_local)
+  std::string bind_path;  // final guest node on the host, including for long_bind_name
   std::string daemon_host_path;  // host-side socket path outside guest root for idroid-daemon
   std::string rename_to;  // the file's own name, where it is bound by another (long_bind_name)
 
@@ -2267,6 +2268,12 @@ struct Address {
 
   // Binds a host socket to this address, as bind(2).
   int bind_host(int fd) {
+    if (!bind_path.empty() && d::g_bind_socket_node)
+      return d::g_bind_socket_node(bind_path.c_str(), proc::cred().euid, [&] { return bind_raw(fd); });
+    return bind_raw(fd);
+  }
+
+  int bind_raw(int fd) {
     if (dir < 0) return ::bind(fd, ptr(), len);
     // One at a time, in all processes: a socket that is bound cannot be let go again, so one
     // that is to be renamed has to find the name taken before its own bind. All with a long
@@ -2374,6 +2381,7 @@ struct Address {
       // A socket address names a file the caller creates (bind) or opens (connect), so the
       // policy every other path-taking call asks applies to it too.
       if (sandbox::host_path_denied(host.c_str(), for_bind)) return d::EPERM_;
+      if (for_bind && d::g_macos_ssv) bind_path = host;
     }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);

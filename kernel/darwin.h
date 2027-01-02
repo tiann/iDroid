@@ -5,6 +5,7 @@
 #include <sys/types.h>
 #include <cerrno>
 #include <cstdint>
+#include <functional>
 #include <time.h>
 
 namespace idroid::darwin {
@@ -221,6 +222,10 @@ bool is_read_only_fd(int fd);
 // trap::init_ino_cache where the mount table is (bsd_fs.cpp); null in a program without it.
 extern bool (*g_read_only_folders)();
 extern bool (*g_on_attached_volume)(const char* host_path);
+// Pathname sockets cannot store user.* xattrs either. bsd_fs installs these hooks
+// before fork so stat in another process sees the guest user who bound the socket.
+extern int (*g_bind_socket_node)(const char* name, uint32_t uid, const std::function<int()>& bind);
+extern bool (*g_socket_uid)(const struct ::stat& st, uint32_t* uid);
 // Symlink POSIX permission bits (07777): Linux fixes lstat() of a symlink at 0777 and denies
 // user.* xattrs on symlinks (EPERM), whereas XNU/APFS keeps a symlink's own mode (e.g. 0755
 // on framework symlinks verified by AppleArchive). Wired to a shared-memory (dev, ino) table

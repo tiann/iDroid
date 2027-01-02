@@ -522,6 +522,8 @@ void sealed_volume_times(const char* host_path, struct ::stat& st) {
 
 bool (*g_read_only_folders)() = nullptr;
 bool (*g_on_attached_volume)(const char* host_path) = nullptr;
+int (*g_bind_socket_node)(const char*, uint32_t, const std::function<int()>&) = nullptr;
+bool (*g_socket_uid)(const struct ::stat&, uint32_t*) = nullptr;
 void (*g_set_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t mode) = nullptr;
 bool (*g_get_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t* mode) = nullptr;
 void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino) = nullptr;
@@ -881,6 +883,9 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
                             : default_owner(host_path, fd);
       st.st_uid = def.uid;
       st.st_gid = def.gid;
+      // A shared directory such as /tmp supplies the group, but its owner need
+      // not be the user who created this socket. Keep the fallback for old nodes.
+      if (g_macos_ssv && S_ISSOCK(st.st_mode) && g_socket_uid) g_socket_uid(st, &st.st_uid);
     }
   }
   if (!need_mode) return;
