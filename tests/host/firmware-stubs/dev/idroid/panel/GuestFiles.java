@@ -2,5 +2,5 @@
 package dev.idroid.panel;
 
 class GuestFiles {
-    static void cancelAppCryptexBackfill(java.io.File root) { }
+    static boolean cancelAppCryptexBackfill(java.io.File root) { return true; }
 }

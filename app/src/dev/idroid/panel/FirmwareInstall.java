@@ -171,7 +171,10 @@ final class FirmwareInstall {
             }
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
             AndroidFolder.stop(device);
-            GuestFiles.cancelAppCryptexBackfill(root);
+            // The backfill writes inside root/private/preboot/Cryptexes: deleting the root while
+            // it still writes fails half way, and the install is then lost after its unpacking.
+            if (!GuestFiles.cancelAppCryptexBackfill(root))
+                throw new IOException("the App cryptex download did not stop");
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             // Before the rename, so that no moment has a root, the images and nothing to say so.
             if (local == null) cleanupMarker(firmware).createNewFile();

@@ -811,7 +811,14 @@ final class Kernel {
             killAll(false, true);
         }
         File home = d.home(c), trash = trash(c);
-        GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
+        // The backfill writes inside root/private/preboot/Cryptexes; moving the root aside while
+        // it still writes would leave it half-moved. If it did not stop, nothing moves and the
+        // deletion reports failure: the system is still there, and reporting it deleted would
+        // leave the user's apps and data on a device said to be empty.
+        if (!GuestFiles.cancelAppCryptexBackfill(new File(home, "root"))) {
+            Log.w(TAG, "the App cryptex backfill is still writing: leaving this device's system in place");
+            return false;
+        }
         trash.mkdirs();
         boolean moved = true;
         for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", SendActivity.PARTS,

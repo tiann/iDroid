@@ -127,20 +127,23 @@ final class GuestFiles {
      * Cancels any in-flight App cryptex backfill targeting {@code root} and waits briefly for it
      * to exit so callers about to delete or replace {@code root} do not race with it.
      */
-    static void cancelAppCryptexBackfill(File root) {
+    static boolean cancelAppCryptexBackfill(File root) {
         String key = rootKey(root);
         BackfillTask task;
         synchronized (BACKFILL_LOCK) {
             task = activeBackfills.get(key);
         }
-        if (task == null) return;
+        if (task == null) return true;
         task.download.stop();
         task.thread.interrupt();
         try {
-            task.thread.join(2_000L);
+            // stop() disconnects the connections, but a connect can still be inside its five
+            // second connect timeout: two seconds is not enough to know the writer is gone.
+            task.thread.join(15_000L);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        return !task.thread.isAlive();
     }
 
     private static String rootKey(File root) {
