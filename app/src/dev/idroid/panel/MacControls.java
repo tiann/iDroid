@@ -1049,7 +1049,9 @@ final class MacControls extends FrameLayout {
                 public boolean commitText(CharSequence text, int newCursorPosition) {
                     if (!active()) return false;
                     boolean sent = text == null || text.length() == 0 || typeText(text);
-                    if (composing) getEditable().clear();
+                    // Even a TYPE_NULL IME can leave a draft via setComposingText. The base
+                    // fallback would send it again when the IME finishes composition.
+                    getEditable().clear();
                     return sent;
                 }
 
