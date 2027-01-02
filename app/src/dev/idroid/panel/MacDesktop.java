@@ -26,6 +26,43 @@ final class MacDesktop {
 
     private MacDesktop() { }
 
+    // A display can report dozens of mode/refresh changes during attachment. Request a
+    // task move once, then verify its actual destination before falling back to Presentation.
+    static final class ExternalRoute {
+        enum Action { LOCAL, MOVE, WAIT, PRESENT }
+        private int attempted = -1;
+        private boolean pending;
+
+        static boolean allowed(Config cfg, boolean enabled) {
+            return enabled && (!cfg.enabled || !cfg.mode.usesScrcpy());
+        }
+
+        Action decide(int current, int target, boolean independent, boolean resumed) {
+            if (current != 0 || target <= 0) {
+                reset();
+                return Action.LOCAL;
+            }
+            if (attempted != target) reset();
+            if (!independent) {
+                reset();
+                return Action.PRESENT;
+            }
+            if (pending) return Action.WAIT;
+            if (attempted == target) return Action.PRESENT;
+            if (!resumed) return Action.WAIT;
+            attempted = target;
+            pending = true;
+            return Action.MOVE;
+        }
+
+        void verified() { pending = false; }
+
+        void reset() {
+            attempted = -1;
+            pending = false;
+        }
+    }
+
     enum HostOs {
         MACOS("macOS", "scrcpy", "brew install scrcpy && brew install --cask android-platform-tools", "ralt"),
         WINDOWS("Windows", "scrcpy.exe", "winget install Genymobile.scrcpy", "rctrl"),
@@ -311,8 +348,24 @@ final class MacDesktop {
         if (cfg != null && cfg.enabled) {
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
+        if (externalDisplay) {
+            int[] uhd = resolveUhdExternalGeometry(displayW, displayH, displayDpi);
+            if (uhd != null) return uhd;
+        }
         return resolveLocalGeometry(externalDisplay ? LOCAL_AUTO_CAP : localMaxWidthCap, displayW, displayH, displayDpi,
                 !externalDisplay && localPortrait);
+    }
+
+    private static int[] resolveUhdExternalGeometry(int displayW, int displayH, int displayDpi) {
+        int w = Math.max(displayW, displayH);
+        int h = Math.min(displayW, displayH);
+        if (w < 3840 || h < 2160) return null;
+        float scale = Math.min((float) MAX_WIDTH / w, (float) MAX_HEIGHT / h);
+        w = Math.round(w * scale) & ~1;
+        h = Math.round(h * scale) & ~1;
+        // Use a 2.0x default on a UHD raster even when Android reports desktop-density dp.
+        int ppi = Math.max(clampDpi(displayDpi, w, h), recommendedDpi(w, h));
+        return new int[] {w, h, ppi};
     }
 
     /**
