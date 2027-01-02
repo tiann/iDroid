@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Sat, 26 Dec 2026 23:44:25 +0000
+Subject: [PATCH] guest: rotate late resolves that need a conversion pass
+
+An inverted resolve or a change of colour format draws from the
+intermediate in logical coordinates. Drawing directly into the physical
+plane skips the turn and can clip a landscape image to a square. Let
+that final copy use the attachment's normal store. Keep the physical
+load and store passes raw so they cannot trigger another turn.
+
+Reuse the intermediate only for matching sample formats. A single
+drawable can alternate between BGRA and RGBA renderbuffers.
+
+Checked with a host model of the encoder and pixel mapping for all
+four rotations, two formats and both y directions. Nine maps were
+wrong before the change and all sixteen passed after it. A real Metal
+run is still needed.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ guest/bundle/src/RgfxRotatedSurface.mm | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index bb0877c734a9af4000d341fdf85be914f22f7844..5c9c4a59ddfda93255408b9da6ed21979dfc6776 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -176,7 +176,7 @@ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFor
+ 
+ // Draws `from` into `to` through the turn `rotation` (rgfx_turn_fragment's).
+ static void turnInto(id<RgfxTurnBuffer> buffer, id<MTLTexture> from, id<MTLTexture> to,
+-                     uint32_t rotation, NSString *label)
++                     uint32_t rotation, NSString *label, BOOL rotateTargets = NO)
+ {
+ 	id<MTLRenderPipelineState> state = turnPipeline(buffer.device, to.pixelFormat);
+ 	if (state == nil)
+@@ -185,7 +185,7 @@ static void turnInto(id<RgfxTurnBuffer> buffer, id<MTLTexture> from, id<MTLTextu
+ 	pass.colorAttachments[0].texture = to;
+ 	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+ 	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+-	id<MTLRenderCommandEncoder> encoder = [buffer rgfxRenderEncoder:pass rotateTargets:NO];
++	id<MTLRenderCommandEncoder> encoder = [buffer rgfxRenderEncoder:pass rotateTargets:rotateTargets];
+ 	encoder.label = label;
+ 	[encoder setRenderPipelineState:state];
+ 	[encoder setFragmentTexture:from atIndex:0];
+@@ -215,8 +215,8 @@ static bool yInverted(MTLRenderPassColorAttachmentDescriptor *a)
+ 	       ((BOOL (*)(id, SEL))objc_msgSend)(a, sel);
+ }
+ 
+-// Private textures of `target`'s shape, made once each under one lock, so a texture once
+-// attached is the one every later pass finds: the one an inverted pass draws in instead of
++// Private textures of `target`'s shape, reused under one lock while the format matches:
++// the one an inverted pass draws in instead of
+ // `target`, the readable copy a Load flips from where `target` is not shader-readable, and the
+ // texture of the samples' format a late resolve goes through.
+ static char kRgfxInvertedDrawn;
+@@ -228,7 +228,8 @@ static id<MTLTexture> invertedTexture(id<MTLTexture> target, const char *key,
+ 	static std::mutex &lock = *new std::mutex();
+ 	std::lock_guard<std::mutex> hold(lock);
+ 	id<MTLTexture> texture = objc_getAssociatedObject(target, key);
+-	if (texture != nil)
++	// The same drawable can resolve samples of different formats on successive passes.
++	if (texture != nil && (format == MTLPixelFormatInvalid || texture.pixelFormat == format))
+ 		return texture;
+ 	MTLTextureDescriptor *d =
+ 	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format != MTLPixelFormatInvalid
+@@ -411,6 +412,9 @@ void rgfxResolveLate(id<RgfxTurnBuffer> buffer, MTLRenderPassColorAttachmentDesc
+ 	id<MTLRenderCommandEncoder> encoder = [buffer rgfxRenderEncoder:pass rotateTargets:YES];
+ 	encoder.label = @"RGFX late resolve";
+ 	[encoder endEncoding];
+-	if (apart)
+-		turnInto(buffer, into, target, yInvert ? 4 : 0, @"RGFX store late resolve");
++	if (apart) {
++		// This copy still draws in the logical orientation. Let the normal store turn it into
++		// the physical plane, just as the direct resolve above does. The turn itself stays raw.
++		turnInto(buffer, into, target, yInvert ? 4 : 0, @"RGFX store late resolve", YES);
++	}
+ }

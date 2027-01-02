@@ -5,6 +5,7 @@
 // lock the GPU reads. This is how the render server's pictures reach the display, and how
 // an app's reach the render server.
 //   metalsurf       prints what each step gave; "done" where every value read back is right
+//   metalsurf --late-resolve  also resolve multisampled OpenGL ES frames into turned surfaces
 // Its shaders are metaltri's (metaltri.metal), carried in the binary's __DATA,__metallib.
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
@@ -71,8 +72,85 @@ static void copyPixels(id<MTLBlitCommandEncoder> be, id<MTLTexture> texture, id<
  destinationBytesPerImage:kWidth * kHeight * 4];
 }
 
+// Logical coordinates of the pixel stored at (x, y) on the physical plane.
+static void logicalPixel(int r, int x, int y, int* u, int* v) {
+  *u = r == 1 ? y : r == 2 ? kWidth - 1 - x : r == 3 ? kHeight - 1 - y : x;
+  *v = r == 1 ? kWidth - 1 - x : r == 2 ? kHeight - 1 - y : r == 3 ? x : y;
+}
+
+// OpenGL ES names the resolve target on the encoder after starting the pass.
+@protocol LateResolve <NSObject>
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert
+                       atIndex:(NSUInteger)index;
+@end
+
+static int lateFrames(id<MTLCommandQueue> queue, id<MTLLibrary> library, id<MTLTexture> frame,
+                      id<MTLTexture> alias, id<MTLBuffer> pixels, int r) {
+  id<MTLDevice> device = queue.device;
+  // Alternate formats on one destination. Inverted passes always need the intermediate texture.
+  for (int mode = 0; mode < 4; ++mode) {
+    const BOOL flip = mode >= 2;
+    const MTLPixelFormat format = (mode & 1) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                 width:frame.width
+                                                                                height:frame.height
+                                                                             mipmapped:NO];
+    td.textureType = MTLTextureType2DMultisample;
+    td.sampleCount = 4;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> samples = [device newTextureWithDescriptor:td];
+    if (!samples) return fail("no multisample attachment", nil);
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [library newFunctionWithName:@"whole_vertex"];
+    pd.fragmentFunction = [library newFunctionWithName:@"surface_coords"];
+    pd.colorAttachments[0].pixelFormat = format;
+    pd.rasterSampleCount = td.sampleCount;
+    NSError* error = nil;
+    id<MTLRenderPipelineState> draw = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!draw) return fail("no multisample coordinate pipeline", error);
+    writePattern(alias.iosurface, 150 + mode);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = samples;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    if (![re respondsToSelector:@selector(setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:)])
+      return fail("missing late resolve SPI", nil);
+    [re setRenderPipelineState:draw];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [(id<LateResolve>)re setColorResolveTexture:frame slice:0 depthPlane:0 level:0 yInvert:flip atIndex:0];
+    [re setColorStoreAction:MTLStoreActionMultisampleResolve atIndex:0];
+    [re endEncoding];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    copyPixels(be, alias, pixels);
+    [be endEncoding];
+    if (!run(cb, "the late resolve")) return 1;
+    const uint32_t* blit = pixels.contents;
+    int wrong = 0;
+    for (int y = 0; y < kHeight; ++y) {
+      for (int x = 0; x < kWidth; ++x) {
+        int u, v;
+        logicalPixel(r, x, y, &u, &v);
+        if (flip) v = (int)frame.height - 1 - v;
+        uint32_t want = 0xff000000u | (u << 16) | (v << 8);
+        wrong += blit[y * kWidth + x] != want;
+      }
+    }
+    printf("metalsurf: late resolve rotation %d, format %lu, flip %d, wrong pixels %d\n", r,
+           (unsigned long)format, (int)flip, wrong);
+    if (wrong) return 1;
+  }
+  return 0;
+}
+
 static int turnedFrames(id<MTLCommandQueue> queue, id<MTLLibrary> library, id<MTLTexture> alias,
-                        id<MTLBuffer> pixels) {
+                        id<MTLBuffer> pixels, bool late) {
   id<MTLDevice> device = queue.device;
   IOSurfaceRef surface = alias.iosurface;
   MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
@@ -160,8 +238,8 @@ static int turnedFrames(id<MTLCommandQueue> queue, id<MTLLibrary> library, id<MT
     for (int y = 0; y < kHeight; ++y) {
       const uint32_t* stored = (const uint32_t*)(base + y * row);
       for (int x = 0; x < kWidth; ++x) {
-        int u = r == 1 ? y : r == 2 ? kWidth - 1 - x : r == 3 ? kHeight - 1 - y : x;
-        int v = r == 1 ? kWidth - 1 - x : r == 2 ? kHeight - 1 - y : r == 3 ? x : y;
+        int u, v;
+        logicalPixel(r, x, y, &u, &v);
         uint32_t want = u < (int)td.width - 5 && v < (int)td.height - 3
                             ? 0xff000000u | (u << 16) | (v << 8)
                             : pattern(x, y, 100 + r);
@@ -174,6 +252,7 @@ static int turnedFrames(id<MTLCommandQueue> queue, id<MTLLibrary> library, id<MT
     printf("metalsurf: rotation %d: metadata %s, wrong pixels: shader %d, alias %d, surface %d\n", r,
            metadata ? "ok" : "wrong", shader, other, final);
     bad += !metadata + shader + other + final;
+    if (late && lateFrames(queue, library, frame, alias, pixels, r)) return 1;
   }
   return bad;
 }
@@ -294,7 +373,8 @@ int main(int argc, char** argv) {
     }
     if (publish && IOSurfaceUnlock(surface, 0, NULL)) return fail("write unlock", nil);
     // 3. A landscape draw and the reads of its portrait surface in the same command buffer.
-    int bad_turns = turnedFrames(queue, library, texture, pixels);
+    const bool late = argc == 2 && !strcmp(argv[1], "--late-resolve");
+    int bad_turns = turnedFrames(queue, library, texture, pixels, late);
     CFRelease(surface);
     if (bad || bad_reads || bad_turns) return 1;
   }

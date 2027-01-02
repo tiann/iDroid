@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Fri, 1 Jan 2027 16:49:49 +0800
+Subject: [PATCH] AIR: recognize float2 mad in OpenGL ES shaders
+
+Phira particle vertex shaders use air.mad.v2f32 with three float2 operands. The observed MAD overload table omitted that form, so the particle pipeline could not be created even though ordinary geometry using float4 MAD could render.
+
+Accept float2 through the existing unfused multiply/add lowering and bump SEMANTICS_VERSION so old translation caches are not reused. Cover its exact signature, rejection of mismatches, per-lane values, rounding and SPIR-V validation with synthetic inputs. Add an independent Metal conformance case without changing existing recordings.
+
+The 29 AIR intrinsic tests pass. Both authored AIR fixtures assemble with LLVM 21. Native Metal assembly and recording are pending because this host has no Mac.
+
+Conformance: shader-float2-mad (unrecorded; no Mac available)
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ CHANGELOG.md                                  |  2 +-
+ .../metal2vulkan-air/src/intrinsics/math.rs   |  6 ++-
+ .../metal2vulkan-air/src/intrinsics/tests.rs  | 30 ++++++++++++-
+ .../src/cases/shader_words.rs                 | 40 ++++++++++++++++-
+ .../public/shader_programs/float2_mad.air.ll  | 44 +++++++++++++++++++
+ .../public/shader_programs/float2_mad.ll      | 44 +++++++++++++++++++
+ .../public/shader_programs/float2_mad.metal   | 14 ++++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/tests/engine_arith.rs | 41 ++++++++++++++++-
+ docs/API.md                                   |  6 +--
+ 10 files changed, 219 insertions(+), 10 deletions(-)
+ create mode 100644 crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.air.ll
+ create mode 100644 crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.ll
+ create mode 100644 crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.metal
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a6267b0725cb5a6f8727dc012db287b2e5005353..9c460cdd6369983503268698520fbe262a657327 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -61,7 +61,7 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
+   or may be reached through a handle. The shader blends in linear light, decoding the destination
+   when needed.
+ - **AIR front end** (`metal2vulkan-air`): the metallib container, the bitcode reader, a typed IR,
+-  AIR's metadata ABI and canonicalization, as a crate of its own. It recognizes the `float3`,
++  AIR's metadata ABI and canonicalization, as a crate of its own. It recognizes the `float2`, `float3`,
+   `half3` and `half4` forms of `air.mad` in iOS OpenGL ES shaders.
+ - **Typed refusals and static precision notes**: input a device cannot run fails with an error that
+   names what is missing; where a device's answer can differ from Metal's, the operation carries a
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+index 0cd2d4e69d885c30474be27404220e45b1370def..fddb8e878417fff5c8dd18eef74a1f85b63e67b5 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -23,7 +23,7 @@
+ //! `a = b = 1 + 2^-12`, `c = -(1 + 2^-11)` `mad` answers 0 where `fma` answers `2^-24`, on `float`
+ //! and on each lane of `float4`, and of `half` at `a = b = 1 + 2^-6`, `c = -(1 + 2^-5)` 0 where
+ //! `fma` answers `2^-12`. It reads as [`MathFn::Mad`], that multiply and addition.
+-//! OpenGL ES shaders on iOS use the same intrinsic with `float3`, `half3` and `half4`.
++//! OpenGL ES shaders on iOS use the same intrinsic with `float2`, `float3`, `half3` and `half4`.
+ //!
+ //! MSL's and OpenCL C's `mul24` and `mad24` of a 32-bit `int` or `uint` (MSL section 6.4,
+ //! Table 6.2) are `air.mul24.<s|u>.<T>(T, T)` and `air.mad24.<s|u>.<T>(T, T, T)`, `T` `i32` or a
+@@ -82,6 +82,10 @@ pub(super) const OPENCL_STEMS: &[&str] = &[
+ /// The observed `air.mad.<type>` overloads from OpenCL C and iOS OpenGL ES (module doc).
+ pub(super) const MAD_TYPES: &[NumTy] = &[
+     NumTy::scalar(Elem::F32),
++    NumTy {
++        elem: Elem::F32,
++        lanes: 2,
++    },
+     NumTy {
+         elem: Elem::F32,
+         lanes: 3,
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+index d3c02b504e263657a853ce93a253412ab47f2073..3faece75ebb0c9ea86911efb81c2d68ae9d39a6b 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -1506,6 +1506,7 @@ fn glsl_mod_accepts_two_scalar_floats() {
+ fn mad_decodes_in_its_observed_types_alone() {
+     for (name, elem, lanes) in [
+         ("air.mad.f32", Elem::F32, 1),
++        ("air.mad.v2f32", Elem::F32, 2),
+         ("air.mad.v3f32", Elem::F32, 3),
+         ("air.mad.v4f32", Elem::F32, 4),
+         ("air.mad.f16", Elem::F16, 1),
+@@ -1522,7 +1523,6 @@ fn mad_decodes_in_its_observed_types_alone() {
+         );
+     }
+     for name in [
+-        "air.mad.v2f32",      // not measured
+         "air.mad.v8f32",      // not measured
+         "air.mad.v2f16",      // not measured
+         "air.mad.v8f16",      // not measured
+@@ -1537,6 +1537,34 @@ fn mad_decodes_in_its_observed_types_alone() {
+     }
+ }
+ 
++#[test]
++fn glsl_float2_mad_requires_three_float2_operands() {
++    let v2 = Operand::Num(NumTy {
++        elem: Elem::F32,
++        lanes: 2,
++    });
++    let v3 = Operand::Num(NumTy {
++        elem: Elem::F32,
++        lanes: 3,
++    });
++    assert_eq!(
++        air("air.mad.v2f32").signature(),
++        Signature::new(v2, &[v2, v2, v2])
++    );
++    let mut t = TypeTable::new();
++    for sig in [
++        Signature::new(v2, &[v2, v2]),
++        Signature::new(v2, &[v2, v3, v2]),
++        Signature::new(v3, &[v2, v2, v2]),
++    ] {
++        let ty = fn_ty(&mut t, &sig);
++        assert_eq!(
++            classify(b"air.mad.v2f32", sym(), ty, &t).unwrap(),
++            DeclClass::Mismatch
++        );
++    }
++}
++
+ /// `mul24` and `mad24` decode in the sixteen names Apple's compiler spells (both signs, `i32` and
+ /// 2 to 4 of its lanes) as `Mul24` and `Mad24`; a width other than 32 bits, a float, or a
+ /// spelling without a sign stays unknown.
+diff --git a/crates/metal2vulkan-conformance/src/cases/shader_words.rs b/crates/metal2vulkan-conformance/src/cases/shader_words.rs
+index 66d8e47f9e19ed3486fc8f2b01f64d2ec8a300e1..044dc99e39c16eb1806ec3e75a10f9d6836df095 100644
+--- a/crates/metal2vulkan-conformance/src/cases/shader_words.rs
++++ b/crates/metal2vulkan-conformance/src/cases/shader_words.rs
+@@ -19,12 +19,12 @@ use crate::transcript::Element::{self, F32, U32, U8};
+ use metal2vulkan::metal::{AttributeFormat, DataType, StepFunction};
+ 
+ /// Every case of this module.
+-pub fn all() -> [ShaderPrograms; 27] {
++pub fn all() -> [ShaderPrograms; 28] {
+     CASES
+ }
+ 
+ /// The cases of this module.
+-const CASES: [ShaderPrograms; 27] = [
++const CASES: [ShaderPrograms; 28] = [
+     ShaderPrograms {
+         name: "shader-constant-tables",
+         rows: tables,
+@@ -65,6 +65,11 @@ const CASES: [ShaderPrograms; 27] = [
+         rows: packed,
+         allowances: Vec::new,
+     },
++    ShaderPrograms {
++        name: "shader-float2-mad",
++        rows: float2_mad,
++        allowances: Vec::new,
++    },
+     ShaderPrograms {
+         name: "lanes-of-packed-vectors",
+         rows: || packed_lanes("shader_programs/packed_lanes"),
+@@ -894,6 +899,37 @@ fn half_value(bits: u16) -> f32 {
+     value.copysign(if bits >> 15 == 0 { 1.0 } else { -1.0 })
+ }
+ 
++/// A two-lane multiply-add: unfused rounding in one lane beside an ordinary result, then
++/// different signed operands in both lanes. Each invocation reads three vectors and writes two
++/// words, so the comparison keeps the lanes separate.
++fn float2_mad() -> Vec<Row> {
++    let step = 2.0_f32.powi(-12);
++    vec![Row::new(
++        "rounding-and-distinct-lanes",
++        "shader_programs/float2_mad",
++        &["float2_mad"],
++        2,
++    )
++    .buffers([
++        Buffer::of(f32s([
++            1.0 + step,
++            2.0,
++            1.0 + step,
++            5.0,
++            -(1.0 + 2.0 * step),
++            11.0,
++            2.0,
++            3.0,
++            5.0,
++            -7.0,
++            11.0,
++            13.0,
++        ]))
++        .at(0, 0),
++        answer(1, 4, U32),
++    ])]
++}
++
+ /// Packed pixels stored to a buffer, and OpenCL C's `mad`.
+ fn packed() -> Vec<Row> {
+     const PIXELS: &str = "shader_programs/packed_pixels";
+diff --git a/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.air.ll b/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.air.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ce6d75f9715f53083017d6df329abfc2f9bc15e
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.air.ll
+@@ -0,0 +1,44 @@
++; SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++; Authored typed-pointer AIR for float2_mad.metal, for Metal to assemble and record.
++source_filename = "float2_mad"
++target datalayout = "e-p:64:64-i64:64-f32:32:32-v64:64:64-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define void @float2_mad(<2 x float> addrspace(1)* %in, <2 x i32> addrspace(1)* %out, i32 %tid) #0 {
++entry:
++  %index = zext i32 %tid to i64
++  %first = mul i64 %index, 3
++  %second = add i64 %first, 1
++  %third = add i64 %first, 2
++  %ap = getelementptr <2 x float>, <2 x float> addrspace(1)* %in, i64 %first
++  %bp = getelementptr <2 x float>, <2 x float> addrspace(1)* %in, i64 %second
++  %cp = getelementptr <2 x float>, <2 x float> addrspace(1)* %in, i64 %third
++  %a = load <2 x float>, <2 x float> addrspace(1)* %ap, align 8
++  %b = load <2 x float>, <2 x float> addrspace(1)* %bp, align 8
++  %c = load <2 x float>, <2 x float> addrspace(1)* %cp, align 8
++  %value = call <2 x float> @air.mad.v2f32(<2 x float> %a, <2 x float> %b, <2 x float> %c)
++  %bits = bitcast <2 x float> %value to <2 x i32>
++  %op = getelementptr <2 x i32>, <2 x i32> addrspace(1)* %out, i64 %index
++  store <2 x i32> %bits, <2 x i32> addrspace(1)* %op, align 8
++  ret void
++}
++
++declare <2 x float> @air.mad.v2f32(<2 x float>, <2 x float>, <2 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readnone }
++
++!air.kernel = !{!0}
++!air.version = !{!6}
++!air.language_version = !{!7}
++!air.compile_options = !{!8}
++
++!0 = !{void (<2 x float> addrspace(1)*, <2 x i32> addrspace(1)*, i32)* @float2_mad, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"float2", !"air.arg_name", !"in"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"uint2", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++!6 = !{i32 2, i32 8, i32 0}
++!7 = !{!"Metal", i32 2, i32 3, i32 0}
++!8 = !{!"air.compile.fast_math_disable"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.ll b/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6f86a55a03bbc074e64305eae04b812a7bf8d3f
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.ll
+@@ -0,0 +1,44 @@
++; SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++; Authored AIR for float2_mad.metal; no compiler output or Metal recording is claimed.
++source_filename = "float2_mad"
++target datalayout = "e-p:64:64-i64:64-f32:32:32-v64:64:64-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define void @float2_mad(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %tid) #0 {
++entry:
++  %index = zext i32 %tid to i64
++  %first = mul i64 %index, 3
++  %second = add i64 %first, 1
++  %third = add i64 %first, 2
++  %ap = getelementptr <2 x float>, ptr addrspace(1) %in, i64 %first
++  %bp = getelementptr <2 x float>, ptr addrspace(1) %in, i64 %second
++  %cp = getelementptr <2 x float>, ptr addrspace(1) %in, i64 %third
++  %a = load <2 x float>, ptr addrspace(1) %ap, align 8
++  %b = load <2 x float>, ptr addrspace(1) %bp, align 8
++  %c = load <2 x float>, ptr addrspace(1) %cp, align 8
++  %value = call <2 x float> @air.mad.v2f32(<2 x float> %a, <2 x float> %b, <2 x float> %c)
++  %bits = bitcast <2 x float> %value to <2 x i32>
++  %op = getelementptr <2 x i32>, ptr addrspace(1) %out, i64 %index
++  store <2 x i32> %bits, ptr addrspace(1) %op, align 8
++  ret void
++}
++
++declare <2 x float> @air.mad.v2f32(<2 x float>, <2 x float>, <2 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readnone }
++
++!air.kernel = !{!0}
++!air.version = !{!6}
++!air.language_version = !{!7}
++!air.compile_options = !{!8}
++
++!0 = !{ptr @float2_mad, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"float2", !"air.arg_name", !"in"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"uint2", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++!6 = !{i32 2, i32 8, i32 0}
++!7 = !{!"Metal", i32 2, i32 3, i32 0}
++!8 = !{!"air.compile.fast_math_disable"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.metal b/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.metal
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd8bca1994ca0cf9af3f4b70adbcc01ff0db0419
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/shader_programs/float2_mad.metal
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// Owned fixture for shader-float2-mad. Its AIR companions are authored, pending a Metal recording.
++// metal-fast-math: off
++// air-rename: _Z8mad_onceDv2_fS_S_ air.mad.v2f32
++#include <metal_stdlib>
++using namespace metal;
++
++float2 mad_once(float2 a, float2 b, float2 c);
++
++kernel void float2_mad(device const float2 *in [[buffer(0)]],
++                      device uint2 *out [[buffer(1)]],
++                      uint i [[thread_position_in_grid]]) {
++    out[i] = as_type<uint2>(mad_once(in[i * 3], in[i * 3 + 1], in[i * 3 + 2]));
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index e9df141c5ebfc058f280a7c76c7f260432b75196..5188c23dd4ecd36aa33e0ef287e9cbdcb076a4a0 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2731;
++pub const SEMANTICS_VERSION: u32 = 2732;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/tests/engine_arith.rs b/crates/metal2vulkan/src/tests/engine_arith.rs
+index 7ec335ce6f7cce77122dbc4a37bb038f29e686e5..014b9ddeeb18459d599f639e409c4368de0f6aa7 100644
+--- a/crates/metal2vulkan/src/tests/engine_arith.rs
++++ b/crates/metal2vulkan/src/tests/engine_arith.rs
+@@ -1060,6 +1060,7 @@ declare <2 x float> @air.convert.f.v2f32.f.v2f8e5m2(<2 x i8>)
+ declare <4 x float> @air.unpack.snorm.rgb10a2.v4f32(i32)
+ declare i32 @air.pack.snorm.rgb10a2.v4f32(<4 x float>)
+ declare float @air.mad.f32(float, float, float)
++declare <2 x float> @air.mad.v2f32(<2 x float>, <2 x float>, <2 x float>)
+ declare <3 x float> @air.mad.v3f32(<3 x float>, <3 x float>, <3 x float>)
+ declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>)
+ declare half @air.mad.f16(half, half, half)
+@@ -2636,7 +2637,7 @@ fn opcodes_without_names(words: &[u32]) -> Vec<u32> {
+ /// did, 0 where the fused value is not: `(1 + 2^-12)^2 - (1 + 2^-11)` (`2^-24` fused) on `float`
+ /// and on each lane of `float4`, and `(1 + 2^-6)^2 - (1 + 2^-5)` (`2^-12` fused) on `half`.
+ /// Check the same expansion and rounding lane by lane for the additional vector forms in
+-/// iOS OpenGL ES shaders.
++/// iOS OpenGL ES shaders, and distinct inputs in each lane of `float2`.
+ #[test]
+ fn mad_is_its_multiply_and_its_addition() {
+     let float_in = format!(
+@@ -2686,6 +2687,7 @@ fn mad_is_its_multiply_and_its_addition() {
+         ),
+     ];
+     for (mad, twin, width, elem, suffix) in [
++        ("mad_v2f32", "mul_add_v2f32", 2, "float", "v2f32"),
+         ("mad_v3f32", "mul_add_v3f32", 3, "float", "v3f32"),
+         ("mad_v4f32", "mul_add_v4f32", 4, "float", "v4f32"),
+         ("mad_v3f16", "mul_add_v3f16", 3, "half", "v3f16"),
+@@ -2737,6 +2739,43 @@ fn mad_is_its_multiply_and_its_addition() {
+             false,
+         ));
+     }
++    let distinct_inputs: String = [
++        ("a", [2.0_f32, 3.0]),
++        ("b", [5.0_f32, -7.0]),
++        ("c", [11.0_f32, 13.0]),
++    ]
++    .into_iter()
++    .map(|(name, values)| {
++        format!(
++            "{}  %v{name} = bitcast <2 x i32> %{name} to <2 x float>\n",
++            ov(name, &values.map(f32::to_bits))
++        )
++    })
++    .collect();
++    let distinct_results = format!(
++        "  %bits = bitcast <2 x float> %v to <2 x i32>\n  \
++         %x0 = extractelement <2 x i32> %bits, i32 0\n  \
++         %x1 = extractelement <2 x i32> %bits, i32 1\n  \
++         %d0 = xor i32 %x0, {}\n  %d1 = xor i32 %x1, {}\n  %r = or i32 %d0, %d1\n",
++        21.0_f32.to_bits(),
++        (-8.0_f32).to_bits(),
++    );
++    for (name, operation) in [
++        (
++            "mad_distinct_v2f32",
++            "  %v = call <2 x float> @air.mad.v2f32(<2 x float> %va, <2 x float> %vb, <2 x float> %vc)\n",
++        ),
++        (
++            "mul_add_distinct_v2f32",
++            "  %p = fmul <2 x float> %va, %vb\n  %v = fadd <2 x float> %p, %vc\n",
++        ),
++    ] {
++        ks.push(kernel(
++            name,
++            format!("{distinct_inputs}{operation}{distinct_results}"),
++            false,
++        ));
++    }
+     let bitcode = llvm_assemble_text(&module(&ks));
+     for stem in PROFILES {
+         let p = profile(stem).expect("profile");
+diff --git a/docs/API.md b/docs/API.md
+index 3647c7dff9b93bef2d61cab8fb2737fd78e171a6..304bf2f0db817d973882d5909ff1eea8771654a3 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1208,9 +1208,9 @@ through buffer arguments it reads at any index.
+   - OpenCL C's `mad(a, b, c)` of `float`, `float4` and `half` (`air.mad.f32`, `air.mad.v4f32` and
+     `air.mad.f16`) is the product `a * b` and then the sum with `c`, each rounded on its own
+     (`MathFn::Mad`). The module uses `fmul` and `fadd` without fast-math flags, each with
+-    `NoContraction`. The `float3`, `half3` and `half4` overloads observed in iOS OpenGL ES shaders
+-    (`air.mad.v3f32`, `air.mad.v3f16` and `air.mad.v4f16`) use the same expansion. Other
+-    overloads stay undecoded.
++    `NoContraction`. The `float2`, `float3`, `half3` and `half4` overloads observed in iOS OpenGL ES
++    shaders (`air.mad.v2f32`, `air.mad.v3f32`, `air.mad.v3f16` and `air.mad.v4f16`) use the same
++    expansion. Other overloads stay undecoded.
+     OpenCL C leaves how `mad` rounds to the implementation; the M3 Max's GPU, run through the
+     OpenCL framework (macOS 27.0.1), answers `mad(1 + 2^-12, 1 + 2^-12, -(1 + 2^-11))` as 0 on
+     `float` and each lane of `float4` (`fma` answers `2^-24`), and of `half` at `1 + 2^-6` and
