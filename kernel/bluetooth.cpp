@@ -816,6 +816,7 @@ void* serve(void* opaque) {
   int power = connect_panel('P');
   if (power >= 0) close(power);
   int scan = -1, inquiry = -1, visibility = -1, accessory = -1;
+  Clock::time_point accessory_retry{};  // the epoch: the first offer is not held back
   bool offered = false, waiting = false;
   ClassicPairing classic;
   Central central;
@@ -1023,12 +1024,16 @@ void* serve(void* opaque) {
     if (searching != state.inquiring()) {
       if (inquiry >= 0) close(inquiry);
       inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging ? connect_panel('I') : -1;
-      if (inquiry >= 0 && wireless_iap) {
-        // A displayed accessory can be selected after Inquiry Complete.
-        // Keep its lifetime separate from the scan, up to reset or teardown.
-        pollfd watch{accessory, POLLIN, 0};
-        if (accessory >= 0 && poll(&watch, 1, 0) > 0) close(std::exchange(accessory, -1));
-        if (accessory < 0) accessory = connect_panel('J');
+    }
+    // A refused listener is offered again while the guest is still inquiring, at most once a
+    // second: iOS asks for it about every 47 seconds, and waiting for the next Inquiry to start
+    // meant the Wireless iAP listener stayed down for the rest of this one.
+    if (wireless_iap && state.inquiring()) {
+      pollfd watch{accessory, POLLIN, 0};
+      if (accessory >= 0 && poll(&watch, 1, 0) > 0) close(std::exchange(accessory, -1));
+      if (accessory < 0 && Clock::now() >= accessory_retry) {
+        accessory = connect_panel('J');
+        if (accessory < 0) accessory_retry = Clock::now() + std::chrono::seconds(1);
       }
     }
     if (active != state.discovering()) {

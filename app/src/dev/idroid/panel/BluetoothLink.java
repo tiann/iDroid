@@ -100,6 +100,8 @@ final class BluetoothLink {
     private final LocalServerSocket listener;
     private volatile boolean closed;
     private LocalSocket current, le, classic, visibility, gatt;
+    // When the last accepted Inquiry ended, for the CarPlay listener diagnostic.
+    private long classicEnded;
     private final BluetoothDiscovery.Peers<Peripheral> peers = new BluetoothDiscovery.Peers<>();
     private boolean awaitingAccess;
 
@@ -218,7 +220,8 @@ final class BluetoothLink {
 
     // Return true only if a worker took ownership of the socket. Keep the
     // listener free for power notices and the other transport during a scan.
-    private boolean handle(LocalSocket peer) throws ErrnoException, IOException {
+    // Package-private so a host test can drive one request without the accept loop.
+    boolean handle(LocalSocket peer) throws ErrnoException, IOException {
         FileDescriptor fd = peer.getFileDescriptor();
         long now = SystemClock.elapsedRealtime();
         BluetoothDiscovery.Request request = discovery.request(now);
@@ -259,12 +262,21 @@ final class BluetoothLink {
             }
             if (length != 1) return false;
             if (msg[0] == 'J') {
-                // Only an accepted, foreground Inquiry can start an iAP
-                // listener. This second socket survives Inquiry Complete.
+                // The CarPlay listener stands on its own: iOS asks for it on its own schedule,
+                // and a request that arrives while no Inquiry is running is the ordinary case.
+                // Requiring an Inquiry here meant the Wireless iAP listener never started and
+                // nothing could answer the car. The listener still needs the app in front and
+                // the CarPlay link enabled, which startCarInquiry checks.
                 synchronized (this) {
-                    if (closed || classic == null || !Kernel.carPlayBluetooth() || Os.poll(fds, 0) != 0) {
+                    // One line that says why an Inquiry was or was not running: a fresh Inquiry
+                    // command waiting to be consumed, and how long ago the last scan ended.
+                    Log.i(TAG, "CarPlay listener request: inquiry=" + (classic != null)
+                            + " pending=" + search.hasInput()
+                            + " sinceInquiryEnded=" + (classic != null || classicEnded == 0 ? -1
+                                    : SystemClock.elapsedRealtime() - classicEnded)
+                            + " closed=" + closed + " carPlay=" + Kernel.carPlayBluetooth());
+                    if (closed || !Kernel.carPlayBluetooth() || Os.poll(fds, 0) != 0) {
                         Log.w(TAG, "CarPlay listener request ignored: closed=" + closed
-                                + " inquiry=" + (classic != null)
                                 + " carPlay=" + Kernel.carPlayBluetooth());
                         return false;
                     }
@@ -361,8 +373,10 @@ final class BluetoothLink {
             if (!closed) Log.w(TAG, "Bluetooth scan unavailable");
         } finally {
             synchronized (this) {
-                if (classicRequest) classic = null;
-                else le = null;
+                if (classicRequest) {
+                    classic = null;
+                    classicEnded = SystemClock.elapsedRealtime();
+                } else le = null;
             }
         }
     }
