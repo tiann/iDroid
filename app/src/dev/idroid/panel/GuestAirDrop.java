@@ -250,15 +250,11 @@ final class GuestAirDrop {
         if (!panel.onScreen() || panel.isFinishing() || panel.isDestroyed()) return false;
         try {
             try {
-                // GMS now exposes multiple ACTION_SEND handlers (Quick Share, Wallet, Tap to Share),
-                // so target Quick Share directly before falling back to the package or chooser.
+                // GMS exposes other ACTION_SEND handlers (such as Wallet's image-to-pass entry),
+                // so target Quick Share directly and otherwise open the system share chooser.
                 panel.startActivity(new Intent(intent).setClassName(QUICK_SHARE, QUICK_SHARE_ACTIVITY));
-            } catch (ActivityNotFoundException | SecurityException e) {  // renamed activity
-                try {
-                    panel.startActivity(new Intent(intent).setPackage(QUICK_SHARE));
-                } catch (ActivityNotFoundException | SecurityException e2) {  // a phone without Quick Share
-                    panel.startActivity(Intent.createChooser(intent, null));
-                }
+            } catch (ActivityNotFoundException | SecurityException e) {  // missing or disabled Quick Share
+                panel.startActivity(Intent.createChooser(intent, null));
             }
             return true;
         } catch (RuntimeException e) {  // nothing there for it, or too many files for one intent

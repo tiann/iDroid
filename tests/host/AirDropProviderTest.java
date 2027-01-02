@@ -366,37 +366,34 @@ public final class AirDropProviderTest {
                         && boom.started.isEmpty()
                         && !new File(store, "send-boom").exists());
 
-        // 5b) Renamed Quick Share activity -> falls back to setPackage(QUICK_SHARE) -> .opened.
-        MainActivity renamed = new MainActivity();
-        renamed.quickShareActivityError = new ActivityNotFoundException();
-        MainActivity.current = renamed;
-        File s5b = makeShare(airDir, "send-renamed");
+        // 5b) Unavailable Quick Share activity must skip setPackage(QUICK_SHARE) (which can match
+        //     Google Wallet for images) and open the system share chooser directly.
+        MainActivity noPkgFallback = new MainActivity();
+        noPkgFallback.quickShareActivityError = new ActivityNotFoundException();
+        MainActivity.current = noPkgFallback;
+        File s5b = makeShare(airDir, "send-no-pkg-fallback");
         Files.write(new File(s5b, "a.jpg").toPath(), new byte[] {1});
-        o1.onEvent(FileObserver.MOVED_TO, "send-renamed");
-        check("missing Quick Share activity falls back to package and writes .opened",
-                new File(airDir, "send-renamed.opened").isFile()
-                        && renamed.started.size() == 1
-                        && "com.google.android.gms".equals(renamed.started.get(0).getPackage())
-                        && renamed.started.get(0).getClassName() == null
-                        && !renamed.started.get(0).isChooser());
+        o1.onEvent(FileObserver.MOVED_TO, "send-no-pkg-fallback");
+        check("missing Quick Share activity skips GMS package fallback and opens chooser",
+                new File(airDir, "send-no-pkg-fallback.opened").isFile()
+                        && noPkgFallback.started.size() == 1
+                        && noPkgFallback.started.get(0).isChooser());
 
-        // 6) Without Quick Share (ActivityNotFoundException) -> Android chooser opens -> .opened.
-        MainActivity noQs = new MainActivity();
-        noQs.quickShareActivityError = new ActivityNotFoundException();
-        noQs.quickShareError = new ActivityNotFoundException();
-        MainActivity.current = noQs;
+        // 6) SecurityException on Quick Share activity also skips GMS package fallback -> chooser -> .opened.
+        MainActivity deniedQs = new MainActivity();
+        deniedQs.quickShareActivityError = new SecurityException("denied");
+        MainActivity.current = deniedQs;
         File s6 = makeShare(airDir, "send-chooser");
         Files.write(new File(s6, "a.jpg").toPath(), new byte[] {1});
         o1.onEvent(FileObserver.MOVED_TO, "send-chooser");
-        check("ActivityNotFoundException falls back to chooser and writes .opened",
+        check("SecurityException skips GMS package fallback, opens chooser and writes .opened",
                 new File(airDir, "send-chooser.opened").isFile()
-                        && noQs.started.size() == 1
-                        && noQs.started.get(0).isChooser());
+                        && deniedQs.started.size() == 1
+                        && deniedQs.started.get(0).isChooser());
 
         // 7) Chooser fails too -> .failed, cache cleaned.
         MainActivity noQsFail = new MainActivity();
         noQsFail.quickShareActivityError = new SecurityException("denied");
-        noQsFail.quickShareError = new SecurityException("denied");
         noQsFail.chooserError = new ActivityNotFoundException();
         MainActivity.current = noQsFail;
         File s7 = makeShare(airDir, "send-chooser-fail");
