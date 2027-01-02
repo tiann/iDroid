@@ -1233,7 +1233,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mouseSplashPress = false;
         if (pointerTouchpad != null) pointerTouchpad.cancel();
         touchpadSwipe.reset();
-        if (mac) macTouchpad.cancel(now);
+        if (mac) macTouchpad.drop(now);
         if (pen.reset() | mouseButtons != 0) {  // a pen's right click lets go too
             mouseButtons = capturedMouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
@@ -2325,7 +2325,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         mouseHasLast = false;
-        mouseButtons = capturedMouseButtons = 0;
+        mouseButtons = capturedMouseButtons = padButtons = 0;
+        macTouchpad.forget();
+        removeCallbacks(macFling);
         if (pointerTouchpad != null) pointerTouchpad.cancel();
         touchpadSwipe.reset();
         // A press that began on the splash stays suppressed when the connection opens.
@@ -3652,6 +3654,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             capturedMouse(e, action);
             return true;
         }
+        if (action == MotionEvent.ACTION_DOWN) macTouchpad.down();
         InputDevice d = e.getDevice();
         float kx = millimetres(d, MotionEvent.AXIS_X), ky = millimetres(d, MotionEvent.AXIS_Y);
         int left = action == MotionEvent.ACTION_POINTER_UP ? e.getActionIndex() : -1;

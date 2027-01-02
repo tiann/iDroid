@@ -144,6 +144,29 @@ public final class MacTouchpadTest implements MacTouchpad.Output {
         t.lift();
         check(t.buttons.equals(Arrays.asList(1, 0)), "a canceled press lets go");
 
+        for (int told = 0; told < 2; told++) {
+            t = new MacTouchpadTest();
+            t.frame(1, 30, 30, 0);
+            if (told == 1) t.pad.drop(t.now); else t.pad.cancel(t.now);
+            t.pad.lifting(t.now, 1, new int[]{0}, new float[]{40}, new float[]{30}, 0, 2000f);
+            t.lift();
+            check(t.buttons.isEmpty(), "a finger that lifts after its gesture was canceled is no tap");
+            t.frame(1, 30, 30, 0);
+            t.lift();
+            check(t.buttons.equals(Arrays.asList(1, 0)), "the next one is");
+        }
+        t = new MacTouchpadTest();
+        t.drag(1, 20, 0, 1);
+        t.pad.forget();
+        t.moveX = 0;
+        t.drag(1, 20, 0, 1);
+        check(t.buttons.equals(Arrays.asList(1)) && t.moveX == 0, "a forgotten drag says nothing more");
+        t.pad.down();
+        t.frame(1, 30, 30, 0);
+        t.lift();
+        check(t.buttons.equals(Arrays.asList(1, 0)),
+                "a new finger counts though the last one's lift was never told");
+
         float[][] ways = {{-20, 1}, {20, 1}, {1, -20}, {1, 20}};
         for (int n = 3; n <= 4; n++) for (int way = 0; way < 4; way++) {
             t = new MacTouchpadTest();

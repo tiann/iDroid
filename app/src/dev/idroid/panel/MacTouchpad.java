@@ -44,7 +44,7 @@ final class MacTouchpad {
     private int held;
     private float panX, panY, speedX, speedY;  // millimetres, millimetres a second
     private long flingAt;
-    private boolean flinging;
+    private boolean flinging, dropped;
 
     MacTouchpad(Output out) {
         this.out = out;
@@ -57,7 +57,12 @@ final class MacTouchpad {
     void frame(long nanos, int n, int[] id, float[] px, float[] py, int buttons, float width) {
         n = Math.min(n, FINGERS);
         for (int i = 0; i < n; i++) if (!finite(px[i]) || !finite(py[i])) return;
-        if (count == 0 && n > 0) begin(nanos, n);
+        if (dropped) {
+            dropped = n > 0;
+            return;
+        }
+        boolean touched = count > 0;
+        if (!touched && n > 0) begin(nanos, n);
         float seconds = Math.max(0.001f, (nanos - last) / 1e9f);
         last = nanos;
 
@@ -99,7 +104,7 @@ final class MacTouchpad {
 
         press(nanos, n, buttons);
         if (n == 0) {
-            end(nanos);
+            if (touched) end(nanos);
             return;
         }
         if (stayed == 0) return;
@@ -119,6 +124,7 @@ final class MacTouchpad {
      * frame of its own, before the one without that finger. Nothing if none moved.
      */
     void lifting(long nanos, int n, int[] id, float[] px, float[] py, int buttons, float width) {
+        if (count == 0) return;  // of a gesture already over
         for (int i = 0; i < Math.min(n, FINGERS); i++) {
             int old = find(id[i]);
             if (old < 0 || px[i] != x[old] || py[i] != y[old]) {
@@ -140,6 +146,24 @@ final class MacTouchpad {
         if (held != 0) out.pointer(nanos, 0, 0, 0);
         held = count = 0;
         dragging = flinging = tapped = false;
+    }
+
+    /** As cancel, with fingers still down: what they do until the last lifts is nothing. */
+    void drop(long nanos) {
+        boolean down = count > 0;
+        cancel(nanos);
+        dropped |= down;
+    }
+
+    /** As drop, telling nobody: the connection the gesture was for is gone. */
+    void forget() {
+        held = 0;
+        drop(0);
+    }
+
+    /** A first finger comes down: whatever was dropped has ended, told or not. */
+    void down() {
+        dropped = false;
     }
 
     /** Goes on with a scroll after the fingers lifted; false once it has run out. */
