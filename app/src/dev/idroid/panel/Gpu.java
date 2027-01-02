@@ -834,6 +834,12 @@ final class Gpu {
         return w > 0 && h > 0 ? new int[]{w, h} : null;
     }
 
+    /** The SoC the setup screen names when it says which GPU was refused. */
+    static String socName() {
+        if (Build.VERSION.SDK_INT >= 31) return Build.SOC_MODEL;
+        return Build.HARDWARE;
+    }
+
     /** The probe's own log, kept short enough to read and paste from the setup screen. */
     static String probeDetail(Context c, Probe outcome) {
         StringBuilder detail = new StringBuilder();

@@ -460,6 +460,16 @@ class SetupActivity : ScreenActivity() {
             verdict != null -> words(verdict.message(s.device, s.cpuAllowed))
             else -> words(if (s.cpuAllowed) R.string.gpu_old_android else R.string.gpu_required_android)
         }
+        // The sentence a refusal is shown with: which GPU, why, and the choice this screen
+        // offers instead. The offer is the same one byCpu makes below.
+        val refusal = if (verdict == Gpu.Probe.REFUSED && gpuDetail.isNotEmpty())
+            GpuRefusal.reason(
+                Gpu.socName(),
+                gpuDetail.split("\n"),
+                GpuRefusal.offersCpu(s.cpuAllowed, s.device == Device.VISION),
+            )
+        else null
+        val shownDetail = if (refusal != null) refusal + "\n" + gpuDetail else gpuDetail
         val rows = listOf(processor(), kernel(), memory()) + listOfNotNull(
             RowItem(
                 getString(R.string.gpu_title), finding.takeIf { !refused || !unsupported },
@@ -491,7 +501,7 @@ class SetupActivity : ScreenActivity() {
             }))
             if (hardware && verdict != null && gpuDetail.isNotEmpty()) add(Section(
                 listOfNotNull(
-                    copy(R.string.gpu_copy, getString(R.string.gpu_title), gpuDetail, gpuDetail),
+                    copy(R.string.gpu_copy, getString(R.string.gpu_title), shownDetail, shownDetail),
                     RowItem(getString(R.string.retry), action = true, onClick = again)
                         .takeIf { verdict == Gpu.Probe.FAILED && !refused },
                 ),
