@@ -143,6 +143,7 @@ bool live_thread_named(uint32_t port);
 // it is gone.
 void thread_retire();
 void threads_retired_reset();  // in a forked child
+void threads_free_parents();   // at an exec: see made_threads.h
 ThreadHost* current_thread();  // valid inside the signal handler
 ThreadHost* self_thread();     // valid on any host thread after thread_prepare
 // Invokes `fn` on the live thread of this task named by `port` (holding retired-thread

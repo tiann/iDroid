@@ -46,6 +46,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "made_threads.h"
 #include "memobj.h"
 #include "proc.h"
 #include "pthread_cancel.h"
@@ -110,11 +111,13 @@ namespace {
 struct HostStart {
   void* (*main)(void*);
   void* arg;
+  bool helper;
 };
 void* host_start(void* p) {
+  made_threads::enter();
   const HostStart s = *static_cast<HostStart*>(p);
   delete static_cast<HostStart*>(p);
-  threads::g_nice_reset_new_thread();
+  if (s.helper && threads::g_nice_reset_new_thread) threads::g_nice_reset_new_thread();
   return s.main(s.arg);
 }
 }  // namespace
@@ -137,8 +140,10 @@ static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)
     auto placement = home_cores::before_clone();
     launch_boost::CloneGuard boost_guard;
     start_boost::ThreadGuard start_guard;
-    HostStart* start = helper && threads::g_nice_reset_new_thread ? new HostStart{main, arg} : nullptr;
-    r = start ? pthread_create(t, attr, host_start, start) : pthread_create(t, attr, main, arg);
+    auto* start = new HostStart{main, arg, helper};
+    made_threads::g_creating.fetch_add(1);
+    r = pthread_create(t, attr, host_start, start);
+    made_threads::g_creating.fetch_sub(1);
     if (r) delete start;
   }
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
@@ -1406,6 +1411,7 @@ void thread_retire() {
   if (!th) return;
   g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
+  made_threads::set_block(0);
   RetiredHold h;
   live_remove(th);
   futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
@@ -1432,6 +1438,19 @@ void threads_retired_reset() {
     if (slot.load() != g_tls_th) slot.store(nullptr);
   g_unregistered.store(0);
   if (g_tls_th && !live_has(g_tls_th)) live_add(g_tls_th);
+}
+
+void threads_free_parents() {
+  const int n = made_threads::free_parents(ThreadHost::kStackSize);
+  if (!n) return;
+  // The blocks of those that had ended before the fork.
+  RetiredHold h;
+  for (int i = g_nretired; i-- > 0;) {
+    if (!thread_gone(g_retired[i].tid)) continue;
+    munmap(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize);
+    g_retired[i] = g_retired[--g_nretired];
+  }
+  ILOG(kLoad, "exec: unmapped what %d threads of the parents left", n);
 }
 
 bool thread_registered(const ThreadHost* th) { return live_has(th); }
@@ -1539,6 +1558,7 @@ ThreadHost* thread_prepare() {
   th->unstarted = 0;
   th->cancel_flags = pthread_cancel::kInitialFlags;
   g_tls_th = th;
+  made_threads::set_block(base);
   live_add(th);
   stack_t ss{};
   ss.ss_sp = reinterpret_cast<void*>(base + ThreadHost::kAltStackOffset);

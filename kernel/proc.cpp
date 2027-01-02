@@ -56,6 +56,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "made_threads.h"
 #include "maps_reader.h"
 #include "open_guard.h"
 #include "path.h"
@@ -98,6 +99,7 @@ bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   start_boost::begin(start_boost::kForkNs);
+  made_threads::before_fork();
   loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();
@@ -1711,6 +1713,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   }
 
   ipc::set_reclaim_buffer(0, 0);
+  threads_free_parents();
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv, own_responsibility);
   launch_boost::end();

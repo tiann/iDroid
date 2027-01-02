@@ -29,6 +29,7 @@ PREBUILT_TESTS="
   displaygeometrytest
   displayreleasetest
   displayrelaytest
+  madethreadstest
   statusmemtest
   fsynctest
   gpuperftest
@@ -152,6 +153,7 @@ HOST_TESTS="
   vulkanshimtest
   gpuperftest
   memwarmtest
+  madethreadstest
   readaheadtest
   cputopotest
   startordertest
@@ -394,6 +396,7 @@ if [ -x "$CXX" ]; then
     tests/host/vulkanshimtest.c -o build/host/vulkanshimtest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test memwarmtest    tests/host/memwarmtest.cpp
+  link_test madethreadstest tests/host/madethreadstest.cpp
   link_test readaheadtest  tests/host/readaheadtest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test startordertest tests/host/startordertest.cpp
