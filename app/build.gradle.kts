@@ -21,6 +21,34 @@ val version = Properties().apply {
 // app/build would be in the sources; everything built is in build/.
 layout.buildDirectory = rootDir.resolve("build/gradle/app")
 
+// An optional application ID suffix lets a test build sit beside the official app and other
+// builds: the manifest authorities/task affinities use ${applicationId}, shortcuts read the
+// generated idroid_package string, and every quoted "dev.idroid.panel..." literal in the app's
+// Java/Kotlin sources is rewritten in a generated copy when the suffix is set. Without the
+// property no source is copied and the build is exactly the upstream one.
+val appIdSuffix = providers.gradleProperty("idroidAppIdSuffix").orNull?.trim().orEmpty()
+val appId = "dev.idroid.panel$appIdSuffix"
+val appIdSourceDir = layout.buildDirectory.dir("generated/appid-sources")
+val generateAppIdSources = if (appIdSuffix.isEmpty()) null else tasks.register("generateAppIdSources") {
+    val sourceRoot = layout.projectDirectory.dir("src").asFile
+    val outputDir = appIdSourceDir.get().asFile
+    val replacement = appId
+    inputs.dir(sourceRoot)
+    outputs.dir(outputDir)
+    doLast {
+        if (outputDir.exists()) outputDir.deleteRecursively()
+        sourceRoot.copyRecursively(outputDir, overwrite = true)
+        val pattern = Regex("\"(@?)dev\\.idroid\\.panel(?=[.\"])")
+        outputDir.walkTopDown().forEach { f ->
+            if (f.isFile && (f.extension == "java" || f.extension == "kt")) {
+                val before = f.readText(Charsets.UTF_8)
+                val after = pattern.replace(before) { m -> "\"${m.groupValues[1]}$replacement" }
+                if (after != before) f.writeText(after, Charsets.UTF_8)
+            }
+        }
+    }
+}
+
 android {
     namespace = "dev.idroid.panel"
     compileSdk {
@@ -28,17 +56,24 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.idroid.panel"
+        applicationId = appId
         minSdk = 26
         targetSdk = 37
         versionName = version.getProperty("name", "0.0-unknown")
         versionCode = version.getProperty("code", "1").toInt()
+        resValue("string", "idroid_package", appId)
     }
 
     sourceSets.named("main") {
         manifest.srcFile("AndroidManifest.xml")
-        java.directories.add("src")
-        kotlin.directories.add("src")
+        if (appIdSuffix.isEmpty()) {
+            java.directories.add("src")
+            kotlin.directories.add("src")
+        } else {
+            val generated = appIdSourceDir.get().asFile.relativeTo(projectDir).invariantSeparatorsPath
+            java.directories.add(generated)
+            kotlin.directories.add(generated)
+        }
         res.directories.add("res")
         assets.directories.add("$prepared/assets")
         jniLibs.directories.add("$prepared/lib")
@@ -52,6 +87,7 @@ android {
     }
     buildFeatures {
         compose = true
+        resValues = true
     }
 
     // One signing key for every build, so a new build installs over the last one.
@@ -137,6 +173,12 @@ abstract class HostClasses : DefaultTask() {
             from(jars.map { all -> all.map { archives.zipTree(it) } })
             into(classes)
         }
+    }
+}
+
+generateAppIdSources?.let { gen ->
+    tasks.matching { it.name.contains("Kotlin") || it.name.contains("JavaWithJavac") }.configureEach {
+        dependsOn(gen)
     }
 }
 

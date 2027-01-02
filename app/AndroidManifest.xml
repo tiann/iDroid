@@ -80,7 +80,7 @@
             android:supportsPictureInPicture="true"
             android:process=":watch"
             android:exported="false"
-            android:taskAffinity="dev.idroid.panel.watch"
+            android:taskAffinity="${applicationId}.watch"
             android:launchMode="singleTask"
             android:excludeFromRecents="true"
             android:windowSoftInputMode="adjustNothing|stateHidden"
@@ -95,7 +95,7 @@
             android:name=".DesktopReshape"
             android:exported="false"
             android:theme="@android:style/Theme.NoDisplay"
-            android:taskAffinity="dev.idroid.panel.reshape"
+            android:taskAffinity="${applicationId}.reshape"
             android:excludeFromRecents="true"
             android:noHistory="true" />
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
@@ -105,7 +105,7 @@
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
+            android:taskAffinity="${applicationId}.settings"
             android:windowSoftInputMode="adjustResize"
             android:screenOrientation="unspecified" />
         <activity
@@ -115,23 +115,23 @@
             android:screenOrientation="unspecified" />
         <provider
             android:name=".WatchSettings"
-            android:authorities="dev.idroid.panel.watchsettings"
+            android:authorities="${applicationId}.watchsettings"
             android:exported="false" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
-            android:authorities="dev.idroid.panel.logs"
+            android:authorities="${applicationId}.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
         <!-- What iOS's AirDrop shares, to Quick Share (GuestAirDrop). -->
         <provider
             android:name=".AirDropProvider"
-            android:authorities="dev.idroid.panel.airdrop"
+            android:authorities="${applicationId}.airdrop"
             android:exported="false"
             android:grantUriPermissions="true" />
         <provider
             android:name=".PrivilegeBinderProvider"
-            android:authorities="dev.idroid.panel.privilege"
+            android:authorities="${applicationId}.privilege"
             android:exported="false" />
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
@@ -222,7 +222,7 @@
         <!-- iOS's files in Android's Files app and file pickers (IosFiles). -->
         <provider
             android:name=".IosFiles"
-            android:authorities="dev.idroid.panel.files"
+            android:authorities="${applicationId}.files"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">

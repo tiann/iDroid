@@ -237,7 +237,9 @@ KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 # Both names of the SDK's path: Gradle refuses two that differ.
-ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" ./gradlew :app:assembleRelease :app:hostClasses
+GRADLE_APP_ID=
+[ -z "${IDROID_APP_ID_SUFFIX:-}" ] || GRADLE_APP_ID="-PidroidAppIdSuffix=$IDROID_APP_ID_SUFFIX"
+ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" ./gradlew $GRADLE_APP_ID :app:assembleRelease :app:hostClasses
 APK=build/gradle/app/outputs/apk/release/app-release.apk
 # Gradle leaves out assets by their names (ignoreAssetsPattern in app/build.gradle.kts), without
 # a word: all that was prepared is in the package.
