@@ -99,10 +99,17 @@ internal class SupportPage(a: SettingsActivity) : SettingsPage(a) {
         reading = true
         val app = a.applicationContext
         thread(name = "log-preview") {
-            val text = LogShare.excerpt(app)
+            val text = runCatching { LogShare.excerpt(app) }
             a.runOnUiThread {
                 reading = false
                 if (a.isFinishing || a.isDestroyed) return@runOnUiThread
+                val excerpt = text.getOrNull()
+                if (excerpt == null) {
+                    // As Logs.collect is read: a log that cannot be read says so, it does not
+                    // take the process down on the screen the user came to for help.
+                    a.say(a.getString(R.string.logs_failed, text.exceptionOrNull()?.message.orEmpty()))
+                    return@runOnUiThread
+                }
                 val editor = Dialogs.field(a).apply {
                     maxLines = 10
                     textSize = 13f
@@ -110,7 +117,7 @@ internal class SupportPage(a: SettingsActivity) : SettingsPage(a) {
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                         InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                     filters = arrayOf(InputFilter.LengthFilter(40000))
-                    setText(text)
+                    setText(excerpt)
                 }
                 Dialogs.builder(a).setTitle(R.string.logs_text).setMessage(R.string.logs_text_detail).setView(editor)
                     .setNegativeButton(android.R.string.cancel, null)
