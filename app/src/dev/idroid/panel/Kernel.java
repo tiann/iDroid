@@ -73,7 +73,7 @@ final class Kernel {
     private static Reattached reattached;  // guarded by Kernel.class; of the past where its boot is not `generation`
     private static volatile int shownBoot = -1;  // the generation whose iOS the panel showed with no BootStats
 
-    enum State { NO_FIRMWARE, RUNNING, FAILED }
+    enum State { NO_FIRMWARE, NEEDS_SETUP, RUNNING, FAILED }
 
     /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
@@ -162,6 +162,10 @@ final class Kernel {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
+        // An upgrade may still have a live visionOS session. Warn only before a new
+        // boot, using the same socket check that decides whether to reattach.
+        boolean reconnect = runsWithoutHandle(c);
+        if (!reconnect && Setup.needsVisionGuide(c)) return State.NEEDS_SETUP;
         gpuRequired = false;
         visionPrepFailed = false;
         ExitReport.finish();
@@ -169,7 +173,7 @@ final class Kernel {
         NetworkLink.start(c, networkHome, booted.ios()
                 && new File(networkHome, "network-dns-bridge-only").isFile());
         AndroidFolder.start(c, Device.current(c));
-        if (runsWithoutHandle(c)) {
+        if (reconnect) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current.iphone() || current == Device.MAC) && video == null)
@@ -1076,11 +1080,15 @@ final class Kernel {
             ++generation;  // retire the launchd watcher before stopping this boot
         }
         Device device = Device.current(app);
-        boolean restart = displayRecovery.computeIfAbsent(device, d -> new BootWait.DisplayRecovery())
-                .restart(android.os.SystemClock.elapsedRealtime());
+        // A launcher process or the 30s timeout can uncover a black panel (#6324).
+        // Keep the startup warning and suppress recovery until this boot showed content.
+        BootStats begun = stats;
+        boolean ran = begun != null && (device == Device.VISION ? begun.visionSceneShown() : begun.wasShown());
+        boolean restart = (device != Device.VISION || ran)
+                && displayRecovery.computeIfAbsent(device, d -> new BootWait.DisplayRecovery())
+                        .restart(android.os.SystemClock.elapsedRealtime());
         Log.e(TAG, "GPU host exited with status " + status + (restart ? ", restarting" : ", stopping"));
         LogShare.saveTail(home(app), "gpu-host.log", LogShare.LOST_GPU);
-        boolean ran = stats != null && stats.wasShown();
         // A background restart cannot count on an Activity to start the
         // foreground service again. Keep it until the replacement boot fails.
         // Giving up ends this device alone, leaving its companion running.

@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS cần trình điều khiển Vulkan vẽ được toàn bộ màn hình. Hãy thử trình điều khiển GPU khác trong Cài đặt. Không có kết xuất bằng CPU.</string>
+    <string name="vision_start_warning">Nếu visionOS gặp sự cố khi khởi động hoặc điện thoại nóng lên, hãy buộc dừng iDroid. Đừng thử lại vì điện thoại có thể bị treo.</string>
     <string name="vision_intro">Màn hình đơn thử nghiệm ở 1920 × 1080. Chạm hoặc nhấp để chọn, kéo để cuộn, dùng hai ngón để thu phóng và di chuyển. Các nút bên phải mở Home, bật/tắt thu phóng, xoay màn hình và hiện bàn phím gọn.</string>
     <string name="vision_prepare_failed">Không chuẩn bị được visionOS 27.2.1 (24N124). Hãy kiểm tra firmware và nhật ký chuẩn bị.</string>
     <string name="vision_home">Home</string>

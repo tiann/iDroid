@@ -523,10 +523,12 @@ public class MainActivity extends Activity {
             public void onFailure(boolean ran, boolean phantom, String why) {
                 if (panel == null) return;  // still in onCreate: the start that follows boots
                 displayedFailure = Kernel.displayFailure();
+                String detail = phantom ? getString(R.string.status_failed_phantom)
+                        : why != null ? why : getString(R.string.status_failed_detail);
+                if (vision && !ran && displayedFailure != null)
+                    detail = getString(R.string.vision_start_warning) + "\n" + detail;
                 panel.showFailure(Device.current(MainActivity.this)
-                                .words(getString(ran ? R.string.status_stopped : R.string.status_failed)).toString(),
-                        phantom ? getString(R.string.status_failed_phantom)
-                                : why != null ? why : getString(R.string.status_failed_detail));
+                        .words(getString(ran ? R.string.status_stopped : R.string.status_failed)).toString(), detail);
             }
         };
         Kernel.onEnd = end;
@@ -1776,11 +1778,11 @@ public class MainActivity extends Activity {
                     end.onFailure(failure.ran, false, failure.detail);
                     return;
                 }
-                if (Kernel.needsSetup(app)) {
+                Kernel.State state = Kernel.needsSetup(app) ? Kernel.State.NEEDS_SETUP : Kernel.boot(app);
+                if (state == Kernel.State.NEEDS_SETUP) {
                     runOnUiThread(() -> openSetup(startLink, generation));
                     return;
                 }
-                Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
                     BackgroundService.stop();
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
@@ -1793,7 +1795,8 @@ public class MainActivity extends Activity {
                 // early, comes after this and stays.
                 panel.clearFailure(first || Kernel.started());
                 if (vision)
-                    panel.setStatus(app.getString(R.string.vision_wait), app.getString(R.string.vision_wait_detail));
+                    panel.setStatus(getString(R.string.vision_wait),
+                            getString(R.string.vision_start_warning) + "\n" + getString(R.string.vision_wait_detail));
                 else if (first)
                     panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
             }

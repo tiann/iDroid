@@ -58,6 +58,11 @@ What is known to draw wrong, crash or run slowly:
   phones (#4146, #4129, #6206).
 - **Mali-G615**: killing an app in iOS's app switcher can restart iOS, because the driver lacks
   `dualSrcBlend`, which a pipeline of `backboardd` needs (#472).
+- **visionOS on Mali-G710 with PanVK** showed a black screen on an iQOO Neo 7. On a second
+  attempt the phone got hot and stopped responding
+  ([#6324](https://github.com/tiann/iDroid/issues/6324)). The cause is unknown. If visionOS
+  crashes at startup or the phone gets hot while you wait, force stop iDroid in Android Settings.
+  Do not retry. Share the logs from the failed start.
 - **Mali-G720** on the Dimensity 8400 and 8500 (MT6899): below the full frame rate (#4119).
 - **Mali-G78**: with Auto, the Galaxy S21 FE can stop at the Apple logo (#6028). Choose PanVK.
 - **Dimensity 9500** (Mali-G1 Ultra): some 2D games freeze after a while (#6329).

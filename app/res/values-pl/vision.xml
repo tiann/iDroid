@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS wymaga sterownika Vulkan, który potrafi rysować cały ekran. Wypróbuj inny sterownik GPU w Ustawieniach. Renderowanie na CPU jest niedostępne.</string>
+    <string name="vision_start_warning">Jeśli visionOS ulegnie awarii przy starcie lub telefon się rozgrzeje, wymuś zatrzymanie iDroid. Nie próbuj ponownie. Telefon może się zawiesić.</string>
     <string name="vision_intro">Eksperymentalny pojedynczy ekran 1920 × 1080. Stuknij lub kliknij, aby wybrać, przeciągnij, aby przewinąć, i użyj dwóch palców, aby powiększyć i przesunąć. Przyciski po prawej otwierają ekran początkowy, przełączają powiększenie, obracają ekran i pokazują kompaktową klawiaturę.</string>
     <string name="vision_prepare_failed">Nie udało się przygotować visionOS 27.2.1 (24N124). Sprawdź oprogramowanie układowe i logi przygotowania.</string>
     <string name="vision_home">Ekran początkowy</string>

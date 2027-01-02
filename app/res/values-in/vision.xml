@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS memerlukan driver Vulkan yang dapat merender seluruh layar. Coba driver GPU lain di Pengaturan. Rendering CPU tidak tersedia.</string>
+    <string name="vision_start_warning">Jika visionOS berhenti tiba-tiba saat mulai atau ponsel menjadi panas, paksa berhenti iDroid. Jangan coba lagi. Ponsel bisa macet.</string>
     <string name="vision_intro">Layar tunggal eksperimental beresolusi 1920 × 1080. Ketuk atau klik untuk memilih, seret untuk menggulir, dan gunakan dua jari untuk memperbesar atau menggeser. Tombol di sisi kanan membuka Layar Utama, mengganti mode zoom, memutar layar, dan menampilkan keyboard ringkas.</string>
     <string name="vision_prepare_failed">Tidak dapat menyiapkan visionOS 27.2.1 (24N124). Periksa firmware dan log persiapan.</string>
     <string name="vision_home">Layar Utama</string>

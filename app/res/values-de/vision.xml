@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS braucht einen Vulkan-Treiber, der den ganzen Bildschirm zeichnen kann. Probiere in den Einstellungen einen anderen GPU-Treiber. Rendern auf der CPU ist nicht verfügbar.</string>
+    <string name="vision_start_warning">Falls visionOS beim Start abstürzt oder dein Handy heiß wird, erzwinge den Stopp von iDroid. Versuche es nicht erneut. Dein Handy könnte hängen bleiben.</string>
     <string name="vision_intro">Experimenteller Einzelbildschirm mit 1920 × 1080. Tippe oder klicke zum Auswählen, ziehe zum Scrollen und nutze zwei Finger zum Zoomen und Verschieben. Die Knöpfe rechts öffnen Home, schalten den Zoom um, drehen den Bildschirm und zeigen eine kompakte Tastatur.</string>
     <string name="vision_prepare_failed">visionOS 27.2.1 (24N124) konnte nicht vorbereitet werden. Prüfe die Firmware und die Vorbereitungsprotokolle.</string>
     <string name="vision_home">Home</string>

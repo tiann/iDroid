@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">O visionOS precisa de um driver Vulkan capaz de desenhar a tela inteira. Tente outro driver de GPU nas Configurações. A renderização pela CPU não está disponível.</string>
+    <string name="vision_start_warning">Se o visionOS fechar ao iniciar ou o celular esquentar muito, force a parada do iDroid. Não tente de novo. O celular pode travar.</string>
     <string name="vision_intro">Tela única experimental em 1920 × 1080. Toque ou clique para selecionar, arraste para rolar e use dois dedos para ampliar e mover. Os botões à direita abrem o Início, alternam o zoom, giram a tela e mostram um teclado compacto.</string>
     <string name="vision_prepare_failed">Não foi possível preparar o visionOS 27.2.1 (24N124). Verifique o firmware e os logs de preparação.</string>
     <string name="vision_home">Início</string>

@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS needs a Vulkan driver that can draw the entire display. Try a different GPU driver in Settings. CPU rendering is unavailable.</string>
+    <string name="vision_start_warning">If visionOS crashes at startup or your phone gets hot, force stop iDroid and do not retry. Your phone may freeze.</string>
     <string name="vision_intro">Experimental single display at 1920 × 1080. Tap or click to select, drag to scroll, and use two fingers to zoom and pan. The buttons on the right open Home, toggle zoom, rotate the display and show a compact keyboard.</string>
     <string name="vision_prepare_failed">Could not prepare visionOS 27.2.1 (24N124). Check the firmware and the preparation logs.</string>
     <string name="vision_home">Home</string>

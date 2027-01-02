@@ -53,7 +53,8 @@ STUBS = {
         }""",
     "android/os/SystemClock.java": """package android.os;
         public class SystemClock {
-            public static long elapsedRealtime() { return System.nanoTime() / 1000000; }
+            public static volatile long now = -1;
+            public static long elapsedRealtime() { return now >= 0 ? now : System.nanoTime() / 1000000; }
             public static volatile boolean held;  // a watcher between two looks
             public static void sleep(long ms) {
                 try { do Thread.sleep(Math.min(ms, 5)); while (held); } catch (InterruptedException e) { throw new AssertionError(e); }
@@ -72,7 +73,21 @@ STUBS = {
         class ExitReport { static void finish() {} }
         class TorchLink { static void turnOff() {} }
         class HomeReady { static volatile boolean marker; static boolean isSince(Context c, long ms) { return marker; } }
-        enum Device { PHONE, WATCH; static Device now = PHONE; static Device current(Context c) { return now; }
+        class PanelLink {
+            static final int POWER = 0x57504449, SENSOR_RATE = 0x52534449, FRAME = 0x42464449;
+        }
+        class HostSocket implements java.io.Closeable {
+            static byte[] reply;
+            static int opens;
+            static HostSocket connect(java.io.File path) { opens++; return new HostSocket(); }
+            void setSoTimeout(int millis) {}
+            java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(reply); }
+            public void close() {}
+        }
+        enum Device { PHONE, WATCH, VISION;
+            static java.io.File dir;
+            java.io.File home(Context c) { return dir; }
+            static Device now = PHONE; static Device current(Context c) { return now; }
             boolean iphone() { return this == PHONE; } }""",
 }
 
@@ -185,8 +200,12 @@ final class Kernel {
     }
 
     static void display(File marker, Runnable between, String... expected) throws Exception {
+        display(marker, 137, between, expected);
+    }
+
+    static void display(File marker, int status, Runnable between, String... expected) throws Exception {
         Process child = start("exit 0");
-        Process host = new ProcessBuilder("/bin/sh", "-c", "read line; exit 137").start();
+        Process host = new ProcessBuilder("/bin/sh", "-c", "read line; exit " + status).start();
         try {
             watchDisplay(new Context(), host, child, marker, ++generation);
             between.run();
@@ -199,6 +218,64 @@ final class Kernel {
             child.destroyForcibly();
             Files.deleteIfExists(marker.toPath());
         }
+    }
+
+    // Drive the actual panel probe with a guest IDFB, independently of the Android UI.
+    static final class Panel {
+        final Object lock = new Object(), frame = null, externalHolder = null;
+        final PanelLink link = new PanelLink();
+        final BootStats stats = Kernel.stats;
+        boolean connected = true, panelOn = true, surfaceReady = true, visionSceneStarted = true, failed;
+        long connectedAt, splashStart;
+        final Runnable visionProbe = this::probeVisionScene;
+        final java.util.concurrent.BlockingQueue<Runnable> callbacks = new java.util.concurrent.LinkedBlockingQueue<>();
+        static class DisplayLink { static boolean onScreen(Panel p) { return true; } }
+        Context getContext() { return new Context(); }
+        void post(Runnable r) { callbacks.add(r); }
+        Runnable retry;
+        long retryDelay;
+        void postDelayed(Runnable r, long delay) {
+            check(retry == null && delay > 0, "unexpected probe schedule");
+            retryDelay = delay;
+            retry = r;
+        }
+        __PROBE__
+
+        void poll() {
+            Runnable next = retry;
+            retry = null;
+            if (next == null) probeVisionScene();
+            else {
+                SystemClock.now += retryDelay;
+                next.run();
+            }
+        }
+
+        void reply(byte[] packet, boolean stale) {
+            reply(packet, () -> { if (stale) connectedAt++; });
+        }
+
+        void reply(byte[] packet, Runnable beforeDelivery) {
+            HostSocket.reply = packet;
+            poll();
+            if (retry != null) return;  // launcher absent, no scanout worker
+            try {
+                Runnable done = callbacks.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+                check(done != null, "panel probe never finished");
+                beforeDelivery.run();
+                done.run();
+            } catch (InterruptedException e) { throw new AssertionError(e); }
+        }
+    }
+
+    static byte[] picture(boolean detail) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(48 + 64 * 64 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.putInt(PanelLink.POWER).putInt(1).putLong(0);
+        b.putInt(PanelLink.SENSOR_RATE).putLong(0).putInt(0);
+        b.putInt(PanelLink.FRAME).putInt(64).putInt(64).putInt(1);
+        for (int i = 0; i < 64 * 64; ++i)
+            b.putInt((i << 24) | (detail && (i & 8) != 0 ? 0x00ffffff : 0));
+        return b.array();
     }
 
     static void restarted(String... expected) {
@@ -323,6 +400,168 @@ final class Kernel {
         displayRecovery.clear();
         display(marker, nothing, "saved", "shutdown, the companion too", "await", "boot");
         check(!BackgroundService.running, "failed background restart retained service");
+
+        // A GPU host lost before visionOS shows a scene must not start another boot (#6324).
+        Device.now = Device.VISION;
+        bootResult = State.RUNNING;
+        display(marker, nothing, "saved", "kill true false", "await");
+        check(!BackgroundService.running && displayFailure() != null, "background visionOS failure lost");
+        onEnd = activity;
+        display(marker, nothing, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        check(!BackgroundService.running, "service outlived a failed visionOS boot");
+        Device.dir = marker.getParentFile();
+        File launcher = new File(Device.dir, ".ikernel-shm/vision-launcher");
+        launcher.getParentFile().mkdirs();
+        byte[] scene = picture(true);
+        // The 30s fallback can dismiss the splash even if the panel is still black.
+        display(marker, () -> {
+            stats.sample(1_000, 1, 60);
+            stats.sample(31_000, 60, 60);
+            check(!VisionScene.mayUncover(false, 29_999), "early splash fade");
+            if (VisionScene.mayUncover(false, 30_000)) stats.show();
+            check(stats.wasShown(), "timeout did not uncover the panel");
+            new Panel().reply(picture(false), false);
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        check(!displayFailure().ran, "unconfirmed visionOS lost the startup warning");
+        display(marker, () -> {
+            stats.show();
+            new Panel().reply(scene, false);  // timeout, no launcher
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        // Missing launcher checks stop when the boot ends or their minute expires.
+        SystemClock.now = 31_000;
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            panel.poll();
+            check(panel.retry != null, "missing launcher not checked again");
+            stats.failed = true;
+            panel.poll();
+            check(panel.retry == null && HostSocket.opens == 0, "polling an ended boot");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            for (int i = 0; i < 12; i++) {
+                panel.poll();
+                check(panel.retry != null && HostSocket.opens == 0, "launcher miss consumed a frame probe");
+            }
+            panel.poll();
+            check(panel.retry == null && HostSocket.opens == 0, "unbounded launcher polling");
+            stats.resume(SystemClock.now, 100);
+            Panel resumed = new Panel();
+            resumed.poll();
+            check(resumed.retry == null, "reconnect reset the launcher deadline");
+            mark(launcher, "");
+            new Panel().reply(scene, false);
+            check(stats.visionSceneShown(), "reconnect after the deadline ignored a running launcher");
+        }, "saved", "shutdown, the companion too", "await", "restarted");
+        displayRecovery.clear();
+        Files.delete(launcher.toPath());
+
+        // The splash timeout can precede the launcher by more than three poll intervals.
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            int before = HostSocket.opens;
+            for (int i = 0; i < 5; i++) {
+                panel.poll();
+                check(panel.retry != null && HostSocket.opens == before, "waiting opened a panel socket");
+            }
+            mark(launcher, "");
+            panel.reply(picture(false), false);
+            panel.reply(picture(false), false);
+            check(!stats.visionSceneShown() && panel.retry != null, "black frames confirmed a scene");
+            panel.reply(scene, false);
+            check(HostSocket.opens == before + 3 && stats.visionSceneShown(), "late launcher lost third picture");
+        }, "saved", "shutdown, the companion too", "await", "restarted");
+        displayRecovery.clear();
+        // A cold boot showed Home at ~145s, long after the launcher and three black reads.
+        // The GPU host then exited with status 0 while launchd was still alive.
+        SystemClock.now = 2_000;
+        display(marker, 0, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            int before = HostSocket.opens;
+            panel.reply(picture(false), false);
+            while (panel.retry != null && SystemClock.now + panel.retryDelay < 145_000) {
+                check(HostSocket.opens - before < 12, "too many reads before Home");
+                panel.reply(picture(false), false);
+            }
+            check(!stats.visionSceneShown(), "elapsed time counted as Home");
+            check(panel.retry != null && SystemClock.now + panel.retryDelay < 175_000,
+                    "no picture scheduled between Home and host exit");
+            panel.reply(scene, false);
+            check(stats.visionSceneShown() && panel.retry == null, "late Home not confirmed");
+            SystemClock.now = 175_000;
+        }, "saved", "shutdown, the companion too", "await", "restarted");
+        displayRecovery.clear();
+        check(VisionScene.mayUncover(true, 0), "launcher did not uncover the panel");
+        byte[] flat = scene.clone();
+        java.util.Arrays.fill(flat, 48, flat.length, (byte) 255);
+        check(!VisionScene.picture(new java.io.ByteArrayInputStream(flat)), "flat white screen");
+        byte[] logo = picture(false);
+        for (int y = 24; y < 40; y++)
+            java.util.Arrays.fill(logo, 48 + 4 * (64 * y + 24), 48 + 4 * (64 * y + 40), (byte) 255);
+        check(!VisionScene.picture(new java.io.ByteArrayInputStream(logo)), "central logo");
+        display(marker, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            panel.reply(picture(false), false);  // launcher running, black, alpha varies
+            panel.reply(java.util.Arrays.copyOf(scene, scene.length - 1), false);  // short read
+            panel.reply(scene, true);  // previous panel connection
+            check(!stats.visionSceneShown(), "stale scene confirmed after reconnect");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        // A reconnect cannot accelerate or reset the slow reads. A clean host
+        // exit after the last black picture must still leave the guest stopped.
+        display(marker, 0, () -> {
+            stats.show();
+            int before = HostSocket.opens;
+            Panel panel = new Panel();
+            panel.reply(picture(false), false);
+            panel.reply(picture(false), false);
+            panel.reply(picture(false), false);
+            SystemClock.now += 2000;
+            stats.resume(SystemClock.now, 100);
+            Panel resumed = new Panel();
+            resumed.poll();
+            check(HostSocket.opens == before + 3 && resumed.retryDelay == 18_000,
+                    "reconnect bypassed the slow probe interval");
+            for (int i = 0; i < 9; ++i) resumed.reply(picture(false), false);
+            check(HostSocket.opens == before + 12 && resumed.retry == null && !stats.canProbeVisionScene(),
+                    "black screen did not exhaust the shared budget");
+        }, "saved", "kill true false", "await", "did not start, host (0) · lost");
+        // A picture delivered after the boot ended or was replaced cannot authorize recovery.
+        display(marker, () -> {
+            stats.show();
+            new Panel().reply(scene, () -> stats.failed = true);
+            check(!stats.visionSceneShown(), "ended boot accepted a late picture");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        display(marker, () -> {
+            BootStats old = stats;
+            old.show();
+            new Panel().reply(scene, () -> {
+                stats = new BootStats(SystemClock.now, 0);
+                stats.show();
+            });
+            check(!old.visionSceneShown() && !stats.visionSceneShown(), "stale picture survived a new boot");
+        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+        // The same protection holds when the panel has gone into the background.
+        onEnd = null;
+        display(marker, () -> {
+            stats.show();
+            new Panel().reply(picture(false), false);
+        }, "saved", "kill true false", "await");
+        check(!displayFailure().ran && !BackgroundService.running, "black background restart");
+        onEnd = activity;
+        // A confirmed session keeps its recovery eligibility over a panel reconnect.
+        Runnable confirmed = () -> {
+            stats.show();
+            new Panel().reply(scene, false);
+            stats.resume(34_000, 100);
+            check(stats.visionSceneShown() && !stats.canProbeVisionScene(), "lost confirmed scene");
+        };
+        display(marker, confirmed, "saved", "shutdown, the companion too", "await", "restarted");
+        display(marker, confirmed, "saved", "kill true false", "await", "stopped, host (137) · lost");
         System.out.println("guest end OK");
     }
 }
@@ -337,14 +576,15 @@ class GuestEndTest(unittest.TestCase):
             root = Path(d)
             files = dict(STUBS)
             files["dev/idroid/panel/Kernel.java"] = KERNEL.replace(
-                "__REAL__", "\n\n    ".join(block(source, s) for s in REAL))
+                "__REAL__", "\n\n    ".join(block(source, s) for s in REAL)).replace(
+                    "__PROBE__", block((PANEL / "PanelView.java").read_text(), "private void probeVisionScene("))
             for name, text in files.items():
                 path = root / "src" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-d", str(root / "classes")]
                            + [str(root / "src" / n) for n in files]
-                           + [str(PANEL / n) for n in ("BootStats.java", "BootWait.java")], check=True, timeout=60)
+                           + [str(PANEL / n) for n in ("BootStats.java", "BootWait.java", "VisionScene.java")], check=True, timeout=60)
             subprocess.run(["java", "-cp", str(root / "classes"), "dev.idroid.panel.Kernel", d], check=True, timeout=60)
 
 

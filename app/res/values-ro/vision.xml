@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS are nevoie de un driver Vulkan care poate desena tot ecranul. Încearcă alt driver GPU în Setări. Randarea pe CPU nu este disponibilă.</string>
+    <string name="vision_start_warning">Dacă visionOS se închide la pornire sau telefonul se încinge, forțează oprirea aplicației iDroid. Nu încerca din nou. Telefonul se poate bloca.</string>
     <string name="vision_intro">Ecran unic experimental la 1920 × 1080. Atinge sau fă clic pentru a selecta, trage pentru a derula și folosește două degete pentru a mări și a deplasa. Butoanele din dreapta deschid Acasă, comută zoomul, rotesc ecranul și arată o tastatură compactă.</string>
     <string name="vision_prepare_failed">visionOS 27.2.1 (24N124) nu a putut fi pregătit. Verifică firmware-ul și jurnalele de pregătire.</string>
     <string name="vision_home">Acasă</string>

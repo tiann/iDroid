@@ -322,7 +322,43 @@ final class BootStats {
         if (ready < 0) ready = now;
     }
 
-    private boolean shown;
+    private boolean shown, visionScene;
+    private int visionProbes;
+    private long nextVisionProbe;
+    private long visionWaitStart = -1;
+
+    // A reconnect keeps both the wait window and the remaining picture reads.
+    synchronized boolean canProbeVisionScene() {
+        return shown && !visionScene && visionProbes < 12 && !ended();
+    }
+
+    // Bound polling for a missing launcher. A later reconnect can still find it.
+    synchronized boolean waitForVisionLauncher(long now) {
+        if (!canProbeVisionScene()) return false;
+        if (visionWaitStart < 0) visionWaitStart = now;
+        return now - visionWaitStart < 60_000;
+    }
+
+    // Home can take minutes to render after the launcher starts. Keep three
+    // quick reads, then space out nine more. A reconnect must not spend them early.
+    synchronized long visionProbeDelay(long now) {
+        return Math.max(0, nextVisionProbe - now);
+    }
+
+    synchronized boolean beginVisionProbe(long now) {
+        if (!canProbeVisionScene() || now < nextVisionProbe) return false;
+        ++visionProbes;
+        nextVisionProbe = now + (visionProbes < 3 ? 5000 : 20_000);
+        return true;
+    }
+
+    synchronized void confirmVisionScene() {
+        if (shown && !ended()) visionScene = true;
+    }
+
+    synchronized boolean visionSceneShown() {
+        return visionScene;
+    }
 
     /** The panel gave up its boot screen for this boot's iOS (PanelView). */
     synchronized void show() {

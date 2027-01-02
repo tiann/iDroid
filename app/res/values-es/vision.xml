@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="vision_gpu_required">visionOS necesita un controlador Vulkan capaz de dibujar toda la pantalla. Prueba otro controlador de GPU en Ajustes. El renderizado en la CPU no está disponible.</string>
+    <string name="vision_start_warning">Si visionOS se cierra al iniciar o el teléfono se calienta mucho, fuerza la detención de iDroid. No vuelvas a intentarlo. El teléfono podría bloquearse.</string>
     <string name="vision_intro">Pantalla única experimental a 1920 × 1080. Toca o haz clic para seleccionar, arrastra para desplazarte y usa dos dedos para ampliar y mover. Los botones de la derecha abren Inicio, cambian el zoom, giran la pantalla y muestran un teclado compacto.</string>
     <string name="vision_prepare_failed">No se pudo preparar visionOS 27.2.1 (24N124). Comprueba el firmware y los registros de preparación.</string>
     <string name="vision_home">Inicio</string>
