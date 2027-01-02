@@ -171,6 +171,64 @@ static bool cache_links(const char* base_guest, bool nested_records) {
   return ok;
 }
 
+// A macOS guest publishes a finished file with a hard link inside its own home (an app stages
+// tmp/<uuid> -> objects/<aa>/<sha256>, then file-objects/<aa>/<sha256> ->
+// files/<aa>/<sha256>/<name>). Android denies link under the guest root, so the fallback
+// publishes a copy: the destination appears with the source's bytes, the source stays, and a
+// name that already exists is not replaced. A link outside the home keeps its error.
+static bool macos_home_links(const char* root) {
+  const bool was = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  const std::string home = std::string(root) + "/Users/darwin/.dsh/attachments/v1";
+  bool ok = true;
+  for (const char* part : {"/Users", "/Users/darwin", "/Users/darwin/.dsh", "/Users/darwin/.dsh/attachments",
+                           "/Users/darwin/.dsh/attachments/v1", "/Users/darwin/.dsh/attachments/v1/tmp",
+                           "/Users/darwin/.dsh/attachments/v1/objects", "/Users/darwin/.dsh/attachments/v1/objects/aa",
+                           "/Users/darwin/.dsh/attachments/v1/files", "/Users/darwin/.dsh/attachments/v1/files/aa",
+                           "/Users/darwin/.dsh/attachments/v1/files/aa/sha256"}) {
+    const std::string made = std::string(root) + part;
+    if (mkdir(made.c_str(), 0700) && errno != EEXIST) ok = false;
+  }
+  const std::string staged = home + "/tmp/uuid", object = home + "/objects/aa/sha256";
+  const std::string published = home + "/files/aa/sha256/name";
+  if (ok) {
+    FILE* f = fopen(staged.c_str(), "w");
+    ok = f != nullptr;
+    if (f) {
+      fputs("attachment", f);
+      fclose(f);
+    }
+  }
+  auto same = [](const std::string& a, const std::string& b) {
+    char abuf[64] = {}, bbuf[64] = {};
+    FILE* fa = fopen(a.c_str(), "r");
+    FILE* fb = fopen(b.c_str(), "r");
+    const size_t an = fa ? fread(abuf, 1, sizeof abuf - 1, fa) : 0;
+    const size_t bn = fb ? fread(bbuf, 1, sizeof bbuf - 1, fb) : 0;
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    return an != 0 && an == bn && memcmp(abuf, bbuf, an) == 0;
+  };
+  if (ok) ok = path::link_fallback(staged.c_str(), object.c_str(), EACCES) == 0 && same(staged, object);
+  if (ok) ok = path::link_fallback(object.c_str(), published.c_str(), EPERM) == 0 && same(object, published);
+  if (ok) ok = access(staged.c_str(), F_OK) == 0;
+  // A name that already exists is never replaced.
+  if (ok) ok = path::link_fallback(staged.c_str(), object.c_str(), EACCES) == EEXIST;
+  // A file that is already a link keeps the original error.
+  if (ok) {
+    const std::string second = home + "/tmp/second";
+    ok = link(staged.c_str(), second.c_str()) == 0 &&
+         path::link_fallback(staged.c_str(), (home + "/objects/aa/third").c_str(), EACCES) == EACCES;
+  }
+  // Outside the home nothing changes.
+  if (ok)
+    ok = path::link_fallback(staged.c_str(), (std::string(root) + "/var/mobile/out").c_str(), EACCES) == EACCES;
+  std::error_code ec;
+  std::filesystem::remove_all(std::string(root) + "/Users", ec);
+  darwin::g_macos_ssv = was;
+  return ok;
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -187,6 +245,10 @@ int main() {
   at("/other", p); mkdir(p, 0755);
   at("/link", p); symlink("dir", p);
   path::set_root(root);
+  if (!macos_home_links(root)) {
+    fprintf(stderr, "FAIL macOS home publish links\n");
+    ++failures;
+  }
   if (!cache_links("/NetworkCache", false)) {
     fprintf(stderr, "FAIL NetworkCache blob links\n");
     ++failures;

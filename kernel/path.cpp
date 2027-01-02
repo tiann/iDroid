@@ -1007,6 +1007,29 @@ bool macos_bomcopier_link(const char* src, const char* dst) {
   return strncmp(src_slash + 1, ".BC.", 4) == 0;
 }
 
+// A macOS guest publishes a finished file with a hard link inside its own home: an app stages
+// ~/.dsh/attachments/v1/tmp/<uuid> and links it to objects/<aa>/<sha256>, then
+// links that to files/<aa>/<sha256>/<name>. Android denies link under the guest root, so
+// publish a copy instead. Only a single-link regular file, inside one /Users/<name> home, to a
+// name that does not exist yet, matches; a file that is already a link, another user's home,
+// the WebKit cache, and a directory keep the original error.
+bool macos_home_publish_link(const char* src, const char* dst) {
+  if (!darwin::g_macos_ssv || !in_guest_root(src) || !in_guest_root(dst)) return false;
+  if (webkit_cache_dir(src + g_root_len) || webkit_cache_dir(dst + g_root_len)) return false;
+  static constexpr char kUsers[] = "/Users/";
+  const size_t users_len = sizeof kUsers - 1;
+  const char* src_rel = src + g_root_len;
+  const char* dst_rel = dst + g_root_len;
+  if (strncmp(src_rel, kUsers, users_len) != 0 || strncmp(dst_rel, kUsers, users_len) != 0) return false;
+  const char* src_end = strchr(src_rel + users_len, '/');
+  const char* dst_end = strchr(dst_rel + users_len, '/');
+  if (!src_end || !dst_end) return false;
+  const size_t home_len = static_cast<size_t>(src_end - src_rel);
+  if (home_len != static_cast<size_t>(dst_end - dst_rel) || memcmp(src_rel, dst_rel, home_len) != 0) return false;
+  const size_t dst_len = strlen(dst);
+  return dst_len != 0 && dst[dst_len - 1] != '/';
+}
+
 int darwin_to_linux_errno(int de) {
   if (de >= 1 && de <= 34 && de != darwin::EDEADLK_) return de;
   switch (de) {
@@ -1265,6 +1288,9 @@ int link_fallback(const char* src, const char* dst, int error) {
     return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   if (app_tmp_same_container_publish_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
+  }
+  if (macos_home_publish_link(src, dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   return error;
