@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:31:37 +0800
+Subject: [PATCH] Ignore stencil state when the render pass has no stencil
+ attachment
+
+Based on Dennis Aleynikov's visionOS work in tiann/iDroid#3576 (f04eb4f3473e2406811ff9dbfb326daaafacfa96).
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/render_encoder.rs  |  5 ++++-
+ crates/metal2vulkan-runtime/src/tests/draw.rs   | 17 +++++++++--------
+ .../metal2vulkan-runtime/src/tests/indirect.rs  | 13 +++++--------
+ crates/metal2vulkan/src/cache/mod.rs            |  2 +-
+ 4 files changed, 19 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 11dee8b81fab9015036cfc8fd14201a7c563975e..ba38b205896102f3af744da6bf6fdb713709b255 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4228,7 +4228,7 @@ impl RenderCommandEncoder {
+         &mut self,
+         state: Option<&DepthStencilState>,
+     ) -> Result<(), Error> {
+-        let tests = match state {
++        let mut tests = match state {
+             Some(state) => {
+                 if !state.is_of(self.building().device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+@@ -4237,6 +4237,9 @@ impl RenderCommandEncoder {
+             }
+             None => Tests::DEFAULT,
+         };
++        if self.pass.stencil.is_none() {
++            tests.stencil = false;
++        }
+         if tests.depth() != self.tests.depth() {
+             self.dirty |= DEPTH;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index c567d14655fb6ebdfa807c5ca7d16cb75bcb6271..c5a146b27b409a3b0984ed9fd9f181036f17c7f9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -2376,22 +2376,23 @@ pub(crate) mod on_device {
+                 assert_eq!(read(&stencil, 1), want, "{name}: the stencil");
+             }
+ 
+-            // A stencil test in a pass without a stencil attachment is refused.
++            // A stencil test in a pass without a stencil attachment is ignored.
+             let plain = state(name, &device, &plain);
+             let command_buffer = queue.command_buffer().expect("a command buffer");
+             let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             draw(encoder.set_render_pipeline_state(&plain));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+             draw(encoder.set_depth_stencil_state(Some(&equal)));
+-            assert!(
+-                matches!(
+-                    encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+-                    Err(Error::Refused(Refusal::StencilAttachment))
+-                ),
+-                "{name}: a stencil test without a stencil attachment"
+-            );
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+             encoder.end_encoding();
+             ran(name, &command_buffer);
++            let want = texels(|_, y| match y {
++                0..4 => GREEN,
++                _ => BLACK,
++            });
++            assert_eq!(read(&color, 4), want, "{name}: the ignored stencil test");
+             println!("{name}: the stencil marks and tests");
+         });
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 9c241105526d0d625bc89d71102e720ba9db3197..0eb88aa8fa72a2cf6d6cb91fe579694040c79011 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -3530,11 +3530,11 @@ pub(crate) mod on_device {
+         }
+     }
+ 
+-    /// An execution refused at its draw, after its count kernel is recorded: under a stencil test in
+-    /// a pass without a stencil attachment. The kernel reads the range the buffer holds all the same, so the
++    /// An execution ignores a stencil test in a pass without a stencil attachment.
++    /// The count kernel reads the range the buffer holds, so the
+     /// command buffer keeps that buffer past the program's last hold, and runs.
+     #[test]
+-    fn every_device_keeps_the_range_of_an_execution_refused_at_its_draw() {
++    fn every_device_keeps_the_range_of_an_execution_without_stencil() {
+         let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
+         each_form(|name, _, device| {
+             let Some(commands) = commands(name, &device, &descriptor(3, 1), N) else {
+@@ -3562,10 +3562,7 @@ pub(crate) mod on_device {
+             }
+             let tests = device.new_depth_stencil_state(&tests);
+             ok(name, e.set_depth_stencil_state(Some(&tests)));
+-            match e.execute_commands_in_buffer_with_range(&commands, &range, 0) {
+-                Err(Error::Refused(Refusal::StencilAttachment)) => {}
+-                other => panic!("{name}: a stencil test without a stencil: {other:?}"),
+-            }
++            ok(name, e.execute_commands_in_buffer_with_range(&commands, &range, 0));
+             e.end_encoding();
+             drop(range);
+             assert!(
+@@ -3574,7 +3571,7 @@ pub(crate) mod on_device {
+             );
+             ran(name, &command_buffer);
+             assert_eq!(marks(name, &read(&color, 16)), want(&[]), "{name}");
+-            println!("{name}: an execution refused at its draw keeps the buffer of its range");
++            println!("{name}: an execution without stencil keeps the buffer of its range");
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..bbbeb9be2c642eacf033e3acf9351cd6ab41eea0 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
