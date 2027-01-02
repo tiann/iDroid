@@ -1970,6 +1970,84 @@ void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
 
 }  // namespace
 
+namespace {
+
+// The guest's dyld image list, for naming a crash frame. Read straight out of the shared cache the
+// loader already mapped: fixed storage, no allocation and no lock, because this runs while the
+// process is dying. Any read that fails leaves the frame as the bare address it already was.
+constexpr int kMaxCrashImages = 512;
+struct CrashImage {
+  uint64_t base;
+  uint32_t path_offset;
+};
+CrashImage g_crash_images[kMaxCrashImages];
+int g_crash_image_count;
+
+void load_crash_images() {
+  g_crash_image_count = 0;
+  const uint64_t cache = loader::g_cache.base;
+  if (!cache) return;
+  uint32_t header[2];  // imagesOffset, imagesCount
+  if (!read_guest(cache + 0x1c0, header, sizeof header)) return;
+  const uint32_t count = header[1] < kMaxCrashImages ? header[1] : kMaxCrashImages;
+  for (uint32_t i = 0; i < count; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    if (!read_guest(cache + header[0] + i * sizeof info, &info, sizeof info)) return;
+    if (!info.address) continue;
+    g_crash_images[g_crash_image_count].base = info.address;
+    g_crash_images[g_crash_image_count].path_offset = info.path_offset;
+    ++g_crash_image_count;
+  }
+}
+
+// "<image>+0x<offset>" for a guest address, or an empty string when no image covers it. The
+// nearest image at or below the address is the one that mapped it, shared cache and app alike.
+void crash_image_name(uint64_t addr, char* out, size_t cap) {
+  out[0] = 0;
+  int best = -1;
+  for (int i = 0; i < g_crash_image_count; ++i)
+    if (g_crash_images[i].base <= addr &&
+        (best < 0 || g_crash_images[i].base > g_crash_images[best].base))
+      best = i;
+  if (best < 0) return;
+  char path[192];
+  read_guest_string(loader::g_cache.base + g_crash_images[best].path_offset, path, sizeof path);
+  const char* slash = strrchr(path, '/');
+  snprintf(out, cap, "%s+%#llx", slash ? slash + 1 : path,
+           (unsigned long long)(addr - g_crash_images[best].base));
+}
+
+// The trap address and the frame chain, each with the image it came from. Naming the image is the
+// whole point: the frame that raised the trap is inside libsystem_c, and the frames under it say
+// which app or framework reached it, which a bare address cannot.
+void log_guest_frames_named(uint64_t pc, uint64_t lr, uint64_t fp) {
+  load_crash_images();
+  char where[224];
+  crash_image_name(pc, where, sizeof where);
+  if (where[0]) logf("  trap in %s", where);
+  crash_image_name(lr, where, sizeof where);
+  if (where[0]) logf("  lr      %#llx %s", (unsigned long long)(lr & 0x0000007FFFFFFFFFull), where);
+  for (int i = 0; i < 32 && (fp & 7) == 0 && vm::range_in_guest(fp, 16); ++i) {
+    uint64_t pair[2];
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    const uint64_t addr = pair[1] & 0x0000007FFFFFFFFFull;
+    crash_image_name(addr, where, sizeof where);
+    logf("  frame %2d %#llx %s", i, (unsigned long long)addr, where);
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+  // The tail of the image list: what had just been loaded when the process died.
+  const int first = g_crash_image_count > 5 ? g_crash_image_count - 5 : 0;
+  for (int i = first; i < g_crash_image_count; ++i) {
+    char path[192];
+    read_guest_string(loader::g_cache.base + g_crash_images[i].path_offset, path, sizeof path);
+    const char* slash = strrchr(path, '/');
+    logf("  image %#llx %s", (unsigned long long)g_crash_images[i].base, slash ? slash + 1 : path);
+  }
+}
+
+}  // namespace
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1986,7 +2064,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
-  log_guest_frames(m.regs[29]);
+  log_guest_frames_named(m.pc, m.regs[30], m.regs[29]);
   identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 
