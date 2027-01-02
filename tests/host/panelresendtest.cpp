@@ -181,6 +181,26 @@ int main() {
   check(sensor_rate_within(tool, kDeviceMotion, 3000, &rate_us) && rate_us == 200000,
         "tool coalesced stop+restart re-emits IDSR(200000)");
 
+  // Coalesced nonzero rate round-trip (200000 -> 16667 -> 200000) also clears kernel
+  // stationary retention, so it must emit IDSR(0) before IDSR(200000).
+  sensor_interval(kDeviceMotion, 16667);
+  sensor_interval(kDeviceMotion, 200000);
+  check(sensor_rate_within(app, kDeviceMotion, 3000, &rate_us) && rate_us == 0,
+        "coalesced nonzero round-trip emits IDSR(0) first");
+  check(sensor_rate_within(app, kDeviceMotion, 3000, &rate_us) && rate_us == 200000,
+        "coalesced nonzero round-trip re-emits IDSR(200000)");
+  check(sensor_rate_within(tool, kDeviceMotion, 3000, &rate_us) && rate_us == 0,
+        "tool coalesced nonzero round-trip emits IDSR(0) first");
+  check(sensor_rate_within(tool, kDeviceMotion, 3000, &rate_us) && rate_us == 200000,
+        "tool coalesced nonzero round-trip re-emits IDSR(200000)");
+
+  // Direct nonzero rate change (200000 -> 16667) emits only the new rate without a synthetic 0.
+  sensor_interval(kDeviceMotion, 16667);
+  check(sensor_rate_within(app, kDeviceMotion, 3000, &rate_us) && rate_us == 16667,
+        "direct rate change emits IDSR(16667) directly");
+  check(sensor_rate_within(tool, kDeviceMotion, 3000, &rate_us) && rate_us == 16667,
+        "tool direct rate change emits IDSR(16667) directly");
+
   check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
   puts("panelresendtest: ok");
   return 0;
