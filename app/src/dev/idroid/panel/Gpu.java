@@ -422,9 +422,10 @@ final class Gpu {
                 long from = log.length();
                 Process p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, socket);
-                if (!up && p.isAlive()) timedOut = true;
+                boolean alive = !up && p.isAlive();
+                if (alive) timedOut = true;
                 boolean ended = end(p);
-                record(log, a, ended, p);
+                record(log, a, alive, ended, p);
                 if (up) {
                     remember(c, home, a, policy.driver, !timedOut);
                     return a.effectiveProbe(policy.device, policy.appsOnly, log, from);
@@ -445,9 +446,16 @@ final class Gpu {
      * ended, so that a host which found no device can be told from one that crashed or one
      * the runtime floor refused. Writes nothing else, and changes no decision.
      */
-    private static void record(File log, Attempt a, boolean ended, Process p) {
-        String how = ended ? "exit status " + p.exitValue() : "still running when the check moved on";
-        String line = "gpu-probe: " + a.name() + " with " + a.driver.id + ": " + how + "\n";
+    private static void record(File log, Attempt a, boolean alive, boolean ended, Process p) {
+        // A host still running when the wait gave up is not a host that answered: say so,
+        // rather than the status it ended with once the check moved on.
+        String how;
+        if (alive) how = "still running after " + LISTEN_SECONDS + " s"
+                + (ended ? ", then ended with status " + p.exitValue() : ", and did not end");
+        else if (ended) how = "exit status " + p.exitValue();
+        else how = "did not end";
+        String attempt = a.driver.id + (a.small ? " small-floor" : "") + (a.adapt ? " through the 1.3 adapter" : "");
+        String line = "gpu-probe: " + attempt + ": " + how + "\n";
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(log, true)) {
             out.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (java.io.IOException ignored) {
@@ -821,16 +829,20 @@ final class Gpu {
         return b.start();
     }
 
+    /** How long a probe is given to say it is listening before the check moves on. */
+    private static final int LISTEN_SECONDS = 15;
+
     /**
-     * Whether the host listens on `socket` within 15 s, once it has its device, and is still
-     * running then. A host that ends, even after saying it listens, or a driver the library
-     * refuses (which it says, and then ends), is no. `from`: the log's length before the host
-     * started, so that only its own output counts, however fast it comes.
+     * Whether the host listens on `socket` within {@link #LISTEN_SECONDS} s, once it has its
+     * device, and is still running then. A host that ends, even after saying it listens, or a
+     * driver the library refuses (which it says, and then ends), is no. `from`: the log's
+     * length before the host started, so that only its own output counts, however fast it
+     * comes.
      */
     private static boolean listens(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
-        return BootWait.await(p, 15, BootWait.logMarker(log, from, ready));
+        return BootWait.await(p, LISTEN_SECONDS, BootWait.logMarker(log, from, ready));
     }
 
     /**
