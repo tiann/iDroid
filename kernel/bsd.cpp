@@ -1339,8 +1339,10 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   if (bluetooth::socket_path &&
       (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
     bool commands = !strcmp(host_path, bluetooth::kCommands);
-    if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
+    if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY)) {
+      logf("ikernel: bluetooth: open %s rejected (exe=%s flags=0x%x)", host_path, g_exe_path, lflags);
       return Sys::fail(d::EACCES_);
+    }
     forced_cloexec = true;
     return host(bluetooth::open_endpoint(commands, lflags));
   }

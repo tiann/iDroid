@@ -80,6 +80,8 @@ int main() {
   signal(SIGPIPE, SIG_IGN);
   assert(!socket_path && daemon("/usr/sbin/bluetoothd") && !daemon("/tmp/bluetoothd"));
   assert(supported("iPhone14,7", "24B156", "/tmp/bt"));
+  assert(supported("MacBookAir10,1", "26B131", "/tmp/bt"));
+  assert(!supported("MacBookAir10,1", "other", "/tmp/bt"));
   assert(!supported("iPad14,1", "24B156", "/tmp/bt"));
   assert(!supported("iPhone14,7", "other", "/tmp/bt"));
   assert(!supported("iPhone14,7", "24B156", nullptr));

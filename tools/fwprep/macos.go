@@ -747,6 +747,8 @@ var macCoreDaemons = map[string]bool{
 	// Wi-Fi status comes from the host bridge; airportd starts on the IO80211Controller
 	// match and publishes CoreWLAN's state.
 	"com.apple.airportd": true,
+	// Native Bluetooth daemon backed by ikernel's virtual H4 transport (BT_HCI_TRANSPORT=VIRT).
+	"com.apple.bluetoothd": true,
 }
 
 // Jobs cut from boot. The Apple Intelligence services System Settings.app waits for from
@@ -794,7 +796,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.systemstats.analysis":             true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
-	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
@@ -836,7 +837,10 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.findmymacd":                       true,
 	"com.apple.fairplaydeviceidentityd":          true,
 	"com.apple.usbmuxd":                          true,
-	"com.apple.AirPlayXPCHelper":                 true,
+	// Keep com.apple.AirPlayXPCHelper on demand: Sound Settings and Control Center
+	// resolve Bluetooth/AirPods audio routes reported by audiomxd (FigRouteDiscoverer)
+	// through com.apple.coremedia.endpoint.xpc, which AirPlayXPCHelper still owns on
+	// macOS 27 even with MoveMXRoutingToAudiomxdOnMac enabled.
 	"com.apple.GameController.gamecontrollerd":   true,
 	"com.apple.gamepolicyd":                      true,
 	"com.apple.cmio.VDCAssistant":                true,
@@ -949,7 +953,9 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.AppSSOAgent":                                  true,
 	"com.apple.AirPlayUIAgent":                               true,
 	"com.apple.rapportd":                                     true,
-	"com.apple.audioaccessoryd":                              true,
+	// audioaccessoryd (launched on macOS by com.apple.cloudpaird.plist under Label
+	// com.apple.BTServer.cloudpairing) is kept on demand now that bluetoothd runs on macOS
+	// (required for AirPods accessory controls and Sound Settings / Control Center routing).
 	"com.apple.accessibility.heard":                          true,
 	"com.apple.routined":                                     true,
 	"com.apple.amsaccountsd":                                 true,
@@ -1015,7 +1021,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-24\n"
+const macLaunchdPruneVersion = "mac-25\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -1084,7 +1090,7 @@ func applyMacLaunchdPruning(root string) error {
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
-	if err := disableMacBluetoothAudioPlugin(root); err != nil {
+	if err := restoreMacBluetoothAudioPlugin(root); err != nil {
 		return err
 	}
 	if err := consolidateMacXPCInfoPlists(root); err != nil {
@@ -1386,23 +1392,23 @@ func pruneMacSystemLibraryTreeState(doc map[string]any) {
 	}
 }
 
-// disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
-// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
-// plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
-func disableMacBluetoothAudioPlugin(root string) error {
-	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")
+// restoreMacBluetoothAudioPlugin restores BTAudioHALPlugin.driver into coreaudiod's
+// HAL scan directory now that com.apple.bluetoothd runs on macOS via ikernel's virtual
+// H4 transport and Skywalk user pipe.
+func restoreMacBluetoothAudioPlugin(root string) error {
+	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL")
+	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	}
+	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")
 	if _, err := os.Stat(src); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled")
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return err
-	}
-	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
-	if err := os.RemoveAll(dst); err != nil {
 		return err
 	}
 	return os.Rename(src, dst)

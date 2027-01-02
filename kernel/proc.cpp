@@ -2479,6 +2479,8 @@ bool is_protected_daemon(const char* path) {
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
       "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
       "amfid",                "pboard",              "xpcproxy",
+      // macOS Bluetooth & AirPods accessory daemons (must survive jetsam while connected).
+      "audioaccessoryd",      "bluetoothuserd",      "bluetoothaudiod",  "BluetoothUIServer",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
@@ -2518,7 +2520,9 @@ bool is_early_shed_appex(const char* path) {
   if (gp.starts_with("/System/Library/ExtensionKit/Extensions/Wallpaper.appex/") ||
       gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/") ||
       gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/") ||
-      gp.starts_with("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/"))
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/") ||
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/HeadphoneSettingsExtension.appex/") ||
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/Bluetooth.appex/"))
     return false;
   const size_t slash = gp.rfind('/', appex);
   const std::string_view bundle =

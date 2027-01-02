@@ -46,7 +46,8 @@ final class BluetoothDiscovery {
     // bluetoothd reprograms the same LE scan at boot and periodically when
     // idle. Only a request following panel input can start a scan. Consume
     // that input once, even if the guest immediately changes its filters.
-    private long interaction, sequence, consumed;
+    static final long FOREGROUND_INQUIRY_SPACING_MS = SCAN_MS;
+    private long interaction, sequence, consumed, nextForegroundInquiryAt;
     // Allow a scan in Settings followed immediately by a scan in an app.
     // Each of three slots can be used once per rolling thirty seconds.
     private final long[] available = new long[3];
@@ -85,6 +86,31 @@ final class BluetoothDiscovery {
         return true;
     }
 
+    /** True if an automatic touchless foreground Classic inquiry is outside its minimum spacing cooldown. */
+    synchronized boolean canForegroundInquiry(long now) {
+        return now >= nextForegroundInquiryAt;
+    }
+
+    /**
+     * Authorizes a Classic inquiry while decoupling minimum spacing from touch input.
+     * A fresh panel tap ({@code request.hasInput()}) consumes that tap and advances the
+     * foreground cooldown. When {@code allowWithoutInput} is true (macOS foreground
+     * Settings while A2DP is active or within the extended click window), touchless
+     * inquiries remain spaced by at least {@link #FOREGROUND_INQUIRY_SPACING_MS} so the
+     * guest cannot run back-to-back Classic inquiries without user input.
+     */
+    synchronized boolean acceptClassicInquiry(Request request, long now, boolean allowWithoutInput) {
+        if (request.hasInput()) {
+            if (!consume(request)) return false;
+            long nextAt = now + FOREGROUND_INQUIRY_SPACING_MS;
+            if (nextAt > nextForegroundInquiryAt) nextForegroundInquiryAt = nextAt;
+            return true;
+        }
+        if (!allowWithoutInput || now < nextForegroundInquiryAt) return false;
+        nextForegroundInquiryAt = now + FOREGROUND_INQUIRY_SPACING_MS;
+        return true;
+    }
+
     // Serialize starts across panel sessions without holding the lock used
     // by input and pause on the UI thread during the Android service call.
     // null means that this request started the radio. A refused start
@@ -106,6 +132,17 @@ final class BluetoothDiscovery {
     // LE startScan has no synchronous acceptance result.
     boolean reserve(Request request) {
         return consume(request) && tryStart(request.time, () -> true);
+    }
+
+    // macOS System Settings -> Bluetooth scans continuously while the window stays open
+    // without a fresh touch on every 10-second cycle. Keep the same 3-per-30s Android cap.
+    boolean reserveForeground(long now) {
+        return tryStart(now, () -> true);
+    }
+
+    /** True if panel input was observed within the last {@code windowMs} milliseconds. */
+    synchronized boolean recentInput(long now, long windowMs) {
+        return interaction != 0 && now >= interaction && now - interaction <= windowMs;
     }
 
     // A positive discoverability result can cover at most one new peer.
@@ -215,12 +252,16 @@ final class BluetoothDiscovery {
     static final class AudioPeers<T> {
         private static final class Seen<T> {
             final T device;
-            final long time;
-            Seen(T device, long time) { this.device = device; this.time = time; }
+            final long first, last;
+            Seen(T device, long first, long last) {
+                this.device = device;
+                this.first = first;
+                this.last = last;
+            }
         }
 
         private final LinkedHashMap<Long, Seen<T>> found = new LinkedHashMap<>();
-        private long input, routed, routedAt;
+        private long input, routed, routedAt, routedLastAt;
 
         private static long address(byte[] p, int offset) {
             long result = 0;
@@ -230,21 +271,33 @@ final class BluetoothDiscovery {
 
         synchronized void input(long now) { input = now; }
 
+        synchronized long lastInput() { return input; }
+
         synchronized void clear() {
             found.clear();
-            input = routedAt = 0;
+            input = routedAt = routedLastAt = 0;
         }
 
         // The active media route is not a radio sighting. It can authorize
         // a new guest association, never a new Android bond.
         synchronized void route(byte[] record, long now) {
-            routed = address(record, 0);
-            routedAt = now;
+            long addr = address(record, 0);
+            if (addr == routed && routedAt > 0 && now - routedLastAt < 45_000) {
+                routedLastAt = now;
+            } else {
+                routed = addr;
+                routedAt = routedLastAt = now;
+            }
             found.remove(routed);
         }
 
         synchronized boolean routed(byte[] request, long now) {
-            return after(request, now, routedAt) && address(request, 1) == routed;
+            return routedWindow(request, now, 2000);
+        }
+
+        synchronized boolean routedWindow(byte[] request, long now, long maxAgeMs) {
+            return recentWindow(request, now, maxAgeMs) && routedAt > 0 && input > routedAt
+                    && now - routedLastAt < 45_000 && address(request, 1) == routed;
         }
 
         private synchronized boolean after(byte[] request, long now, long shown) {
@@ -254,19 +307,30 @@ final class BluetoothDiscovery {
         synchronized void report(byte[] record, T device, long now) {
             if (record.length <= 10 || (record[7] & 31) != 4 || device == null) return;
             long key = address(record, 0);
-            if (key == routed) routedAt = 0;
-            if (found.size() >= 64 && !found.containsKey(key)) found.remove(found.keySet().iterator().next());
-            found.put(key, new Seen<>(device, now));
+            if (key == routed) routedAt = routedLastAt = 0;
+            Seen<T> prev = found.get(key);
+            long first = (prev != null && now - prev.last < 45_000) ? prev.first : now;
+            if (found.size() >= 64 && prev == null) found.remove(found.keySet().iterator().next());
+            found.put(key, new Seen<>(device, first, now));
         }
 
         synchronized boolean recent(byte[] request, long now) {
-            return request.length == 7 && request[0] == 'C' && input > 0 && now >= input && now - input <= 2000;
+            return recentWindow(request, now, 2000);
+        }
+
+        synchronized boolean recentWindow(byte[] request, long now, long maxAgeMs) {
+            return request.length == 7 && request[0] == 'C'
+                    && input > 0 && now >= input && now - input <= maxAgeMs;
         }
 
         synchronized T take(byte[] request, long now) {
-            if (!recent(request, now)) return null;
+            return takeWindow(request, now, 2000);
+        }
+
+        synchronized T takeWindow(byte[] request, long now, long maxAgeMs) {
+            if (!recentWindow(request, now, maxAgeMs)) return null;
             Seen<T> seen = found.get(address(request, 1));
-            if (seen == null || input <= seen.time || now - seen.time >= 45_000) return null;
+            if (seen == null || input <= seen.first || now - seen.last >= 45_000) return null;
             clear();
             return seen.device;
         }

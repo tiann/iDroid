@@ -23,7 +23,7 @@ headers are the normative text; this table is the index. All integers are little
 | Battery | `--battery-socket PATH` | `ikernel` (the first process) | in: battery readings (`IDBT`), location fixes (`IDLC`), SIM state (`IDCL`) | `kernel/hostlink.h`, `battery.h`, `sensors.h`, `cellular.h` |
 | Torch | `--torch-socket PATH` | `ikernel` (the first process) | in: status. out: requests | `kernel/hostlink.h`, `torch.h` |
 | Wi-Fi | `--wifi-socket PATH` | `ikernel` (the first process) | in: state and scan tables. out: scan requests and other commands | `kernel/wifi.h` |
-| Bluetooth | `--bluetooth-socket PATH` | see [architecture.md](../architecture.md#bluetooth-discovery-pairing-and-gatt) | discovery, pairing, GATT, audio | `kernel/bluetooth.h`, `bluetooth_audio.h` |
+| Bluetooth | `--bluetooth-socket PATH` | see [architecture.md](../architecture.md#bluetooth-discovery-pairing-and-gatt) | discovery, pairing, GATT, audio, macOS reconnect/disconnect notices | `kernel/bluetooth.h`, `bluetooth_audio.h` |
 | GPU | `--gpu SOCKET` | the GPU host | the Metal driver's calls, memory grants, swaps | `kernel/gpu_link.h`, [gpu.md](gpu.md) |
 | Display | none (abstract socket `idroid-display-<uid>`) | the host backend | GPU frames as buffer handles, with fences and timing | `kernel/display_link.h`, [gpu.md](gpu.md) |
 
@@ -160,6 +160,33 @@ to the previously sent non-zero rate (`200000 -> 0 -> 200000` or
 the rate so a sleeping host resets. Older kernels that ignore the trailing `u32`
 continue to treat `IDDM` as a normal sample (expiring after the FastPath window
 until movement resumes); older hosts always send `0` and keep live delivery.
+
+### Bluetooth monitor, reconnect and disconnect notices
+
+On the private Bluetooth `SOCK_SEQPACKET` socket (`--bluetooth-socket`, peer UID
+checked), `Mac*` (`26B131`) boots add three lifecycle messages alongside the
+existing `P`, `I`, `V`, `J`, `C`, and `G` connections (`kernel/bluetooth.cpp`,
+`BluetoothLink.java`, `BluetoothPairing.java`, `BluetoothOutput.java`):
+
+* **`M` (1 byte, `ikernel` -> host)**: persistent macOS host monitor channel.
+  While open, the host writes **`N`** followed by a 6-byte big-endian Bluetooth
+  address (7 bytes) when a previously paired physical A2DP headset reconnects
+  on the host.
+* **`A` + 6-byte big-endian address (7 bytes, `ikernel` -> host)**: macOS
+  incoming Classic audio reconnect opened in response to `N`. It follows the
+  same bond-record -> `?` -> `A` + encryption key-size verification exchange as
+  outgoing selection, after which the host initiates incoming AVDTP (`PSM 0x19`)
+  on the virtual ACL.
+* **`D` (1 byte, `ikernel` -> host on an active Classic audio socket)**:
+  explicit guest `HCI_Disconnect` (`reason=0x13`). The host drains readable
+  `POLLIN` packets even when paired with `POLLHUP` on immediate peer close,
+  latches against automatic bounce-back while the host keeps its physical A2DP
+  connection, and leaves non-root physical disconnect to the host OS.
+
+Classic audio playback, AVRCP 1.6 Absolute Volume (`PSM 0x0017` on macOS), and
+AAP UUID-gated Classic L2CAP `PSM 0x1001` passthrough (macOS only) require
+Android 17 (`API 37+`); earlier Android releases remain limited to LE/discovery
+without calling API 37-only `BluetoothDevice` methods.
 
 ### Unknown records
 

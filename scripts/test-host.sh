@@ -328,9 +328,10 @@ if [ -x "$CXX" ]; then
   link_test wifibandtest   tests/host/wifibandtest.cpp
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test darwintest     tests/host/darwintest.cpp "$OBJ/darwin.o"
-  link_test bluetoothtest  tests/host/bluetoothtest.cpp kernel/bluetooth.cpp
+  link_test bluetoothtest  tests/host/bluetoothtest.cpp kernel/bluetooth.cpp \
+    "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test bluetoothaudiotest -Wl,-z,separate-code tests/host/bluetoothaudiotest.cpp kernel/bluetooth_audio.cpp \
-    "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
+    "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test proccredtest   -Wl,--wrap=_ZN6idroid4cred7set_idsERNS0_3IdsENS0_5WhichEjjb \
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"

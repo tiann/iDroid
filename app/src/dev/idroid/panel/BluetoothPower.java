@@ -60,6 +60,7 @@ final class BluetoothPower {
                 throw e;
             }
             link = opened;
+            pairing.setLink(opened);
             stateRegistered = true;
             reconcile();
         } else if (!foreground) closeLink();
@@ -69,7 +70,7 @@ final class BluetoothPower {
         focused = false;
         pairing.stopCarInquiry();
         pairing.audio.clear();
-        pairing.stop();
+        pairing.stopAll();
         closeLink();
     }
 
@@ -77,6 +78,7 @@ final class BluetoothPower {
         BluetoothLink open = link;
         if (open == null) return;
         link = null;
+        pairing.setLink(null);
         try {
             if (stateRegistered) {
                 stateRegistered = false;
@@ -98,7 +100,7 @@ final class BluetoothPower {
     // When the guest boots or regains focus, the radio may no longer be
     // available. Never enable iOS Bluetooth just because Android did.
     void reconcile() {
-        if (link != null && pending == 0 && HomeReady.isSince(activity, 0)
+        if (link != null && pending == 0 && BluetoothLink.guestReady(activity)
                 && BluetoothLink.scanner(activity) == null) off();
     }
 
@@ -148,7 +150,7 @@ final class BluetoothPower {
     private boolean finish(int request) {
         if (pending != request) return false;
         pending = 0;
-        if (Kernel.generation() == boot && Device.current(activity).iphone()
+        if (Kernel.generation() == boot && BluetoothLink.guest(Device.current(activity))
                 && !activity.isFinishing() && !activity.isDestroyed()) return true;
         if (link != null) link.accessResult(false);
         return false;

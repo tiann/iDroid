@@ -978,16 +978,19 @@ void add_virtual_services() {
   // it was after the wait. A Mac's registry says so in its device tree (tools/fwprep/macos.go).
   if (!identity::mac()) service("AppleDiagnosticDataAccessReadOnly");
   if (bluetooth::socket_path) {
-    // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
-    // tiann/iDroid#1684. The firmware selects its own radio image.
+    // iPhone14,7 / 24B156 and MacBookAir10,1 / 26B131 service matches and
+    // HWIdentifiers. The firmware selects its own radio image under
+    // /usr/share/firmware/bluetooth/ from (C, s, P, V).
     Value chip, ids;
     chip.t = Value::kNumber;
     chip.num = 0x4387;
     ids.t = Value::kDict;
-    ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+    const char* product = identity::mac() ? "HokkaidoES2" : "Koa";
+    ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str(product)}, {"V", str("USI")}};
     service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
     service("AppleBluetoothModule");
     service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
+    if (identity::mac()) service("IOBluetoothHCIController");
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
@@ -6751,7 +6754,8 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem" || cls == "com_apple_filesystems_lifs";
+         cls == "IOHIDSystem" || cls == "com_apple_filesystems_lifs" ||
+         cls == "IOBluetoothHCIController";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -7365,6 +7369,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kHidSysBytes);
         return true;
       }
+      if (n.cls == "IOBluetoothHCIController") {
+        // MacUserClient (HIDShim) maps IODataQueueMemory region(s) after setting
+        // up its notification port. Provide an empty, valid IODataQueueMemory
+        // mapping (head == tail == 0) so bluetoothd continues to its VIRT H4 transport.
+        uint64_t addr = 0;
+        if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+          out.ret = kIOReturnNoMemory;
+          return true;
+        }
+        *reinterpret_cast<uint32_t*>(addr) = kHidQueueSize;
+        logf("ikernel: bluetooth: IOConnectMapMemory IOBluetoothHCIController mtype=%u -> 0x%llx (%u bytes)",
+             mtype, (unsigned long long)addr, kHidQueueBytes);
+        out.u64(addr);
+        out.u64(kHidQueueBytes);
+        return true;
+      }
       if (n.cls == "IOMobileFramebufferShim" && mtype == kFrameInfoType) {
         // The frame info's queue, where there is any to tell.
         std::lock_guard<std::mutex> hold(g_frame_info.lock);
@@ -7511,6 +7531,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (g_nodes[node].cls == "IOBluetoothHCIController") {
+        logf("ikernel: bluetooth: IOServiceOpen IOBluetoothHCIController type=%u by %s", type, g_exe_path);
+      }
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -8998,6 +9021,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           ILOG(kMissing, "AMFI completed security boot mode %llu",
                static_cast<unsigned long long>(scalars[0]));
         }
+      } else if (cls == "IOBluetoothHCIController") {
+        logf("ikernel: bluetooth: IOBluetoothHCIController method selector=%u (in %zu/%zu, out %u/%u/%llu)",
+             selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;

@@ -258,6 +258,35 @@ public final class BluetoothDiscoveryTest {
         check(BluetoothDiscovery.bond(address, 0x38010c, null) == null);
         check(BluetoothDiscovery.bond(address, 0x38010f, "PC") == null);
         check(BluetoothDiscovery.bond(new byte[5], 0x38010c, "PC") == null);
+
+        // Decoupled Classic inquiry spacing: relaxing the touch requirement for macOS foreground
+        // A2DP/Settings must still space consecutive touchless inquiries by FOREGROUND_INQUIRY_SPACING_MS.
+        BluetoothDiscovery macClassic = new BluetoothDiscovery();
+        long spacing = BluetoothDiscovery.FOREGROUND_INQUIRY_SPACING_MS;
+        // iOS (allowWithoutInput=false) still rejects touchless requests.
+        check(!macClassic.acceptClassicInquiry(macClassic.request(1000), 1000, false));
+        // First touchless macOS foreground inquiry succeeds and arms spacing cooldown.
+        check(macClassic.canForegroundInquiry(1000));
+        check(macClassic.acceptClassicInquiry(macClassic.request(1000), 1000, true));
+        // Immediate back-to-back touchless requests (e.g. while A2DP skips radio start) are throttled.
+        check(!macClassic.canForegroundInquiry(1001));
+        check(!macClassic.acceptClassicInquiry(macClassic.request(1001), 1001, true));
+        check(!macClassic.canForegroundInquiry(1000 + spacing - 1));
+        check(!macClassic.acceptClassicInquiry(macClassic.request(1000 + spacing - 1), 1000 + spacing - 1, true));
+        // Once the minimum spacing elapses, the next touchless inquiry succeeds and re-arms cooldown.
+        check(macClassic.canForegroundInquiry(1000 + spacing));
+        check(macClassic.acceptClassicInquiry(macClassic.request(1000 + spacing), 1000 + spacing, true));
+        check(!macClassic.acceptClassicInquiry(macClassic.request(1000 + spacing + 500), 1000 + spacing + 500, true));
+        // A fresh user tap bypasses the touchless cooldown, consumes the tap, and advances cooldown.
+        long tapAt = 1000 + spacing + 1000;
+        macClassic.input(tapAt);
+        BluetoothDiscovery.Request tapReq = macClassic.request(tapAt + 10);
+        check(tapReq.hasInput());
+        check(macClassic.acceptClassicInquiry(tapReq, tapAt + 10, true));
+        // A back-to-back touchless inquiry immediately after the tapped one is still spaced.
+        check(!macClassic.acceptClassicInquiry(macClassic.request(tapAt + 100), tapAt + 100, true));
+        check(macClassic.acceptClassicInquiry(macClassic.request(tapAt + 10 + spacing), tapAt + 10 + spacing, true));
+
         System.out.println("BluetoothDiscoveryTest: ok");
     }
 }

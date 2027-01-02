@@ -56,9 +56,18 @@ bool get(uint64_t addr, T* v) { return copy_in(v, addr, sizeof *v); }
 
 int host_prot(uint64_t p) { return static_cast<int>(p & 7); }
 
-uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t mask, int prot) {
+uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t mask, int prot,
+                     bool allow_zero) {
   uint64_t addr = 0;
   if (!get(addr_ptr, &addr)) return KERN_MEMORY_ERROR;
+  if (size == 0 && allow_zero) {
+    // XNU mach_vm_allocate_kernel (osfmk/vm/vm_user.c): a zero-length allocation
+    // succeeds with *addr = 0 without creating a map entry. CoreAudio's
+    // HALS_Object_GetPropertyData_DCFString relies on this when returning an empty
+    // CFString over MIG.
+    addr = 0;
+    return put<uint64_t>(addr_ptr, addr) ? KERN_SUCCESS : KERN_MEMORY_ERROR;
+  }
   int kr = vm::map_anon(&addr, size, mask, static_cast<uint32_t>(flags), prot);
   if (kr == 0 && !put<uint64_t>(addr_ptr, addr)) {
     // The address could not be handed back: the mapping just made goes again.
@@ -281,10 +290,10 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     }
 
     case M__kernelrpc_mach_vm_allocate_trap:
-      return vm_allocate(a[1], a[2], a[3], 0, PROT_READ | PROT_WRITE);
+      return vm_allocate(a[1], a[2], a[3], 0, PROT_READ | PROT_WRITE, true);
     case M__kernelrpc_mach_vm_map_trap:
       // (target, address*, size, mask, flags, cur_protection)
-      return vm_allocate(a[1], a[2], a[4], a[3], host_prot(a[5]));
+      return vm_allocate(a[1], a[2], a[4], a[3], host_prot(a[5]), false);
     case M__kernelrpc_mach_vm_deallocate_trap:
       return static_cast<uint64_t>(vm::deallocate(a[1], a[2]));
     case M__kernelrpc_mach_vm_protect_trap:

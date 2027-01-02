@@ -196,15 +196,18 @@ Android's Back, as a button or as a swipe from the right edge, goes to the Home 
 that an iOS app takes from the right edge itself (Safari's forward) does not reach it then; turn
 off **Right-edge back gesture goes Home** to give those swipes to the iPhone.
 
-## Bluetooth stays off in macOS
+## Bluetooth in iOS and macOS
 
-iDroid does not start its Bluetooth bridge for macOS. Granting Nearby devices access on
-Android won't turn on Bluetooth in macOS ([#1453](https://github.com/tiann/iDroid/issues/1453#issuecomment-7873171247)).
+The Bluetooth bridge is available to iPhone and macOS guests outside Safe Mode on Android 12
+or later with Bluetooth LE ([#1453](https://github.com/tiann/iDroid/issues/1453)). Open
+**Settings → Bluetooth** (or **System Settings → Bluetooth** on macOS), turn Bluetooth on, and
+allow Nearby devices access when Android asks.
 
-The Bluetooth bridge is available to iPhone guests outside Safe Mode on Android 12
-or later with Bluetooth LE. To pair headphones, put them in pairing mode. In iOS,
-open **Settings → Bluetooth** and turn Bluetooth on. Allow Nearby devices access
-when Android asks.
+Pairing and streaming to Classic Bluetooth audio headphones (A2DP, AVRCP volume sync, and
+AirPods AAP controls on macOS) require Android 17 (API 37) or later. Without root, clicking
+**Disconnect** in macOS disconnects the guest session and returns audio to **iDroid Speakers**,
+while Android keeps its physical link to the headset until disconnected on Android or returned
+to its charging case.
 
 ## Wine shared page on macOS
 

@@ -507,7 +507,181 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         new BluetoothSinkTest(true, false).restartCarPlay();
         new BluetoothSinkTest(true, false).carPlayDisconnectRace();
         new BluetoothSinkTest(true, false).responderDisconnectRace();
+        avrcpAbsoluteVolume();
+        incomingAudioClient();
+        nonAirPodsMacHeadset();
         System.out.println("BluetoothSinkTest: ok");
+    }
+
+    private static void incomingAudioClient() throws IOException {
+        ArrayDeque<byte[]> replies = new ArrayDeque<>();
+        BluetoothSink.Output out = new BluetoothSink.Output() {
+            @Override public void send(byte[] pdu) { replies.add(pdu); }
+            @Override public void play(int hz, short[] pcm, int count) { }
+            @Override public void pause() { }
+        };
+        BluetoothSink.AvrcpVolume avrcp = new BluetoothSink.AvrcpVolume() {
+            @Override public int getVolume() { return 64; }
+            @Override public int setVolume(int volume) { return volume; }
+        };
+        BluetoothSink sink = new BluetoothSink(out, null, 0x2014, avrcp);
+        sink.startIncomingAudioClient();
+        // Expect L2CAP Connection Request (code=2) for PSM 0x19, SCID SIGNAL=0x41.
+        byte[] req = replies.remove();
+        check(Arrays.equals(req, packet(1, bytes(2, 1, 4, 0, 0x19, 0, 0x41, 0))));
+        // Calling again while pending must be a no-op.
+        sink.startIncomingAudioClient();
+        check(replies.isEmpty());
+        // Guest replies Pending (result=1), then Success (result=0, dcid=0x0150).
+        sink.receive(packet(1, bytes(3, 1, 8, 0, 0x50, 1, 0x41, 0, 1, 0, 0, 0)));
+        check(replies.isEmpty());
+        sink.receive(packet(1, bytes(3, 1, 8, 0, 0x50, 1, 0x41, 0, 0, 0, 0, 0)));
+        byte[] cfgReq = replies.remove();
+        int cfgId = cfgReq[5] & 0xff;
+        check(Arrays.equals(cfgReq, packet(1, bytes(4, cfgId, 8, 0, 0x50, 1, 0, 0, 1, 2, 0xe8, 3))));
+        sink.receive(packet(1, bytes(4, 7, 8, 0, 0x41, 0, 0, 0, 1, 2, 0x00, 3)));
+        check(Arrays.equals(replies.remove(), packet(1, bytes(5, 7, 6, 0, 0x50, 1, 0, 0, 0, 0))));
+        sink.receive(packet(1, bytes(5, cfgId, 6, 0, 0x41, 0, 0, 0, 0, 0)));
+        check(replies.isEmpty());
+        // Now guest sends AVDTP Discover (op=1) on SIGNAL (0x41) -> expect SEID 1 accept response.
+        sink.receive(packet(0x41, bytes(0x00, 0x01)));
+        byte[] discResp = replies.remove();
+        check(Arrays.equals(discResp, packet(0x0150, bytes(0x02, 0x01, 0x04, 0x08))));
+        check(replies.isEmpty());
+    }
+
+    private static void nonAirPodsMacHeadset() throws IOException {
+        ArrayDeque<byte[]> replies = new ArrayDeque<>();
+        BluetoothSink.Output out = new BluetoothSink.Output() {
+            @Override public void send(byte[] pdu) { replies.add(pdu); }
+            @Override public void play(int hz, short[] pcm, int count) { }
+            @Override public void pause() { }
+        };
+        BluetoothSink.AvrcpVolume avrcp = new BluetoothSink.AvrcpVolume() {
+            @Override public int getVolume() { return 64; }
+            @Override public int setVolume(int volume) { return volume; }
+        };
+        // Standard non-Apple Bluetooth headset on macOS: no AAP bridge, appleProductId=0, AVRCP enabled.
+        BluetoothSink sink = new BluetoothSink(out, null, 0, avrcp);
+        // Open SDP (0x40).
+        sink.receive(packet(1, bytes(2, 1, 4, 0, 1, 0, 0x41, 1)));
+        byte[] sdpConn = replies.remove();
+        check(sdpConn[4] == 3 && sdpConn[8] == 0x40 && sdpConn[12] == 0);
+        byte[] sdpCfg = replies.remove();
+        sink.receive(packet(1, bytes(4, 2, 8, 0, 0x40, 0, 0, 0, 1, 2, 0, 3)));
+        replies.remove();
+        sink.receive(packet(1, bytes(5, sdpCfg[5], 6, 0, 0x40, 0, 0, 0, 0, 0)));
+
+        // PnP Device ID (0x1200) must NOT be advertised for non-Apple headsets.
+        sink.receive(packet(0x40, bytes(2, 0, 1, 0, 8, 0x35, 3, 0x19, 0x12, 0x00, 0, 10, 0)));
+        byte[] pnpRes = replies.remove();
+        check(pnpRes[4] == 3 && pnpRes[10] == 0 && pnpRes[12] == 0);
+
+        // Public Browse Group (0x1002) returns only Audio Sink (1) + AVRCP Target (5) + AVRCP Controller (6).
+        sink.receive(packet(0x40, bytes(2, 0, 2, 0, 8, 0x35, 3, 0x19, 0x10, 0x02, 0, 10, 0)));
+        byte[] browse = replies.remove();
+        check(browse[4] == 3 && browse[10] == 3 && browse[12] == 3
+                && browse[16] == 1 && browse[20] == 5 && browse[24] == 6);
+
+        // ServiceAttributeRequest on Apple PnP (handle 3) and AACP (handle 4) must return Invalid Handle (0x0002).
+        sink.receive(packet(0x40, bytes(4, 0, 3, 0, 12, 0, 1, 0, 3, 0, 64, 0x35, 3, 9, 0, 0, 0)));
+        byte[] err3 = replies.remove();
+        check(err3[4] == 1 && err3[9] == 0 && err3[10] == 2);
+        sink.receive(packet(0x40, bytes(4, 0, 4, 0, 12, 0, 1, 0, 4, 0, 64, 0x35, 3, 9, 0, 0, 0)));
+        byte[] err4 = replies.remove();
+        check(err4[4] == 1 && err4[9] == 0 && err4[10] == 2);
+
+        // L2CAP Connect Request for Apple AAP PSM 0x1001 must be rejected with result=2 (PSM not supported).
+        sink.receive(packet(1, bytes(2, 3, 4, 0, 0x01, 0x10, 0x45, 1)));
+        byte[] aapRej = replies.remove();
+        check(aapRej[4] == 3 && aapRej[8] == 0 && aapRej[9] == 0 && aapRej[12] == 2 && aapRej[13] == 0);
+        check(replies.isEmpty());
+    }
+
+    private static void avrcpAbsoluteVolume() throws IOException {
+        ArrayDeque<byte[]> replies = new ArrayDeque<>();
+        int[] hostVol = {42};
+        int[] pauses = {0};
+        BluetoothSink.Output out = new BluetoothSink.Output() {
+            @Override public void send(byte[] pdu) { replies.add(pdu); }
+            @Override public void play(int hz, short[] pcm, int count) { }
+            @Override public void pause() { ++pauses[0]; }
+        };
+        BluetoothSink.AvrcpVolume avrcp = new BluetoothSink.AvrcpVolume() {
+            @Override public int getVolume() { return hostVol[0]; }
+            @Override public int setVolume(int volume) {
+                hostVol[0] = volume;
+                return volume;
+            }
+        };
+        BluetoothSink sink = new BluetoothSink(out, null, 0x2014, avrcp);
+        // Open SDP (0x40) and verify AVRCP Target (0x110C -> handle 5) & Controller (0x110E -> handles 5, 6).
+        sink.receive(packet(1, bytes(2, 1, 4, 0, 1, 0, 0x41, 1)));
+        byte[] sdpConn = replies.remove();
+        check(sdpConn[4] == 3 && sdpConn[8] == 0x40 && sdpConn[12] == 0);
+        byte[] sdpCfg = replies.remove();
+        sink.receive(packet(1, bytes(4, 2, 8, 0, 0x40, 0, 0, 0, 1, 2, 0, 3)));
+        replies.remove(); // cfg resp
+        sink.receive(packet(1, bytes(5, sdpCfg[5], 6, 0, 0x40, 0, 0, 0, 0, 0)));
+
+        // Search 0x110C -> handle 0x00010005.
+        sink.receive(packet(0x40, bytes(2, 0, 1, 0, 8, 0x35, 3, 0x19, 0x11, 0x0c, 0, 10, 0)));
+        byte[] tgRes = replies.remove();
+        check(tgRes[4] == 3 && tgRes[10] == 1 && tgRes[12] == 1 && tgRes[16] == 5);
+
+        // Search 0x110F -> handle 0x00010006.
+        sink.receive(packet(0x40, bytes(2, 0, 2, 0, 8, 0x35, 3, 0x19, 0x11, 0x0f, 0, 10, 0)));
+        byte[] ctRes = replies.remove();
+        check(ctRes[4] == 3 && ctRes[10] == 1 && ctRes[12] == 1 && ctRes[16] == 6);
+
+        // ServiceAttributeRequest on handle 5 (AVRCP Target) returns SupportedFeatures 0x0002.
+        sink.receive(packet(0x40, bytes(4, 0, 3, 0, 12, 0, 1, 0, 5, 0, 64, 0x35, 3, 9, 3, 0x11, 0)));
+        byte[] tgFeat = replies.remove();
+        check(tgFeat[4] == 5 && tgFeat[tgFeat.length - 3] == 0 && tgFeat[tgFeat.length - 2] == 2);
+
+        // Open AVCTP (PSM 0x0017 -> local CID 0x46).
+        sink.receive(packet(1, bytes(2, 3, 4, 0, 0x17, 0, 0x47, 1)));
+        byte[] avctpConn = replies.remove();
+        check(avctpConn[4] == 3 && avctpConn[8] == 0x46 && avctpConn[12] == 0);
+        byte[] avctpCfg = replies.remove();
+        sink.receive(packet(1, bytes(4, 4, 8, 0, 0x46, 0, 0, 0, 1, 2, 0, 3)));
+        replies.remove();
+        sink.receive(packet(1, bytes(5, avctpCfg[5], 6, 0, 0x46, 0, 0, 0, 0, 0)));
+
+        // GetCapabilities (EVENTS_SUPPORTED = 0x03) -> STABLE with EVENT_VOLUME_CHANGED (0x0D).
+        sink.receive(packet(0x46, bytes(0x10, 0x11, 0x0e, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03)));
+        byte[] capResp = Arrays.copyOfRange(replies.remove(), 4, 20);
+        check(Arrays.equals(capResp, bytes(0x12, 0x11, 0x0e, 0x0c, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x03, 0x03, 0x01, 0x0d)));
+
+        // RegisterNotification (EVENT_VOLUME_CHANGED = 0x0D, tlabel=5) -> INTERIM with vol=42.
+        sink.receive(packet(0x46, bytes(0x50, 0x11, 0x0e, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x05, 0x0d, 0, 0, 0, 0)));
+        byte[] interim = Arrays.copyOfRange(replies.remove(), 4, 19);
+        check(Arrays.equals(interim, bytes(0x52, 0x11, 0x0e, 0x0f, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0d, 42)));
+
+        // SetAbsoluteVolume (vol=95, tlabel=6) -> updates hostVol and replies ACCEPTED(95).
+        sink.receive(packet(0x46, bytes(0x60, 0x11, 0x0e, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 95)));
+        check(hostVol[0] == 95);
+        byte[] setResp = Arrays.copyOfRange(replies.remove(), 4, 18);
+        check(Arrays.equals(setResp, bytes(0x62, 0x11, 0x0e, 0x09, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 95)));
+
+        // External host volume change (e.g. AirPods stem swipe -> 110) pushes CHANGED with tlabel=5.
+        sink.notifyVolumeChanged(110);
+        byte[] changed = Arrays.copyOfRange(replies.remove(), 4, 19);
+        check(Arrays.equals(changed, bytes(0x52, 0x11, 0x0e, 0x0d, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0d, 110)));
+
+        // Second notify before guest re-registers must be ignored (per AVRCP §6.7.2).
+        sink.notifyVolumeChanged(115);
+        check(replies.isEmpty());
+
+        // Invalid PID returns IPID=1 without dropping channel.
+        sink.receive(packet(0x46, bytes(0x70, 0x99, 0x99, 0x01, 0x48, 0x00)));
+        byte[] badPid = Arrays.copyOfRange(replies.remove(), 4, 7);
+        check(Arrays.equals(badPid, bytes(0x73, 0x99, 0x99)));
+
+        // Disconnecting AVCTP clears notification state without pausing/resetting A2DP.
+        sink.receive(packet(1, bytes(6, 5, 4, 0, 0x46, 0, 0x47, 1)));
+        byte[] discResp = replies.remove();
+        check(discResp[4] == 7 && pauses[0] == 0 && replies.isEmpty());
     }
 
     private static int le(byte[] b, int o) {

@@ -163,9 +163,12 @@ final class BluetoothDiscovery {
 package dev.idroid.panel;
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
+import android.content.Context;
 final class BluetoothLink {
     static BluetoothLink lastOpened;
     int closeCalls;
+    static boolean guest(Device d) { return d == Device.PHONE || d == Device.MAC; }
+    static boolean guestReady(Context c) { return HomeReady.isSince(c, 0); }
     static BluetoothLink open(Activity a, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
         lastOpened = new BluetoothLink();
         return lastOpened;
@@ -184,8 +187,10 @@ import android.app.Activity;
 final class BluetoothPairing {
     final BluetoothDiscovery.AudioPeers<Object> audio = new BluetoothDiscovery.AudioPeers<>();
     BluetoothPairing(Activity a) {}
+    void setLink(BluetoothLink link) {}
     void focus(boolean fg) {}
     void stopCarInquiry() {}
+    void stopAll() {}
     void stop() {}
 }
 """,
@@ -193,7 +198,7 @@ final class BluetoothPairing {
 package dev.idroid.panel;
 import android.content.Context;
 enum Device {
-    PHONE;
+    PHONE, MAC;
     static Device current(Context c) { return PHONE; }
     boolean iphone() { return this == PHONE; }
 }

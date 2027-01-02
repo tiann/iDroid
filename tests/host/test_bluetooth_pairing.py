@@ -22,12 +22,76 @@ STUBS = {
         public static final int PERMISSION_GRANTED = 0;
         public static final int PERMISSION_DENIED = -1;
     """,
+    "android.content.ContentResolver": """
+    """,
+    "android.provider.Settings": """
+        public static final class Global {
+            public static final String BOOT_COUNT = "boot_count";
+            public static int bootCount = 5;
+            public static int getInt(android.content.ContentResolver r, String name, int def) {
+                if (BOOT_COUNT.equals(name)) return bootCount;
+                return def;
+            }
+        }
+    """,
+    "android.content.SharedPreferences": """
+        interface Editor {
+            Editor putString(String k, String v);
+            Editor putLong(String k, long v);
+            Editor putInt(String k, int v);
+            Editor remove(String k);
+            void apply();
+        }
+        String getString(String k, String def);
+        long getLong(String k, long def);
+        int getInt(String k, int def);
+        Editor edit();
+    """,
     "android.content.Context": """
+        public static final int MODE_PRIVATE = 0;
         public static final int RECEIVER_EXPORTED = 2;
+        public boolean prefsAttached = true;
+        public java.util.Map<String, Object> prefsStore = new java.util.HashMap<>();
+        public BroadcastReceiver lastWatcher;
         public int advertisePermission = android.content.pm.PackageManager.PERMISSION_GRANTED;
+        public ContentResolver getContentResolver() { return new ContentResolver(); }
         public int checkSelfPermission(String p) {
             if (android.Manifest.permission.BLUETOOTH_ADVERTISE.equals(p)) return advertisePermission;
             return android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+        public SharedPreferences getSharedPreferences(String name, int mode) {
+            if (!prefsAttached) throw new NullPointerException("Activity base context not attached yet");
+            return new SharedPreferences() {
+                public String getString(String k, String def) {
+                    Object v = prefsStore.get(k);
+                    return v instanceof String ? (String) v : def;
+                }
+                public long getLong(String k, long def) {
+                    Object v = prefsStore.get(k);
+                    return v instanceof Long ? (Long) v : def;
+                }
+                public int getInt(String k, int def) {
+                    Object v = prefsStore.get(k);
+                    return v instanceof Integer ? (Integer) v : def;
+                }
+                public Editor edit() {
+                    return new Editor() {
+                        public Editor putString(String k, String v) { prefsStore.put(k, v); return this; }
+                        public Editor putLong(String k, long v) { prefsStore.put(k, v); return this; }
+                        public Editor putInt(String k, int v) { prefsStore.put(k, v); return this; }
+                        public Editor remove(String k) { prefsStore.remove(k); return this; }
+                        public void apply() {}
+                    };
+                }
+            };
+        }
+        public android.content.Intent registerReceiver(BroadcastReceiver r, IntentFilter f) {
+            if (r != null) lastWatcher = r;
+            return null;
+        }
+        public android.content.Intent registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) {
+            if (r != null) lastWatcher = r;
+            return null;
         }
         public android.content.Intent registerReceiver(BroadcastReceiver r, IntentFilter f,
                 String perm, android.os.Handler h, int flags) { return null; }
@@ -38,14 +102,24 @@ STUBS = {
     """,
     "android.content.Intent": """
         public final String action;
+        public final java.util.Map<String, Object> extras = new java.util.HashMap<>();
         public Intent(String action) { this.action = action; }
-        public Intent putExtra(String k, int v) { return this; }
+        public Intent putExtra(String k, int v) { extras.put(k, v); return this; }
+        public Intent putExtra(String k, Object v) { extras.put(k, v); return this; }
         public String getAction() { return action; }
-        public <T> T getParcelableExtra(String k) { return null; }
-        public int getIntExtra(String k, int d) { return d; }
-        public boolean getBooleanExtra(String k, boolean d) { return d; }
+        @SuppressWarnings("unchecked")
+        public <T> T getParcelableExtra(String k) { return (T) extras.get(k); }
+        public int getIntExtra(String k, int d) {
+            Object v = extras.get(k);
+            return v instanceof Integer ? (Integer) v : d;
+        }
+        public boolean getBooleanExtra(String k, boolean d) {
+            Object v = extras.get(k);
+            return v instanceof Boolean ? (Boolean) v : d;
+        }
     """,
     "android.content.IntentFilter": """
+        public IntentFilter() {}
         public IntentFilter(String action) {}
         public void addAction(String action) {}
     """,
@@ -77,9 +151,13 @@ STUBS = {
             int EVENT_INPUT = 1;
             int onFileDescriptorEvents(java.io.FileDescriptor fd, int events);
         }
+        public OnFileDescriptorEventListener lastListener;
+        public java.io.FileDescriptor lastFd;
         public void addOnFileDescriptorEventListener(java.io.FileDescriptor fd, int e,
-                OnFileDescriptorEventListener l) {}
-        public void removeOnFileDescriptorEventListener(java.io.FileDescriptor fd) {}
+                OnFileDescriptorEventListener l) { lastFd = fd; lastListener = l; }
+        public void removeOnFileDescriptorEventListener(java.io.FileDescriptor fd) {
+            if (lastFd == fd) { lastFd = null; lastListener = null; }
+        }
     """,
     "android.os.Looper": """
         private static final Looper MAIN = new Looper();
@@ -134,7 +212,11 @@ STUBS = {
         public static MacAddress fromString(String s) {
             return new MacAddress(new byte[]{1, 2, 3, 4, 5, 6});
         }
+        public static MacAddress fromBytes(byte[] b) {
+            return new MacAddress(b.clone());
+        }
         public byte[] toByteArray() { return bytes.clone(); }
+        public String toString() { return "01:02:03:04:05:06"; }
     """,
     "android.system.ErrnoException": "",
     "android.system.OsConstants": """
@@ -145,11 +227,31 @@ STUBS = {
         public short events, revents;
     """,
     "android.system.Os": """
+        public static final java.util.List<byte[]> writes = new java.util.ArrayList<>();
+        public static byte[] nextRead = null;
         public static int poll(StructPollfd[] fds, int timeout) throws ErrnoException { return 0; }
         public static int read(java.io.FileDescriptor fd, byte[] b, int o, int l)
-                throws ErrnoException, java.io.IOException { return 0; }
+                throws ErrnoException, java.io.IOException {
+            if (nextRead == null) return 0;
+            byte[] src = nextRead;
+            nextRead = null;
+            int n = Math.min(l, src.length);
+            System.arraycopy(src, 0, b, o, n);
+            return n;
+        }
         public static int write(java.io.FileDescriptor fd, byte[] b, int o, int l)
-                throws ErrnoException, java.io.IOException { return l; }
+                throws ErrnoException, java.io.IOException {
+            writes.add(java.util.Arrays.copyOfRange(b, o, o + l));
+            return l;
+        }
+    """,
+    "android.bluetooth.BluetoothA2dp": """
+        public static final String ACTION_CONNECTION_STATE_CHANGED = "a2dp_conn";
+    """,
+    "android.bluetooth.BluetoothProfile": """
+        public static final int HEADSET = 1, A2DP = 2;
+        public static final int STATE_DISCONNECTED = 0, STATE_CONNECTING = 1, STATE_CONNECTED = 2;
+        public static final String EXTRA_STATE = "profile_state";
     """,
     "android.bluetooth.BluetoothClass": """
         public int getDeviceClass() { return 0x240404; }
@@ -185,6 +287,7 @@ STUBS = {
         public String getName() { return name; }
         public String getAddress() { return address; }
         public int getType() { return DEVICE_TYPE_CLASSIC; }
+        public boolean isConnected(int t) { return false; }
         public boolean createBond(int t) { return true; }
     """,
     "android.bluetooth.BluetoothSocket": """
@@ -236,10 +339,29 @@ STUBS = {
         public static final int SCAN_MODE_CONNECTABLE_DISCOVERABLE = 23;
         public boolean enabled = true;
         public int scanMode = SCAN_MODE_CONNECTABLE;
+        public int a2dpState = BluetoothProfile.STATE_DISCONNECTED;
+        public int headsetState = BluetoothProfile.STATE_DISCONNECTED;
+        public boolean remoteConnectedBredr = false;
         public boolean isEnabled() { return enabled; }
         public int getScanMode() { return scanMode; }
         public boolean isDiscovering() { return false; }
-        public BluetoothDevice getRemoteDevice(byte[] addr) { return new BluetoothDevice(); }
+        public int getProfileConnectionState(int p) {
+            return p == BluetoothProfile.A2DP ? a2dpState : headsetState;
+        }
+        public BluetoothDevice getRemoteDevice(byte[] addr) {
+            BluetoothDevice d = new BluetoothDevice();
+            d.address = String.format(java.util.Locale.ROOT, "%02X:%02X:%02X:%02X:%02X:%02X",
+                    addr[0] & 255, addr[1] & 255, addr[2] & 255,
+                    addr[3] & 255, addr[4] & 255, addr[5] & 255);
+            return d;
+        }
+        public BluetoothDevice getRemoteDevice(String addr) {
+            BluetoothDevice d = new BluetoothDevice() {
+                @Override public boolean isConnected(int t) { return remoteConnectedBredr; }
+            };
+            d.address = addr;
+            return d;
+        }
         public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
             return new BluetoothServerSocket();
         }
@@ -253,6 +375,7 @@ STUBS = {
     "dev.idroid.panel.Device": """
         static final Device PHONE = new Device();
         static final Device WATCH = new Device();
+        static final Device MAC = new Device();
         static Device active = PHONE;
         static Device current(android.content.Context c) { return active; }
         boolean iphone() { return this == PHONE; }
@@ -260,17 +383,53 @@ STUBS = {
     "dev.idroid.panel.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter = new android.bluetooth.BluetoothAdapter();
         static boolean permitted = true;
+        int notifyCount;
+        byte[] lastNotifiedAddress;
+        static boolean guest(Device d) { return d == Device.PHONE || d == Device.MAC; }
         static boolean permitted(android.content.Context c) { return permitted; }
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return adapter; }
+        boolean notifyHostA2dpConnected(byte[] addr) {
+            notifyCount++;
+            lastNotifiedAddress = addr == null ? null : addr.clone();
+            return true;
+        }
     """,
     "dev.idroid.panel.BluetoothInquiry": """
         static boolean idle(android.content.Context c, android.bluetooth.BluetoothAdapter a) { return true; }
         static int deviceClass(android.bluetooth.BluetoothClass cls) { return cls.getDeviceClass(); }
+        static void noteHostActivity(long ms) {}
     """,
     "dev.idroid.panel.BluetoothOutput": """
+        static android.bluetooth.BluetoothDevice activeDevice;
+        static java.util.Set<String> stubHostA2dpAddresses;
+        static int stubKeySize = 16;
+        static BluetoothOutput lastInstance;
+        static android.bluetooth.BluetoothDevice lastDevice;
+        static LifecycleListener lastListener;
+        interface LifecycleListener {
+            void onEnded(BluetoothOutput output, android.bluetooth.BluetoothDevice dev, boolean manual);
+        }
         BluetoothOutput(android.content.Context c, android.bluetooth.BluetoothDevice d,
                 android.net.LocalSocket s, BluetoothCarPlay.Session car) {}
-        static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return 16; }
+        BluetoothOutput(android.content.Context c, android.bluetooth.BluetoothDevice d,
+                android.net.LocalSocket s, BluetoothCarPlay.Session car,
+                boolean incomingAudio, LifecycleListener listener) {
+            lastInstance = this;
+            lastDevice = d;
+            lastListener = listener;
+        }
+        static android.bluetooth.BluetoothDevice active(android.content.Context c, android.bluetooth.BluetoothAdapter a) {
+            return activeDevice;
+        }
+        static java.util.Set<String> hostA2dpAddresses(android.content.Context c) {
+            if (stubHostA2dpAddresses != null) return stubHostA2dpAddresses;
+            if (activeDevice == null) return java.util.Collections.emptySet();
+            return java.util.Collections.singleton(
+                    activeDevice.getAddress().toUpperCase(java.util.Locale.ROOT));
+        }
+        static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return stubKeySize; }
+        static String describeKeySizeFailure(android.content.Context c, android.bluetooth.BluetoothDevice d) { return ""; }
+        boolean isDevice(android.bluetooth.BluetoothDevice d) { return false; }
         boolean focus(boolean foreground) { return foreground; }
         void stop() {}
         public void run() {}
@@ -491,6 +650,291 @@ public final class PairingReplay {
         pairing.stopCarInquiry();
         check(again.closed && srv7.closed, "closing the session and the inquiry releases both sockets");
 
+        // 8: Activity recreation — BluetoothPairing is constructed as a field initializer
+        //    before attachBaseContext() (getSharedPreferences throws NPE). Lazy-loading on setLink()
+        //    after attach must recover lastMacAudioAddress and schedule auto-reconnect.
+        android.os.Build.VERSION.SDK_INT = 37;
+        Device.active = Device.MAC;
+        BluetoothOutput.stubKeySize = 16;
+        java.util.Map<String, Object> sharedPrefs = new java.util.HashMap<>();
+        sharedPrefs.put("mac_last_audio", "01:02:03:04:05:06");
+        Activity recreated = new Activity();
+        recreated.prefsStore = sharedPrefs;
+        recreated.prefsAttached = false;
+        BluetoothPairing macPairing = new BluetoothPairing(recreated);
+        // Now Activity attaches base context and becomes focused with an active host A2DP headset.
+        recreated.prefsAttached = true;
+        BluetoothOutput.activeDevice = new android.bluetooth.BluetoothDevice();
+        BluetoothLink macLink = new BluetoothLink();
+        macPairing.focus(true);
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        macPairing.setLink(macLink);
+        check(Handler.hasDelay(450L), "lazy-loaded saved address must schedule macOS auto-reconnect");
+        check(Handler.runDelay(450L), "expected 450ms reconnect runnable");
+        check(macLink.notifyCount == 1, "auto-reconnect must notify host monitor after Activity recreation");
+
+        // 8b: Activity recreation while an explicit macOS guest Disconnect is latched must NOT
+        //     auto-reconnect the headset while Android keeps the physical A2DP connection alive.
+        //     Confirmed physical disconnect (or a qualifying user reconnect) clears the latch.
+        android.system.Os.writes.clear();
+        LocalSocket verSock = new LocalSocket();
+        byte[] req = new byte[]{'C', 1, 2, 3, 4, 5, 6};
+        long now = android.os.SystemClock.elapsedRealtime();
+        macPairing.select(verSock, req, now);
+        // Complete verification ('?') -> starts BluetoothOutput, then simulate manual guest Disconnect.
+        android.system.Os.nextRead = new byte[]{'?'};
+        android.os.Looper.getMainLooper().getQueue().lastListener.onFileDescriptorEvents(verSock.getFileDescriptor(), 1);
+        check(BluetoothOutput.lastListener != null, "expected BluetoothOutput to start");
+        BluetoothOutput.lastListener.onEnded(BluetoothOutput.lastInstance, BluetoothOutput.lastDevice, true);
+        check(macPairing.hasActiveManualDisconnect(), "manual disconnect must be active on physical A2DP");
+
+        // Recreate Activity (e.g. theme change) sharing the same SharedPreferences while A2DP stays up.
+        Activity recreatedLatched = new Activity();
+        recreatedLatched.prefsStore = sharedPrefs;
+        recreatedLatched.prefsAttached = false;
+        BluetoothPairing macPairing2 = new BluetoothPairing(recreatedLatched);
+        recreatedLatched.prefsAttached = true;
+        BluetoothLink macLink2 = new BluetoothLink();
+        macPairing2.focus(true);
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        macPairing2.setLink(macLink2);
+        check(!Handler.hasDelay(450L) && macLink2.notifyCount == 0,
+                "recreated Activity must retain manual Disconnect lock while physical A2DP remains");
+        check(macPairing2.hasActiveManualDisconnect(),
+                "recreated Activity must keep speaker isolation latch while physical A2DP remains");
+        // Multi-A2DP while headset A stays physically connected: port() returns null (activeDevice == null),
+        // but hostA2dpAddresses still contains {A, B}, so the manual Disconnect latch and isolation remain active.
+        BluetoothOutput.activeDevice = null;
+        BluetoothOutput.stubHostA2dpAddresses = new java.util.HashSet<>(
+                java.util.Arrays.asList("01:02:03:04:05:06", "BB:BB:BB:BB:BB:02"));
+        check("01:02:03:04:05:06".equals(macPairing2.activeManualDisconnectAddress()),
+                "multi-A2DP A+B must retain manual Disconnect latch for A");
+        // Recreation during multi-A2DP A+B must also preserve the persisted latch (reconcileManualDisconnect).
+        Activity recreatedMultiA2dp = new Activity();
+        recreatedMultiA2dp.prefsStore = sharedPrefs;
+        BluetoothPairing macPairingMulti = new BluetoothPairing(recreatedMultiA2dp);
+        macPairingMulti.focus(true);
+        macPairingMulti.setLink(new BluetoothLink());
+        check("01:02:03:04:05:06".equals(macPairingMulti.activeManualDisconnectAddress())
+                && sharedPrefs.get("mac_manual_disconnected") != null,
+                "recreation during multi-A2DP A+B must preserve persisted manual Disconnect latch");
+        // Once A disconnects leaving B alone, activeManualDisconnectAddress clears immediately.
+        BluetoothOutput.stubHostA2dpAddresses = java.util.Collections.singleton("BB:BB:BB:BB:BB:02");
+        check(macPairingMulti.activeManualDisconnectAddress() == null,
+                "disconnecting A to leave only B must clear active manual Disconnect address");
+        macPairingMulti.stopAll();
+        BluetoothOutput.stubHostA2dpAddresses = null;
+        BluetoothOutput.activeDevice = new android.bluetooth.BluetoothDevice();
+        // Incoming audio reconnect and non-fresh select must stay blocked while latched.
+        LocalSocket blockedIncoming = new LocalSocket();
+        macPairing2.incomingAudio(blockedIncoming, new byte[]{'A', 1, 2, 3, 4, 5, 6});
+        check(blockedIncoming.closed, "incoming reconnect must stay blocked while latched");
+        LocalSocket blockedSelect = new LocalSocket();
+        macPairing2.select(blockedSelect, req, now + 100L);
+        check(blockedSelect.closed, "select without fresh user tap must stay blocked while latched");
+
+        // Fresh user reconnect selection on the recreated Activity passes the lock and, once
+        // verified ('?'), clears the persisted manual Disconnect latch.
+        android.system.Os.writes.clear();
+        LocalSocket verSock2 = new LocalSocket();
+        android.os.SystemClock.now = now + 1000L;
+        macPairing2.audio.input(android.os.SystemClock.now);
+        macPairing2.select(verSock2, req, android.os.SystemClock.now + 10L);
+        check(!verSock2.closed && android.system.Os.writes.size() == 1,
+                "fresh user reconnect tap must pass manual Disconnect lock");
+        android.system.Os.nextRead = new byte[]{'?'};
+        android.os.Looper.getMainLooper().getQueue().lastListener.onFileDescriptorEvents(verSock2.getFileDescriptor(), 1);
+        check(!macPairing2.hasActiveManualDisconnect()
+                && sharedPrefs.get("mac_manual_disconnected") == null,
+                "verified user reconnect must clear persisted manual Disconnect lock");
+
+        // Re-latch manual Disconnect, then confirm physical disconnect via host watcher clears
+        // the persisted latch and allows subsequent physical reconnect to auto-reconnect again.
+        BluetoothOutput.lastListener.onEnded(BluetoothOutput.lastInstance, BluetoothOutput.lastDevice, true);
+        check(macPairing2.hasActiveManualDisconnect()
+                && sharedPrefs.get("mac_manual_disconnected") != null,
+                "manual disconnect must persist again");
+        android.content.Intent discIntent = new android.content.Intent(
+                android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+        discIntent.putExtra(android.bluetooth.BluetoothDevice.EXTRA_DEVICE, BluetoothOutput.activeDevice);
+        discIntent.putExtra(android.bluetooth.BluetoothProfile.EXTRA_STATE,
+                android.bluetooth.BluetoothProfile.STATE_DISCONNECTED);
+        recreatedLatched.lastWatcher.onReceive(recreatedLatched, discIntent);
+        check(!macPairing2.hasActiveManualDisconnect()
+                && sharedPrefs.get("mac_manual_disconnected") == null,
+                "physical A2DP disconnect must clear persisted latch");
+        android.content.Intent connIntent = new android.content.Intent(
+                android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+        connIntent.putExtra(android.bluetooth.BluetoothDevice.EXTRA_DEVICE, BluetoothOutput.activeDevice);
+        connIntent.putExtra(android.bluetooth.BluetoothProfile.EXTRA_STATE,
+                android.bluetooth.BluetoothProfile.STATE_CONNECTED);
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        recreatedLatched.lastWatcher.onReceive(recreatedLatched, connIntent);
+        check(Handler.hasDelay(450L), "physical reconnect after confirmed disconnect must resume auto-reconnect");
+        Handler.delayed.clear();
+        Handler.delays.clear();
+
+        // Also confirm recreation after an unobserved physical disconnect clears the latch on setLink().
+        BluetoothOutput.lastListener.onEnded(BluetoothOutput.lastInstance, BluetoothOutput.lastDevice, true);
+        check(sharedPrefs.get("mac_manual_disconnected") != null, "manual disconnect must persist");
+        BluetoothOutput.activeDevice = null;
+        BluetoothLink.adapter.remoteConnectedBredr = false;
+        Activity recreatedAfterPhysDisc = new Activity();
+        recreatedAfterPhysDisc.prefsStore = sharedPrefs;
+        BluetoothPairing macPairing3 = new BluetoothPairing(recreatedAfterPhysDisc);
+        macPairing3.focus(true);
+        macPairing3.setLink(new BluetoothLink());
+        check(sharedPrefs.get("mac_manual_disconnected") == null,
+                "recreation after physical disconnect must clear persisted manual Disconnect lock");
+
+        // 8c: Device reboot where new uptime EXCEEDS the saved disconnect timestamp (e.g.
+        //     disconnected 5 min after boot 5, rebooted to boot 6, opened 10 min after boot 6
+        //     with the same headset reconnected): BOOT_COUNT change must discard the old latch
+        //     and allow automatic reconnection.
+        BluetoothOutput.activeDevice = new android.bluetooth.BluetoothDevice();
+        android.os.SystemClock.now = 300_000L; // 5 min after boot 5
+        android.provider.Settings.Global.bootCount = 5;
+        BluetoothOutput.lastListener.onEnded(BluetoothOutput.lastInstance, BluetoothOutput.lastDevice, true);
+        check(sharedPrefs.get("mac_manual_disconnected") != null
+                && Integer.valueOf(5).equals(sharedPrefs.get("mac_manual_disconnect_boot")),
+                "manual disconnect must persist current BOOT_COUNT");
+        // Reboot to boot 6; new uptime (600_000 ms) is strictly greater than savedAt (300_000 ms).
+        android.provider.Settings.Global.bootCount = 6;
+        android.os.SystemClock.now = 600_000L;
+        Activity afterReboot = new Activity();
+        afterReboot.prefsStore = sharedPrefs;
+        BluetoothPairing macPairingReboot = new BluetoothPairing(afterReboot, () -> 6);
+        BluetoothLink rebootLink = new BluetoothLink();
+        macPairingReboot.focus(true);
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        macPairingReboot.setLink(rebootLink);
+        check(!macPairingReboot.hasActiveManualDisconnect()
+                && sharedPrefs.get("mac_manual_disconnected") == null
+                && sharedPrefs.get("mac_manual_disconnect_boot") == null,
+                "BOOT_COUNT change must discard persisted manual Disconnect even when new uptime > savedAt");
+        check(Handler.hasDelay(450L),
+                "discarded stale reboot latch must allow automatic macOS reconnect for reconnected headset");
+        macPairingReboot.stopAll();
+        Handler.delayed.clear();
+        Handler.delays.clear();
+
+        macPairing.stopAll();
+        macPairing2.stopAll();
+
+        // 9: Fresh SSP authorization strictly requires a matching reported device AND user input
+        //    after that report (including hostConnecting). Test all cases separately.
+        long baseNow = android.os.SystemClock.now + 2000L;
+        android.os.SystemClock.now = baseNow;
+
+        // 9a. Auto-resume without fresh user input (allowMacResume) -> saved-key resume ('R').
+        android.system.Os.writes.clear();
+        macPairing3.audio.clear();
+        LocalSocket autoSock = new LocalSocket();
+        macPairing3.select(autoSock, req, baseNow);
+        check(android.system.Os.writes.size() == 1
+                && android.system.Os.writes.get(0).length == 1
+                && android.system.Os.writes.get(0)[0] == 'R',
+                "allowMacResume without user tap must strictly require saved link-key resume ('R')");
+        macPairing3.stop();
+
+        // 9b. Unrelated recent panel input (no matching route report) -> saved-key resume ('R'),
+        //     never fresh SSP; and hostConnecting (ks=0) must NOT write 'B'.
+        android.system.Os.writes.clear();
+        macPairing3.audio.clear();
+        macPairing3.audio.input(baseNow + 10);
+        LocalSocket unrelatedSock = new LocalSocket();
+        macPairing3.select(unrelatedSock, req, baseNow + 20);
+        check(android.system.Os.writes.size() == 1
+                && android.system.Os.writes.get(0).length == 1
+                && android.system.Os.writes.get(0)[0] == 'R',
+                "unrelated recent input without route report must stay on saved-key resume ('R')");
+        macPairing3.stop();
+
+        android.system.Os.writes.clear();
+        BluetoothOutput.stubKeySize = 0;
+        BluetoothLink.adapter.a2dpState = android.bluetooth.BluetoothProfile.STATE_CONNECTING;
+        macPairing3.audio.clear();
+        macPairing3.audio.input(baseNow + 30);
+        LocalSocket unrelatedConnectingSock = new LocalSocket();
+        macPairing3.select(unrelatedConnectingSock, req, baseNow + 40);
+        check(android.system.Os.writes.isEmpty() && unrelatedConnectingSock.closed,
+                "unrelated recent input must NOT trigger hostConnecting fresh SSP wait");
+        macPairing3.stop();
+
+        // 9c. User input BEFORE a route report -> saved-key resume ('R'), never fresh SSP;
+        //     and hostConnecting (ks=0) must NOT write 'B'.
+        byte[] targetRoute = BluetoothDiscovery.accessory(new byte[]{1, 2, 3, 4, 5, 6}, 0x240404, 0, "AirPods Pro");
+        BluetoothOutput.stubKeySize = 16;
+        BluetoothLink.adapter.a2dpState = android.bluetooth.BluetoothProfile.STATE_CONNECTED;
+        android.system.Os.writes.clear();
+        macPairing3.audio.clear();
+        macPairing3.audio.input(baseNow + 50);
+        macPairing3.audio.route(targetRoute, baseNow + 60);
+        LocalSocket beforeReportSock = new LocalSocket();
+        macPairing3.select(beforeReportSock, req, baseNow + 70);
+        check(android.system.Os.writes.size() == 1
+                && android.system.Os.writes.get(0).length == 1
+                && android.system.Os.writes.get(0)[0] == 'R',
+                "input before route report must stay on saved-key resume ('R')");
+        macPairing3.stop();
+
+        android.system.Os.writes.clear();
+        BluetoothOutput.stubKeySize = 0;
+        BluetoothLink.adapter.a2dpState = android.bluetooth.BluetoothProfile.STATE_CONNECTING;
+        macPairing3.audio.clear();
+        macPairing3.audio.input(baseNow + 80);
+        macPairing3.audio.route(targetRoute, baseNow + 90);
+        LocalSocket beforeReportConnSock = new LocalSocket();
+        macPairing3.select(beforeReportConnSock, req, baseNow + 100);
+        check(android.system.Os.writes.isEmpty() && beforeReportConnSock.closed,
+                "input before route report must NOT trigger hostConnecting fresh SSP wait");
+        macPairing3.stop();
+
+        // 9d. Qualifying selection: matching route report followed by user input AFTER report ->
+        //     full bond record allowed for both ks > 0 and hostConnecting (ks = 0 -> 'B' -> bond).
+        BluetoothOutput.stubKeySize = 16;
+        BluetoothLink.adapter.a2dpState = android.bluetooth.BluetoothProfile.STATE_CONNECTED;
+        android.system.Os.writes.clear();
+        macPairing3.audio.clear();
+        macPairing3.audio.route(targetRoute, baseNow + 110);
+        macPairing3.audio.input(baseNow + 120);
+        LocalSocket qualifiedSock = new LocalSocket();
+        macPairing3.select(qualifiedSock, req, baseNow + 130);
+        check(android.system.Os.writes.size() == 1
+                && android.system.Os.writes.get(0).length > 1,
+                "qualifying selection after matching route report may offer full bond record");
+        macPairing3.stop();
+
+        android.system.Os.writes.clear();
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        BluetoothOutput.stubKeySize = 0;
+        BluetoothLink.adapter.a2dpState = android.bluetooth.BluetoothProfile.STATE_CONNECTING;
+        macPairing3.audio.clear();
+        macPairing3.audio.route(targetRoute, baseNow + 140);
+        macPairing3.audio.input(baseNow + 150);
+        LocalSocket qualifiedConnSock = new LocalSocket();
+        macPairing3.select(qualifiedConnSock, req, baseNow + 160);
+        check(android.system.Os.writes.size() == 1
+                && android.system.Os.writes.get(0).length == 1
+                && android.system.Os.writes.get(0)[0] == 'B'
+                && Handler.hasDelay(200L),
+                "qualifying selection during hostConnecting must send 'B' and wait for route");
+        BluetoothOutput.stubKeySize = 16;
+        check(Handler.runDelay(200L), "expected 200ms route retry runnable");
+        check(android.system.Os.writes.size() == 2
+                && android.system.Os.writes.get(1).length > 1,
+                "qualifying hostConnecting selection offers full bond record once A2DP settles");
+        macPairing3.stopAll();
+        BluetoothOutput.stubKeySize = 16;
+        BluetoothLink.adapter.a2dpState = android.bluetooth.BluetoothProfile.STATE_DISCONNECTED;
+        Device.active = Device.PHONE;
+        android.os.Build.VERSION.SDK_INT = 36;
+
         System.out.println("PairingReplay: ok");
     }
 }
@@ -511,7 +955,8 @@ class BluetoothPairingFocusTest(unittest.TestCase):
             }
             for qualified, body in STUBS.items():
                 package, name = qualified.rsplit(".", 1)
-                decl = f"package {package}; public class {name}{base.get(name, '')} {{{body}}}\n"
+                kind = "interface" if name == "SharedPreferences" else "class"
+                decl = f"package {package}; public {kind} {name}{base.get(name, '')} {{{body}}}\n"
                 (folder / (name + ".java")).write_text(decl)
             (folder / "PairingReplay.java").write_text(DRIVER)
             sources = [PANEL / (name + ".java") for name in

@@ -194,7 +194,54 @@ final class AudioLink {
     }
 
     private AudioDeviceInfo headset;
+    private AudioDeviceInfo speakerDevice;
+    private boolean macBtAudioActive;
+    private boolean pinnedToSpeaker;
+    private float speakerVolume = 0.75f;
     private AudioTrack active;
+
+    private static AudioDeviceInfo builtinSpeaker(Context context) {
+        if (context == null) return null;
+        try {
+            android.media.AudioManager audio = context.getSystemService(android.media.AudioManager.class);
+            if (audio == null) return null;
+            for (AudioDeviceInfo info : audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)) {
+                if (info.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return info;
+            }
+        } catch (RuntimeException ignored) { }
+        return null;
+    }
+
+    /**
+     * On macOS, when native Bluetooth audio (BluetoothOutput) owns A2DP, pin iDroid Speakers
+     * to Android's built-in speaker so switching macOS output to iDroid Speakers plays on the
+     * device's built-in speakers instead of being routed to the Bluetooth headset.
+     */
+    void setMacBluetoothActive(Context context, boolean btActive) {
+        if (!running) return;
+        AudioDeviceInfo spk = btActive ? builtinSpeaker(context) : null;
+        AudioTrack trackToUpdate;
+        synchronized (this) {
+            if (!running) return;
+            macBtAudioActive = btActive;
+            speakerDevice = spk;
+            if (active != null) route();
+            trackToUpdate = active;
+        }
+        if (trackToUpdate != null) applyFocusGain(trackToUpdate);
+    }
+
+    /** Per-track gain (0..1 scalar) for pinned macOS iDroid Speakers while BT audio is active. */
+    void setPinnedSpeakerVolume(float scalar) {
+        float clamped = Math.max(0f, Math.min(1f, scalar));
+        AudioTrack trackToUpdate;
+        synchronized (this) {
+            speakerVolume = clamped;
+            focusGainSeq++;
+            trackToUpdate = pinnedToSpeaker ? active : null;
+        }
+        if (trackToUpdate != null) applyFocusGain(trackToUpdate);
+    }
 
     // Both input and audio device callbacks can be first on plug or unplug.
     // Hold the same lock when detaching a track, so callbacks never race release().
@@ -209,10 +256,20 @@ final class AudioLink {
     }
 
     private void route() {
+        AudioDeviceInfo target = headset != null ? headset : (macBtAudioActive ? speakerDevice : null);
+        boolean pinSpeaker = target != null && headset == null && macBtAudioActive;
         AudioDeviceInfo previous = active.getPreferredDevice();
         if (previous != null) {
-            if (headset != null && previous.getId() == headset.getId()) return;
+            if (target != null && previous.getId() == target.getId()) {
+                if (pinnedToSpeaker != pinSpeaker) {
+                    pinnedToSpeaker = pinSpeaker;
+                    focusGainSeq++;
+                }
+                return;
+            }
             if (!prefer(null)) {
+                pinnedToSpeaker = false;
+                focusGainSeq++;
                 // A stale preference that cannot be cleared must not survive
                 // unplug. Reconnect with a fresh track, as for a failed write.
                 try { socket.close(); } catch (IOException ignored) { }
@@ -221,7 +278,14 @@ final class AudioLink {
         }
         // A disappearing or unsupported sink can reject the request. Leave the
         // default in effect in that case. Never change Android's global route.
-        if (headset != null) prefer(headset);
+        boolean pinned = false;
+        if (target != null && prefer(target)) {
+            pinned = pinSpeaker;
+        }
+        if (pinnedToSpeaker != pinned) {
+            pinnedToSpeaker = pinned;
+            focusGainSeq++;
+        }
     }
 
     private boolean prefer(AudioDeviceInfo device) {
@@ -349,7 +413,7 @@ final class AudioLink {
      */
     boolean applyFocusGain(AudioTrack track) {
         synchronized (this) {
-            float gain = focusGain;
+            float gain = pinnedToSpeaker ? focusGain * (speakerVolume * speakerVolume) : focusGain;
             int seq = focusGainSeq;
             if (seq == appliedGainSeq && gain == appliedGain) return true;
             try {

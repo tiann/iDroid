@@ -26,6 +26,7 @@ package android.app;
 import android.content.Context;
 public class Activity extends Context {
     public void runOnUiThread(Runnable r) { r.run(); }
+    public boolean hasWindowFocus() { return true; }
 }
 """,
     "android/bluetooth/BluetoothAdapter.java": """
@@ -34,6 +35,14 @@ import android.bluetooth.le.BluetoothLeScanner;
 public class BluetoothAdapter {
     public boolean isEnabled() { return true; }
     public BluetoothLeScanner getBluetoothLeScanner() { return null; }
+    public int getProfileConnectionState(int profile) { return 0; }
+}
+""",
+    "android/bluetooth/BluetoothProfile.java": """
+package android.bluetooth;
+public class BluetoothProfile {
+    public static final int A2DP = 2;
+    public static final int STATE_CONNECTED = 2;
 }
 """,
     "android/bluetooth/BluetoothDevice.java": """
@@ -300,6 +309,8 @@ final class BluetoothPairing {
     final BluetoothDiscovery.AudioPeers<Object> audio = new BluetoothDiscovery.AudioPeers<>();
     void request(LocalSocket s) {}
     void select(LocalSocket s, byte[] req, long now) {}
+    void incomingAudio(LocalSocket s, byte[] req) {}
+    void onMacMonitorConnected() {}
     void startCarInquiry(LocalSocket s) {}
     void stopCarInquiry() {}
 }
@@ -313,8 +324,12 @@ final class HomeReady {
 """,
     "dev/idroid/panel/Kernel.java": """
 package dev.idroid.panel;
+import android.content.Context;
+import java.io.File;
 final class Kernel {
     static boolean carPlayBluetooth() { return false; }
+    static boolean ended() { return false; }
+    static File home(Context c) { return Device.current(c).home(c); }
 }
 """,
     "dev/idroid/panel/Device.java": """
@@ -322,7 +337,7 @@ package dev.idroid.panel;
 import android.content.Context;
 import java.io.File;
 enum Device {
-    PHONE;
+    PHONE, MAC;
     static Device current(Context c) { return PHONE; }
     File home(Context c) { return c.getFilesDir(); }
     boolean iphone() { return this == PHONE; }

@@ -1972,8 +1972,9 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
 // mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols;
 // mac-6: opacity of vibrant text.
-// mac-7: back off BluetoothAudio HFP discovery; mac-8: 512x512 non-SCL HW cursor.
-const macCachePatchVersion = "mac-8\n"
+// mac-7: back off BluetoothAudio HFP discovery; mac-8: 512x512 non-SCL HW cursor;
+// mac-9: restore BluetoothAudio HFP discovery now that bluetoothd runs on macOS.
+const macCachePatchVersion = "mac-9\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -2169,7 +2170,9 @@ func refreshMacCachePatches(root string) error {
 	}
 	// mac-4 already has the data repairs. The code-only upgrades after it need not
 	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" && string(previous) != "mac-7\n" {
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" &&
+		string(previous) != "mac-6\n" && string(previous) != "mac-7\n" &&
+		string(previous) != "mac-8\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}
@@ -2187,7 +2190,7 @@ func refreshMacCachePatches(root string) error {
 				return nil // keep the old stamp so the retry state can be written next boot
 			}
 		}
-	case "mac-5\n", "mac-6\n", "mac-7\n":
+	case "mac-5\n", "mac-6\n", "mac-7\n", "mac-8\n":
 		// The indexes were invalidated by mac-5. Only retry a removal that failed then,
 		// as a boot without an upgrade does.
 		if _, err := refreshMacIconIndexes(root, false); err != nil {

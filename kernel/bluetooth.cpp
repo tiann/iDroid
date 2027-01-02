@@ -21,13 +21,16 @@
 #include <mutex>
 #include <utility>
 
+#include "identity.h"
+#include "log.h"
 #include "signals.h"
 
 namespace idroid::bluetooth {
 
 bool supported(const char* machine, const char* build, const char* socket) {
-  return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
-         socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
+  bool known = (!strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156")) ||
+               (!strncmp(machine, "Mac", 3) && !strcmp(build, "26B131"));
+  return known && socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
 }
 
 namespace {
@@ -132,7 +135,7 @@ struct Controller {
           data[0] = 0x04;  // encryption
           data[3] = 0x40;  // inquiry with RSSI
           data[4] = 0x40;  // LE
-          data[6] = 0x09;  // extended inquiry and simple pairing
+          data[6] = identity::mac() ? 0x49 : 0x09;  // extended inquiry, simple pairing, and non-flushable PBF on macOS
           data[7] = 0x80;  // feature pages
         } else if (page == 1) data[0] = pairing | le_host;
         event[2] += 8;
@@ -265,7 +268,9 @@ struct Controller {
       case 0xfe3b:
         if (required(1)) event[2] += 248;
         break;
-      default: status = 1;  // Unknown HCI Command
+      default:
+        logf("ikernel: bluetooth: unknown HCI op 0x%04x (len=%u)", opcode, n);
+        status = 1;  // Unknown HCI Command
     }
     return 3u + event[2];
   }
@@ -294,13 +299,13 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   ucred peer{};
   socklen_t size = sizeof peer;
   uint8_t request[8] = {uint8_t(notice)};
-  if (notice == 'C') {
+  if (notice == 'C' || notice == 'A') {
     std::reverse_copy(target, target + 6, request + 1);
   } else if (target) {
     std::reverse_copy(target + 1, target + 7, request + 1);
     request[7] = target[0];
   }
-  ssize_t length = notice == 'C' ? 7 : target ? 8 : 1;
+  ssize_t length = (notice == 'C' || notice == 'A') ? 7 : target ? 8 : 1;
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
       (notice && send_panel(fd, request, length) != length)) {
@@ -413,7 +418,7 @@ struct ClassicPairing {
   Clock::time_point deadline = never;
   uint8_t address[6]{}, name[248]{};
   bool outgoing = false, routing = false, resume = false, encrypted = false;
-  bool serial_peer = false;
+  bool serial_peer = false, incoming_audio = false;
   uint8_t key_size = 0;
   uint16_t flush_timeout = 0;
   // The audio sink negotiates a 1000-byte MTU. Reassemble the 251-byte
@@ -445,17 +450,39 @@ struct ClassicPairing {
     }
     // The sink reserves CID 0x40 for SDP. Media channels require an
     // Encryption Change in addition to the verified physical transport.
-    if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40))) return finish(events);
-    return send_panel(panel, pdu, total) == static_cast<ssize_t>(total) || finish(events);
+    if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40))) {
+      logf("ikernel: bluetooth: acl rejected unencrypted cid=0x%04x", pdu[2] | (pdu[3] << 8));
+      return finish(events);
+    }
+    ssize_t sent = send_panel(panel, pdu, total);
+    if (sent != static_cast<ssize_t>(total)) {
+      logf("ikernel: bluetooth: acl send_panel failed (sent=%zd total=%u errno=%d)", sent, total, errno);
+      return finish(events);
+    }
+    return true;
   }
 
   bool receive(int events, int panel) {
-    uint8_t frame[5 + 251] = {2,1,0x20};
-    ssize_t n = recv(panel, frame + 5, 251, MSG_TRUNC);
+    uint8_t data[1004];
+    ssize_t n = recv(panel, data, sizeof data, MSG_TRUNC);
     if (n < 0 && (errno == EINTR || errno == EAGAIN)) return true;
-    if (n < 4 || n > 251 || frame[5] + 4 != n || frame[6]) return finish(events);
-    frame[3] = n;
-    return send_event(events, frame, 5 + n);
+    if (n < 4 || n > static_cast<ssize_t>(sizeof data)) {
+      logf("ikernel: bluetooth: panel recv closed/invalid (n=%zd errno=%d stage=%d)", n, errno, int(stage));
+      return finish(events);
+    }
+    unsigned total = 4u + (data[0] | (data[1] << 8));
+    if (total != static_cast<unsigned>(n)) {
+      logf("ikernel: bluetooth: panel PDU length mismatch (n=%zd total=%u)", n, total);
+      return finish(events);
+    }
+    for (unsigned off = 0; off < total; ) {
+      unsigned chunk = std::min(251u, total - off);
+      uint8_t frame[5 + 251] = {2, 1, uint8_t(off == 0 ? 0x20 : 0x10), uint8_t(chunk), 0};
+      memcpy(frame + 5, data + off, chunk);
+      if (!send_event(events, frame, 5 + chunk)) return false;
+      off += chunk;
+    }
+    return true;
   }
 
   // S is a bonded, connected secure RFCOMM socket for the selected peer.
@@ -466,9 +493,16 @@ struct ClassicPairing {
         (size < 7 && !(serial && !size)) || size > 16 || Clock::now() >= deadline)
       return finish(events);
     key_size = size;
+    logf("ikernel: bluetooth: classic ready (key_size=%u, serial=%d, resume=%d)", size, serial ? 1 : 0, resume ? 1 : 0);
     if (resume) {
       stage = Audio;
       deadline = never;
+      if (incoming_audio) {
+        constexpr uint8_t enc[] = {4, 8, 4, 0, 1, 0, 1};
+        encrypted = true;
+        logf("ikernel: bluetooth: incoming ACL handle=1 encrypted=1 (key_size=%u)", key_size);
+        if (!send_event(events, enc, sizeof enc)) return false;
+      }
     } else if (!finish(events, true)) return false;
     return stage != Audio || !info[0] ||
            send_panel(panel, info, sizeof info) == static_cast<ssize_t>(sizeof info) || finish(events);
@@ -489,6 +523,15 @@ struct ClassicPairing {
       if (!std::equal(address, address + 6, std::make_reverse_iterator(record + 6))
           || (!serial_peer && (record[7] & 31) != 4)) return finish(events);
       memcpy(name, record + 9, n - 9);
+      if (incoming_audio) {
+        uint8_t request[] = {4, 4, 10, 0,0,0,0,0,0, 0,0,0, 1};
+        memcpy(request + 3, address, 6);
+        memcpy(request + 9, record + 6, 3);
+        stage = Request;
+        deadline = Clock::now() + std::chrono::seconds(30);
+        logf("ikernel: bluetooth: sending incoming HCI Connection Request for audio reconnect");
+        return send_event(events, request, sizeof request);
+      }
       return connected(events);
     }
     *this = {};
@@ -502,11 +545,14 @@ struct ClassicPairing {
     return send_event(events, request, sizeof request);
   }
 
-  bool finish(int events, bool verified = false, uint8_t pageError = 0x05) {
+  bool finish(int events, bool verified = false, uint8_t pageError = 0x05, uint8_t discReason = 0x13) {
     Stage previous = std::exchange(stage, Idle);
     deadline = never;
     if (previous == Idle) return true;
+    logf("ikernel: bluetooth: classic finish(prev=%d outgoing=%d incoming_audio=%d resume=%d verified=%d err=0x%02x reason=0x%02x)",
+         int(previous), outgoing ? 1 : 0, incoming_audio ? 1 : 0, resume ? 1 : 0, verified ? 1 : 0, pageError, discReason);
     if (previous == Request || previous == Paging) {
+      if (incoming_audio && previous == Paging) return true;
       uint8_t rejected[] = {4, 3, 11, pageError, 0,0, 0,0,0,0,0,0, 1,0};
       if (previous == Request) rejected[3] = 0x0f;
       memcpy(rejected + 6, address, 6);
@@ -537,7 +583,7 @@ struct ClassicPairing {
       }
     }
     // The physical link remains under Android's control.
-    constexpr uint8_t down[] = {4, 5, 4, 0, 1,0, 0x13};
+    const uint8_t down[] = {4, 5, 4, 0, 1,0, discReason};
     return send_event(events, down, sizeof down);
   }
 
@@ -555,8 +601,17 @@ struct ClassicPairing {
     };
     if (op == 0x0406) {  // Disconnect
       if (n != 3) return status(0x12);
-      if (stage < Key || p[0] != 1 || p[1]) return status(2);
-      return status(0) && finish(events);
+      if (stage < Key || p[0] != 1 || p[1]) {
+        logf("ikernel: bluetooth: guest HCI Disconnect rejected (stage=%d handle=0x%04x)",
+             int(stage), p[0] | (p[1] << 8));
+        return status(2);
+      }
+      logf("ikernel: bluetooth: guest HCI Disconnect handle=1 reason=0x%02x", p[2]);
+      if (panel >= 0 && stage == Audio && p[2] == 0x13) {
+        constexpr uint8_t manual = 'D';
+        send_panel(panel, &manual, 1);
+      }
+      return status(0) && finish(events, false, 0x05, identity::mac() ? 0x16 : 0x13);
     }
     bool matches = stage != Idle && n >= 6 && !memcmp(p, address, 6);
     if (op == 0x0408) {  // Create Connection Cancel
@@ -582,6 +637,7 @@ struct ClassicPairing {
       }
       constexpr uint8_t change[] = {4,8,4,0,1,0,1};
       encrypted = true;
+      logf("ikernel: bluetooth: ACL handle=1 encrypted=1 (key_size=%u)", key_size);
       return send_event(events, change, sizeof change);
     }
     if (op == 0x0c27 || op == 0x0c28) {
@@ -629,7 +685,8 @@ struct ClassicPairing {
         uint8_t changed[] = {4, 29, 5, 0, 1,0, p[2],p[3]};
         return send_event(events, changed, sizeof changed);
       }
-      uint8_t features[] = {4, 11, 11, 0, 1,0, uint8_t(outgoing ? 4 : 0),0,0,0x40,0,0,9,0};
+      uint8_t features[] = {4, 11, 11, 0, 1,0, uint8_t(outgoing ? 4 : 0),0,0,0x40,0,0,
+                            uint8_t(identity::mac() ? 0x49 : 0x09),0};
       constexpr uint8_t version[] = {4, 12, 8, 0, 1,0, 9, 0xff,0xff, 0,0};
       return op == 0x041b ? send_event(events, features, sizeof features)
                           : send_event(events, version, sizeof version);
@@ -638,6 +695,9 @@ struct ClassicPairing {
       if (n != 7 || (op == 0x0409 && p[6] > 1)) return status(0x12);
       if (!matches || stage != Request) return status(2);
       if (!status(0)) return false;
+      if (incoming_audio)
+        logf("ikernel: bluetooth: guest %s incoming audio Connection Request",
+             op == 0x0409 ? "accepted" : "rejected");
       if (op == 0x040a) return finish(events);
       return connected(events);
     }
@@ -810,12 +870,14 @@ void* serve(void* opaque) {
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
+  logf("ikernel: bluetooth: H4 transport started");
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
   int power = connect_panel('P');
   if (power >= 0) close(power);
-  int scan = -1, inquiry = -1, visibility = -1, accessory = -1;
+  int scan = -1, inquiry = -1, visibility = -1, accessory = -1, monitor = -1;
+  Clock::time_point monitor_retry = Clock::now();
   bool offered = false, waiting = false;
   ClassicPairing classic;
   Central central;
@@ -859,12 +921,52 @@ void* serve(void* opaque) {
         if (timeout < 0 || left < timeout) timeout = left;
       }
     }
+    if (identity::mac() && monitor < 0) {
+      auto now = Clock::now();
+      if (now >= monitor_retry) {
+        monitor = connect_panel('M');
+        if (monitor < 0) monitor_retry = now + std::chrono::seconds(2);
+      }
+      if (monitor < 0) {
+        int left = std::chrono::ceil<std::chrono::milliseconds>(monitor_retry - now).count();
+        if (left < 1) left = 1;
+        if (timeout < 0 || left < timeout) timeout = left;
+      }
+    }
     pollfd fds[] = {{commands, POLLIN, 0}, {scan, POLLIN, 0}, {events, 0, 0},
-                    {inquiry, POLLIN, 0}, {visibility, POLLIN, 0}, {central.panel, POLLIN, 0}};
-    int r = poll(fds, 6, timeout);
+                    {inquiry, POLLIN, 0}, {visibility, POLLIN, 0}, {central.panel, POLLIN, 0},
+                    {monitor, POLLIN, 0}};
+    int r = poll(fds, 7, timeout);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 || fds[2].revents) break;
     if (!fds[0].revents) {
+      if (fds[6].revents) {
+        uint8_t msg[7];
+        ssize_t n = recv(monitor, msg, sizeof msg, MSG_TRUNC);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+        } else if (n <= 0) {
+          close(std::exchange(monitor, -1));
+          monitor_retry = Clock::now() + std::chrono::seconds(1);
+        } else if (n == 7 && msg[0] == 'N' && identity::mac()) {
+          if (classic.stage != ClassicPairing::Idle || !state.pairing || !state.pairing_events) {
+            logf("ikernel: bluetooth: host A2DP reconnect notice ignored (stage=%d pairing=%u events=%d)",
+                 int(classic.stage), state.pairing, state.pairing_events ? 1 : 0);
+          } else {
+            logf("ikernel: bluetooth: host A2DP reconnect notice received");
+            end_offer();
+            if (inquiry >= 0) close(std::exchange(inquiry, -1));
+            classic = {};
+            classic.outgoing = true;
+            classic.incoming_audio = true;
+            classic.resume = true;
+            std::reverse_copy(msg + 1, msg + 7, classic.address);
+            classic.stage = ClassicPairing::Paging;
+            classic.deadline = Clock::now() + std::chrono::seconds(15);
+            visibility = connect_panel('A', classic.address);
+            if (visibility < 0) classic = {};
+          }
+        }
+      }
       if (fds[5].revents && !central.receive(events)) break;
       if (fds[4].revents && classic.stage == ClassicPairing::Audio) {
         if (!classic.receive(events, visibility)) break;
@@ -952,9 +1054,16 @@ void* serve(void* opaque) {
     const unsigned op = packet[1] | (packet[2] << 8);
     if (op == 0x0405) {  // Create Connection from the guest's Classic device row
       uint8_t status[] = {4, 15, 4, 0, 1, 5, 4};
+      const bool need_page_scan = !identity::mac();
       if (packet[3] != 13) status[3] = 0x12;
-      else if (classic.stage != ClassicPairing::Idle || !(state.page_scan & 2) ||
+      else if (classic.stage != ClassicPairing::Idle || (need_page_scan && !(state.page_scan & 2)) ||
                !state.pairing || !state.pairing_events) status[3] = 0x0c;
+      if (status[3]) {
+        logf("ikernel: bluetooth: Create Connection rejected status=0x%02x (stage=%d page_scan=%u pairing=%u events=%d)",
+             status[3], int(classic.stage), state.page_scan, state.pairing, state.pairing_events ? 1 : 0);
+      } else {
+        logf("ikernel: bluetooth: Create Connection accepted (paging)");
+      }
       if (!send_event(events, status, sizeof status)) break;
       if (!status[3]) {
         end_offer();
@@ -1007,7 +1116,8 @@ void* serve(void* opaque) {
     // A completed audio connection outlives the Settings page, but
     // never the controller. A malformed Reset must leave it alone.
     bool audio = classic.stage == ClassicPairing::Audio;
-    if (reset || (!audio && (!(state.page_scan & 2) || left))) {
+    bool page_off = !(state.page_scan & 2) && (!identity::mac() || !classic.outgoing);
+    if (reset || (!audio && (page_off || left))) {
       offered = false;
       end_offer();
       if (reset) classic = {};
@@ -1023,6 +1133,7 @@ void* serve(void* opaque) {
     if (searching != state.inquiring()) {
       if (inquiry >= 0) close(inquiry);
       inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging ? connect_panel('I') : -1;
+      logf("ikernel: bluetooth: classic inquiry=%d (fd=%d)", state.inquiring() ? 1 : 0, inquiry);
       if (inquiry >= 0 && wireless_iap) {
         // A displayed accessory can be selected after Inquiry Complete.
         // Keep its lifetime separate from the scan, up to reset or teardown.
@@ -1034,6 +1145,7 @@ void* serve(void* opaque) {
     if (active != state.discovering()) {
       if (scan >= 0) close(scan);
       scan = state.discovering() ? connect_panel() : -1;
+      logf("ikernel: bluetooth: LE scan=%d (fd=%d)", state.discovering() ? 1 : 0, scan);
     }
     have = 0;
   }
@@ -1041,9 +1153,11 @@ void* serve(void* opaque) {
   if (inquiry >= 0) close(inquiry);
   if (accessory >= 0) close(accessory);
   if (visibility >= 0) close(visibility);
+  if (monitor >= 0) close(monitor);
   central.reset();
   close(commands);
   close(events);
+  logf("ikernel: bluetooth: H4 transport ended");
   return nullptr;
 }
 
@@ -1056,6 +1170,7 @@ int open_endpoint(bool commands, int flags) {
   static std::mutex endpoints;
   static int pending = -1;
   std::lock_guard<std::mutex> hold(endpoints);
+  logf("ikernel: bluetooth: open_endpoint(%s, flags=0x%x)", commands ? "in" : "out", flags);
   if (!commands && pending < 0) { errno = ENXIO; return -1; }
   int fds[2];
   if (pipe2(fds, O_CLOEXEC)) return -1;

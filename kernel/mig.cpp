@@ -1445,7 +1445,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_allocate: {
       // address, size, flags
       uint64_t addr = arg<uint64_t>(rq, 0);
-      int kr = vm::map_anon(&addr, arg<uint64_t>(rq, 8), 0, arg<uint32_t>(rq, 16), 3);
+      uint64_t size = arg<uint64_t>(rq, 8);
+      if (size == 0) {
+        addr = 0;
+        n = r.simple(KERN_SUCCESS, &addr, 8);
+        return 0;
+      }
+      int kr = vm::map_anon(&addr, size, 0, arg<uint32_t>(rq, 16), 3);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }

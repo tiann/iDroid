@@ -183,7 +183,7 @@ const Entry kEntries[] = {
       // and launchd must retain the framebuffer-backed compositor path.
       if (identity::vision())
         return i32(strcmp(g_exe_path, "/sbin/launchd") && strcmp(g_exe_path, "/usr/libexec/backboardd"));
-      return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
+      return i32((identity::ios() || identity::mac()) && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
     }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},

@@ -105,7 +105,7 @@ STUBS = {
         public int getType() { return type; }
     """,
     "android.bluetooth.BluetoothClass": """
-        public static class Device { public static class Major { public static final int AUDIO_VIDEO=1024; } }
+        public static class Device { public static class Major { public static final int AUDIO_VIDEO=1024, PERIPHERAL=1280; } }
         private final int cod;
         public BluetoothClass() { this(0x240418); }
         public BluetoothClass(int value) { cod = value; }
@@ -154,6 +154,12 @@ STUBS = {
             if (!shortWrite) packets.add(java.util.Arrays.copyOfRange(b, offset, offset + size));
             return shortWrite ? size-1 : size;
         }
+    """,
+    "dev.idroid.panel.Device": """
+        public static final Device PHONE = new Device();
+        public static final Device MAC = new Device();
+        public static Device active = PHONE;
+        public static Device current(android.content.Context c) { return active; }
     """,
     "dev.idroid.panel.Kernel": "static boolean carPlay=true; static boolean carPlayBluetooth() { return carPlay; }",
     "dev.idroid.panel.BluetoothLink": """
@@ -459,6 +465,25 @@ public class InquiryReplay {
         BluetoothAdapter.connected = 0;
         for (int i = 0; i < 3; ++i) check(limit.tryStart(350, () -> true));
         expectSkip(limit, "rate limited", false);
+
+        // macOS noteHostActivity() suppresses Classic radio inquiry during host headset transitions
+        // while still forwarding an active A2DP route after its 1280 ms delay.
+        Device.active = Device.MAC;
+        SystemClock.now = 350;
+        BluetoothInquiry.noteHostActivity(5000);
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothOutput.routed = true;
+        Os.ended = Os.acl = Os.shortWrite = false;
+        Os.packets.clear();
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = -1;
+        BluetoothPairing macPairing = new BluetoothPairing();
+        String macReason = BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()},
+                new BluetoothDiscovery(), macPairing, 0);
+        check("host audio transition".equals(macReason));
+        check(BluetoothAdapter.started == -1 && Os.packets.size() == 1 && Os.written == 350 + 1280);
+        BluetoothAdapter.connected = 0;
+        SystemClock.now = 10_000;
+        Device.active = Device.PHONE;
     }
     public static void main(String[] args) throws Exception {
         scan(0, false, false);

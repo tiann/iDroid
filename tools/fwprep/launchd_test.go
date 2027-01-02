@@ -2653,7 +2653,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Apple/System/Library/PrivateFrameworks/DeviceInterface.framework/Support",
 		"Library/LaunchAgents",
 		"Library/Application Support/iDroid",
-		"System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/Contents",
+		"System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver/Contents",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
 			t.Fatal(err)
@@ -2992,11 +2992,11 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		}
 	}
 
-	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")); !os.IsNotExist(err) {
-		t.Errorf("expected BTAudioHALPlugin.driver moved out of HAL dir (err=%v)", err)
+	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")); err != nil {
+		t.Errorf("expected BTAudioHALPlugin.driver restored into HAL dir: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")); err != nil {
-		t.Errorf("expected BTAudioHALPlugin.driver archived under HAL.disabled: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")); !os.IsNotExist(err) {
+		t.Errorf("expected BTAudioHALPlugin.driver moved out of HAL.disabled (err=%v)", err)
 	}
 
 	// Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
@@ -6022,8 +6022,9 @@ func TestMacLaunchdPruneDisablesMdwrite(t *testing.T) {
 	})
 }
 
-// Keep cloudpaird on demand for audiomxd while pruning endpointsecurityd, heard,
-// and diagnostic agents whose drivers or backends are absent.
+// Keep cloudpaird / audioaccessoryd on demand for audiomxd and macOS Bluetooth while
+// pruning endpointsecurityd, heard, and diagnostic agents whose drivers or backends are
+// absent (covering fresh installs and upgrades from mac-22, mac-23, and mac-24 to mac-25).
 func TestMacLaunchdPruneDisablesEndpointSecurityAndDeadAgents(t *testing.T) {
 	if !macDisabledDaemons["com.apple.endpointsecurity.endpointsecurityd"] {
 		t.Fatal("com.apple.endpointsecurity.endpointsecurityd must be in macDisabledDaemons")
@@ -6036,6 +6037,15 @@ func TestMacLaunchdPruneDisablesEndpointSecurityAndDeadAgents(t *testing.T) {
 	} {
 		if !macDisabledAgents[label] {
 			t.Fatalf("%s must be in macDisabledAgents", label)
+		}
+	}
+	for _, label := range []string{
+		"com.apple.audioaccessoryd",
+		"com.apple.cloudpaird",
+		"com.apple.BTServer.cloudpairing",
+	} {
+		if macDisabledAgents[label] {
+			t.Fatalf("%s must be kept on demand for macOS Bluetooth", label)
 		}
 	}
 
@@ -6319,4 +6329,5 @@ func TestMacLaunchdPruneDisablesEndpointSecurityAndDeadAgents(t *testing.T) {
 	}
 	t.Run("upgrade_from_mac22", func(t *testing.T) { checkUpgrade(t, "mac-22") })
 	t.Run("upgrade_from_mac23", func(t *testing.T) { checkUpgrade(t, "mac-23") })
+	t.Run("upgrade_from_mac24", func(t *testing.T) { checkUpgrade(t, "mac-24") })
 }

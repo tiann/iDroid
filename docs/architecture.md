@@ -566,16 +566,20 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 ### Bluetooth discovery, pairing and GATT
 
 On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
-iPhone guest. Android asks for **Nearby devices** access on first use. If its
+iPhone (24B156) guest or **System Settings → Bluetooth** in the macOS
+(26B131) guest (iPhone 18.6.2 remains excluded via `BluetoothLink.guest`).
+Android asks for **Nearby devices** access on first use. If its
 radio is off, Android asks whether to turn it on. Turning Bluetooth off in
-iOS stops guest scans, the guest's GATT client and guest headset playback. Android's radio and
+the guest stops guest scans, the guest's GATT client and guest headset playback. Android's radio and
 other connections stay on.
-The firmware remembers the iOS switch across restarts.
+The firmware remembers the guest switch across restarts.
 
-With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
-IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
+With iPhone14,7 on 24B156 or MacBookAir10,1 on 26B131, `--bluetooth-socket`
+publishes the radio module in IOKit (`AppleOLYHAL` with `Koa` on iPhone or
+`HokkaidoES2` plus `IOBluetoothHCIController` on macOS) and selects the
+firmware's virtual H4 transport only for `bluetoothd`.
 Safe mode and unsupported devices keep the idle VM path. The stock daemon
-handles apps and their iOS permissions. On this build, Settings uses Classic
+handles apps and their guest permissions. On these builds, Settings uses Classic
 Inquiry in addition to LE scanning. A foreground inquiry can deliver real
 BR/EDR sightings to the stock Settings list. The guest gets no direct access
 to Android's controller or list of bonded devices.
@@ -735,8 +739,58 @@ L2CAP packets. The panel provides SDP and an AVDTP sink for stereo or
 joint-stereo SBC at 44.1 or 48 kHz. Media requires guest encryption.
 The panel decodes the stream to PCM for an Android `AudioTrack` and checks
 its actual routes before each write. Android controls encoding and
-transmission to the physical headset. This covers media playback only.
-There is no call audio, microphone, AVRCP or LE Audio support.
+transmission to the physical headset. On iPhone guests this covers media
+playback only, without call audio, microphone, AVRCP or LE Audio support.
+
+#### macOS Bluetooth, AVRCP, and AirPods AAP
+
+On macOS (`MacBookAir10,1`, `26B131`), `tools/fwprep` keeps
+`com.apple.bluetoothd` active, leaves `com.apple.audioaccessoryd` (launched by
+`com.apple.cloudpaird.plist` under label `com.apple.BTServer.cloudpairing`) and
+`com.apple.AirPlayXPCHelper` available on demand, restores
+`BTAudioHALPlugin.driver` for `coreaudiod` (`mac-24`), and restores
+`BluetoothAudio`'s 1-second HFP discovery interval (`mac-9`). `ikernel` grants
+`coreaudiod` and `bluetoothaudiod` access to the Bluetooth Skywalk user pipe,
+provides an empty `IODataQueueMemory` mapping on `IOBluetoothHCIController`,
+fragments and reassembles L2CAP PDUs up to the 1000-byte panel MTU, and
+protects the macOS Bluetooth daemons and Settings extensions from jetsam.
+
+* **Discovery policy.** While **System Settings → Bluetooth** stays open in the
+  foreground, macOS can continue LE and Classic scanning without a fresh tap on
+  every cycle, still bounded by Android's 3-starts-per-30-seconds cap and a
+  minimum Classic inquiry spacing (`FOREGROUND_INQUIRY_SPACING_MS`). During
+  host headset connect/disconnect transitions, `BluetoothInquiry.noteHostActivity`
+  briefly suppresses Classic radio inquiry (`host audio transition`) so radio
+  scans do not interrupt ACL/L2CAP setup while still forwarding an active A2DP
+  output after its 1280 ms delay.
+* **Android 17 (API 37+) boundary, AVRCP, and AirPods AAP.** Android 12–16
+  macOS guests support Bluetooth power and LE/discovery only (all API 37-only
+  `BluetoothDevice` calls are guarded by `Build.VERSION.SDK_INT >= 37`). On
+  Android 17+, `BluetoothOutput` serves 48 kHz SBC A2DP playback (with strict
+  exclusive target-route enforcement via `port()`) and bidirectional AVRCP 1.6
+  Absolute Volume over AVCTP (`PSM 0x0017`). When the connected headset
+  advertises an Apple AAP UUID (`BluetoothAapChannel.supportsAap`), `BluetoothSink`
+  also exposes Apple PnP/AACP SDP records and bridges Classic BR/EDR L2CAP
+  `PSM 0x1001` via `HiddenApiBypass`, enabling native firmware version, battery
+  reporting, and Listening Mode controls in macOS. Non-Apple headsets omit
+  Apple SDP records and use standard A2DP + AVRCP 1.6; iPhone guests keep their
+  existing standard A2DP sink without Apple AAP or macOS AVRCP.
+* **Speaker isolation and reconnect lifecycle.** Once a supported macOS
+  Bluetooth audio session activates, `VolumeSync.MacSpeakerSync` binds speaker
+  isolation to that verified headset address and serializes route updates,
+  `AudioLink` speaker pinning, guest volume records, and host volume polling
+  under one lock (`MainActivity.macSpeakerRouteLock`). `iDroid Speakers` stays
+  pinned to Android's built-in speaker with independent volume across a
+  guest-only **Disconnect** (`'D'`, persisted across Activity recreation with
+  `Settings.Global.BOOT_COUNT` invalidation) and across multi-A2DP configurations
+  (`BluetoothOutput.hostA2dpAddresses`) until that verified headset physically
+  disconnects. Host-only Android headsets (including API <= 36 or API 37 before
+  guest pairing) remain unisolated. When the paired headset reconnects to
+  Android, `BluetoothPairing` notifies `ikernel` over the `'M'` monitor socket
+  (`'N'` + 6-byte address), triggering an incoming `'A'` Classic audio
+  reconnect and incoming AVDTP (`PSM 0x19`) without manual interaction. Without
+  root, Android apps cannot pull a headset away from another host or drop the
+  host system's physical A2DP profile on guest Disconnect.
 
 #### Wireless iAP2 over Bluetooth
 

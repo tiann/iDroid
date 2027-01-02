@@ -33,6 +33,12 @@ public class Activity extends Context {
     public void startActivityForResult(Intent i, int code) {}
 }
 """,
+    "android/bluetooth/BluetoothA2dp.java": """
+package android.bluetooth;
+public final class BluetoothA2dp {
+    public static final String ACTION_CONNECTION_STATE_CHANGED = "android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED";
+}
+""",
     "android/bluetooth/BluetoothAdapter.java": """
 package android.bluetooth;
 import java.util.Collections;
@@ -57,6 +63,7 @@ public class BluetoothAdapter {
     public int getProfileConnectionState(int profile) { return BluetoothProfile.STATE_DISCONNECTED; }
     public Set<BluetoothDevice> getBondedDevices() { return Collections.emptySet(); }
     public BluetoothDevice getRemoteDevice(byte[] address) { return null; }
+    public BluetoothDevice getRemoteDevice(String address) { return null; }
 }
 """,
     "android/bluetooth/BluetoothClass.java": """
@@ -65,6 +72,7 @@ public class BluetoothClass {
     public static class Device {
         public static class Major {
             public static final int AUDIO_VIDEO = 0x0400;
+            public static final int PERIPHERAL = 0x0500;
         }
     }
     public int getDeviceClass() { return 0x0404; }
@@ -79,6 +87,7 @@ public class BluetoothDevice {
     public static final String ACTION_NAME_CHANGED = "android.bluetooth.device.action.NAME_CHANGED";
     public static final String ACTION_CLASS_CHANGED = "android.bluetooth.device.action.CLASS_CHANGED";
     public static final String ACTION_ACL_CONNECTED = "android.bluetooth.device.action.ACL_CONNECTED";
+    public static final String ACTION_ACL_DISCONNECTED = "android.bluetooth.device.action.ACL_DISCONNECTED";
     public static final String ACTION_BOND_STATE_CHANGED = "android.bluetooth.device.action.BOND_STATE_CHANGED";
     public static final String EXTRA_DEVICE = "android.bluetooth.device.extra.DEVICE";
     public static final String EXTRA_DISCOVERY_RESULT_TYPE = "android.bluetooth.device.extra.DISCOVERY_RESULT_TYPE";
@@ -127,6 +136,7 @@ public interface BluetoothProfile {
     int STATE_CONNECTING = 1;
     int STATE_DISCONNECTING = 3;
     int STATE_CONNECTED = 2;
+    String EXTRA_STATE = "android.bluetooth.profile.extra.STATE";
 }
 """,
     "android/content/BroadcastReceiver.java": """
@@ -138,6 +148,7 @@ public abstract class BroadcastReceiver {
     "android/content/IntentFilter.java": """
 package android.content;
 public class IntentFilter {
+    public IntentFilter() {}
     public IntentFilter(String action) {}
     public void addAction(String action) {}
 }
@@ -155,14 +166,49 @@ public class Intent {
     public String getStringExtra(String name) { return null; }
 }
 """,
+    "android/content/ContentResolver.java": """
+package android.content;
+public class ContentResolver {}
+""",
+    "android/content/SharedPreferences.java": """
+package android.content;
+public interface SharedPreferences {
+    interface Editor {
+        Editor putString(String k, String v);
+        Editor putLong(String k, long v);
+        Editor putInt(String k, int v);
+        Editor remove(String k);
+        void apply();
+    }
+    String getString(String k, String def);
+    long getLong(String k, long def);
+    int getInt(String k, int def);
+    Editor edit();
+}
+""",
+    "android/provider/Settings.java": """
+package android.provider;
+import android.content.ContentResolver;
+public final class Settings {
+    public static final class Global {
+        public static final String BOOT_COUNT = "boot_count";
+        public static int getInt(ContentResolver r, String name, int def) { return def; }
+    }
+}
+""",
     "android/content/Context.java": """
 package android.content;
 import android.bluetooth.BluetoothManager;
 import android.content.pm.PackageManager;
 public class Context {
+    public static final int MODE_PRIVATE = 0;
     public static final int RECEIVER_EXPORTED = 2;
     public int unregisterCalls;
     public boolean throwOnUnregister;
+    public ContentResolver getContentResolver() { return new ContentResolver(); }
+    public SharedPreferences getSharedPreferences(String name, int mode) { return null; }
+    public Intent registerReceiver(BroadcastReceiver r, IntentFilter f) { return null; }
+    public Intent registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { return null; }
     public Intent registerReceiver(BroadcastReceiver r, IntentFilter f, String perm, Object h, int flags) {
         return null;
     }
@@ -219,7 +265,9 @@ public class LocalSocket {
 package android.net;
 public class MacAddress {
     public static MacAddress fromString(String s) { return new MacAddress(); }
+    public static MacAddress fromBytes(byte[] b) { return new MacAddress(); }
     public byte[] toByteArray() { return new byte[6]; }
+    public String toString() { return "00:11:22:33:44:55"; }
 }
 """,
     "android/os/Build.java": """
@@ -233,6 +281,7 @@ package android.os;
 public class Handler {
     public Handler(Looper looper) {}
     public void removeCallbacks(Runnable r) {}
+    public boolean post(Runnable r) { r.run(); return true; }
     public boolean postDelayed(Runnable r, long delay) { return true; }
 }
 """,
@@ -304,13 +353,14 @@ public class Os {
 package android.util;
 public final class Log {
     public static int i(String tag, String msg) { return 0; }
+    public static int w(String tag, String msg) { return 0; }
 }
 """,
     "dev/idroid/panel/Device.java": """
 package dev.idroid.panel;
 import android.content.Context;
 enum Device {
-    PHONE;
+    PHONE, MAC;
     static Device current(Context c) { return PHONE; }
     boolean iphone() { return this == PHONE; }
 }
@@ -328,8 +378,10 @@ import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 final class BluetoothLink {
     static BluetoothAdapter adapter;
+    static boolean guest(Device d) { return d == Device.PHONE || d == Device.MAC; }
     static BluetoothAdapter adapter(Context c) { return adapter; }
     static boolean permitted(Context c) { return true; }
+    boolean notifyHostA2dpConnected(byte[] addr) { return false; }
 }
 """,
     "dev/idroid/panel/BluetoothCarPlay.java": """
@@ -362,10 +414,20 @@ import android.app.Activity;
 import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.net.LocalSocket;
+import java.util.Collections;
+import java.util.Set;
 final class BluetoothOutput implements Runnable {
+    interface LifecycleListener {
+        void onEnded(BluetoothOutput output, BluetoothDevice dev, boolean manual);
+    }
     BluetoothOutput(Activity a, BluetoothDevice d, LocalSocket s, BluetoothCarPlay.Session c) {}
+    BluetoothOutput(Context a, BluetoothDevice d, LocalSocket s, BluetoothCarPlay.Session c,
+                    boolean incomingAudio, LifecycleListener l) {}
     static BluetoothDevice active(Context c, android.bluetooth.BluetoothAdapter a) { return null; }
+    static Set<String> hostA2dpAddresses(Context c) { return Collections.emptySet(); }
     static int keySize(Context c, BluetoothDevice d) { return 16; }
+    static String describeKeySizeFailure(Context c, BluetoothDevice d) { return ""; }
+    boolean isDevice(BluetoothDevice d) { return false; }
     boolean focus(boolean foreground) { return false; }
     void stop() {}
     @Override public void run() {}
@@ -377,11 +439,15 @@ import java.util.function.BooleanSupplier;
 final class BluetoothDiscovery {
     static final int SCAN_MS = 100;
     static class AudioPeers<T> {
+        long lastInput() { return 0; }
         boolean recent(byte[] req, long at) { return false; }
+        boolean recentWindow(byte[] req, long at, long maxAgeMs) { return false; }
         boolean routed(byte[] req, long at) { return false; }
+        boolean routedWindow(byte[] req, long at, long maxAgeMs) { return false; }
         void route(byte[] rec, long at) {}
         void report(byte[] rec, T dev, long at) {}
         T take(byte[] req, long at) { return null; }
+        T takeWindow(byte[] req, long at, long maxAgeMs) { return null; }
         void clear() {}
         void input(long at) {}
     }

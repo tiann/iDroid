@@ -28,6 +28,8 @@
 #include "darwin.h"
 #include "fileport.h"
 #include "gen/trap_names.inc"
+#include "identity.h"
+#include "log.h"
 #include "shm.h"
 #include "trap.h"
 #include "vm.h"
@@ -216,6 +218,9 @@ Sys Channel::sync(unsigned mode) {
       unsigned cursor[] = {(tx + kSlots - 1) % kSlots, tx};
       if (!copy_out(address + kTx + 4, cursor, sizeof cursor) && !err) err = d::EFAULT_;
     }
+    if (err && err != d::EAGAIN_) {
+      logf("ikernel: bluetooth_audio: TX sync error=%d (port=%u)", err, port);
+    }
     return err ? Sys::fail(err) : Sys::ok();
   } else {
     if ((head + kSlots - rx) % kSlots > (tail + kSlots - rx) % kSlots)
@@ -249,6 +254,9 @@ Sys Channel::sync(unsigned mode) {
     if (!err || rx != start_rx || tail != start_tail) {
       unsigned cursor[] = {tail, rx};
       if (!copy_out(address + kRx + 4, cursor, sizeof cursor) && !err) err = d::EFAULT_;
+    }
+    if (err && err != d::EAGAIN_) {
+      logf("ikernel: bluetooth_audio: RX sync error=%d (port=%u)", err, port);
     }
     return err ? Sys::fail(err) : Sys::ok();
   }
@@ -314,6 +322,8 @@ Sys open_channel(bool server, const uint64_t* a) {
   channel.port = request.port;
   channel.tx = channel.rx = channel.tail = 0;
   channel.fd = fd;
+  logf("ikernel: bluetooth_audio: channel opened (server=%d port=%u fd=%d)",
+       server ? 1 : 0, request.port, fd);
   return Sys::ok(fd);
 }
 
@@ -361,8 +371,11 @@ Sys run(bool server, int n, const uint64_t* a, uint64_t& release) {
     // The daemon also requests a general-purpose pipe at startup.
     // Only the fixed, keyed A2DP layout is supported here.
     if (reg[0] != 1 || reg[1] != 0x41f || reg[33] != 0 || reg[38] != 1 || reg[39] != 1 ||
-        reg[40] != kSlots || reg[41] != kSlots || reg[42] != kBuffer)
+        reg[40] != kSlots || reg[41] != kSlots || reg[42] != kBuffer) {
+      logf("ikernel: bluetooth_audio: nexus_register unsupported (v=%u type=0x%x flags=%u rings=%u/%u slots=%u/%u buf=%u)",
+           reg[0], reg[1], reg[33], reg[38], reg[39], reg[40], reg[41], reg[42]);
       return Sys::fail(d::ENOTSUP_);
+    }
     if (controller >= 0) return Sys::fail(d::EBUSY_);
     Id id;
     if (!generate(id)) return Sys::fail(d::EIO_);
@@ -371,6 +384,7 @@ Sys run(bool server, int n, const uint64_t* a, uint64_t& release) {
     release = retire();
     controller = fd;
     provider = id;
+    logf("ikernel: bluetooth_audio: nexus_register ok (slots=%u buf=%u)", kSlots, kBuffer);
     return Sys::ok();
   }
   if (fd != controller) return Sys::fail(d::EBADF_);
@@ -413,6 +427,12 @@ Sys run(bool server, int n, const uint64_t* a, uint64_t& release) {
   }
 }
 
+bool audio_client(const char* path) {
+  return !strcmp(path, "/usr/libexec/audiomxd") ||
+         (identity::mac() && (!strcmp(path, "/usr/sbin/coreaudiod") ||
+                              !strcmp(path, "/usr/sbin/bluetoothaudiod")));
+}
+
 }  // namespace
 
 void init() { pipe = shm::make<Pipe>(); }
@@ -430,7 +450,7 @@ void reset_after_fork() {
 }
 
 bool call(const char* path, int number, const uint64_t* args, Sys* result) {
-  if (!pipe || (!daemon(path) && strcmp(path, "/usr/libexec/audiomxd"))) return false;
+  if (!pipe || (!daemon(path) && !audio_client(path))) return false;
   uint64_t release = 0;
   {
     shm::Hold hold(pipe->lock);
@@ -446,6 +466,7 @@ void closed(int fd) {
   {
     shm::Hold hold(pipe->lock);
     if (fd == channel.fd) {
+      logf("ikernel: bluetooth_audio: channel closed (port=%u fd=%d)", channel.port, fd);
       channel.fd = -1;
       if (channel.address) vm::deallocate(std::exchange(channel.address, 0), kSize);
       if (channel.port == kServer && channel.instance != Id{} &&

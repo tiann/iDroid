@@ -310,11 +310,15 @@ int main(int argc, char** argv) {
   if (bluetooth::socket_path) {
     // Keep the idle VM fallback for other roots or a developer's own transport.
     const auto& model = identity::get();
-    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
+    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path)) {
+      logf("ikernel: bluetooth disabled for %s (%s)", model.machine, model.os_build);
       bluetooth::socket_path = nullptr;
+    }
     for (int j = 0; j < proc::g_nguest_env; ++j)
       if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
         bluetooth::socket_path = nullptr;
+    if (bluetooth::socket_path)
+      logf("ikernel: bluetooth enabled for %s (%s) on %s", model.machine, model.os_build, bluetooth::socket_path);
   }
   if (g_carplay) {
     g_carplay = bluetooth::socket_path && wifi_socket && !scratch && identity::phone() &&
