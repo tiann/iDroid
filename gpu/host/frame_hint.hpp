@@ -68,7 +68,8 @@
 // that changed is another thread's), and the session is asked for only when those that stand
 // or their rank change, whatever came of asking the last time. Where the service takes fewer
 // threads than stand, it gets the compositor's first, which every frame crosses and which is
-// named only once, then the apps' from the one named last (a thread named an app's and then
+// named only once, then the shell and the most recently named apps. At the 31-thread limit
+// the last slot can retain the app supplying the CPU estimate (a thread named an app's and then
 // the compositor's goes before the apps from then on); a refusal is tried again with the
 // advertised count if smaller, then halves down to one, for a session there is as for a first,
 // and one refused all the way down leaves the session as it was.
@@ -1053,7 +1054,7 @@ class FrameHint {
   // newest), which drives Dynamic Island, Home Screen and the app switcher; then all remaining
   // app threads from the one named last. Capping shell priority at one slot keeps at least 29 of
   // the 31 ADPF slots available to other apps.
-  std::vector<int32_t> ranked_guests() const {
+  std::vector<int32_t> ranked_guests(int64_t now) const {
     std::vector<int32_t> ranked;
     ranked.reserve(guests_.size());
     for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
@@ -1066,8 +1067,21 @@ class FrameHint {
         break;
       }
     }
+    const size_t first_app = ranked.size();
     for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
       if (!it->compositor && it->tid != shell_tid) ranked.push_back(it->tid);
+
+    // A burst of new apps can displace the very thread supplying the CPU
+    // work estimate. We only sample apps while they belong to the session.
+    // Reserve only the last slot, leaving the compositor, shell, newest
+    // app and all smaller fallback prefixes in their usual order.
+    if (ranked.size() > kMaxSessionThreads && first_app + 1 < kMaxSessionThreads) {
+      if (const int32_t busy = guest_work_.busy_id(now)) {
+        auto end = ranked.begin() + kMaxSessionThreads;
+        auto it = std::find(end, ranked.end(), busy);
+        if (it != ranked.end()) std::rotate(end - 1, it, it + 1);
+      }
+    }
     return ranked;
   }
 
@@ -1120,7 +1134,7 @@ class FrameHint {
     guests_changed_ = false;
     guests_at_ = now;
     prune_guests();
-    std::vector<int32_t> ranked = ranked_guests();
+    std::vector<int32_t> ranked = ranked_guests(now);
     if (ranked == guest_asked_) return;
     guest_asked_ = ranked;
     if (ranked.empty()) {
@@ -1136,7 +1150,7 @@ class FrameHint {
     // A transient guest exit between prune_guests() and create/setThreads can cause EINVAL.
     // Re-prune once and retry the surviving set before shrinking the session.
     prune_guests();
-    std::vector<int32_t> fresh = ranked_guests();
+    std::vector<int32_t> fresh = ranked_guests(now);
     if (fresh != ranked) {
       const size_t fresh_n = std::min(fresh.size(), kMaxSessionThreads);
       const bool prefix_changed =

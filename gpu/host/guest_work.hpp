@@ -96,6 +96,17 @@ class GuestWork {
 
   int32_t active_id() const { return active_; }
 
+  // Session membership is refreshed before sample() can expire the old
+  // selection. Use the load measurement's age, not the last frame's time.
+  int32_t busy_id(int64_t now) const {
+    if (!active_) return 0;
+    for (const Counter& c : apps_) {
+      if (c.id == active_ && c.valid && c.load >= kMinLoad && c.at <= now && now - c.at <= kStaleNs)
+        return active_;
+    }
+    return 0;
+  }
+
   // Seed a newly launching app's baseline immediately so its cold-launch CPU
   // work can promote it to `active_` after kLaunchScanNs (50 ms) instead of
   // waiting a full round-robin scan across idle apps and kScanNs (500 ms).
@@ -161,7 +172,7 @@ class GuestWork {
       scan.ns = count;
       scan.at = now;
       scan.valid = valid;
-      int best = 127;  // Ignore apps using less than an eighth of one CPU.
+      int best = kMinLoad - 1;
       int32_t selected = 0;
       for (const Counter& c : apps_) {
         if (c.load > best && now - c.at <= kStaleNs) {
@@ -208,6 +219,7 @@ class GuestWork {
     previous_ = 0;
   }
 
+  static constexpr int kMinLoad = 1024 / 8;  // At least an eighth of one CPU.
   static constexpr int64_t kScanNs = 500000000, kStaleNs = 2000000000;
   // Slightly below 50 ms so 3 frames at 60 Hz or 6 frames at 120 Hz (49.999998 ms)
   // do not miss the window by nanoseconds of integer division rounding.

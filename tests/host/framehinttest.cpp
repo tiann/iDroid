@@ -941,6 +941,81 @@ void test_guest_resume_and_refusal() {
   check(fake.workload_increases.size() == 2, "idle resume notifies both sessions");
 }
 
+void test_guest_busy_app_at_session_limit() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.self = 101;
+  auto seams = test_seams();
+  seams.guest_runtime = seam_runtime;
+  FrameHint hint(seam_say, seams, &fake);
+  fake.guests[400] = "WindowServer";
+  hint.add_guest(400, true);
+  for (int tid = 500; tid < 530; ++tid) {
+    fake.guests[tid] = "App";
+    fake.runtime[tid] = 0;
+    hint.add_guest(tid);
+  }
+  constexpr int64_t period = 8333333;
+  auto draw = [&] {
+    fake.now += period;
+    fake.runtime[500] += 6000000;
+    hint.report(2000000, period);
+  };
+  for (int i = 0; i < 100; ++i) draw();
+  check(fake.reports.back() == 6000000, "older busy app supplies the measured guest work");
+
+  // The oldest app still draws while a newly launched process needs a slot.
+  fake.guests[530] = "Helper";
+  fake.runtime[530] = 0;
+  hint.add_guest(530, false, true);
+  auto holds = [&](int tid) {
+    return !fake.set_to.empty() && std::binary_search(fake.set_to.back().begin(), fake.set_to.back().end(), tid);
+  };
+  check(holds(400) && holds(500) && holds(530) && !holds(501) && fake.set_to.back().size() == 31,
+        "at the cap keep the compositor, the busy app and the new launch");
+  // A second launch must not displace the busy thread either.
+  fake.now += period;
+  fake.guests[531] = "Helper2";
+  fake.runtime[531] = 0;
+  hint.add_guest(531, false, true);
+  check(holds(400) && holds(500) && holds(530) && holds(531) && !holds(502),
+        "a burst of helpers keeps the measured guest thread");
+
+  // Once the 100 ms launch floor expires, the report still measures
+  // the old app's 6 ms of work even though the host took just 2 ms.
+  for (int i = 0; i < 16; ++i) draw();
+  check(fake.reports.back() == 6000000, "busy app still bounds guest work after the launch boost");
+
+  // A brief hide closes both sessions. A launch while hidden must wait
+  // for the first visible frame, which can still use the recent sample.
+  hint.set_showing(false);
+  const int creates = fake.creates;
+  const size_t reads = fake.runtime_reads.size();
+  fake.guests[532] = "Helper3";
+  fake.runtime[532] = 0;
+  hint.add_guest(532, false, true);
+  draw();
+  check(fake.creates == creates && fake.runtime_reads.size() == reads,
+        "a hidden launch neither reopens the session nor samples guest CPU");
+  hint.set_showing(true);
+  draw();
+  const auto resumed = fake.made.back();
+  const size_t sets = fake.set_to.size();
+  check(fake.creates == creates + 2 && resumed.size() == 31 &&
+            std::binary_search(resumed.begin(), resumed.end(), 500) &&
+            std::binary_search(resumed.begin(), resumed.end(), 532),
+        "a rebuilt session keeps the busy app and the newest launch");
+
+  // An idle gap makes the old activity evidence stale.
+  fake.now += 2100000000;
+  hint.report(2000000, period);
+  const auto& refreshed = fake.set_to.size() == sets ? resumed : fake.set_to.back();
+  std::vector<int32_t> expected = {400};
+  for (int tid = 503; tid <= 532; ++tid) expected.push_back(tid);
+  check(refreshed == expected, "a stale CPU sample no longer reserves a guest slot");
+}
+
 // A session the service holds to fewer threads than iOS named still follows them: the thread it
 // has ends, another is named.
 void test_guest_capped_session_follows() {
@@ -2647,6 +2722,7 @@ int main() {
   test_guest_session();
   test_guest_with_placement_scans();
   test_guest_resume_and_refusal();
+  test_guest_busy_app_at_session_limit();
   test_guest_capped_session_follows();
   test_guest_no_retry_while_threads_stand();
   test_guest_compositor_stays();
