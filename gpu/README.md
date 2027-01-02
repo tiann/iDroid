@@ -471,7 +471,9 @@ command buffer completes, so it takes about a second of every second at any fram
 long: compare the two on a phone whose governor holds its CPUs slow. iOS's own frame threads are
 under the hint too, in a second session (`the frame hint: a session of iOS's N threads`): ikernel
 names the thread that gives the compositor's swaps and the main thread of each process spawned as
-an app (`kFrameThread`).
+an app (`kFrameThread`). A service that holds them down while frames finish early (`uclamp.max` in
+`/proc/<tid>/sched`, as MediaTek's does) loses that session for good, and the log says so once
+(`the service holds iOS's threads down`).
 
 An app's main thread can spend most of a refresh preparing a frame that the
 host then copies quickly. The guest session reports the larger of the host's

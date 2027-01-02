@@ -85,6 +85,14 @@
 // keeps the old session without retrying that reporter each scan. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
 //
+// A power HAL may also hold a session's threads down. While frames finish early, MediaTek's lowers
+// their uclamp.max to as low as 89 of 1024, and leaves it there for 1.2 to 2 s after the last
+// report, which is when an app works out the page a tap opens. On an MT6878 (Android 16, 60 Hz)
+// three of Settings' pages, opened before, began to move 782 to 1001 ms after the tap, and 501 to
+// 582 ms without the guest's session (medians of four taps each, in turns within one boot;
+// **measured** 2026-12-31). So that session is closed for good once a thread of it is found under
+// half of 1024 at reads two seconds apart. This process's own stays: it was not compared.
+//
 // Some phones' power HALs have no hint sessions at all. Their service reports a preferred
 // update rate of -1 and refuses every session from every process, the foreground app's
 // included (a Galaxy S21 Ultra, SM-G998B, Android 15: `dumpsys performance_hint` shows
@@ -276,6 +284,8 @@ class FrameHint {
     // A guest thread's name, false where the thread is gone: one that is gone or now another's
     // leaves the guest's session.
     bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
+    // Whether a thread's uclamp.max holds it down.
+    bool (*held_down)(int32_t tid) = nullptr;
     GuestWork::Read guest_runtime = nullptr;  // empty for swap-to-picture reports alone
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
@@ -543,6 +553,23 @@ class FrameHint {
     if (seams_.report(guest_session_, boost_ns) && seams_.guest_runtime) ++guest_errors_;
   }
 
+  struct SchedAttr {  // the kernel's struct sched_attr, up to its second version
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+    uint32_t util_min, util_max;
+  };
+
+  // Whether uclamp.max keeps a thread, of this process or not, under half of the fastest CPU. A
+  // kernel without utilization clamps leaves 0 there.
+  static bool thread_held_down(int32_t tid) {
+    SchedAttr attr = {};
+    return syscall(SYS_sched_getattr, tid, &attr, sizeof attr, 0) == 0 && attr.util_max > 0 &&
+           attr.util_max < 512;
+  }
+
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
@@ -592,6 +619,7 @@ class FrameHint {
     if (proc_threads && !seams_.thread_ticks) seams_.thread_ticks = &FrameHint::proc_thread_ticks;
     if (live_proc_threads && !seams_.thread_alive) seams_.thread_alive = &FrameHint::proc_thread_alive;
     if (!seams_.guest_comm) seams_.guest_comm = &FrameHint::any_thread_comm;
+    if (!seams_.held_down) seams_.held_down = &FrameHint::thread_held_down;
   }
 
   static int64_t now_ns() {
@@ -1110,6 +1138,29 @@ class FrameHint {
     guest_work_.members(apps);
   }
 
+  // Whether the service holds a thread of the guest's session down, and did two seconds ago. One
+  // that is let go or leaves the session starts anew.
+  bool guests_held_down(int64_t now) {
+    std::unordered_map<int32_t, int64_t> since;
+    bool lasting = false;
+    for (int32_t tid : guest_tids_) {
+      if (!seams_.held_down(tid)) continue;
+      const auto before = held_down_since_.find(tid);
+      const int64_t at = before == held_down_since_.end() ? now : before->second;
+      since.emplace(tid, at);
+      lasting |= now - at >= kThreadRefreshNs;
+    }
+    held_down_since_ = std::move(since);
+    return lasting;
+  }
+
+  void close_guest_session() {
+    if (guest_session_) seams_.close(guest_session_);
+    guest_session_ = nullptr;
+    guest_target_ns_ = 0;
+    guest_tids_.clear();
+  }
+
   // The guest's session over the threads iOS named that still stand (add_guest). Like the
   // host's it is asked for only when those threads change, whatever came of asking the last
   // time, and here when their rank does: a session of fewer than all takes other threads once
@@ -1119,17 +1170,18 @@ class FrameHint {
   void update_guests(int64_t now) {
     guests_changed_ = false;
     guests_at_ = now;
+    if (guests_given_up_) return;
+    if (guests_held_down(now)) {
+      guests_given_up_ = true;
+      close_guest_session();
+      say_("the frame hint: the service holds iOS's threads down: no session of them from now on");
+      return;
+    }
     prune_guests();
     std::vector<int32_t> ranked = ranked_guests();
     if (ranked == guest_asked_) return;
     guest_asked_ = ranked;
-    if (ranked.empty()) {
-      if (guest_session_) seams_.close(guest_session_);
-      guest_session_ = nullptr;
-      guest_target_ns_ = 0;
-      guest_tids_.clear();
-      return;
-    }
+    if (ranked.empty()) return close_guest_session();
     size_t n = std::min(ranked.size(), kMaxSessionThreads);
     if (try_guests(ranked, n)) return;
 
@@ -1145,13 +1197,7 @@ class FrameHint {
                       ranked.begin());
       ranked = std::move(fresh);
       guest_asked_ = ranked;
-      if (ranked.empty()) {
-        if (guest_session_) seams_.close(guest_session_);
-        guest_session_ = nullptr;
-        guest_target_ns_ = 0;
-        guest_tids_.clear();
-        return;
-      }
+      if (ranked.empty()) return close_guest_session();
       n = fresh_n;
       if (prefix_changed && try_guests(ranked, n)) return;
     }
@@ -1224,6 +1270,8 @@ class FrameHint {
   std::vector<Guest> guests_;         // iOS's threads that carry the frame, oldest named first
   bool guests_changed_ = false;       // named since the guest's session was last brought up to date
   int64_t guests_at_ = -1;            // when it was last brought up to date
+  std::unordered_map<int32_t, int64_t> held_down_since_;  // those the service holds down, and since when
+  bool guests_given_up_ = false;      // it held one down for two seconds: no session of them any more
   void* guest_session_ = nullptr;     // the session over them
   std::vector<int32_t> guest_tids_;   // its threads, sorted
   std::vector<int32_t> guest_asked_;  // those standing when it was last asked for, in rank

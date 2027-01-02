@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -58,6 +59,7 @@ struct Fake {
   int guest_reads = 0;                    // names of iOS's threads read
   std::map<int32_t, uint64_t> runtime;
   std::vector<int32_t> runtime_reads;
+  std::set<int32_t> held_down;  // threads the service keeps slow
 };
 
 Fake* g;
@@ -130,6 +132,7 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
   return size > g->refuse_above ? -1 : 0;
 }
 int seam_max_threads(void*) { return g->cap; }
+bool seam_held_down(int32_t tid) { return g->held_down.count(tid) != 0; }
 int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
   return 0;
@@ -157,6 +160,7 @@ FrameHint::Seams test_seams() {
   seams.report = seam_report;
   seams.close = seam_close;
   seams.set_threads = seam_set_threads;
+  seams.held_down = seam_held_down;
   seams.max_threads = seam_max_threads;
   seams.notify_workload_increase = seam_notify_workload_increase;
   seams.preferred_rate = seam_preferred_rate;
@@ -557,6 +561,74 @@ void test_workload_increase_on_idle_resume() {
   legacy_hint.report(3000000, 8000000);
   check(legacy.reports == std::vector<int64_t>({4000000, 12000000}),
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
+}
+
+// A service that holds iOS's threads down for two seconds gets no session of them again.
+void test_guests_held_down() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.guests = {{201, "backboardd"}, {202, "SpringBoard"}, {203, "Preferences"}, {204, "Maps"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&] {  // the next one to read iOS's threads again
+    fake.now += 2000000000;
+    hint.report(3000000, 8000000);
+  };
+  auto said = [&] {
+    return std::count_if(fake.log.begin(), fake.log.end(), [](const std::string& line) {
+      return line.find("threads down") != std::string::npos;
+    });
+  };
+  fake.refuse_above = 2;
+  hint.add_guest(201, true);
+  hint.add_guest(203);
+  hint.add_guest(202);
+  hint.report(3000000, 8000000);
+  fake.held_down = {101, 203};
+  frame();
+  frame();
+  check(fake.closes == 0, "a thread of the host's or one the session does not take does not count");
+  fake.held_down = {202};
+  frame();
+  fake.held_down.clear();
+  frame();
+  fake.held_down = {202};
+  frame();
+  check(fake.closes == 0 && said() == 0, "nor does one held down for less than two seconds");
+  fake.held_down = {201};
+  frame();
+  fake.held_down = {202};
+  frame();
+  check(fake.closes == 0 && said() == 0, "nor do two that are held down in turn");
+  frame();
+  check(fake.closes == 1 && said() == 1, "one held down for two seconds closes the session, which is said");
+
+  fake.held_down.clear();
+  const auto creates = fake.creates;
+  const auto reports = fake.reports.size();
+  hint.add_guest(203);
+  frame();
+  hint.add_guest(204, false, true);
+  frame();
+  check(fake.creates == creates && fake.closes == 1 && said() == 1, "no thread named later brings it back");
+  check(fake.reports.size() == reports + 2, "the host's own session still gets each frame, and it alone");
+}
+
+// The real reader, on a thread of its own: no limit first, then one it is given (where the
+// kernel has them and lets a thread set its own).
+void test_reads_what_holds_a_thread_down() {
+  std::thread([] {
+    const auto tid = static_cast<int32_t>(syscall(SYS_gettid));
+    check(!FrameHint::thread_held_down(tid), "a thread without a limit is not held down");
+    FrameHint::SchedAttr attr = {};
+    attr.size = sizeof attr;
+    attr.flags = 0x08 | 0x10 | 0x40;  // SCHED_FLAG_KEEP_POLICY, KEEP_PARAMS, UTIL_CLAMP_MAX
+    attr.util_max = 300;
+    if (syscall(SYS_sched_setattr, tid, &attr, 0) == 0)
+      check(FrameHint::thread_held_down(tid), "a thread's limit is read");
+    else
+      printf("skip a thread's limit is read: none can be set (errno %d)\n", errno);
+  }).join();
 }
 
 // Exercise the real /proc name reader. An ordinary host thread precedes the
@@ -2637,6 +2709,8 @@ int main() {
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
   test_sparse_resume();
+  test_guests_held_down();
+  test_reads_what_holds_a_thread_down();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
   test_library_threads_excluded_at_all_counts();
