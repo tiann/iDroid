@@ -6260,6 +6260,7 @@ auto test_compass_motion = []() {
       uint64_t fp_conn = 0;
       ipc::kobject_of(fp_open.ports[0], &fp_conn);
       auto fp_map = hid_request(2863, mig::Kobj::kIoConnect, fp_conn);
+      expect("devicemotion fastpath map", fp_map.ret == 0 && fp_map.payload.size() >= 16, 1);
       if (fp_map.ret == 0 && fp_map.payload.size() >= 16) {
         uint64_t fp_addr = 0;
         memcpy(&fp_addr, fp_map.payload.data(), 8);
@@ -6268,6 +6269,11 @@ auto test_compass_motion = []() {
           auto r = call_method(fp_conn, 2, {}, nullptr, 0, 0);
           expect(label, r.ret, 0);
           return __atomic_load_n(fp, __ATOMIC_ACQUIRE);
+        };
+        auto read_fp_ts = [&]() {
+          uint64_t ev_ts = 0;
+          memcpy(&ev_ts, fp + 1, sizeof ev_ts);
+          return ev_ts;
         };
         struct timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -6295,6 +6301,20 @@ auto test_compass_motion = []() {
         send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
         expect("devicemotion stationary sample stays valid past max_age_ns",
                read_fp("dm stationary kept") > 0, 1);
+        const uint64_t ts_stationary = read_fp_ts();
+        // A delayed live sample upon wakeup must not regress below the refreshed stationary timestamp.
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t wake_now = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+                                  static_cast<uint64_t>(ts.tv_nsec);
+        send_dm(wake_now - 200'000'000ULL, 0u, 77);
+        expect("devicemotion delayed live wake sample valid",
+               read_fp("dm live wake") > 0, 1);
+        expect("devicemotion live wake timestamp stays monotonic",
+               read_fp_ts() >= ts_stationary, 1);
+        // Re-arm stationary before testing disconnect and ReportInterval=0 clearing.
+        send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
+        expect("devicemotion stationary re-armed for dc",
+               read_fp("dm stationary kept dc") > 0, 1);
         // Disconnect of a different source leaves stationary intact; matching source clears it.
         send_dc(88);
         expect("devicemotion stationary survives unrelated disconnect",

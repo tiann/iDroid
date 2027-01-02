@@ -758,24 +758,64 @@ public final class MotionAxesTest {
     }
 
     private static void testStillnessDetector() {
+        // expectedNaturalGravity matches Android's proper acceleration along world +Z and yields
+        // zero userAcceleration across flat, upright, rolled, and arbitrary 3D attitudes.
+        float[] grav = new float[3], ua = new float[3];
+        float[][] attitudes = {
+            {1f, 0f, 0f, 0f},                       // flat face-up: (0, 0, +g)
+            {0f, 1f, 0f, 0f},                       // flat face-down: (0, 0, -g)
+            {S2, S2, 0f, 0f},                       // upright portrait: (0, +g, 0)
+            {S2, 0f, S2, 0f},                       // rolled +90 deg around Y: (-g, 0, 0)
+            {0.8535534f, 0.3535534f, 0.3535534f, 0.1464466f},
+        };
+        for (float[] q : attitudes) {
+            check(MotionAxes.expectedNaturalGravity(q, G, grav), "expectedNaturalGravity succeeds");
+            check(MotionAxes.userAcceleration(q, q, 0f, grav, G, ua), "userAcceleration succeeds");
+            check(near(ua[0], 0f) && near(ua[1], 0f) && near(ua[2], 0f),
+                    "expectedNaturalGravity cancels gravity to zero userAcceleration");
+        }
+        check(MotionAxes.expectedNaturalGravity(attitudes[0], G, grav)
+                && near(grav[0], 0f) && near(grav[1], 0f) && near(grav[2], G),
+                "flat face-up expected gravity is (0, 0, +G)");
+        check(MotionAxes.expectedNaturalGravity(attitudes[2], G, grav)
+                && near(grav[0], 0f) && near(grav[1], G) && near(grav[2], 0f),
+                "upright portrait expected gravity is (0, +G, 0)");
+
         MotionAxes.StillnessDetector d = new MotionAxes.StillnessDetector();
         float[] still = {0f, 0f, 0f, 1f, 0.005f, -0.004f, 0.002f, 0.01f, -0.01f, 0.005f};
         long t = 1_000_000_000L;
 
         // First 4.8 s of stillness stay active.
         for (int i = 0; i < 25; i++) {
-            boolean entered = d.onSample(t + i * 200_000_000L, still);
-            check(!entered && !d.isSleeping(), "stillness must wait full 5 s before sleep (i=" + i + ")");
+            boolean ready = d.onSample(t + i * 200_000_000L, still);
+            check(!ready && !d.isSleeping(), "stillness must wait full 5 s before sleep (i=" + i + ")");
         }
-        // At exactly +5.0 s, transition into stationary sleep once.
-        check(d.onSample(t + 5_000_000_000L, still) && d.isSleeping(),
-                "5 s continuous stillness enters stationary sleep");
-        check(!d.onSample(t + 5_200_000_000L, still), "repeated onSample while sleeping returns false");
+        // At +5.0 s, onSample signals readiness without latching sleeping until caller queues IDDM.
+        check(d.onSample(t + 5_000_000_000L, still) && !d.isSleeping(),
+                "5 s continuous stillness signals readiness without latching before queue send");
+        // Simulated full outbox: caller skips enterSleep and retries on the next sample.
+        check(d.onSample(t + 5_200_000_000L, still) && !d.isSleeping(),
+                "deferred enterSleep remains ready on next stationary sample");
+        // Pre-seeding expected gravity wakes immediately on the VERY FIRST accel callback if tilted.
+        check(MotionAxes.expectedNaturalGravity(new float[]{1f, 0f, 0f, 0f}, G, grav), "flat baseline");
+        d.enterSleep(grav);
+        check(d.isSleeping(), "enterSleep latches sleeping state");
+        check(!d.onSample(t + 5_400_000_000L, still), "repeated onSample while sleeping returns false");
+        check(d.onWakeAccel(new float[]{1.0f, 0f, 9.75f}) && !d.isSleeping(),
+                "tilt before first wake accel callback wakes immediately against seeded baseline");
 
-        // Accelerometer noise below 0.25 m/s^2 keeps sleeping; pickup above 0.25 m/s^2 wakes immediately.
-        check(!d.onWakeAccel(new float[]{0f, 0f, 9.81f}) && d.isSleeping(), "first accel seeds wake baseline");
-        check(!d.onWakeAccel(new float[]{0.05f, -0.05f, 9.82f}) && d.isSleeping(), "tiny noise stays asleep");
-        check(d.onWakeAccel(new float[]{0.30f, 0f, 9.81f}) && !d.isSleeping(), "pickup delta wakes immediately");
+        // With seeded baseline matching stationary reading, noise below 0.25 m/s^2 stays asleep
+        // and pickup above 0.25 m/s^2 wakes immediately.
+        d.enterSleep(new float[]{0f, 0f, G});
+        check(!d.onWakeAccel(new float[]{0.05f, -0.05f, G + 0.01f}) && d.isSleeping(),
+                "tiny noise stays asleep against seeded baseline");
+        check(d.onWakeAccel(new float[]{0.30f, 0f, G}) && !d.isSleeping(),
+                "pickup delta wakes immediately against seeded baseline");
+
+        // Null baseline falls back to seeding on first accel callback.
+        d.enterSleep(null);
+        check(!d.onWakeAccel(new float[]{0f, 0f, 9.81f}) && d.isSleeping(), "null baseline seeds on first accel");
+        check(d.onWakeAccel(new float[]{0.30f, 0f, 9.81f}) && !d.isSleeping(), "null baseline wakes after seed");
 
         // Rotation rate spike resets stillness timer.
         t = 20_000_000_000L;
@@ -792,8 +832,8 @@ public final class MotionAxesTest {
         float[] drifted = {0f, 0f, 0.015f, (float) Math.sqrt(1.0 - 0.015 * 0.015), 0.005f, 0f, 0f, 0f, 0f, 0f};
         check(!d.onSample(t + 5_000_000_000L, drifted) && !d.isSleeping(),
                 "cumulative attitude drift resets stillness anchor instead of sleeping");
-        check(d.onSample(t + 10_000_000_000L, drifted) && d.isSleeping(),
-                "5 s still at new attitude enters sleep");
+        check(d.onSample(t + 10_000_000_000L, drifted),
+                "5 s still at new attitude signals sleep readiness");
     }
 
     public static void main(String[] args) {

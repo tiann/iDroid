@@ -45,6 +45,7 @@ final class AmbientLight implements SensorEventListener {
     private final Sink sink;
     private final Handler handler;
     private final Sensor lux, cct;
+    private final boolean continuousCct;
     private int micros;  // what it is on at; 0: off (guarded by this)
     private float lastLux = -1, lastKelvin = DAYLIGHT_K;  // guarded by this
     private boolean hasSent, sentWithCct;  // guarded by this
@@ -78,11 +79,21 @@ final class AmbientLight implements SensorEventListener {
     }
 
     AmbientLight(SensorPort sensors, Sensor lux, Sensor cct, Sink sink, Handler handler) {
+        this(sensors, lux, cct, isContinuous(cct), sink, handler);
+    }
+
+    AmbientLight(SensorPort sensors, Sensor lux, Sensor cct, boolean continuousCct,
+                 Sink sink, Handler handler) {
         this.sensors = sensors;
         this.lux = lux;
         this.cct = cct;
+        this.continuousCct = continuousCct;
         this.sink = sink;
         this.handler = handler;
+    }
+
+    private static boolean isContinuous(Sensor sensor) {
+        return sensor != null && sensor.getReportingMode() == Sensor.REPORTING_MODE_CONTINUOUS;
     }
 
     private static Sensor findLux(SensorManager manager) {
@@ -118,7 +129,8 @@ final class AmbientLight implements SensorEventListener {
         }
         micros = next;
         if (cct != null) {
-            int batchUs = cct.getFifoMaxEventCount() > 1 ? Math.min(at, MAX_CCT_BATCH_US) : 0;
+            int batchUs = continuousCct && cct.getFifoMaxEventCount() > 1
+                    ? Math.min(at, MAX_CCT_BATCH_US) : 0;
             sensors.register(this, cct, at, batchUs, handler);
         }
     }
@@ -162,7 +174,7 @@ final class AmbientLight implements SensorEventListener {
         }
         boolean validCct = value >= 1000 && value <= 25000;
         if (!validCct) return null;
-        if (hasSent && sentWithCct) {
+        if (continuousCct && hasSent && sentWithCct) {
             long minPeriodNs = (long) micros * 1000L;
             if (timestampNs >= lastSentNs && (timestampNs - lastSentNs) < minPeriodNs) return null;
             float luxTol = Math.max(LUX_DEADBAND_MIN, lastSentLux * LUX_DEADBAND_REL);

@@ -5002,6 +5002,7 @@ static_assert(sizeof(HidCompassMotionEvent) == 164);
 struct LatestMotion {
   shm::Lock lock;
   uint64_t time_ns;
+  uint64_t timestamp_floor;
   bool stationary;
   uint32_t stationary_source;
   HidDeviceMotionEvent event;
@@ -5019,9 +5020,9 @@ LatestMotion* g_latest_motion;
 LatestCompassMotion* g_latest_compass_motion;
 
 void device_motion_from_host(int node, const float* m, uint64_t time_ns, bool stationary, int source) {
-  static uint64_t floor;  // its queue's, and the FastPath clients': one service reports device motion
+  static uint64_t floor;  // fallback when shared LatestMotion is absent
   HidDeviceMotionEvent e{};
-  e.h = {mach_time_of(floor, time_ns), g_nodes[node].id, 1, 0, 1};
+  e.h = {0, g_nodes[node].id, 1, 0, 1};
   e.size = sizeof e - sizeof e.h;
   e.type = 1;  // kIOHIDEventTypeVendorDefined
   e.options = 1;
@@ -5036,12 +5037,16 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns, bool st
   if (g_latest_motion) {
     const uint64_t recv_ns = now_ns();
     shm::Hold hold(g_latest_motion->lock);
+    // Keep Mach timestamps monotonic across live samples and stationary FastPath refreshes.
+    e.h.timestamp = mach_time_of(g_latest_motion->timestamp_floor, time_ns);
     // Use the host monotonic sample timestamp for freshness when valid (falling back to receipt
     // time when absent or ahead of CLOCK_MONOTONIC) so delayed deliveries expire accurately.
     g_latest_motion->time_ns = (time_ns > 0 && time_ns <= recv_ns) ? time_ns : recv_ns;
     g_latest_motion->stationary = stationary;
     g_latest_motion->stationary_source = stationary ? static_cast<uint32_t>(source) : 0u;
     g_latest_motion->event = e;
+  } else {
+    e.h.timestamp = mach_time_of(floor, time_ns);
   }
   for (auto& h : g_hid)
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
@@ -8171,8 +8176,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             if (fresh || (slot->time_ns && slot->stationary && rate_us > 0)) {
               auto ev = slot->event;
               if (!fresh) {
-                const uint64_t cur_mach = commpage::absolute_time();
+                const uint64_t cur_mach = std::max(commpage::absolute_time(), slot->timestamp_floor);
                 if (cur_mach > ev.h.timestamp) ev.h.timestamp = cur_mach;
+                slot->timestamp_floor = ev.h.timestamp;
+              } else if (ev.h.timestamp < slot->timestamp_floor) {
+                ev.h.timestamp = slot->timestamp_floor;
               }
               memcpy(cn.fast_path + 1, &ev, sizeof ev);
               __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof ev),

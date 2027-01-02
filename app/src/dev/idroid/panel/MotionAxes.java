@@ -512,6 +512,28 @@ final class MotionAxes {
     }
 
     /**
+     * Computes Android's expected stationary TYPE_ACCELEROMETER reading (m/s^2, proper
+     * acceleration along world +Z in natural device axes) from a [w, x, y, z] attitude quaternion.
+     */
+    static boolean expectedNaturalGravity(float[] q, float g, float[] out) {
+        if (q == null || q.length < 4 || out == null || out.length < 3
+                || !Float.isFinite(g) || g <= 0f) {
+            return false;
+        }
+        float w = q[0], x = q[1], y = q[2], z = q[3];
+        float scale = 2f / (w * w + x * x + y * y + z * z);
+        if (!Float.isFinite(scale)) return false;
+        float gx = g * (scale * (x * z - w * y));
+        float gy = g * (scale * (y * z + w * x));
+        float gz = g * (1f - scale * (x * x + y * y));
+        if (!Float.isFinite(gx) || !Float.isFinite(gy) || !Float.isFinite(gz)) return false;
+        out[0] = gx;
+        out[1] = gy;
+        out[2] = gz;
+        return true;
+    }
+
+    /**
      * Detects sustained stillness on idle-rate DeviceMotion (us >= IDLE_US) so MotionSensors can
      * power down the hardware gyroscope and 6-axis sensor fusion DSP, waking immediately on any
      * raw accelerometer movement.
@@ -540,7 +562,9 @@ final class MotionAxes {
 
         /**
          * Feeds an emitted DeviceMotion sample m[0..9] (attitude xyzw, rate rad/s, userAccel g).
-         * Returns true once on transition into stationary sleep.
+         * Returns true when stillness has lasted at least STILL_ENTER_NS and the caller may
+         * transition into stationary sleep via {@link #enterSleep(float[])} once the stationary
+         * notification is queued.
          */
         boolean onSample(long ns, float[] m) {
             if (sleeping || ns < 0) return false;
@@ -566,12 +590,24 @@ final class MotionAxes {
                 stillSinceNs = ns;
                 return false;
             }
-            if (ns - stillSinceNs >= STILL_ENTER_NS) {
-                sleeping = true;
+            return ns - stillSinceNs >= STILL_ENTER_NS;
+        }
+
+        /**
+         * Enters stationary sleep, optionally pre-seeding the raw accelerometer wake baseline
+         * (m/s^2 in natural device axes) so a tilt occurring before the first wake callback is
+         * detected immediately rather than absorbed as the baseline.
+         */
+        void enterSleep(float[] baseline) {
+            sleeping = true;
+            if (baseline != null && baseline.length >= 3
+                    && Float.isFinite(baseline[0]) && Float.isFinite(baseline[1])
+                    && Float.isFinite(baseline[2])) {
+                System.arraycopy(baseline, 0, wakeBaseline, 0, 3);
+                hasWakeBaseline = true;
+            } else {
                 hasWakeBaseline = false;
-                return true;
             }
-            return false;
         }
 
         /**
