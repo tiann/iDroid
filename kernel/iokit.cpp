@@ -8481,6 +8481,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           // Each layer's rectangles: the part of its surface shown at 0xac and where on the
           // panel at 0x10c, 16 bytes a layer (x, y, width, height).
+          //
+          // Once a second: the layers of the swap that it does not show, with their sizes
+          // (below). The skipped-overlay line speaks only of the small layers, so a layer the
+          // panel's size that the swap does not show left no trace at all. The layer the swap
+          // does show is not logged: the line is for the ones that are dropped.
+          static uint64_t layers_said = 0;
+          bool say_layers = false;
+          {
+            const uint64_t now = commpage::absolute_time();
+            if (!layers_said || now - layers_said >= commpage::kFrequency) {
+              layers_said = now;
+              say_layers = true;
+            }
+          }
           if (!cursor_only && inband.size() >= 0x14c + delta)
             for (int l = 0; l < 4; ++l) {
               if (!ids[l + 1]) continue;
@@ -8489,12 +8503,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               memcpy(layer.src, inband.data() + 0xac + delta + 0x10 * l, 16);
               memcpy(layer.dst, inband.data() + 0x10c + delta + 0x10 * l, 16);
               iosurface::Props lp;
-              void* base;
+              void* base = nullptr;
               const uint32_t id = layer.surface;
-              if (iosurface::hold(id, &lp, &base)) {
+              const bool held = iosurface::hold(id, &lp, &base);
+              if (held) {
                 layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
                 layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
                 layer.presentable = valid_picture_layout(lp);
+              }
+              // The swap shows one surface (swap.surface), and its layers are put together only
+              // where the swap is composed (Composer::composes: a YCbCr layer). Any other layer
+              // is not shown, and this is the only line that names it.
+              if (say_layers && id != swap.surface) {
+                if (held)
+                  logf("iokit: SwapEnd swap %u layer %d surf=%u (%lux%lu) not shown", ids[0], l + 1, id,
+                       (unsigned long)lp.width, (unsigned long)lp.height);
+                else
+                  logf("iokit: SwapEnd swap %u layer %d surf=%u (not held) not shown", ids[0], l + 1, id);
               }
               swap.layers.push_back(layer);
             }
