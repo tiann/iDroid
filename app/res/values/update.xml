@@ -2,4 +2,12 @@
 <resources>
     <!-- The app's own update: GitHub's rate limit on the checks of an address (UpdateCheck). -->
     <string name="update_rate_limited">GitHub has answered as many checks from this network as it gives in an hour (shared by many behind one address, as on a VPN). Try again later.</string>
+
+    <!-- Save-work reminder and optional shutdown before opening an update download (UpdateCheck). -->
+    <string name="update_save_work_note">Save your work and shut down any running guest system before installing an update.</string>
+    <string name="update_running_title">Shut down running system before updating?</string>
+    <string name="update_running_body">A guest system is still running. Save your work first, then shut it down before installing the update over this app. Your guest data stays in place.</string>
+    <string name="update_running_body_companion">Shutting down stops both iPhone and Apple Watch. Save your work on both devices first, then install the update over this app. Your guest data stays in place.</string>
+    <string name="update_shutdown_download">Shut down and download</string>
+    <string name="update_download_only">Download only</string>
 </resources>

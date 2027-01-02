@@ -86,6 +86,7 @@ final class UpdateCheck {
 
     /** At a start of the app (an activity's onCreate): a newer release the user has not put off is offered. */
     static void onLaunch(Activity a) {
+        if (WatchActivity.companion) return;
         showOn = new java.lang.ref.WeakReference<>(a);
         if (launched) {
             showPending();
@@ -393,14 +394,16 @@ final class UpdateCheck {
      * build's has the release page instead: skipped, the next change's would be offered).
      */
     static void offer(Activity a, Release r, boolean atLaunch) {
+        String notes = r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes;
+        String message = a.getString(R.string.update_save_work_note) + "\n\n" + notes;
         Dialogs.Builder b = Dialogs.sheet(a)
                 .setTitle(a.getString(r.beta ? R.string.update_title_beta : R.string.update_title, r.version, currentVersion(a)))
-                .setMessage(r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes);
+                .setMessage(message);
         if (atLaunch) {
             // Answered (a button, or back): not shown again in this process.
             b.setPositiveButton(R.string.update_download, (d, w) -> {
                 pending = null;
-                open(a, r.download);
+                download(a, r.download);
             });
             b.setOnCancelListener(d -> pending = null);
             b.setNegativeButton(R.string.update_later, (d, w) -> {
@@ -419,11 +422,61 @@ final class UpdateCheck {
                 });
             }
         } else {
-            b.setPositiveButton(R.string.update_download, (d, w) -> open(a, r.download));
+            b.setPositiveButton(R.string.update_download, (d, w) -> download(a, r.download));
             b.setNegativeButton(R.string.update_later, null);
             b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
         }
         b.show().<TextView>findViewById(android.R.id.message).setTextIsSelectable(true);
+    }
+
+    /**
+     * Opens the download in the browser. If a guest system is currently running (checked off the
+     * main thread because panelAnswers touches a Unix socket), offers to shut it down cleanly
+     * first so installing the APK over the app does not interrupt an active guest.
+     */
+    private static void download(Activity a, String url) {
+        final Context app = a.getApplicationContext();
+        // In the :watch process, Kernel.shutdown only stops the watch and leaves the phone running.
+        if (WatchActivity.companion) {
+            open(app, url);
+            return;
+        }
+        final Handler main = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            boolean companionRunning = Kernel.companionRunning(app);
+            boolean running = Kernel.running(app) || companionRunning;
+            main.post(() -> {
+                if (!running) {
+                    open(app, url);
+                    return;
+                }
+                if (a.isFinishing() || a.isDestroyed()) return;
+                int body = companionRunning ? R.string.update_running_body_companion : R.string.update_running_body;
+                Dialogs.danger(Dialogs.builder(a)
+                        .setTitle(R.string.update_running_title)
+                        .setMessage(body)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setNeutralButton(R.string.update_download_only, (d, w) -> open(app, url))
+                        .setPositiveButton(R.string.update_shutdown_download, (d, w) -> {
+                            if (DownloadService.running()) {
+                                android.widget.Toast.makeText(a, R.string.settings_device_busy,
+                                        android.widget.Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                            LocationLink.stop(app);
+                            new Thread(() -> {
+                                // Use Kernel.shutdown rather than shutdownAll so the user can
+                                // boot again in this process if they choose not to install yet.
+                                Kernel.shutdown(app);
+                                main.post(() -> {
+                                    MainActivity.closeTask();
+                                    open(app, url);
+                                });
+                            }, "update-shutdown").start();
+                        })
+                        .show());
+            });
+        }, "update-running-check").start();
     }
 
     static String currentVersion(Context c) {
