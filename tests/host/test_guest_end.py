@@ -200,8 +200,12 @@ final class Kernel {
     }
 
     static void display(File marker, Runnable between, String... expected) throws Exception {
+        display(marker, 137, between, expected);
+    }
+
+    static void display(File marker, int status, Runnable between, String... expected) throws Exception {
         Process child = start("exit 0");
-        Process host = new ProcessBuilder("/bin/sh", "-c", "read line; exit 137").start();
+        Process host = new ProcessBuilder("/bin/sh", "-c", "read line; exit " + status).start();
         try {
             watchDisplay(new Context(), host, child, marker, ++generation);
             between.run();
@@ -229,8 +233,10 @@ final class Kernel {
         Context getContext() { return new Context(); }
         void post(Runnable r) { callbacks.add(r); }
         Runnable retry;
+        long retryDelay;
         void postDelayed(Runnable r, long delay) {
-            check(retry == null && delay == 5000, "unexpected launcher poll");
+            check(retry == null && delay > 0, "unexpected probe schedule");
+            retryDelay = delay;
             retry = r;
         }
         __PROBE__
@@ -240,7 +246,7 @@ final class Kernel {
             retry = null;
             if (next == null) probeVisionScene();
             else {
-                SystemClock.now += 5000;
+                SystemClock.now += retryDelay;
                 next.run();
             }
         }
@@ -469,6 +475,26 @@ final class Kernel {
             check(HostSocket.opens == before + 3 && stats.visionSceneShown(), "late launcher lost third picture");
         }, "saved", "shutdown, the companion too", "await", "restarted");
         displayRecovery.clear();
+        // A cold boot showed Home at ~145s, long after the launcher and three black reads.
+        // The GPU host then exited with status 0 while launchd was still alive.
+        SystemClock.now = 2_000;
+        display(marker, 0, () -> {
+            stats.show();
+            Panel panel = new Panel();
+            int before = HostSocket.opens;
+            panel.reply(picture(false), false);
+            while (panel.retry != null && SystemClock.now + panel.retryDelay < 145_000) {
+                check(HostSocket.opens - before < 12, "too many reads before Home");
+                panel.reply(picture(false), false);
+            }
+            check(!stats.visionSceneShown(), "elapsed time counted as Home");
+            check(panel.retry != null && SystemClock.now + panel.retryDelay < 175_000,
+                    "no picture scheduled between Home and host exit");
+            panel.reply(scene, false);
+            check(stats.visionSceneShown() && panel.retry == null, "late Home not confirmed");
+            SystemClock.now = 175_000;
+        }, "saved", "shutdown, the companion too", "await", "restarted");
+        displayRecovery.clear();
         check(VisionScene.mayUncover(true, 0), "launcher did not uncover the panel");
         byte[] flat = scene.clone();
         java.util.Arrays.fill(flat, 48, flat.length, (byte) 255);
@@ -483,21 +509,27 @@ final class Kernel {
             panel.reply(picture(false), false);  // launcher running, black, alpha varies
             panel.reply(java.util.Arrays.copyOf(scene, scene.length - 1), false);  // short read
             panel.reply(scene, true);  // previous panel connection
-            check(!stats.beginVisionProbe(), "unbounded scanout reads");
+            check(!stats.visionSceneShown(), "stale scene confirmed after reconnect");
         }, "saved", "kill true false", "await", "did not start, host (137) · lost");
-        // Reconnecting after two black pictures leaves just one read for this boot.
-        display(marker, () -> {
+        // A reconnect cannot accelerate or reset the slow reads. A clean host
+        // exit after the last black picture must still leave the guest stopped.
+        display(marker, 0, () -> {
             stats.show();
             int before = HostSocket.opens;
             Panel panel = new Panel();
             panel.reply(picture(false), false);
             panel.reply(picture(false), false);
+            panel.reply(picture(false), false);
+            SystemClock.now += 2000;
             stats.resume(SystemClock.now, 100);
             Panel resumed = new Panel();
-            resumed.reply(picture(false), false);
-            check(HostSocket.opens == before + 3 && resumed.retry == null && !stats.beginVisionProbe(),
-                    "third black picture allowed another read");
-        }, "saved", "kill true false", "await", "did not start, host (137) · lost");
+            resumed.poll();
+            check(HostSocket.opens == before + 3 && resumed.retryDelay == 18_000,
+                    "reconnect bypassed the slow probe interval");
+            for (int i = 0; i < 9; ++i) resumed.reply(picture(false), false);
+            check(HostSocket.opens == before + 12 && resumed.retry == null && !stats.canProbeVisionScene(),
+                    "black screen did not exhaust the shared budget");
+        }, "saved", "kill true false", "await", "did not start, host (0) · lost");
         // A picture delivered after the boot ended or was replaced cannot authorize recovery.
         display(marker, () -> {
             stats.show();
@@ -526,7 +558,7 @@ final class Kernel {
             stats.show();
             new Panel().reply(scene, false);
             stats.resume(34_000, 100);
-            check(stats.visionSceneShown() && !stats.beginVisionProbe(), "lost confirmed scene");
+            check(stats.visionSceneShown() && !stats.canProbeVisionScene(), "lost confirmed scene");
         };
         display(marker, confirmed, "saved", "shutdown, the companion too", "await", "restarted");
         display(marker, confirmed, "saved", "kill true false", "await", "stopped, host (137) · lost");

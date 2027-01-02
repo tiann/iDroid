@@ -278,11 +278,12 @@ final class BootStats {
 
     private boolean shown, visionScene;
     private int visionProbes;
+    private long nextVisionProbe;
     private long visionWaitStart = -1;
 
     // A reconnect keeps both the wait window and the remaining picture reads.
     synchronized boolean canProbeVisionScene() {
-        return shown && !visionScene && visionProbes < 3 && !ended();
+        return shown && !visionScene && visionProbes < 12 && !ended();
     }
 
     // Bound polling for a missing launcher. A later reconnect can still find it.
@@ -292,9 +293,16 @@ final class BootStats {
         return now - visionWaitStart < 60_000;
     }
 
-    synchronized boolean beginVisionProbe() {
-        if (!canProbeVisionScene()) return false;
+    // Home can take minutes to render after the launcher starts. Keep three
+    // quick reads, then space out nine more. A reconnect must not spend them early.
+    synchronized long visionProbeDelay(long now) {
+        return Math.max(0, nextVisionProbe - now);
+    }
+
+    synchronized boolean beginVisionProbe(long now) {
+        if (!canProbeVisionScene() || now < nextVisionProbe) return false;
         ++visionProbes;
+        nextVisionProbe = now + (visionProbes < 3 ? 5000 : 20_000);
         return true;
     }
 

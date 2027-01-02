@@ -2298,7 +2298,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     // The ordinary panel client opts out of direct-display copies. Check the
-    // actual guest picture off the UI thread, at most three times per boot.
+    // actual guest picture off the UI thread, with a bounded per-boot budget.
     private void probeVisionScene() {
         final BootStats boot;
         final PanelLink source;
@@ -2319,7 +2319,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (boot.waitForVisionLauncher(SystemClock.elapsedRealtime())) postDelayed(visionProbe, 5000);
             return;
         }
-        if (!boot.beginVisionProbe()) return;
+        long now = SystemClock.elapsedRealtime();
+        long delay = boot.visionProbeDelay(now);
+        if (delay > 0) {
+            postDelayed(visionProbe, delay);
+            return;
+        }
+        if (!boot.beginVisionProbe(now)) return;
         new Thread(() -> {
             boolean visible = VisionScene.visible(home);
             post(() -> {
@@ -2329,7 +2335,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             || boot != stats || boot != Kernel.stats || splashStart != 0
                             || (!surfaceReady && externalHolder == null) || (!onScreen && frame == null)) return;
                     if (visible) boot.confirmVisionScene();
-                    else if (boot.canProbeVisionScene()) postDelayed(visionProbe, 5000);
+                    else if (boot.canProbeVisionScene())
+                        postDelayed(visionProbe, boot.visionProbeDelay(SystemClock.elapsedRealtime()));
                 }
             });
         }, "vision-scene").start();

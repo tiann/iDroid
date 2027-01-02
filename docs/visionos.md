@@ -81,9 +81,10 @@ including its own `ikernel.log` and `gpu-host.log`.
   Dismissing the splash after 30 seconds of frames allows input even if
   Home never appears. Automatic recovery from a GPU host exit also requires
   the launcher and a picture with detail across the display. A separate
-  read-only panel connection samples at most three pictures per boot, one
-  row at a time, without saving them. This is a heuristic. A slow or very
-  dark scene can leave automatic recovery disabled.
+  read-only panel connection samples up to three pictures five seconds apart,
+  then up to nine more at 20-second intervals if Home is slow to render.
+  Reconnects share the same budget. Pictures are read one row at a time and
+  never saved. A very late or dark scene can still leave recovery disabled.
 * Android translates the visible viewport to normalized display coordinates.
   The IDTC hover phase changes the aim with no contact. A tap then drives
   the guest's simulated pinch. A small horizontal correction in the lower
