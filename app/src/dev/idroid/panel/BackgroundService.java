@@ -88,12 +88,23 @@ public class BackgroundService extends Service {
     static boolean keepAudio(AudioLink link) {
         BackgroundService s = running;
         if (s == null || !audioWanted(s)) return false;
+        AudioLink previous = s.audio;
+        if (previous != null && previous != link) {
+            previous.listen(null);
+            previous.stop();
+        }
         s.audio = link;
         link.listen(new AudioLink.Listener() {
-            @Override public void onPlaying() { s.main.post(s::audioChanged); }
+            @Override public void onPlaying() {
+                s.main.post(() -> {
+                    if (s.audio == link) s.audioChanged();
+                });
+            }
             // iOS does not know of Android's focus and would play on unheard.
             @Override public void onFocusLost() {
-                s.main.post(() -> s.tap(PanelLink.USAGE_PAUSE));
+                s.main.post(() -> {
+                    if (s.audio == link) s.tap(PanelLink.USAGE_PAUSE);
+                });
             }
         });
         s.audioChanged();
@@ -130,7 +141,10 @@ public class BackgroundService extends Service {
 
     private void endAudio() {
         AudioLink link = releaseAudio();
-        if (link != null) link.stop();
+        if (link != null) {
+            link.listen(null);
+            link.stop();
+        }
     }
 
     private void audioChanged() {
@@ -292,7 +306,10 @@ public class BackgroundService extends Service {
         AudioLink link = audio;
         audio = null;
         main.removeCallbacksAndMessages(null);
-        if (link != null) link.stop();
+        if (link != null) {
+            link.listen(null);
+            link.stop();
+        }
         if (session != null) session.release();
         super.onDestroy();
     }
