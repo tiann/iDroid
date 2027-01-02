@@ -51,6 +51,22 @@ int main(void) {
             check(-1, current="bad/Sets/home")
             check(0, service_order=["cell"])
             check(0, service_order=[])
+
+            # An inactive service does not take precedence over a live one.
+            services["old"] = {"Interface": {"DeviceName": "en0"}, "__INACTIVE__": True}
+            with self.subTest("inactive en0 before Wi-Fi"):
+                check(1, service_order=["old", "wifi"])
+            services["old"]["Proxies"] = {"HTTPEnable": 1}
+            with self.subTest("only inactive en0"):
+                check(0, service_order=["old"])
+
+            # Disabling just the proxy protocol on the active service is
+            # definitive, even if it retains its flags and a later service has a proxy.
+            services["other"] = {"Interface": {"DeviceName": "en0"}, "Proxies": {"HTTPEnable": 1}}
+            wifi["Proxies"]["__INACTIVE__"] = True
+            with self.subTest("inactive protocol"):
+                check(0, service_order=["wifi", "other"])
+
             wifi["Proxies"] = "invalid"
             check(-1)
             wifi["Proxies"] = {"HTTPEnable": 0}

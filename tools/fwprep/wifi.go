@@ -5,6 +5,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -146,10 +147,8 @@ func syncWifiService(root string, enable bool) error {
 			changed = true
 		}
 		curOrder, _ := ipv4["ServiceOrder"].([]any)
-		// Settings writes proxy changes to the real Wi-Fi service, not to
-		// dev.idroid.en0. Mirror that service whenever it has a Proxies
-		// dictionary, including the disabled dictionary Settings leaves after
-		// the user clears the proxy.
+		// Settings writes proxy changes to the real Wi-Fi service. Mirror
+		// the active configuration on dev.idroid.en0 for IPMonitor.
 		if proxies, found := primaryServiceProxies(services, curOrder); found &&
 			!reflect.DeepEqual(svc["Proxies"], proxies) {
 			svc["Proxies"] = clonePlistValue(proxies)
@@ -215,12 +214,11 @@ func syncWifiService(root string, enable bool) error {
 	return writeFileAtomicMode(path, out, st.Mode().Perm())
 }
 
-// primaryServiceProxies returns the Proxies dictionary of the first real en0
-// service in ServiceOrder, and whether that service has a Proxies dictionary at
-// all. A disabled dictionary (no HTTPEnable) is still mirrored so clearing the
-// proxy clears iDroid's service too. Missing services and services on other
-// interfaces are skipped.
+// Mirror the first active real en0 service. A disabled Proxies dictionary
+// is still authoritative, including the protocol's own __INACTIVE__ marker.
+// As in SystemConfiguration (kSCResvInactive), the marker's presence counts.
 func primaryServiceProxies(services map[string]any, order []any) (map[string]any, bool) {
+	var sawEn0 bool
 	for _, item := range order {
 		id, ok := item.(string)
 		if !ok || id == wifiServiceID {
@@ -234,8 +232,33 @@ func primaryServiceProxies(services map[string]any, order []any) (map[string]any
 		if iface == nil || iface["DeviceName"] != "en0" {
 			continue
 		}
-		proxies, ok := svc["Proxies"].(map[string]any)
-		return proxies, ok
+		sawEn0 = true
+		if _, inactive := svc["__INACTIVE__"]; inactive {
+			continue
+		}
+		if raw, present := svc["Proxies"]; present {
+			proxies, ok := raw.(map[string]any)
+			return proxies, ok
+		}
+		break
+	}
+	if !sawEn0 {
+		return nil, false
+	}
+
+	// All real en0 services are inactive or the first active one has no
+	// Proxies. Disable a stale mirror without losing its other settings.
+	dev, _ := services[wifiServiceID].(map[string]any)
+	old, _ := dev["Proxies"].(map[string]any)
+	if _, inactive := old["__INACTIVE__"]; inactive {
+		return nil, false
+	}
+	for _, key := range []string{"HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"} {
+		if n, _ := plistInt(old[key]); n != 0 || old[key] == true {
+			disabled := maps.Clone(old)
+			disabled["__INACTIVE__"] = true
+			return disabled, true
+		}
 	}
 	return nil, false
 }

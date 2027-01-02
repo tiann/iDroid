@@ -191,7 +191,7 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 
 	// Between boots iOS can store more than the initial interface dictionary.
 	svc["DNS"] = map[string]any{"SearchDomains": []any{"example.invalid"}}
-	svc["Proxies"] = map[string]any{"ExceptionsList": []any{"example.invalid"}}
+	svc["Proxies"] = map[string]any{"HTTPEnable": uint64(0), "ExceptionsList": []any{"example.invalid"}}
 	svc["UserDefinedName"] = "My link"
 	iface["UserDefinedName"] = "My interface"
 	iface["Hardware"] = "Ethernet"
@@ -310,6 +310,31 @@ func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
 		t.Fatalf("proxy did not mirror real service: %v", got)
 	}
 
+	// When the last source disappears, disable the previous mirror without
+	// deleting saved settings or modifying the real services.
+	for _, tc := range []string{"inactive service", "no protocol"} {
+		t.Run(tc, func(t *testing.T) {
+			saved := clonePlistValue(doc).(map[string]any)
+			real := saved["NetworkServices"].(map[string]any)[existingID].(map[string]any)
+			if tc == "inactive service" {
+				real["__INACTIVE__"] = true
+			} else {
+				delete(real, "Proxies")
+			}
+			if err := writePlist(path, saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := wifiCmd([]string{"-root", root}); err != nil {
+				t.Fatal(err)
+			}
+			mirror := saved["NetworkServices"].(map[string]any)[wifiServiceID].(map[string]any)
+			mirror["Proxies"].(map[string]any)["__INACTIVE__"] = true
+			if got := readDoc(); !reflect.DeepEqual(got, saved) {
+				t.Errorf("expected only the mirrored proxy to be disabled, got %#v", got)
+			}
+		})
+	}
+
 	// Clearing the proxy leaves a disabled Proxies dictionary on the real
 	// service; iDroid's service must mirror that instead of keeping the proxy.
 	existing = doc["NetworkServices"].(map[string]any)[existingID].(map[string]any)
@@ -331,13 +356,14 @@ func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
 	}
 }
 
-func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
+func TestSyncWifiServiceSelectsFirstActiveEn0(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, scPrefsRelPath)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	const (
+		offID   = "B9E1B4B0-1A2B-4C3D-8E4F-333333333333"
 		otherID = "B9E1B4B0-1A2B-4C3D-8E4F-111111111111"
 		en0ID   = "C0E2B5C1-2B3C-4D4E-9F50-222222222222"
 		setID   = "D1F3C6D2-3C4D-4E5F-A061-333333333333"
@@ -350,6 +376,11 @@ func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
 				"Interface": map[string]any{"DeviceName": "en1", "Hardware": "AirPort", "Type": "Ethernet"},
 				"Proxies":   map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.30", "HTTPPort": uint64(8089)},
 			},
+			offID: map[string]any{
+				"Interface":    map[string]any{"DeviceName": "en0"},
+				"__INACTIVE__": true,
+				"Proxies":      map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.35", "HTTPPort": uint64(8089)},
+			},
 			en0ID: map[string]any{
 				"Interface": map[string]any{"DeviceName": "en0", "Hardware": "AirPort", "Type": "Ethernet"},
 				"Proxies":   map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.40", "HTTPPort": uint64(8089)},
@@ -359,10 +390,11 @@ func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
 			setID: map[string]any{
 				"Network": map[string]any{
 					"Global": map[string]any{
-						"IPv4": map[string]any{"ServiceOrder": []any{missing, otherID, en0ID}},
+						"IPv4": map[string]any{"ServiceOrder": []any{missing, otherID, offID, en0ID}},
 					},
 					"Service": map[string]any{
 						otherID: map[string]any{"__LINK__": "/NetworkServices/" + otherID},
+						offID:   map[string]any{"__LINK__": "/NetworkServices/" + offID},
 						en0ID:   map[string]any{"__LINK__": "/NetworkServices/" + en0ID},
 					},
 				},
@@ -389,7 +421,7 @@ func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
 		t.Fatalf("mirrored proxy = %v, want en0 service proxy 192.0.2.40", got)
 	}
 	order := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
-	want := []any{wifiServiceID, missing, otherID, en0ID}
+	want := []any{wifiServiceID, missing, otherID, offID, en0ID}
 	if !reflect.DeepEqual(order, want) {
 		t.Fatalf("ServiceOrder = %#v, want %#v", order, want)
 	}
