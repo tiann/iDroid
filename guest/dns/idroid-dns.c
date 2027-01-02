@@ -811,7 +811,7 @@ static CFDataRef proxy_agent_data(CFPropertyListRef proxies) {
 }
 
 static void hand_over_proxy(SCDynamicStoreRef store) {
-  static CFDataRef given;  // what the kernel was last given
+  static CFDataRef given;  // what the kernel has, as far as known; NULL: to be given at the next look
   CFPropertyListRef proxies = store_copy(store, CFSTR(PROXY_KEY));
   if (!proxies && sc_error() != kScStatusNoKey) return;  // configd is away: the next look tells
   CFDataRef data = proxy_agent_data(proxies);
@@ -823,9 +823,15 @@ static void hand_over_proxy(SCDynamicStoreRef store) {
   }
   const size_t size = (size_t)CFDataGetLength(data);
   if (sysctlbyname("net.idroid.proxy", NULL, NULL, size ? (void*)CFDataGetBytePtr(data) : "", size) != 0) {
-    fprintf(stderr, "idroid-dns: cannot hand over the proxy settings (%zu bytes): %s\n", size, strerror(errno));
-    // Better none than the ones before them.
-    if (size) (void)sysctlbyname("net.idroid.proxy", NULL, NULL, "", 0);
+    const int error = errno;
+    fprintf(stderr, "idroid-dns: cannot hand over the proxy settings (%zu bytes): %s\n", size, strerror(error));
+    // Better none than the ones before them. Settings too long for the kernel stay so, and count
+    // as given once those are cleared; anything else is tried again.
+    const bool cleared = size && sysctlbyname("net.idroid.proxy", NULL, NULL, "", 0) == 0;
+    if (error != E2BIG || !cleared) {
+      CFRelease(data);
+      data = NULL;
+    }
   }
   if (given) CFRelease(given);
   given = data;

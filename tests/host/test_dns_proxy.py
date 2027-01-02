@@ -94,6 +94,67 @@ int main(void) {
             self.assertEqual(made(["invalid"]), b"")
             self.assertEqual(made(None), b"")
 
+    def test_hand_over(self):
+        source = (Path(__file__).resolve().parents[2] / "guest/dns/idroid-dns.c").read_text()
+        code = source[source.index("static bool cf_truthy("):source.index("enum ProxyReadStatus {")]
+        code = code[:code.rindex("#if !defined(IDROID_DNS_MAC)")]
+        program = r"""
+#include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
+#define PROXY_KEY "proxies"
+enum { kScStatusNoKey = 1004 };
+typedef void* SCDynamicStoreRef;
+static int port, calls, clears, fails, fail_with;  // the next `fails` writes fail
+static int sc_error(void) { return kScStatusNoKey; }
+static CFPropertyListRef store_copy(SCDynamicStoreRef store, CFStringRef key) {
+    (void)store; (void)key;
+    if (!port) return NULL;
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &port);
+    const void* keys[] = {CFSTR("HTTPEnable"), CFSTR("HTTPPort")}, * values[] = {kCFBooleanTrue, n};
+    CFDictionaryRef d = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+                                           &kCFTypeDictionaryValueCallBacks);
+    CFRelease(n);
+    return d;
+}
+static int fake_sysctl(const char* name, void* old, size_t* old_size, void* data, size_t size) {
+    (void)name; (void)old; (void)old_size; (void)data;
+    calls++;
+    if (!size) clears++;
+    if (fails && (fail_with != E2BIG || size)) { fails--; errno = fail_with; return -1; }
+    return 0;
+}
+#define sysctlbyname fake_sysctl
+""" + code + r"""
+static int look(int want_calls, int want_clears) {
+    calls = clears = 0;
+    hand_over_proxy(NULL);
+    return calls == want_calls && clears == want_clears;
+}
+int main(void) {
+    port = 1;
+    if (!look(1, 0) || !look(0, 0)) return 1;  // given once
+    port = 2; fails = 1; fail_with = EPERM;
+    if (!look(2, 1)) return 2;                 // refused: the old ones are cleared
+    if (!look(1, 0) || !look(0, 0)) return 3;  // tried again, and then it is given
+    port = 3; fails = 1; fail_with = E2BIG;
+    if (!look(2, 1) || !look(0, 0)) return 4;  // too long stays so
+    port = 0; fails = 1; fail_with = EPERM;
+    if (!look(1, 1) || !look(1, 1) || !look(0, 0)) return 5;  // a clear is tried again too
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "dns-hand-over"
+            subprocess.run(["cc", "-x", "c", "-", "-framework", "CoreFoundation", "-o", exe],
+                           input=program, text=True, check=True)
+            self.assertEqual(subprocess.run([exe], timeout=5, stderr=subprocess.DEVNULL).returncode, 0)
+
+    def test_signed_to_write(self):
+        # The daemon of its own on a Mac, and the one that has this code in it elsewhere.
+        root = Path(__file__).resolve().parents[2]
+        for name in ("guest/dns/idroid-dns.entitlements", "guest/daemon/Configuration/VPhoneDaemon.entitlements"):
+            self.assertIs(plistlib.loads((root / name).read_bytes()).get("dev.idroid.proxy.write"), True, name)
+
     def test_mac_service_id_selection(self):
         source = (Path(__file__).resolve().parents[2] / "guest/dns/idroid-dns.c").read_text()
         reader = source[source.index("static CFStringRef mac_en0_service_id("):source.index("#endif  // defined(IDROID_DNS_MAC)")]

@@ -952,7 +952,9 @@ the app's network access:
   daemon hands the settings in `State:/Network/Global/Proxies` to the kernel when they change
   (`net.idroid.proxy`, only for a program with the `dev.idroid.proxy.write` entitlement), and
   the kernel names that agent in the NECP result of every path through `en0`. A running app
-  sees a change within about three seconds, when its process next samples the route.
+  sees a change within about three seconds, when its process next samples the route. An
+  agent's data has room for 3,880 bytes of settings. Longer ones, such as a very long
+  exceptions list, are not handed over: the daemon logs it, and connections are direct.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network. On macOS, `--lan-listen-ports` optionally allowlists specific

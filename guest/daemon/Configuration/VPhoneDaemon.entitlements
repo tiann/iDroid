@@ -27,6 +27,8 @@
 	<true/>
 	<key>dev.idroid.location.read</key>
 	<true/>
+	<key>dev.idroid.proxy.write</key>
+	<true/>
 	<key>com.apple.private.externalaccessory.showallaccessories</key>
 	<true/>
 	<key>com.apple.systemstatus.publisher.domains</key>
