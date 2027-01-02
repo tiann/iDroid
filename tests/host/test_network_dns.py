@@ -58,7 +58,7 @@ STUBS = {
         public int getPrefixLength() { return 0; }
     """,
     "android.net.RouteInfo": """
-        public static final int RTN_UNICAST = 1;
+        public static final int RTN_UNICAST = 1, RTN_UNREACHABLE = 7;
         public int getType() { return RTN_UNICAST; }
         public boolean isDefaultRoute() { return false; }
         public IpPrefix getDestination() { return null; }
@@ -442,7 +442,7 @@ VPN_TRANSITION_STUBS = {
         public int getPrefixLength() { return prefix; }
     """,
     "android.net.RouteInfo": """
-        public static final int RTN_UNICAST = 1;
+        public static final int RTN_UNICAST = 1, RTN_UNREACHABLE = 7;
         private final IpPrefix dest;
         private final java.net.InetAddress gw;
         public RouteInfo(IpPrefix dest, java.net.InetAddress gw) {

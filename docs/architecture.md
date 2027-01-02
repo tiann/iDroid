@@ -888,6 +888,12 @@ If the active source is absent (for example on a stacked 464XLAT link), the kern
 queries Linux for that address and its route. A directly connected default route
 identifies the link itself and has no IPv4 gateway.
 
+A default network whose address Android lists without any usable IPv4 route gets a
+default route only when the panel confirms that Linux routes Internet traffic from
+that address, with the same UDP connect the kernel uses; the answer is asked again on
+every change and never stored. A link Linux does not route from, or one whose default
+route is explicitly unreachable, keeps no default route.
+
 In a shared log archive, `device.txt` reports the saved IPv4 default route as
 `direct`, `via gateway` or `none` without including addresses. An empty snapshot
 has no IPv4 records. Check the timestamp of `network-v4` in the file listing.

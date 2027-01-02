@@ -80,11 +80,13 @@ STUBS.update({
         public int getPrefixLength() { return prefix; }
     """,
     "android.net.RouteInfo": """
-        public static final int RTN_UNICAST=1;
-        public int getType() { return RTN_UNICAST; }
+        public static final int RTN_UNICAST=1, RTN_UNREACHABLE=7;
+        public int getType() { return type; }
         private IpPrefix prefix=new IpPrefix();
+        private int type=RTN_UNICAST;
         public RouteInfo() {}
         public RouteInfo(String address, int bits) { prefix=new IpPrefix(address,bits); }
+        public RouteInfo(String address, int bits, int kind) { prefix=new IpPrefix(address,bits); type=kind; }
         public boolean isDefaultRoute() { return prefix.getPrefixLength()==0; }
         public IpPrefix getDestination() { return prefix; }
         public java.net.InetAddress getGateway() { return null; }
@@ -124,6 +126,26 @@ public class TransportReplay {
         ByteBuffer b=ByteBuffer.wrap(bytes);
         for (int i=0;i<flags.length;i++)
             if (b.getInt(i*16+12)!=flags[i]) throw new AssertionError("flags "+Integer.toHexString(b.getInt(i*16+12)));
+        count++;
+    }
+    // A route makes the default bit (0x1); the DNS bridge then follows the default network, so
+    // its bit (0x80) moves with it. Assert both apart, so a reader sees the two changes.
+    static void expectRoute(int flags, boolean defaultRoute, boolean dnsBridge) throws Exception {
+        byte[] bytes=Files.readAllBytes(home.resolve("network-v4"));
+        if (bytes.length!=16) throw new AssertionError("record count");
+        int got=ByteBuffer.wrap(bytes).getInt(12);
+        if (((got&1)!=0)!=defaultRoute) throw new AssertionError("default bit "+Integer.toHexString(got));
+        if (((got&0x80)!=0)!=dnsBridge) throw new AssertionError("dns bridge bit "+Integer.toHexString(got));
+        if (got!=flags) throw new AssertionError("flags "+Integer.toHexString(got));
+        count++;
+    }
+    // One record, with neither the default bit nor the bridge's.
+    static void expectNoDefaultRoute() throws Exception {
+        byte[] bytes=Files.readAllBytes(home.resolve("network-v4"));
+        if (bytes.length!=16) throw new AssertionError("record count");
+        int got=ByteBuffer.wrap(bytes).getInt(12);
+        if ((got&1)!=0) throw new AssertionError("default bit for a network with no default route "+Integer.toHexString(got));
+        if ((got&0x80)!=0) throw new AssertionError("dns bridge without a default route "+Integer.toHexString(got));
         count++;
     }
     static LinkProperties link(String index,String ip,String dns) throws Exception {
@@ -364,9 +386,70 @@ public class TransportReplay {
         p.routes = java.util.Arrays.asList(v4, new RouteInfo("::", 0));
         cm.primary.onLinkPropertiesChanged(net, p);
         expectLink(0x0727, ip, dns);
+        // Case 1: the default network lists no IPv4 route at all, and Linux confirms it routes
+        // Internet traffic from this link's own address. That is a direct default, and the
+        // bridge takes it as one.
+        NetworkLink.setLinuxSourceForTest(() -> new byte[] {(byte) 192, 0, 2, 3});
         p.routes = Collections.emptyList();
         cm.primary.onLinkPropertiesChanged(net, p);
-        expect(0x0726);
+        expectRoute(0x07a7, true, true);
+        // Case 2: an assigned address with no route, and Linux routes from somewhere else:
+        // the address is not a default, and no bridge without a default.
+        NetworkLink.setLinuxSourceForTest(() -> new byte[] {(byte) 198, 51, 100, 9});
+        cm.primary.onLinkPropertiesChanged(net, p);
+        expectNoDefaultRoute();
+        // Case 2b: the probe answers nothing at all (failure or timeout): still no default.
+        NetworkLink.setLinuxSourceForTest(() -> null);
+        cm.primary.onLinkPropertiesChanged(net, p);
+        expectNoDefaultRoute();
+        // Case 3: an explicitly unreachable default is negative information. It is not a route,
+        // but it is also not an empty route list, so the address alone must not become one and
+        // the probe is not even asked.
+        final boolean[] asked = {false};
+        NetworkLink.setLinuxSourceForTest(() -> {
+            asked[0] = true;
+            return new byte[] {(byte) 192, 0, 2, 3};
+        });
+        p.routes = Collections.singletonList(new RouteInfo("0.0.0.0", 0, RouteInfo.RTN_UNREACHABLE));
+        cm.primary.onLinkPropertiesChanged(net, p);
+        expectNoDefaultRoute();
+        if (asked[0]) throw new AssertionError("probe asked for an explicit unreachable default");
+        NetworkLink.setLinuxSourceForTest(null);
+        p.routes = Collections.singletonList(new RouteInfo("128.0.0.0", 1));
+        cm.primary.onLinkPropertiesChanged(net, p);
+        // One route covering half of the space is no default route, and the bridge needs one.
+        expectRoute(0x0726, false, false);
+        // A VPN that is also the default network keeps the full-coverage rule: its address
+        // alone never makes a default route.
+        Network vpnNet = new Network();
+        LinkProperties vpnProps = link("8", "198.51.100.7", "198.51.100.53");
+        vpnProps.routes = Collections.emptyList();
+        NetworkCapabilities vpnCaps = new NetworkCapabilities(1 << 2);
+        cm.links.put(vpnNet, vpnProps);
+        cm.caps.put(vpnNet, vpnCaps);
+        cm.vpn.onAvailable(vpnNet);
+        cm.active = vpnNet;
+        cm.primary.onAvailable(vpnNet);
+        cm.primary.onCapabilitiesChanged(vpnNet, vpnCaps);
+        cm.primary.onLinkPropertiesChanged(vpnNet, vpnProps);
+        expectNoDefaultRoute();
+        cm.vpn.onLost(vpnNet);
+        cm.primary.onLost(vpnNet);
+        // Back to the Wi-Fi default: loopback, link-local and multicast are no usable source.
+        cm.active = net;
+        cm.primary.onAvailable(net);
+        cm.primary.onCapabilitiesChanged(net, wifi);
+        p.routes = Collections.emptyList();
+        for (String unusable : new String[]{"127.0.0.1", "169.254.1.1", "224.0.0.1"}) {
+            p.address.address = InetAddress.getByName(unusable);
+            cm.primary.onLinkPropertiesChanged(net, p);
+            expectNoDefaultRoute();
+        }
+        // A zero address is no record at all.
+        p.address.address = InetAddress.getByName("0.0.0.0");
+        cm.primary.onLinkPropertiesChanged(net, p);
+        expect();
+        p.address.address = InetAddress.getByName(ip);
         p.routes = Collections.singletonList(v4);
         LinkAddress extra = new LinkAddress();
         LinkProperties mixed = new LinkProperties() {
