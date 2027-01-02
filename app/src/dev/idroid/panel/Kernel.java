@@ -248,7 +248,7 @@ final class Kernel {
         // installation (postinst /bin/sh scripts and in-session terminal spawns) works without
         // a reboot; all --packages paths are no-ops when no bootstrap root exists, and --tweaks
         // stays gated separately below on an installed bootstrap + explicit opt-in.
-        boolean packages = !safe && (device.ios() || device == Device.TV) && device.latest();
+        boolean packages = !safe && (device.ios() || device == Device.TV);
         PhoneDisplay display = null, lighter = null;
         boolean autoQuality = false;
         String macPanelSpec = null;

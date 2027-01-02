@@ -203,8 +203,8 @@ a GPU are ported.
 In the app it is a `Device` of its own, `PHONE_18` (`files/phone18/`), beside the iPhone with
 27.2.1 and its data. Both have the same model, so `files/device` and kept settings name it by
 `Device.key()`. `Device.iphone()` takes both; `Device.latest()` leaves it out where iDroid works
-inside 27's own programs: Bluetooth, CarPlay, the watch's link, AirDrop, packages and tweaks,
-the Dynamic Island, and screen sizes other than the iPhone 14's.
+inside 27's own programs: Bluetooth, CarPlay, the watch's link, AirDrop, the
+Dynamic Island, and screen sizes other than the iPhone 14's.
 
 ### A third device: iPad (experimental)
 

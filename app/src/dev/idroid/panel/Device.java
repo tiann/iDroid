@@ -33,7 +33,7 @@ enum Device {
             50_000_000_000L, 1170f / 2532f, 1170),
     /**
      * The same iPhone with iOS 18, beside {@link #PHONE} and its data. What iDroid does inside
-     * iOS 27's own programs (CarPlay, the watch's link, packages, other screen sizes) is not
+     * iOS 27's own programs (CarPlay, the watch's link, other screen sizes) is not
      * offered here: {@link #latest} tells the two apart, {@link #iphone} takes both.
      */
     PHONE_18("iPhone14,7", "iPhone 14", "iPhone", "iOS", "18.6.2", "22G100", "phone18",

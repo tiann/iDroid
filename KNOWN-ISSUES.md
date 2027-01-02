@@ -98,9 +98,8 @@ it still happens, share the logs before you restart iOS, and say what you were d
 
 It is newer here than iOS 27.2.1 and less complete:
 
-- Bluetooth, CarPlay, the Apple Watch link, AirDrop to Quick Share, packages and tweaks, the
-  Dynamic Island and other screen sizes than the iPhone 14's are made for iOS 27.2.1 and not
-  offered.
+- Bluetooth, CarPlay, the Apple Watch link, AirDrop to Quick Share, the Dynamic Island and
+  other screen sizes than the iPhone 14's are made for iOS 27.2.1 and not offered.
 - The Weather widget can stay at "Weather Unavailable".
 - iOS restarted itself once, minutes into a first boot, for a reason not found.
 - It is not faster everywhere: a phone that holds its full frame rate with 27.2.1 shows no
