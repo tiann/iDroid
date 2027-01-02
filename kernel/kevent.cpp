@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #ifndef MADV_WIPEONFORK
@@ -96,7 +97,10 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   int edge_fd = -1;
-  uint64_t watch_key;  // edge token or Mach port identity, depending on filter
+  union {
+    uint64_t watch_key;  // edge token or Mach port identity, depending on filter
+    uint64_t leeway;     // EVFILT_TIMER: leeway in absolute ticks (0: strict / critical)
+  };
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
@@ -333,6 +337,10 @@ void wl_hash_insert(uint64_t id, int kq) {
 
 int g_epoll = -1;
 int g_vnode_fd = -1;
+int g_timer_fd = -1;
+std::atomic<int> g_timer_wake_fd{-1};
+bool g_timer_fd_tried = false;
+std::atomic<bool> g_timer_in_poll{false};
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 uint64_t g_fd_in_epoll[kSockBits / 64];        // non-edge fds currently registered in g_epoll (g_lock)
@@ -1179,10 +1187,12 @@ void* timer_main(void*) {
     uint64_t next = UINT64_MAX;
     bool has_guest_timer = false;
     bool run_necp = false;
+    bool have_boottime = false;
     {
       KevHold h;
       uint64_t now = commpage::absolute_time();
       const uint64_t sec = ns_to_abs(1000000000ull);
+      uint64_t next_latest = UINT64_MAX;
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
@@ -1202,7 +1212,8 @@ void* timer_main(void*) {
         }
         if (k.deadline) {
           has_guest_timer = true;
-          if (k.deadline < next) next = k.deadline;
+          const uint64_t latest = std::min(saturating_add(k.deadline, k.leeway), UINT64_MAX - 1);
+          if (latest < next_latest) next_latest = latest;
         }
       }
       if (g_wl_watch_armed) {
@@ -1215,7 +1226,7 @@ void* timer_main(void*) {
             watchdog_at = 0;
           }
         }
-        if (g_wl_watch_armed && watchdog_at < next) next = watchdog_at;
+        if (g_wl_watch_armed && watchdog_at < next_latest) next_latest = watchdog_at;
       } else {
         watchdog_at = 0;
       }
@@ -1226,19 +1237,43 @@ void* timer_main(void*) {
           run_necp = true;
           network_at = now + 3 * sec;
         }
-        if (network_at < next) next = network_at;
+        if (network_at < next_latest) next_latest = network_at;
       } else {
         network_at = 0;
       }
+      // Coalesce overlapping leeway timers by waking at the tightest expiry ceiling
+      // (`min(deadline + leeway)`): every timer whose `deadline <= now` fires together on that wake.
+      next = next_latest;
+      // Lazily allocate a CLOCK_BOOTTIME timerfd + eventfd pair the first time a sleep
+      // exceeds 1 s so long idle timers sleep across suspend/resume with zero 1 s wakeups.
+      if (!run_necp && next != UINT64_MAX) {
+        const uint64_t want_ns = next > now ? abs_to_ns(next - now) : 0;
+        if (want_ns > 1000000000ull && !g_timer_fd_tried) {
+          g_timer_fd_tried = true;
+          int tfd = timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+          int efd = tfd >= 0 ? eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) : -1;
+          if (tfd >= 0 && efd >= 0) {
+            int hi_t = fcntl(tfd, F_DUPFD_CLOEXEC, kEdgeFdMin);
+            if (hi_t >= 0) { close(tfd); tfd = hi_t; }
+            int hi_e = fcntl(efd, F_DUPFD_CLOEXEC, kEdgeFdMin);
+            if (hi_e >= 0) { close(efd); efd = hi_e; }
+            g_timer_fd = tfd;
+            g_timer_wake_fd.store(efd, std::memory_order_release);
+          } else {
+            if (tfd >= 0) close(tfd);
+            if (efd >= 0) close(efd);
+          }
+        }
+      }
+      have_boottime = (g_timer_fd >= 0 && g_timer_wake_fd.load(std::memory_order_relaxed) >= 0);
       g_timer_next_deadline = next;
       // Record the host CLOCK_MONOTONIC wake bound inside g_lock so timer_set()
-      // catches suspend drift where CNTVCT_EL0 outruns CLOCK_MONOTONIC. Keep the 1 s cap
-      // while a guest timer is pending so long timers fire promptly after suspend/resume.
+      // catches suspend drift when falling back to FUTEX_WAIT_PRIVATE without CLOCK_BOOTTIME.
       if (next == UINT64_MAX) {
         g_timer_wake_mono_ns = UINT64_MAX;
       } else {
         uint64_t wait_ns = next > now ? abs_to_ns(next - now) : 0;
-        if (has_guest_timer && wait_ns > 1000000000ull) wait_ns = 1000000000ull;
+        if (has_guest_timer && !have_boottime && wait_ns > 1000000000ull) wait_ns = 1000000000ull;
         g_timer_wake_mono_ns = saturating_add(mono_now_ns(), wait_ns);
       }
     }
@@ -1250,6 +1285,30 @@ void* timer_main(void*) {
     if (next != UINT64_MAX) {
       uint64_t now = commpage::absolute_time();
       uint64_t ns = next > now ? abs_to_ns(next - now) : 0;
+      if (have_boottime && ns > 1000000000ull) {
+        // Long sleep on CLOCK_BOOTTIME: zero 1 s polling wakeups, wakes immediately after suspend.
+        constexpr uint64_t kMaxTimerSec = 365ull * 86400ull;
+        uint64_t s = ns / 1000000000ull;
+        long rns = static_cast<long>(ns % 1000000000ull);
+        if (s > kMaxTimerSec) { s = kMaxTimerSec; rns = 0; }
+        itimerspec its{};
+        its.it_value.tv_sec = static_cast<time_t>(s);
+        its.it_value.tv_nsec = rns;
+        const int efd = g_timer_wake_fd.load(std::memory_order_acquire);
+        if (timerfd_settime(g_timer_fd, 0, &its, nullptr) == 0 && efd >= 0) {
+          uint64_t drain = 0;
+          while (read(efd, &drain, sizeof drain) > 0) {}
+          g_timer_in_poll.store(true, std::memory_order_seq_cst);
+          if (g_timer_seq.load(std::memory_order_seq_cst) == seq) {
+            pollfd pfds[2] = {{g_timer_fd, POLLIN, 0}, {efd, POLLIN, 0}};
+            poll(pfds, 2, -1);
+            if (pfds[0].revents & POLLIN) while (read(g_timer_fd, &drain, sizeof drain) > 0) {}
+            if (pfds[1].revents & POLLIN) while (read(efd, &drain, sizeof drain) > 0) {}
+          }
+          g_timer_in_poll.store(false, std::memory_order_seq_cst);
+          continue;
+        }
+      }
       if (has_guest_timer && ns > 1000000000ull) ns = 1000000000ull;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
@@ -1392,8 +1451,15 @@ bool start_threads(int* epoll_error = nullptr) {
 }
 
 void kick_timers() {
-  g_timer_seq.fetch_add(1, std::memory_order_release);
+  g_timer_seq.fetch_add(1, std::memory_order_seq_cst);
   queue_wake(&g_timer_seq, false);
+  if (g_timer_in_poll.load(std::memory_order_seq_cst)) {
+    const int efd = g_timer_wake_fd.load(std::memory_order_acquire);
+    if (efd >= 0) {
+      uint64_t one = 1;
+      (void)write(efd, &one, sizeof one);
+    }
+  }
 }
 
 void epoll_arm(int i) {
@@ -1446,19 +1512,33 @@ void timer_set(int i) {
     k.deadline = saturating_add(commpage::absolute_time(), ticks);
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
+  // Honor XNU EVFILT_TIMER NOTE_LEEWAY (ext[1], same units as data) unless NOTE_CRITICAL is set.
+  if ((f & 0x40) && !(f & 0x10) && k.kev.ext[1] > 0) {
+    const uint64_t lv = k.kev.ext[1];
+    if (f & 0x100) k.leeway = lv;
+    else if (f & 0x4) k.leeway = ns_to_abs(lv);
+    else if (f & 0x2) k.leeway = ns_to_abs(mul_saturating(lv, 1000ull));
+    else if (f & 0x1) k.leeway = ns_to_abs(mul_saturating(lv, 1000000000ull));
+    else k.leeway = ns_to_abs(mul_saturating(lv, 1000000ull));
+  } else {
+    k.leeway = 0;
+  }
   k.fired = 0;
   k.active = false;  // Discard an uncollected expiry of the previous timer.
   active_list_remove(i);
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
+    const uint64_t latest = std::min(saturating_add(k.deadline, k.leeway), UINT64_MAX - 1);
+    const bool have_boottime =
+        g_timer_fd >= 0 && g_timer_wake_fd.load(std::memory_order_relaxed) >= 0;
     const uint64_t now_mono = mono_now_ns();
-    uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
-    if (want_ns > 1000000000ull) want_ns = 1000000000ull;
+    uint64_t want_ns = latest > now_abs ? abs_to_ns(latest - now_abs) : 0;
+    if (!have_boottime && want_ns > 1000000000ull) want_ns = 1000000000ull;
     const uint64_t want_mono = saturating_add(now_mono, want_ns);
-    if (!g_threads_started || k.deadline < g_timer_next_deadline ||
-        g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
-        g_timer_wake_mono_ns <= now_mono) {
-      g_timer_next_deadline = k.deadline;
+    if (!g_threads_started || g_timer_next_deadline == UINT64_MAX ||
+        latest < g_timer_next_deadline || g_timer_next_deadline <= now_abs ||
+        (!have_boottime && (want_mono < g_timer_wake_mono_ns || g_timer_wake_mono_ns <= now_mono))) {
+      g_timer_next_deadline = latest;
       g_timer_wake_mono_ns = want_mono;
       kick_timers();
     }
@@ -1784,6 +1864,7 @@ int apply(int kq, const Kev& c) {
     if (c.filter == EVFILT_TIMER) {
       k.kev.fflags = c.fflags;
       k.kev.data = c.data;
+      k.kev.ext[1] = c.ext[1];
       timer_set(i);
     }
     if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
@@ -2976,6 +3057,13 @@ void reset_after_fork() {
     close(g_vnode_fd);
     g_vnode_fd = -1;
   }
+  if (g_timer_fd >= 0) {
+    close(g_timer_fd);
+    g_timer_fd = -1;
+  }
+  if (int efd = g_timer_wake_fd.exchange(-1, std::memory_order_relaxed); efd >= 0) close(efd);
+  g_timer_fd_tried = false;
+  g_timer_in_poll.store(false, std::memory_order_relaxed);
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = g_epoll_started = g_timer_started = g_proc_started = false;
@@ -3066,7 +3154,9 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-  if (fd == g_epoll || fd == g_vnode_fd) return true;
+  if (fd == g_epoll || fd == g_vnode_fd || fd == g_timer_fd ||
+      fd == g_timer_wake_fd.load(std::memory_order_relaxed))
+    return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;

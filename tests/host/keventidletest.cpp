@@ -392,6 +392,70 @@ int main() {
   check(vcs3 == vcs2, "timer_main returns to zero wakeups after one-shot timer completes");
   if (vcs3 != vcs2) printf("  observed delta vcs = %llu\n", (unsigned long long)(vcs3 - vcs2));
 
+  // 2b. A long (> 1 s) EVFILT_TIMER uses CLOCK_BOOTTIME timerfd with zero 1 s wakeups,
+  // and a shorter timer armed afterward still wakes timer_main promptly.
+  {
+    Kevent64 long_ch{};
+    long_ch.ident = 43;
+    long_ch.filter = -7;   // EVFILT_TIMER
+    long_ch.flags = 0x11;  // EV_ADD | EV_ONESHOT
+    long_ch.data = 30000;  // 30 s
+    uint64_t add_args[8] = {kq, reinterpret_cast<uint64_t>(&long_ch), 1, 0, 0, 0, 0, 0};
+    check(!kevent::kevent(ctx, 369, add_args).err, "long 30 s EVFILT_TIMER added");
+    sleep_ms(150);
+    const uint64_t lv0 = total_other_thread_vcs();
+    sleep_ms(2200);
+    const uint64_t lv1 = total_other_thread_vcs();
+    check(lv1 == lv0, "long 30 s EVFILT_TIMER performs zero periodic 1 s wakeups over 2.2 s");
+    if (lv1 != lv0) printf("  observed long-timer delta vcs = %llu\n", (unsigned long long)(lv1 - lv0));
+
+    Kevent64 short_ch{};
+    short_ch.ident = 44;
+    short_ch.filter = -7;
+    short_ch.flags = 0x11;
+    short_ch.data = 40;  // 40 ms
+    Kevent64 short_out{};
+    DarwinTimespec short_to{1, 0};
+    uint64_t short_args[8] = {kq, reinterpret_cast<uint64_t>(&short_ch), 1,
+                              reinterpret_cast<uint64_t>(&short_out), 1, 0,
+                              reinterpret_cast<uint64_t>(&short_to), 0};
+    auto sres = kevent::kevent(ctx, 369, short_args);
+    check(!sres.err && sres.v0 == 1 && short_out.ident == 44,
+          "short timer interrupts CLOCK_BOOTTIME long sleep promptly");
+
+    long_ch.flags = 0x2;  // EV_DELETE
+    check(!kevent::kevent(ctx, 369, add_args).err, "long 30 s EVFILT_TIMER deleted");
+  }
+
+  // 2c. NOTE_LEEWAY coalescing: a 60 ms timer with 80 ms leeway coalesces with a strict 100 ms timer.
+  {
+    Kevent64 pair[2]{};
+    pair[0].ident = 45;
+    pair[0].filter = -7;
+    pair[0].flags = 0x11;   // EV_ADD | EV_ONESHOT
+    pair[0].fflags = 0x40;  // NOTE_LEEWAY (ms)
+    pair[0].data = 60;
+    pair[0].ext[1] = 80;    // window [60, 140] ms
+    pair[1].ident = 46;
+    pair[1].filter = -7;
+    pair[1].flags = 0x11;
+    pair[1].data = 100;     // strict 100 ms
+    Kevent64 got[2]{};
+    DarwinTimespec cto{1, 0};
+    uint64_t cargs[8] = {kq, reinterpret_cast<uint64_t>(pair), 2,
+                         reinterpret_cast<uint64_t>(got), 2, 0,
+                         reinterpret_cast<uint64_t>(&cto), 0};
+    struct timespec t0{}, t1{};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    auto cres = kevent::kevent(ctx, 369, cargs);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    check(!cres.err && cres.v0 == 2 && ms >= 90 && ms < 250,
+          "NOTE_LEEWAY coalesces overlapping timers into one wake");
+    if (cres.err || cres.v0 != 2 || ms < 90)
+      printf("  coalesce: err=%d n=%llu ms=%ld\n", cres.err, (unsigned long long)cres.v0, ms);
+  }
+
   // A disabled repeating timer accumulates expirations without keeping
   // timer_main awake. Enabling it must also restart future deliveries.
   ch.flags = 0x49;  // EV_ADD | EV_DISABLE | EV_RECEIPT
