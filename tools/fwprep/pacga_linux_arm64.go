@@ -28,7 +28,9 @@ static void trapped(int sig) { (void)sig; siglongjmp(on_trap, 1); }
 // "May use" is the affinity inherited: a parent pinned off the cores that fault (taskset 3f
 // keeps the Exynos 990's M5 cores out, tiann/iDroid#1961) keeps the probe off them too, as the
 // sched_setaffinity below would otherwise set the child to any online core.
-static int ask_cores(struct answer* got) {
+// `every`: what was inherited is no choice (kernel/all_cpus.h), and ikernel will run on every core
+// that Android allows; each of those is asked.
+static int ask_cores(struct answer* got, int every) {
   pid_t pid = fork();
   if (pid == 0) {
     struct sigaction sa;
@@ -40,6 +42,8 @@ static int ask_cores(struct answer* got) {
     sigaddset(&ill, SIGILL);
     sigprocmask(SIG_UNBLOCK, &ill, 0);
     cpu_set_t allowed;
+    memset(&allowed, 0xff, sizeof allowed);
+    if (every) sched_setaffinity(0, sizeof allowed, &allowed);  // (refused: those it has)
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) _exit(1);  // unknown: ask nothing
     for (int cpu = 0; cpu < kCores; ++cpu) {
@@ -72,23 +76,27 @@ static int ask_cores(struct answer* got) {
 // see it, and a second thread in one is not to be had: fork() leaves it without Go's threads, and
 // pthread_create() could wait for a lock one of them held. A child that fails leaves no answers,
 // and the other's stand.
-static void ask_twice(struct answer* out) {
+static void ask_twice(struct answer* out, int every) {
   size_t len = sizeof(struct answer) * kCores * kAsks;
   struct answer* got = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (got == MAP_FAILED) return;
   for (int i = 0; i < kAsks; ++i)
-    if (ask_cores(got + i * kCores) != 0) memset(got + i * kCores, 0, sizeof(struct answer) * kCores);
+    if (ask_cores(got + i * kCores, every) != 0) memset(got + i * kCores, 0, sizeof(struct answer) * kCores);
   memcpy(out, got, len);
   munmap(got, len);
 }
 */
 import "C"
 
-// pacgaByCore asks each core this process may run on, then each again from a second child.
+// pacgaByCore asks each core this process may run on, or could (pacgaOnAllCPUs), then each again from a second child.
 // Empty where both fail.
 func pacgaByCore() []coreCode {
 	var got [C.kCores * C.kAsks]C.struct_answer
-	C.ask_twice(&got[0])
+	every := C.int(0)
+	if pacgaOnAllCPUs {
+		every = 1
+	}
+	C.ask_twice(&got[0], every)
 	var cores []coreCode
 	for i, a := range got {
 		if a.state != 0 {

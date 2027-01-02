@@ -2,10 +2,12 @@
 
 // Host test of cpufreq list parsing and big.LITTLE perflevel classification.
 //   scripts/test-host.sh
+#include <cerrno>
 #include <cstdio>
 #include <initializer_list>
 #include <thread>
 
+#include "../../kernel/all_cpus.h"
 #include "../../kernel/cpu_topo.h"
 #include "../../kernel/home_cores.h"
 #include "../../kernel/launch_boost.h"
@@ -25,6 +27,60 @@ static int failures;
 static void check(bool ok, const char* what) {
   printf("%s %s\n", ok ? "ok" : "FAIL", what);
   if (!ok) ++failures;
+}
+
+static void test_all_cpus() {
+  namespace ac = idroid::all_cpus;
+  // An app's thread held to CPUs 4-7 of eight, as Linux keeps it: what is asked, within the cpuset.
+  static cpu_set_t mask, cpuset;
+  static int refuse;
+  auto cpus = [](int from, int to) {
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    for (int c = from; c <= to; ++c) CPU_SET(c, &s);
+    return s;
+  };
+  constexpr ac::Affinity sys{
+      [](pid_t, size_t, cpu_set_t* out) { *out = mask; return 0; },
+      [](pid_t who, size_t, const cpu_set_t* want) {
+        if (refuse || who) {
+          errno = refuse;
+          return -1;
+        }
+        CPU_AND(&mask, want, &cpuset);
+        return 0;
+      }};
+  cpuset = cpus(0, 7), mask = cpus(4, 7);
+  ac::Taken t = ac::take(sys);
+  check(t.widened() && t.before == 4 && t.after == 8 && CPU_EQUAL(&mask, &cpuset),
+        "all CPUs: an inherited affinity ends");
+  t = ac::take(sys);
+  check(!t.widened() && !t.error && t.after == 8, "all CPUs: with every CPU there is nothing to say");
+  cpuset = mask = cpus(0, 3);
+  t = ac::take(sys);
+  check(!t.widened() && t.after == 4 && CPU_EQUAL(&mask, &cpuset), "all CPUs: a cpuset keeps its say");
+  cpuset = cpus(0, 7), mask = cpus(4, 7), refuse = EPERM;
+  t = ac::take(sys);
+  check(!t.widened() && t.error == EPERM && t.after == 4, "all CPUs: a refusal changes nothing");
+
+  // Linux itself: on another thread, so that the test keeps its own CPUs.
+  std::thread([] {
+    cpu_set_t was, one, now, child;
+    for (cpu_set_t* s : {&was, &one, &now, &child}) CPU_ZERO(s);
+    if (sched_getaffinity(0, sizeof was, &was) || CPU_COUNT(&was) < 2) {
+      printf("skip all CPUs: on Linux, for want of a second CPU\n");
+      return;
+    }
+    for (int c = 0; c < CPU_SETSIZE && !CPU_COUNT(&one); ++c)
+      if (CPU_ISSET(c, &was)) CPU_SET(c, &one);
+    check(!sched_setaffinity(0, sizeof one, &one), "all CPUs: a thread is held to one");
+    const ac::Taken real = ac::take();
+    check(!sched_getaffinity(0, sizeof now, &now) && real.widened() && real.before == 1 &&
+              CPU_COUNT(&now) == real.after, "all CPUs: Linux gives them back");
+    int error = -1;
+    std::thread([&] { error = sched_getaffinity(0, sizeof child, &child); }).join();
+    check(!error && CPU_EQUAL(&child, &now), "all CPUs: and a thread started after it has them too");
+  }).join();
 }
 
 static void test_start_boost() {
@@ -121,6 +177,7 @@ static bool has_exact_cpus(const cpu_set_t& set, std::initializer_list<int> want
 }
 
 int main() {
+  test_all_cpus();
   test_start_boost();
   {
     check(!home_cores::before_clone().owns_lock(), "no placement lock without a watcher");

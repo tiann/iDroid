@@ -1178,10 +1178,12 @@ func jobCmd(args []string) (result error) {
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
 	lockscreen := fl.String("lockscreen", "", "yes or no: keep the phone's lock screen; empty: leave it")
+	allCPUs := fl.Bool("all-cpus", false, "ikernel will run on every CPU Android allows: ask each about PACGA")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
+	pacgaOnAllCPUs = *allCPUs
 	if *islandFill != "" && *islandFill != "yes" && *islandFill != "no" {
 		usage()
 	}

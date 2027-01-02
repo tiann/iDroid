@@ -548,7 +548,7 @@ final class GuestFiles {
                 command.add("-lockscreen");
                 command.add(lockScreen);
             }
-            Pin.wrap(command);  // S20: off the M5 cores (#1961)
+            Pin.wrapOrWiden(command, 2, "-all-cpus");  // S20: off the M5 cores (#1961); else ikernel's CPUs
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))

@@ -100,6 +100,7 @@
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
+#include "all_cpus.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
 #include "mem_warm.hpp"
@@ -6011,6 +6012,7 @@ int main(int argc, char** argv) {
   const char* driver = nullptr;
   bool adapt = false;
   bool reader_only = false;
+  bool every_cpu = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   int present_wait_ms = 0;
@@ -6053,6 +6055,8 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--adapt")) {
       adapt = true;
+    } else if (!strcmp(argv[arg], "--all-cpus")) {
+      every_cpu = true;
     } else if (!strcmp(argv[arg], "--present-wait-ms")) {
       if (arg + 1 >= argc || !parse_wait_ms(argv[++arg], &present_wait_ms)) {
         fprintf(stderr, "gpu-host: --present-wait-ms takes a positive number of milliseconds\n");
@@ -6074,7 +6078,7 @@ int main(int argc, char** argv) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
-            "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
+            "                [--driver DIR] [--adapt] [--all-cpus] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -6095,6 +6099,7 @@ int main(int argc, char** argv) {
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
+            "  --all-cpus       run on every CPU Android allows, not on those of the thread that started this\n"
             "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
             "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
@@ -6114,6 +6119,11 @@ int main(int argc, char** argv) {
         ? kPresentDrawnPanVkMs : kPresentDrawnMs;
   }
   const char* path = argv[arg];
+  if (every_cpu) {  // before the driver and its threads (the one for SIGTERM only waits)
+    const idroid::all_cpus::Taken cpus = idroid::all_cpus::take();
+    if (cpus.error) say("cannot ask for every CPU: %s", strerror(cpus.error));
+    else if (cpus.widened()) say("was started on %d CPUs, runs on %d", cpus.before, cpus.after);
+  }
   if ((driver || adapt || extension_filter_requested()) && !use_driver(driver, adapt)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};

@@ -1861,6 +1861,10 @@ var pacgaImages = []string{
 	"/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore",
 }
 
+// pacgaOnAllCPUs has the cores asked that ikernel will take (--all-cpus), not only those this
+// process was started on.
+var pacgaOnAllCPUs bool
+
 // pacgaProbe is injectable for tests of jobCmd's SoftPacga refresh path.
 var pacgaProbe = pacgaByCore
 

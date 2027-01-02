@@ -99,7 +99,7 @@ final class BootStats {
                 || "--no-carplay".equals(arg)) return 1;
         return "--no-qos-nice".equals(arg) || "--packages".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
-                || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
+                || "--all-cpus".equals(arg) || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
                 || "--no-frame-pace".equals(arg) ? 1 : 2;
     }
 
@@ -129,7 +129,7 @@ final class BootStats {
         return i != args.size();
     }
 
-    private static boolean takeFlag(java.util.List<String> args, String flag) {
+    static boolean takeFlag(java.util.List<String> args, String flag) {
         boolean enabled = false;
         int i = 0;
         while (i < args.size()) {

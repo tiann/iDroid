@@ -14,7 +14,7 @@
 //	                                                         (data.go; scripts/prepare-data.sh)
 //	fwprep repair-perms -root DIR                            restore guest ownership xattrs &
 //	                                                         host permissions on /private/var (perms.go)
-//	fwprep job -root DIR [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]   iDroid's own daemons into launchd's
+//	fwprep job -root DIR [-all-cpus] [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]   iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
@@ -118,7 +118,7 @@ func usage() {
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
        fwprep repair-perms -root DIR
        fwprep watch-timer < watch-timer-preferences
-       fwprep job -root DIR [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]
+       fwprep job -root DIR [-all-cpus] [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
        fwprep bootstrap list

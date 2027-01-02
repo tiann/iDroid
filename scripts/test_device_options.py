@@ -19,7 +19,7 @@ class DeviceOptionsTest(unittest.TestCase):
         return result.stdout
 
     def test_flags_do_not_consume_following_options(self):
-        for flag in ("--direct-lookup", "--carplay", "--carplay-bluetooth", "--home-cores"):
+        for flag in ("--direct-lookup", "--carplay", "--carplay-bluetooth", "--all-cpus", "--home-cores"):
             with self.subTest(flag=flag):
                 self.assertEqual(self.resolve(flag, "--scratch", "tmp"), ",1,")
                 self.assertEqual(self.resolve(flag, "--dynamic-island", "always", "--packages"), "1,,1")

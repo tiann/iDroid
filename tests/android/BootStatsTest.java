@@ -108,6 +108,12 @@ public class BootStatsTest {
         carPlay(BootStats.CarPlayMode.OFF, "--carplay --packages /bin/test --carplay", "--packages /bin/test --carplay");
         carPlay(BootStats.CarPlayMode.OFF, "--carplay-bluetooth -- --carplay", "-- --carplay");
         carPlay(BootStats.CarPlayMode.OFF, "--serial", "--serial");  // ikernel refuses these
+        // Pin.java decides about the CPUs, whatever ikernel.args asks for; a guest's argument stays.
+        java.util.List<String> cpus = new java.util.ArrayList<>(java.util.Arrays.asList(
+                "--only", "--all-cpus", "--all-cpus", "--refresh", "60", "/bin/example", "--all-cpus"));
+        BootStats.takeFlag(cpus, "--all-cpus");
+        if (!cpus.equals(java.util.Arrays.asList("--only", "--all-cpus", "--refresh", "60", "/bin/example", "--all-cpus")))
+            throw new AssertionError("the option for every CPU comes from the app alone: " + cpus);
         java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                 "--packages", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
                 "/bin/example", "--packages"));
@@ -133,7 +139,7 @@ public class BootStatsTest {
             throw new AssertionError("GPU after tweak flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--dynamic-island", "always", "--gpu", "@host")))
             throw new AssertionError("GPU after the Dynamic Island's mode");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--home-cores", "--adaptive-phase", "--no-frame-pace",
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--all-cpus", "--home-cores", "--adaptive-phase", "--no-frame-pace",
                 "--direct-lookup", "--carplay", "--no-carplay", "--carplay-bluetooth", "--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))

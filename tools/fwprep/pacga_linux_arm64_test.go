@@ -27,6 +27,7 @@ func TestPacgaByCoreMasked(t *testing.T) {
 	const marker = "FWPREP_PACGA_TEST_OUT"
 	if out := os.Getenv(marker); out != "" {
 		// The pinned child of the test below: write the cores the probe asks, one per line.
+		pacgaOnAllCPUs = os.Getenv(marker+"_ALL") != ""
 		var lines strings.Builder
 		for _, c := range pacgaByCore() {
 			lines.WriteString(strconv.Itoa(c.cpu))
@@ -65,36 +66,56 @@ func TestPacgaByCoreMasked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	answers := filepath.Join(t.TempDir(), "cores")
-	cmd := exec.Command(taskset, fmt.Sprintf("%x", uint64(1)<<uint(first)), exe, "-test.run=^TestPacgaByCoreMasked$")
-	cmd.Env = append(os.Environ(), marker+"="+answers)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	b, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("the pinned probe failed: %v\nstdout: %s\nstderr: %s", err, b, stderr.String())
-	}
-	file, err := os.ReadFile(answers)
-	if err != nil {
-		t.Fatalf("the pinned probe left no answers: %v\nstdout: %s", err, b)
-	}
-	var asked []int
-	for _, line := range strings.Split(string(file), "\n") {
-		if line == "" {
-			continue
-		}
-		cpu, err := strconv.Atoi(line)
+	// What the probe asks, started on the first core alone.
+	ask := func(every string) []int {
+		answers := filepath.Join(t.TempDir(), "cores")
+		cmd := exec.Command(taskset, fmt.Sprintf("%x", uint64(1)<<uint(first)), exe, "-test.run=^TestPacgaByCoreMasked$")
+		cmd.Env = append(os.Environ(), marker+"="+answers, marker+"_ALL="+every)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		b, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("unexpected probe answer %q", line)
+			t.Fatalf("the pinned probe failed: %v\nstdout: %s\nstderr: %s", err, b, stderr.String())
 		}
-		asked = append(asked, cpu)
+		file, err := os.ReadFile(answers)
+		if err != nil {
+			t.Fatalf("the pinned probe left no answers: %v\nstdout: %s", err, b)
+		}
+		var asked []int
+		for _, line := range strings.Split(string(file), "\n") {
+			if line == "" {
+				continue
+			}
+			cpu, err := strconv.Atoi(line)
+			if err != nil {
+				t.Fatalf("unexpected probe answer %q", line)
+			}
+			asked = append(asked, cpu)
+		}
+		if len(asked) == 0 {
+			t.Fatalf("no core answered on cpu %d", first)
+		}
+		return asked
 	}
-	if len(asked) == 0 {
-		t.Fatalf("no core answered on cpu %d", first)
-	}
-	for _, cpu := range asked {
+	for _, cpu := range ask("") {
 		if cpu != first {
 			t.Errorf("cpu %d answered although only cpu %d is allowed", cpu, first)
 		}
+	}
+	// With -all-cpus the one core it was started on is no limit, where this process has more.
+	others := 0
+	for _, c := range pacgaByCore() {
+		if c.cpu != first {
+			others++
+		}
+	}
+	asked := 0
+	for _, cpu := range ask("1") {
+		if cpu != first {
+			asked++
+		}
+	}
+	if asked < others {
+		t.Errorf("%d cores beside cpu %d answered with every core asked, %d here", asked, first, others)
 	}
 }

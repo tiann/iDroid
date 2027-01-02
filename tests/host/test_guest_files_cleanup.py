@@ -114,6 +114,7 @@ PANEL_STUBS = {
     "Pin": """
         public static String[] wrap(String... args) { return args; }
         public static void wrap(java.util.List<String> args) {}
+        public static void wrapOrWiden(java.util.List<String> args, int at, String every) {}
     """,
     "Setup": "public static long freeStorage(android.content.Context c) { return 0; }",
 }

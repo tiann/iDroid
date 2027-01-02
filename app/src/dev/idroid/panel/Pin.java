@@ -94,6 +94,23 @@ final class Pin {
         return cmd;
     }
 
+    /**
+     * For what runs iOS, and what asks the CPUs about themselves for it: held to the safe CPUs
+     * where there is an M5 core, and told by the option `every`, put at `at`, to run on every CPU
+     * elsewhere, as this process may be held to a few while it opens (kernel/all_cpus.h). One
+     * reading of the CPUs decides both: an M5 core that came online between two would be let in.
+     */
+    static java.util.List<String> wrapOrWiden(java.util.List<String> cmd, int at, String every) {
+        return wrapOrWiden(hasMongooseM5(), new java.io.File(TASKSET).exists(), cmd, at, every);
+    }
+
+    static java.util.List<String> wrapOrWiden(boolean m5, boolean taskset, java.util.List<String> cmd,
+                                              int at, String every) {
+        if (m5) return wrap(taskset, cmd);
+        cmd.add(at, every);
+        return cmd;
+    }
+
     /** Prepends taskset to varargs arguments. */
     static String[] wrap(String... cmd) {
         return wrap(applies(), cmd);

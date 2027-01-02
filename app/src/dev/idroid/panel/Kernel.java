@@ -196,6 +196,7 @@ final class Kernel {
         // Before the options below are taken out: any kernel option makes this a custom boot.
         boolean customArgs = !extra.isEmpty();
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
+        BootStats.takeFlag(extra, "--all-cpus");  // Pin decides: ikernel.args could let the M5 cores in
         if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
@@ -464,7 +465,7 @@ final class Kernel {
         }
         try {
             LogShare.beforeBoot(home);
-            Pin.wrap(cmd);  // S20: keep ikernel and its guests off the M5 cores (#1961)
+            Pin.wrapOrWiden(cmd, 1, "--all-cpus");  // S20: keep ikernel and its guests off the M5 cores (#1961)
             ProcessBuilder builder = new ProcessBuilder(cmd);
             String hole = device.iphone() && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;

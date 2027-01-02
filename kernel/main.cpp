@@ -19,6 +19,7 @@
 #include <string>
 
 #include "aks.h"
+#include "all_cpus.h"
 #include "amfi.h"
 #include "avc.h"
 #include "battery.h"
@@ -77,7 +78,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--all-cpus] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--lan-listen-ports PORTS] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -151,6 +152,7 @@ int main(int argc, char** argv) {
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool packages_enabled = false;
+  bool every_cpu = false;
   bool home_placement = false;
   const char* envs[64];
   int nenv = 0;
@@ -261,6 +263,7 @@ int main(int argc, char** argv) {
       }
     }
     else if (!strcmp(argv[i], "--glass-lead") && i + 1 < argc) iokit::g_glass_lead_us = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--all-cpus")) every_cpu = true;
     else if (!strcmp(argv[i], "--home-cores")) home_placement = true;
     else if (!strcmp(argv[i], "--adaptive-phase")) iokit::g_adaptive_phase = true;
     else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
@@ -297,6 +300,11 @@ int main(int argc, char** argv) {
   rlimit was, files;
   bool have_limits = fileport::raise_open_files(was, files);
   log_init();
+  if (every_cpu) {  // before the first thread, which would keep what this one inherited
+    const all_cpus::Taken cpus = all_cpus::take();
+    if (cpus.error) logf("ikernel: cannot ask for every CPU: %s", strerror(cpus.error));
+    else if (cpus.widened()) logf("ikernel: was started on %d CPUs, runs on %d", cpus.before, cpus.after);
+  }
   if (!have_limits) logf("ikernel: cannot read open-file limit");
   else if (files.rlim_cur != was.rlim_cur || files.rlim_cur <= fileport::kPrivate)
     logf("ikernel: open files per process: %llu, was %llu%s",

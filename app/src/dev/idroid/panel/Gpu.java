@@ -473,6 +473,8 @@ final class Gpu {
             cmd.add(host.getPath());
             cmd.addAll(driver(libs, driver, turnip));
             if (adapt) cmd.add("--adapt");
+            // Not on the few CPUs a vendor holds the app to as it opens (kernel/all_cpus.h).
+            cmd.add("--all-cpus");
             return cmd;
         }
 
