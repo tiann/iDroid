@@ -114,7 +114,8 @@ final class MacControls extends FrameLayout {
     };
     private final Runnable enterBlackout = () -> setBlackout(true);
 
-    MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard) {
+    /** `leave` goes back to Android with macOS still running; `quit` asks, then shuts it down. */
+    MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard, Runnable leave, Runnable quit) {
         super(context);
         this.linkSupplier = linkSupplier;
         this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
@@ -268,6 +269,14 @@ final class MacControls extends FrameLayout {
         styleChip(swapAltCmdBtn, swapAltCmd);
         bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> closeBar()));
+        bar.addView(keyChip(context.getString(R.string.mac_bar_leave), v -> {
+            closeBar();
+            leave.run();
+        }));
+        bar.addView(keyChip(context.getString(R.string.mac_bar_quit), v -> {
+            closeBar();
+            quit.run();
+        }));
         barScroll.addView(bar);
 
         // Keep editing actions in this window so the IME keeps its focus.

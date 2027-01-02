@@ -307,6 +307,7 @@ public class MainActivity extends Activity {
             @Override
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                syncMacTouchpad();
                 syncDisplayRefreshRate();
             }
 
@@ -391,9 +392,15 @@ public class MainActivity extends Activity {
     }
 
     private MacControls newMacControls() {
-        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
+        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this), () -> {
+            unpinIfPinned();  // a pinned task cannot go to the back
+            moveTaskToBack(true);
+        }, () -> SystemActionsKt.confirmShutDownAll(this));
         if (external != null) controls.setOnExternalToggle(external::toggle);
-        controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
+        controls.setOnBarChange(() -> {
+            syncPerformanceOverlay(isInPictureInPictureMode());
+            syncMacTouchpad();
+        });
         return controls;
     }
 
@@ -1039,7 +1046,10 @@ public class MainActivity extends Activity {
             };
 
     private void inputDevicesChanged() {
-        if (mac) return;
+        if (mac) {
+            syncMacTouchpad();
+            return;
+        }
         panel.mouseDevicesChanged();
         link.keyboard.devicesChanged();
         gamepad.devicesChanged();
@@ -1052,8 +1062,16 @@ public class MainActivity extends Activity {
             keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode());
     }
 
+    /** The touchpad's gestures are macOS's while its window has the input; an open bar needs Android's pointer. */
+    private void syncMacTouchpad() {
+        if (!mac || panel == null) return;
+        panel.captureMacTouchpad(resumed && hasWindowFocus() && !isInPictureInPictureMode()
+                && (macControls == null || !macControls.isBarOpen()));
+    }
+
     private void inputFocus(boolean focused) {
         syncKeyCapture();
+        syncMacTouchpad();
         if (watch || mac || link == null) return;
         if (tv && panel != null) panel.tvInputFocus(focused);
         link.keyboard.focus(focused);

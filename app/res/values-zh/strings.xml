@@ -294,6 +294,10 @@
     <string name="settings_mac_capture_keys_on">iDroid 在前台时，物理键盘只交给 macOS：Win/Command、Ctrl、Alt 及其快捷键（Command-Tab、Control-空格等）都进入 Mac，不再被 Android 拦截。</string>
     <string name="settings_mac_capture_keys_needs_bridge">需要开启下方的特权桥接（Shizuku 或 Root）。开启前，Win/Command、Alt-Tab、Ctrl-空格等系统快捷键仍由 Android 拦截。</string>
     <string name="mac_bar_handle_desc">展开 Mac 控制栏</string>
+    <string name="mac_bar_leave">返回平板</string>
+    <string name="mac_bar_quit">退出 iDroid</string>
+    <string name="settings_mac_touchpad">触控板手势交给 macOS</string>
+    <string name="settings_mac_touchpad_on">macOS 在前台时，外接触控板的手势由 macOS 响应，Android 不再响应。三指或四指上滑打开调度中心，下滑显示当前 App 的窗口，左右滑切换桌面。用手指点开顶部工具栏，可以暂时恢复 Android 的指针。</string>
     <string name="settings_refresh">刷新率</string>
     <string name="settings_refresh_auto">自动</string>
     <string name="settings_refresh_auto_detail">按此屏幕的刷新率绘制</string>

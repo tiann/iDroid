@@ -326,6 +326,9 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   slide both to scroll. This mode works with apps that wait for mouse events, such
   as the zoom button's window menu on 26B131. A short press on the pointer button
   switches between **Trackpad** and the last direct mode without rebooting.
+  A physical touchpad is captured while macOS has the input (`MacTouchpad.java`), so Android takes
+  no swipe of three or four fingers on it: they are macOS's Control-arrow keys. The open key bar
+  lets go of it. **Touchpad gestures go to macOS** turns this off.
   When macOS is shown on an external display, the phone remains a trackpad regardless of this
   setting. A touchscreen on that display is a separate device: its contacts reach macOS directly
   as native touchscreen input (`ExternalTouch.java`), so the phone trackpad and the monitor's

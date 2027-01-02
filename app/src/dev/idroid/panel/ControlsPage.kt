@@ -101,6 +101,10 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                 ) { MacTouchMode.entries[it].select(panel); a.changed() }),
                 footer = text(R.string.settings_mac_touch_external),
             ),
+            alone(
+                switch(R.string.settings_mac_touchpad, PanelView.MAC_TOUCHPAD, unset = true, keywords = "trackpad swipe 触控板 触摸板 手势 三指"),
+                R.string.settings_mac_touchpad_on,
+            ),
             Section(
                 listOf(
                     switch(R.string.settings_mac_keyboard_button, MacControls.PREF_KEYBOARD_BUTTON, unset = true),

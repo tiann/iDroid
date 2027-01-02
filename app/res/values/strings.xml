@@ -290,6 +290,10 @@
     <string name="settings_mac_capture_keys_on">While iDroid is in front, a physical keyboard belongs to macOS alone: Win/Command, Ctrl, Alt and their shortcuts (Command-Tab, Control-Space…) reach the Mac instead of Android.</string>
     <string name="settings_mac_capture_keys_needs_bridge">Needs the privileged bridge (Shizuku or Root) below. Until then Android keeps Win/Command, Alt-Tab, Ctrl-Space and other system shortcuts for itself.</string>
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
+    <string name="mac_bar_leave">Back to Android</string>
+    <string name="mac_bar_quit">Quit iDroid</string>
+    <string name="settings_mac_touchpad">Touchpad gestures go to macOS</string>
+    <string name="settings_mac_touchpad_on">While macOS is in front, a connected touchpad\'s swipes are macOS\'s, not Android\'s. Three or four fingers up open Mission Control, down show the app\'s windows, and sideways switch desktops. Open the top bar by touch to get Android\'s pointer back.</string>
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
     <string name="settings_mac_resolution_native_detail">Native (%1$s)</string>

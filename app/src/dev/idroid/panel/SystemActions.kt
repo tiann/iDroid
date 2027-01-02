@@ -2,12 +2,14 @@
 
 package dev.idroid.panel
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import android.widget.Toast
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -264,21 +266,27 @@ private fun SettingsActivity.confirmDeletion(d: Device) {
 }
 
 /** Stops every system that runs and closes the app, so that Android has all of its memory back. */
-internal fun SettingsActivity.shutDownAll() {
+internal fun SettingsActivity.shutDownAll() = confirmShutDownAll(this)
+
+/** As [shutDownAll], from any of the app's windows: the Mac's toolbar has it too. */
+internal fun confirmShutDownAll(a: Activity) {
     if (shuttingDown) return
-    if (DownloadService.running()) return say(R.string.settings_device_busy)
-    Dialogs.danger(Dialogs.builder(this).setTitle(R.string.settings_shutdown_all_confirm)
+    if (DownloadService.running()) {
+        Toast.makeText(a, R.string.settings_device_busy, Toast.LENGTH_LONG).show()
+        return
+    }
+    Dialogs.danger(Dialogs.builder(a).setTitle(R.string.settings_shutdown_all_confirm)
         .setMessage(R.string.settings_shutdown_all_confirm_detail)
         .setNegativeButton(android.R.string.cancel, null)
         .setPositiveButton(R.string.settings_shutdown_all_action) { _, _ ->
             if (shuttingDown) return@setPositiveButton
             shuttingDown = true
-            LocationLink.stop(this)
+            LocationLink.stop(a)
             thread(name = "shutdown-all") {
-                Kernel.shutdownAll(this)
-                runOnUiThread {
+                Kernel.shutdownAll(a)
+                a.runOnUiThread {
                     MainActivity.closeTask()
-                    if (!isFinishing && !isDestroyed) finishAndRemoveTask()
+                    if (!a.isFinishing && !a.isDestroyed) a.finishAndRemoveTask()
                     // Android may keep the process without its tasks: it ends once they are gone.
                     Handler(Looper.getMainLooper()).postDelayed({ Process.killProcess(Process.myPid()) }, 300)
                 }
