@@ -464,7 +464,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        pinAttemptedThisVisit = savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted");
+        // A restored flag belongs to this visit only if this process wrote it, or if the visit
+        // ended with the user's unpin: a process killed behind the lock screen comes back to a
+        // panel Android no longer pins, and pinning it again would undo what the user did.
+        pinAttemptedThisVisit = restorePinAttempted(savedInstanceState != null,
+                savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted"));
         if (WatchActivity.companion && (!WatchActivity.available(this) || Setup.needed(this))) {
             finish();
             return;
@@ -1090,6 +1094,16 @@ public class MainActivity extends Activity {
                 && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
     }
 
+    /**
+     * Whether a restored activity keeps this visit's pin attempt. The attempt belongs to the visit,
+     * and only {@link #onUserLeaveHint()} ends a visit, so a bundle written in the same visit keeps
+     * it whichever process restores it: a process killed behind the keyguard comes back to a panel
+     * Android no longer pins, and pinning it again would undo what the user did.
+     */
+    static boolean restorePinAttempted(boolean saved, boolean attempted) {
+        return saved && attempted;
+    }
+
     private boolean wantsScreenPin() {
         return Device.current(this).iphone()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
@@ -1100,12 +1114,16 @@ public class MainActivity extends Activity {
     private void maybePinScreen() {
         if (!resumed || !hasWindowFocus() || pinAttemptedThisVisit || isFinishing()
                 || isInPictureInPictureMode() || !wantsScreenPin()) return;
-        pinAttemptedThisVisit = true;
-        if (isScreenPinned()) return;
+        if (isScreenPinned()) {  // already pinned: nothing to ask, nothing to retry
+            pinAttemptedThisVisit = true;
+            return;
+        }
         // Android throws IllegalArgumentException where another task is in front, and Samsung's
-        // also where this one may not be pinned (#4565, #4624).
+        // also where this one may not be pinned (#4565, #4624). That attempt is not the visit's
+        // one attempt: it is only spent once Android took the request.
         try {
             startLockTask();
+            pinAttemptedThisVisit = true;
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
         }
@@ -1135,6 +1153,8 @@ public class MainActivity extends Activity {
         }
         try {
             startLockTask();
+            // Android took it: a cancelled confirmation and the focus coming back must not ask again.
+            pinAttemptedThisVisit = true;
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "startLockTask unavailable", e);
             android.widget.Toast.makeText(this, R.string.nav_pin_unavailable,
