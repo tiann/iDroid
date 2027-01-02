@@ -55,7 +55,18 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     mkdir -p "$O/assets/gpu-vision"
     "$MACHO_BIN/clang" -target arm64e-apple-xros2.0 -ffreestanding -fvisibility=hidden -Os -Wall -Wextra -Werror \
         -c gpu/bundle/compat/vision-tiles.c -o "$O/vision-tiles.o"
-    "$MACHO_BIN/ld64.lld" -arch arm64e -platform_version xros 2.0 2.0 -dylib -no_fixup_chains -adhoc_codesign \
+    # The NDK's clang can compile for xros, but on Windows it ships no Mach-O linker; Rust's
+    # toolchain does. Use the NDK's when it is there, otherwise rustc's sysroot.
+    LD64="$MACHO_BIN/ld64.lld"
+    if [ ! -x "$LD64" ] && [ ! -f "$LD64.exe" ]; then
+      RUST_SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
+      for cand in "$RUST_SYSROOT"/lib/rustlib/*/bin/gcc-ld/ld64.lld \
+                  "$RUST_SYSROOT"/lib/rustlib/*/bin/gcc-ld/ld64.lld.exe; do
+        if [ -f "$cand" ]; then LD64="$cand"; break; fi
+      done
+    fi
+    [ -f "$LD64.exe" ] && LD64="$LD64.exe"
+    "$LD64" -arch arm64e -platform_version xros 2.0 2.0 -dylib -no_fixup_chains -adhoc_codesign \
         -undefined dynamic_lookup -install_name @loader_path/vision/tiles.dylib \
         "$O/vision-tiles.o" -o "$O/assets/gpu-vision/tiles.dylib"
   fi

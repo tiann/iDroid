@@ -26,8 +26,8 @@ case ${IDROID_HOST_OS:-$(uname -s)} in
         NDK_CXX=aarch64-linux-android33-clang++ ;;
 esac
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/$NDK_CC
-export CC_aarch64_linux_android=$NDK_BIN/$NDK_CC
-export CXX_aarch64_linux_android=$NDK_BIN/$NDK_CXX
+export CC_aarch64_linux_android=${IDROID_CC_AARCH64_LINUX_ANDROID:-$NDK_BIN/$NDK_CC}
+export CXX_aarch64_linux_android=${IDROID_CXX_AARCH64_LINUX_ANDROID:-$NDK_BIN/$NDK_CXX}
 export AR_aarch64_linux_android=$NDK_BIN/llvm-ar
 
 # The metal2vulkan working copy's directory name: reims-vgpu's patch series points Cargo at
