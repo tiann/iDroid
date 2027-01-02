@@ -6325,6 +6325,22 @@ auto test_compass_motion = []() {
         // ReportInterval = 0 also clears stationary.
         send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
         expect("devicemotion stationary re-armed", read_fp("dm stationary re-armed") > 0, 1);
+        // Redundant same-rate 200000 keeps stationary intact.
+        expect("devicemotion set same ReportInterval 200000", set_dm_rate(200000), 0);
+        expect("devicemotion stationary survives same rate 200000",
+               read_fp("dm stationary same rate") > 0, 1);
+        // Switching from idle 200000 to an active rate (< 200000) clears stationary immediately
+        // and rejects stationary retention if an in-flight stationary packet arrives afterwards.
+        expect("devicemotion set active ReportInterval 16667", set_dm_rate(16667), 0);
+        expect("devicemotion stationary clears on active rate 16667",
+               read_fp("dm stationary cleared on active rate"), 0);
+        send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
+        expect("devicemotion active rate ignores stale stationary packet",
+               read_fp("dm active ignores stationary"), 0);
+        // Re-enable idle 200000 and verify ReportInterval = 0 clears stationary.
+        expect("devicemotion restore ReportInterval 200000", set_dm_rate(200000), 0);
+        send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
+        expect("devicemotion stationary re-armed before 0", read_fp("dm stationary re-armed 0") > 0, 1);
         expect("devicemotion set ReportInterval 0", set_dm_rate(0), 0);
         expect("devicemotion stationary clears on ReportInterval=0",
                read_fp("dm stationary cleared on rate 0"), 0);

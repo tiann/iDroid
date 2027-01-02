@@ -135,7 +135,9 @@ final class MotionSensors implements SensorEventListener {
                 micros[sensor] = 0;
             } else {
                 DeviceMotion prev = motion;
+                boolean prevSleeping = prev != null && prev.isSleeping();
                 DeviceMotion next = new DeviceMotion(Math.max(us, FASTEST_US), prev);
+                if (prevSleeping) next.inheritStationarySample(prev);
                 if (next.start()) {
                     motion = next;
                     micros[sensor] = us;
@@ -143,6 +145,14 @@ final class MotionSensors implements SensorEventListener {
                         manager.unregisterListener(prev);
                         prev.stop();
                     }
+                } else if (prevSleeping) {
+                    // Switching out of stationary sleep (e.g. 200000 -> 16667) hit a transient
+                    // registration failure: clear kernel stationary state and retry with backoff.
+                    manager.unregisterListener(prev);
+                    prev.stop();
+                    motion = next;
+                    micros[sensor] = us;
+                    next.scheduleWakeRecovery();
                 } else {
                     manager.unregisterListener(next);
                     next.stop();
@@ -477,11 +487,30 @@ final class MotionSensors implements SensorEventListener {
             syncSleepWakeSensor();
         }
 
+        private void inheritStationarySample(DeviceMotion prev) {
+            if (prev != null && prev.hasLastStationarySample) {
+                System.arraycopy(prev.lastStationarySample, 0, lastStationarySample, 0, 10);
+                hasLastStationarySample = true;
+            }
+        }
+
         private void clearKernelStationary() {
             if (hasLastStationarySample
                     && link.deviceMotion(System.nanoTime(), lastStationarySample, false)) {
                 hasLastStationarySample = false;
             }
+        }
+
+        private void scheduleWakeRecovery() {
+            clearKernelStationary();
+            manager.unregisterListener(this);
+            sleepAccelRegistered = false;
+            stop();
+            pacer = null;
+            wakeRetryAttempt = 1;
+            Log.w("iDroid.MotionSensors", "DeviceMotion wake rate switch failed; retry 1/"
+                    + MAX_WAKE_RETRIES + " in " + INITIAL_WAKE_RETRY_MS + " ms");
+            postDelayed(retryWake, INITIAL_WAKE_RETRY_MS);
         }
 
         private void exitStationarySleep() {
@@ -569,6 +598,7 @@ final class MotionSensors implements SensorEventListener {
         }
 
         private void send(long ns, float[] q, float[] acceleration) {
+            if (motion != this || pacer == null || stillness.isSleeping()) return;
             int rot = cachedPortraitRotation;
             float[] m = motionSample;
             java.util.Arrays.fill(m, 0f);
@@ -589,20 +619,20 @@ final class MotionSensors implements SensorEventListener {
             }
             long linkNs = ns - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
             if (canSleep && !stillness.isSleeping() && stillness.onSample(ns, m)) {
-                System.arraycopy(m, 0, lastStationarySample, 0, 4);
-                java.util.Arrays.fill(lastStationarySample, 4, 10, 0f);
-                if (link.deviceMotion(linkNs, lastStationarySample, true)) {
-                    hasLastStationarySample = true;
-                    float[] baseline = null;
-                    if (lastAccelNs >= 0 && Math.abs(ns - lastAccelNs) < 1_000_000_000L) {
-                        baseline = lastAccel;
-                    } else if (MotionAxes.expectedNaturalGravity(q, G, wakeBaselineScratch)) {
-                        baseline = wakeBaselineScratch;
+                float[] baseline = MotionAxes.resolveSleepWakeBaseline(
+                        ns, q, G, lastAccelNs, lastAccel, wakeBaselineScratch);
+                if (baseline == null) {
+                    stillness.reset();
+                } else {
+                    System.arraycopy(m, 0, lastStationarySample, 0, 4);
+                    java.util.Arrays.fill(lastStationarySample, 4, 10, 0f);
+                    if (link.deviceMotion(linkNs, lastStationarySample, true)) {
+                        hasLastStationarySample = true;
+                        stillness.enterSleep(baseline);
+                        enterStationarySleep();
                     }
-                    stillness.enterSleep(baseline);
-                    enterStationarySleep();
+                    return;
                 }
-                return;
             }
             link.deviceMotion(linkNs, m, false);
         }

@@ -834,6 +834,51 @@ public final class MotionAxesTest {
                 "cumulative attitude drift resets stillness anchor instead of sleeping");
         check(d.onSample(t + 10_000_000_000L, drifted),
                 "5 s still at new attitude signals sleep readiness");
+
+        // resolveSleepWakeBaseline: a newer tilted accelerometer reading after a delayed/flushed
+        // attitude aborts sleep instead of absorbing the tilt as the wake baseline.
+        float[] flatQ = {1f, 0f, 0f, 0f};
+        float[] outBase = new float[3];
+        float[] biasedStill = {0.05f, -0.04f, G + 0.08f};
+        float[] tiltedAccel = {1.2f, 0f, 9.73f};
+        float[] preBase = MotionAxes.resolveSleepWakeBaseline(
+                10_000_000_000L, flatQ, G, 9_800_000_000L, biasedStill, outBase);
+        check(preBase != null && near(preBase[0], biasedStill[0]) && near(preBase[2], biasedStill[2]),
+                "older pre-sleep accel within 1 s matching attitude seeds hardware bias baseline");
+        float[] aborted = MotionAxes.resolveSleepWakeBaseline(
+                10_000_000_000L, flatQ, G, 10_050_000_000L, tiltedAccel, outBase);
+        check(aborted == null,
+                "newer tilted accel after delayed attitude aborts stationary sleep");
+        float[] newerStill = MotionAxes.resolveSleepWakeBaseline(
+                10_000_000_000L, flatQ, G, 10_050_000_000L, biasedStill, outBase);
+        check(newerStill != null && near(newerStill[0], 0f) && near(newerStill[2], G),
+                "newer still accel never replaces attitude expected gravity");
+
+        // MotionPacer burst: if a deferred emission triggers sleep (cancelling the pacer) inside
+        // onAttitude, the newer attitude in the same call must NOT emit a second sample.
+        final MotionAxes.MotionPacer[] pacerBox = new MotionAxes.MotionPacer[1];
+        final int[] burstEmits = {0};
+        MotionAxes.MotionPacer.Callback cancelOnEmit = new MotionAxes.MotionPacer.Callback() {
+            @Override public void emit(long ns, float[] q, float[] rawAcceleration) {
+                burstEmits[0]++;
+                if (burstEmits[0] == 1) pacerBox[0].cancel();
+            }
+            @Override public void scheduleFlush(long delayMs) {}
+            @Override public void cancelFlush() {}
+            @Override public void scheduleCoalesce(long delayMs) {}
+            @Override public void cancelCoalesce() {}
+        };
+        MotionAxes.MotionPacer burstPacer = new MotionAxes.MotionPacer(
+                MotionAxes.IDLE_US, new MotionAxes.RawAcceleration(), cancelOnEmit, false);
+        pacerBox[0] = burstPacer;
+        // First attitude has no raw accel yet -> deferred.
+        burstPacer.onAttitude(1_000_000_000L, 1_000_000_000L, flatQ, G);
+        check(burstEmits[0] == 0, "first attitude without raw accel is deferred");
+        // Second attitude arrives after IDLE_US with expired coalesce budget: emits deferred (which
+        // cancels the pacer on sleep entry) and must NOT emit the newer attitude afterwards.
+        burstPacer.onAttitude(1_200_000_000L, 1_450_000_000L, flatQ, G);
+        check(burstEmits[0] == 1,
+                "cancelling pacer during deferred emission suppresses the trailing attitude");
     }
 
     public static void main(String[] args) {

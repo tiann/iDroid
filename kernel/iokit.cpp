@@ -4999,6 +4999,10 @@ static_assert(sizeof(HidCompassMotionEvent) == 164);
 
 // The latest device motion, for the FastPath clients of every process (shared memory, made
 // before the first fork). time_ns: when ikernel received the sample on CLOCK_MONOTONIC.
+// Idle ReportInterval threshold (us) matching MotionAxes.IDLE_US: only idle-rate
+// DeviceMotion subscriptions allow stationary FastPath retention.
+constexpr uint32_t kDeviceMotionIdleUs = 200000u;
+
 struct LatestMotion {
   shm::Lock lock;
   uint64_t time_ns;
@@ -5337,9 +5341,14 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
     // can never overwrite a newer start on the other usage with a stale 0.
     hostlink::sensor_interval(m->sensor, effective_us);
   } else {
-    if (m->sensor == hostlink::kDeviceMotion && effective_us == 0 && g_latest_motion) {
-      shm::Hold hold(g_latest_motion->lock);
-      g_latest_motion->stationary = false;
+    if (m->sensor == hostlink::kDeviceMotion && g_latest_motion) {
+      uint32_t prev_us = 0;
+      const bool had_prev = hostlink::sensor_interval_of(m->sensor, &prev_us);
+      if (effective_us == 0 || effective_us < kDeviceMotionIdleUs ||
+          !had_prev || prev_us != effective_us) {
+        shm::Hold hold(g_latest_motion->lock);
+        g_latest_motion->stationary = false;
+      }
     }
     hostlink::sensor_interval(m->sensor, effective_us);
   }
@@ -8173,7 +8182,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             shm::Hold hold(slot->lock);
             const uint64_t now = now_ns();
             const bool fresh = slot->time_ns && now >= slot->time_ns && now - slot->time_ns < max_age_ns;
-            if (fresh || (slot->time_ns && slot->stationary && rate_us > 0)) {
+            if (fresh || (slot->time_ns && slot->stationary && rate_us >= kDeviceMotionIdleUs)) {
               auto ev = slot->event;
               if (!fresh) {
                 const uint64_t cur_mach = std::max(commpage::absolute_time(), slot->timestamp_floor);
