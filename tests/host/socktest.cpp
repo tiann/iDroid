@@ -237,6 +237,17 @@ int resolve(const char* guest, bool, char* host_out, char* guest_out, const char
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 uint64_t first_protected(uint64_t addr, uint64_t len) { return addr + len; }
+bool writable_range(uint64_t addr, uint64_t len) {
+  if (!len) return true;
+  constexpr int kMadvPopulateWrite = 23;
+  const uint64_t pg = static_cast<uint64_t>(getpagesize());
+  const uint64_t lo = addr & ~(pg - 1);
+  const uint64_t hi = (addr + len + pg - 1) & ~(pg - 1);
+  const int saved = errno;
+  const bool ok = madvise(reinterpret_cast<void*>(lo), hi - lo, kMadvPopulateWrite) == 0;
+  errno = saved;
+  return ok;
+}
 uint32_t ranges_to_search() { return 0; }
 }  // namespace memobj
 namespace kevent {
@@ -4600,6 +4611,27 @@ int main() {
       ro[387] = 9;
       ro[388] = 127;
       ro[391] = 1;
+      // ro+512: two valid MsghdrX entries (56B each) with writable iovecs on gmem+kData+256..257
+      // and read-only msg_datalen slots, for sendmsg_x EFAULT reporting checks.
+      struct RoMsghdrX {
+        uint64_t name;
+        uint32_t name_len, pad0;
+        uint64_t iov;
+        int32_t count, pad1;
+        uint64_t control;
+        uint32_t control_len, flags;
+        uint64_t datalen;
+      };
+      static_assert(sizeof(RoMsghdrX) == 56);
+      auto* ro_xiov = reinterpret_cast<iovec*>(ro + 640);
+      ro_xiov[0] = {gmem + kData + 256, 1};
+      ro_xiov[1] = {gmem + kData + 257, 1};
+      RoMsghdrX ro_xmsgs[2]{};
+      for (int i = 0; i < 2; ++i) {
+        ro_xmsgs[i].iov = reinterpret_cast<uint64_t>(ro_xiov + i);
+        ro_xmsgs[i].count = 1;
+      }
+      memcpy(ro + 512, ro_xmsgs, sizeof ro_xmsgs);
       Endpoints ep{};
       ep.dst = reinterpret_cast<uint64_t>(ro + 384);
       ep.dst_len = 16;
@@ -4715,6 +4747,72 @@ int main() {
               memcpy(gmem + kData, &ro_name_hdr, sizeof ro_name_hdr);
               check("recvmsg PROT_READ msg_name returns EFAULT",
                     call(B_recvmsg, {uint64_t(urx), G(kData), MSG_DONTWAIT}).err == darwin::EFAULT_);
+
+              // Nonblocking sendmsg_x/recvmsg_x batch fast path and PROT_READ output handling.
+              struct TestMsghdrX {
+                uint64_t name;
+                uint32_t name_len, pad0;
+                uint64_t iov;
+                int32_t count, pad1;
+                uint64_t control;
+                uint32_t control_len, flags;
+                uint64_t datalen;
+              };
+              static_assert(sizeof(TestMsghdrX) == 56);
+              if (connect(utx, reinterpret_cast<sockaddr*>(&dst_in), sizeof dst_in) == 0) {
+                char drain = 0;
+                while (recv(urx, &drain, 1, MSG_DONTWAIT) > 0) {}
+                gmem[kData + 256] = 'a';
+                gmem[kData + 257] = 'b';
+                auto* xiov = P<iovec>(kData + 320);
+                xiov[0] = {gmem + kData + 256, 1};
+                xiov[1] = {gmem + kData + 257, 1};
+                auto* xmsg = P<TestMsghdrX>(kData);
+                memset(xmsg, 0, 2 * sizeof(TestMsghdrX));
+                for (int i = 0; i < 2; ++i) {
+                  xmsg[i].iov = G(kData + 320 + i * sizeof(iovec));
+                  xmsg[i].count = 1;
+                }
+                auto sx = call(B_sendmsg_x, {uint64_t(utx), G(kData), 2, 0x80 /*MSG_DONTWAIT*/});
+                check("sendmsg_x MSG_DONTWAIT batch of 2",
+                      sx.err == 0 && sx.v0 == 2 && xmsg[0].datalen == 1 && xmsg[1].datalen == 1);
+                gmem[kData + 256] = 0;
+                gmem[kData + 257] = 0;
+                auto rx = call(B_recvmsg_x, {uint64_t(urx), G(kData), 2, 0x80 /*MSG_DONTWAIT*/});
+                check("recvmsg_x MSG_DONTWAIT batch of 2",
+                      rx.err == 0 && rx.v0 == 2 && xmsg[0].datalen == 1 && xmsg[1].datalen == 1 &&
+                          gmem[kData + 256] == 'a' && gmem[kData + 257] == 'b');
+                check("recvmsg_x MSG_DONTWAIT empty returns EAGAIN",
+                      call(B_recvmsg_x, {uint64_t(urx), G(kData), 2, 0x80 /*MSG_DONTWAIT*/}).err ==
+                          darwin::EAGAIN_);
+
+                // PROT_READ msg_datalen must fall back so the second datagram is not sent.
+                gmem[kData + 256] = 'c';
+                gmem[kData + 257] = 'd';
+                auto sx_ro = call(B_sendmsg_x, {uint64_t(utx), kRo + 512, 2, 0x80 /*MSG_DONTWAIT*/});
+                char peek_b[4]{};
+                ssize_t got1 = recv(urx, peek_b, sizeof peek_b, MSG_DONTWAIT);
+                ssize_t got2 = recv(urx, peek_b + 1, sizeof peek_b - 1, MSG_DONTWAIT);
+                check("sendmsg_x PROT_READ datalen stops after first datagram",
+                      sx_ro.err == darwin::EFAULT_ && got1 == 1 && peek_b[0] == 'c' &&
+                          got2 < 0 && errno == EAGAIN);
+
+                // PROT_READ first msg_name must fall back so the second datagram stays queued.
+                (void)send(utx, "e", 1, 0);
+                (void)send(utx, "f", 1, 0);
+                memset(xmsg, 0, 2 * sizeof(TestMsghdrX));
+                xmsg[0].name = kRo + 16;
+                xmsg[0].name_len = 16;
+                for (int i = 0; i < 2; ++i) {
+                  xmsg[i].iov = G(kData + 320 + i * sizeof(iovec));
+                  xmsg[i].count = 1;
+                }
+                auto rx_ro = call(B_recvmsg_x, {uint64_t(urx), G(kData), 2, 0x80 /*MSG_DONTWAIT*/});
+                char rem = 0;
+                ssize_t got_rem = recv(urx, &rem, 1, MSG_DONTWAIT);
+                check("recvmsg_x PROT_READ first msg_name leaves second queued",
+                      rx_ro.err == darwin::EFAULT_ && got_rem == 1 && rem == 'f');
+              }
             }
           }
           trap::net_fd_closed(utx);

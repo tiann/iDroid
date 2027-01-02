@@ -193,6 +193,47 @@ int main() {
     expect("its length", static_cast<long long>(messages[0].received), 5);
     expect("its bytes", memcmp(bytes, "hello", 5), 0);
     expect("the buffer not used", host_writable(buf + 2 * kHeld), 0);
+    // A blocking UDP recvmsg_x whose second buffer becomes vm_copy-protected while slot 0 waits.
+    {
+      const int in = socket(AF_INET, SOCK_DGRAM, 0), out = socket(AF_INET, SOCK_DGRAM, 0);
+      sockaddr_in to{};
+      to.sin_family = AF_INET;
+      to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      socklen_t len = sizeof to;
+      expect("udp bind", bind(in, reinterpret_cast<sockaddr*>(&to), len), 0);
+      expect("udp getsockname", getsockname(in, reinterpret_cast<sockaddr*>(&to), &len), 0);
+      clear();
+      iov[0] = {bytes, 100};
+      iov[1] = {bytes + 2 * kHeld, 100};
+      iov[2] = {bytes + 3 * kHeld, 100};
+      messages[0] = {0, 0, 0, args + 256, 1, 0, 0, 0, 0, 0};
+      messages[1] = {0, 0, 0, args + 256 + sizeof *iov, 1, 0, 0, 0, 0, 0};
+      messages[2] = {0, 0, 0, args + 256 + 2 * sizeof *iov, 1, 0, 0, 0, 0, 0};
+      int vm_rc = -1, writable_before = -1;
+      std::thread protector([&] {
+        usleep(100000);
+        vm_rc = memobj::vm_copy(buf + 2 * kHeld, kHeld, copy + 2 * kHeld);
+        writable_before = host_writable(buf + 2 * kHeld);
+        (void)!sendto(out, "first", 5, 0, reinterpret_cast<sockaddr*>(&to), len);
+        (void)!sendto(out, "second", 6, 0, reinterpret_cast<sockaddr*>(&to), len);
+      });
+      const int64_t got = result(call(B_recvmsg_x, in, args + 512, 3));
+      protector.join();
+      expect("vm_copy during wait", vm_rc, 0);
+      expect("second buffer protected during wait", writable_before, 0);
+      expect("first bytes", memcmp(bytes, "first", 5), 0);
+      if (got == 2) {
+        expect("second length", static_cast<long long>(messages[1].received), 6);
+        expect("second bytes", memcmp(bytes + 2 * kHeld, "second", 6), 0);
+      } else {
+        expect("recvmsg_x received at least first", got, 1);
+        messages[1].received = 0;
+        expect("second datagram not lost", result(call(B_recvmsg_x, in, args + 512 + sizeof *messages, 1)), 1);
+        expect("second bytes after follow-up", memcmp(bytes + 2 * kHeld, "second", 6), 0);
+      }
+      close(in);
+      close(out);
+    }
     // A datagram in two parts, of which only the second is protected.
     clear();
     protect(buf + kHeld, kHeld);

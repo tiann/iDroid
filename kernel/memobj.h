@@ -104,6 +104,9 @@ bool prepare_write(uint64_t addr, uint64_t len);
 // The first byte of [addr, addr + len) that is write-protected here though the guest may write
 // it (what prepare_write would change), or addr + len. Changes nothing.
 uint64_t first_protected(uint64_t addr, uint64_t len);
+// Whether every host page overlapping [addr, addr + len) can be written right now without
+// storing any byte (MADV_POPULATE_WRITE, Linux 5.14+). False on older kernels or failure.
+bool writable_range(uint64_t addr, uint64_t len);
 // How many ranges that looks through for a copy.
 uint32_t ranges_to_search();
 

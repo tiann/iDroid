@@ -1574,6 +1574,8 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
 
 void init() { ensure_table(); }
 
+bool writable_range(uint64_t addr, uint64_t len) { return len == 0 || writable_now(addr, len); }
+
 void start_collector() {
   ensure_table();
   const int32_t self = static_cast<int32_t>(getpid());

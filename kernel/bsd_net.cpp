@@ -3545,22 +3545,37 @@ Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, si
 
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
+struct DarwinMsgHeader {
+  uint64_t name;
+  uint32_t name_len;
+  iovec* iov;
+  int32_t count;
+  uint64_t control;
+  uint32_t control_len, flags;
+};
+static_assert(sizeof(DarwinMsgHeader) == 48);
+
+uint32_t darwin_msg_flags(int host_flags, bool ctrunc = false) {
+  return ((host_flags & MSG_OOB) ? 0x1u : 0u) |
+         ((host_flags & MSG_EOR) ? 0x8u : 0u) |
+         ((host_flags & MSG_TRUNC) ? 0x10u : 0u) |
+         (ctrunc ? 0x20u : 0u);
+}
+
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
-  struct Header {
-    uint64_t name;
-    uint32_t name_len;
-    iovec* iov;
-    int32_t count;
-    uint64_t control;
-    uint32_t control_len, flags;
-  };
-  Header h{};
+  DarwinMsgHeader h{};
   if (!copy_in(&h, addr, sizeof h)) return Sys::fail(d::EFAULT_);
   if (h.count < 0 || h.count > 1024) return Sys::fail(d::EINVAL_);
-  std::vector<iovec> iovs(static_cast<size_t>(h.count));
+  iovec stack_iovs[16];
+  std::vector<iovec> heap_iovs;
+  iovec* iovs = stack_iovs;
+  if (h.count > 16) {
+    heap_iovs.resize(static_cast<size_t>(h.count));
+    iovs = heap_iovs.data();
+  }
   if (h.count > 0) {
     uint64_t iov_addr = reinterpret_cast<uint64_t>(h.iov);
-    if (!copy_in(iovs.data(), iov_addr, static_cast<size_t>(h.count) * sizeof(iovec)))
+    if (!copy_in(iovs, iov_addr, static_cast<size_t>(h.count) * sizeof(iovec)))
       return Sys::fail(d::EFAULT_);
     for (int32_t i = 0; i < h.count; ++i) {
       uint64_t base = reinterpret_cast<uint64_t>(iovs[i].iov_base);
@@ -3569,8 +3584,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
   }
   msghdr msg{};
-  msg.msg_iov = iovs.empty() ? nullptr : iovs.data();
-  msg.msg_iovlen = h.count;
+  msg.msg_iov = h.count > 0 ? iovs : nullptr;
+  msg.msg_iovlen = static_cast<size_t>(h.count);
   Address peer;
   if (h.name) {
     if (receive) {
@@ -3648,7 +3663,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     if (h.name && !lo_udp && !dgram) {
       ssize_t mdns_r = -1;
       int mdns_e = 0;
-      auto mdns_out = try_send_carplay_mdns(fd, peer, control, iovs.data(),
+      auto mdns_out = try_send_carplay_mdns(fd, peer, control, iovs,
                                             static_cast<size_t>(h.count), send_mode.host_flags,
                                             &mdns_r, &mdns_e);
       if (mdns_out == CarPlayMdnsOutcome::kHandledSend) {
@@ -3714,13 +3729,21 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     if (!copy_out(addr, &h, sizeof h)) return Sys::fail(d::EFAULT_);
     return Sys::ok(off);
   }
+  alignas(cmsghdr) uint8_t stack_control[256];
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
     if (!vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
     uint32_t fds = std::min(kMaxPassedFds, control_room / 4);
-    control.assign(std::max<size_t>(256u, CMSG_SPACE(fds * sizeof(int))), 0);
-    msg.msg_control = control.data();
-    msg.msg_controllen = control.size();
+    size_t control_len = std::max<size_t>(256u, CMSG_SPACE(fds * sizeof(int)));
+    if (control_len <= sizeof stack_control) {
+      memset(stack_control, 0, control_len);
+      msg.msg_control = stack_control;
+      msg.msg_controllen = control_len;
+    } else {
+      control.assign(control_len, 0);
+      msg.msg_control = control.data();
+      msg.msg_controllen = control.size();
+    }
   }
   const bool icmp6_rx = is_icmp_v6_fd(fd);
   if (icmp6_rx && !h.name) {
@@ -3736,7 +3759,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
                        SYS_recvmsg, fd, reinterpret_cast<long>(&msg), flags))
                  : recvmsg(fd, &msg, flags);
     };
-    if (!prepare_datagram(fd, iovs.data(), h.count, flags)) return Sys::fail(d::EAGAIN_);
+    if (!prepare_datagram(fd, iovs, h.count, flags)) return Sys::fail(d::EAGAIN_);
     WaitingCall call(fd);
     do {
       r = do_recvmsg();
@@ -3799,9 +3822,17 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   };
   if (control_room) {
     uint32_t stage_cap = std::min<uint32_t>(control_room, 65536u);
-    std::vector<uint8_t> guest_ctrl(stage_cap, 0);
-    uint32_t cwritten = control_to_guest(fd, msg, guest_ctrl.data(), stage_cap, &truncated, &received_fds);
-    if (cwritten && !copy_out(h.control, guest_ctrl.data(), cwritten)) {
+    alignas(8) uint8_t stack_guest_ctrl[256];
+    std::vector<uint8_t> heap_guest_ctrl;
+    uint8_t* guest_ctrl = stack_guest_ctrl;
+    if (stage_cap <= sizeof stack_guest_ctrl) {
+      memset(stack_guest_ctrl, 0, stage_cap);
+    } else {
+      heap_guest_ctrl.assign(stage_cap, 0);
+      guest_ctrl = heap_guest_ctrl.data();
+    }
+    uint32_t cwritten = control_to_guest(fd, msg, guest_ctrl, stage_cap, &truncated, &received_fds);
+    if (cwritten && !copy_out(h.control, guest_ctrl, cwritten)) {
       cleanup_received();
       return Sys::fail(d::EFAULT_);
     }
@@ -3809,15 +3840,226 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   } else {
     h.control_len = 0;
   }
-  h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
-            ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
-            ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u) |
-            (truncated ? 0x20u : 0u);
+  h.flags = darwin_msg_flags(msg.msg_flags, truncated);
   if (!copy_out(addr, &h, sizeof h)) {
     cleanup_received();
     return Sys::fail(d::EFAULT_);
   }
   return Sys::ok(r);
+}
+
+bool inet_datagram(int fd) {
+  int domain = 0, type = 0;
+  socklen_t n = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &n) != 0 ||
+      (domain != AF_INET && domain != AF_INET6))
+    return false;
+  n = sizeof type;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) == 0 && type == SOCK_DGRAM;
+}
+
+// Probe writability without storing bytes or disturbing copy-on-write snapshot protection.
+bool guest_range_writable(uint64_t dst, size_t n) {
+  if (!n) return true;
+  if (!vm::range_in_guest(dst, n)) return false;
+  if (memobj::first_protected(dst, n) < dst + n) return false;
+  return memobj::writable_range(dst, n);
+}
+
+// Batch eligible nonblocking Internet datagrams with recvmmsg/sendmmsg (no control
+// data, special fds, protected pages, unwritable outputs, or CarPlay/private-loopback
+// routing). Callers handle blocking receives' first packet outside this helper so later
+// buffers are rechecked for vm_copy protection right before the nonblocking batch.
+// Returns false when the caller should run the per-message socket_message() loop instead.
+bool try_socket_message_batch(int fd, uint64_t addr, uint64_t count, int flags, bool receive,
+                              Sys* out) {
+  if (count <= 1 || net_ctl_fd(fd) || is_icmp_v4_fd(fd) || is_icmp_v6_fd(fd) ||
+      !inet_datagram(fd))
+    return false;
+  if (pthread_cancel::use_cancel_syscall()) return false;
+  if (!receive && (lo_bound_port(fd) >= 0 || wifi::carplay_link() ||
+                   is_carplay_media_daemon(g_exe_path)))
+    return false;
+
+  constexpr uint64_t kSize = 56;
+  constexpr size_t kStackMsgs = 16;
+  DarwinMsgHeader stack_hdrs[kStackMsgs];
+  std::vector<DarwinMsgHeader> heap_hdrs;
+  DarwinMsgHeader* hdrs = stack_hdrs;
+  mmsghdr stack_msgs[kStackMsgs];
+  std::vector<mmsghdr> heap_msgs;
+  mmsghdr* msgs = stack_msgs;
+  sockaddr_storage stack_addrs[kStackMsgs]{};
+  std::vector<sockaddr_storage> heap_addrs;
+  sockaddr_storage* addrs = stack_addrs;
+  if (count <= kStackMsgs) {
+    memset(stack_msgs, 0, static_cast<size_t>(count) * sizeof(mmsghdr));
+  } else {
+    heap_hdrs.resize(static_cast<size_t>(count));
+    hdrs = heap_hdrs.data();
+    heap_msgs.resize(static_cast<size_t>(count));
+    msgs = heap_msgs.data();
+    heap_addrs.resize(static_cast<size_t>(count));
+    addrs = heap_addrs.data();
+  }
+
+  size_t total_iovs = 0;
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint64_t slot = addr + i * kSize;
+    if (!copy_in(&hdrs[i], slot, sizeof(DarwinMsgHeader))) return false;
+    const DarwinMsgHeader& h = hdrs[i];
+    if (h.count < 0 || h.count > 1024 || (h.control && h.control_len)) return false;
+    if (receive ? !guest_range_writable(slot, kSize)
+                : !guest_range_writable(slot + 48, sizeof(uint64_t)))
+      return false;
+    total_iovs += static_cast<size_t>(h.count);
+    if (total_iovs > 1024) return false;
+  }
+
+  constexpr size_t kStackIovs = 16;
+  iovec stack_iovs[kStackIovs];
+  std::vector<iovec> heap_iovs;
+  iovec* iovs = stack_iovs;
+  if (total_iovs > kStackIovs) {
+    heap_iovs.resize(total_iovs);
+    iovs = heap_iovs.data();
+  }
+
+  SocketSendMode send_mode{};
+  if (!receive) {
+    send_mode = prepare_socket_send(fd, flags, false);
+    // sendmmsg applies one flags mask to every entry; preserve XNU's
+    // MSG_DONTWAIT on entries after the first and prevent blocking if
+    // another thread clears O_NONBLOCK before the syscall runs.
+    if (!(send_mode.host_flags & MSG_DONTWAIT) && send_mode.may_block) return false;
+  } else if (!(flags & MSG_DONTWAIT)) {
+    const int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || !(fl & O_NONBLOCK)) return false;
+  }
+
+  size_t iov_off = 0;
+  size_t first_size = 0;
+  bool first_has_name = false;
+  for (uint64_t i = 0; i < count; ++i) {
+    const DarwinMsgHeader& h = hdrs[i];
+    iovec* cur_iov = h.count > 0 ? iovs + iov_off : nullptr;
+    if (h.count > 0) {
+      uint64_t iov_addr = reinterpret_cast<uint64_t>(h.iov);
+      if (!copy_in(cur_iov, iov_addr, static_cast<size_t>(h.count) * sizeof(iovec))) return false;
+      for (int32_t j = 0; j < h.count; ++j) {
+        uint64_t base = reinterpret_cast<uint64_t>(cur_iov[j].iov_base);
+        size_t len = cur_iov[j].iov_len;
+        if (len && !vm::range_in_guest(base, len)) return false;
+        if (receive && len && memobj::first_protected(base, len) < base + len) return false;
+        if (i == 0) first_size += len;
+      }
+      iov_off += static_cast<size_t>(h.count);
+    }
+    msghdr& m = msgs[i].msg_hdr;
+    m.msg_iov = cur_iov;
+    m.msg_iovlen = static_cast<size_t>(h.count);
+    if (h.name) {
+      if (receive) {
+        if (!guest_range_writable(h.name, std::min(h.name_len, kAddressMax))) return false;
+        m.msg_name = &addrs[i];
+        m.msg_namelen = sizeof(sockaddr_storage);
+      } else {
+        Address peer;
+        if (peer.read(h.name, h.name_len) != 0 || peer.dir >= 0 ||
+            peer.storage.ss_family == AF_UNIX)
+          return false;
+        if (peer.storage.ss_family == AF_INET) {
+          const auto& in = reinterpret_cast<const sockaddr_in&>(peer.storage);
+          if (ntohl(in.sin_addr.s_addr) == kLoopback && ntohs(in.sin_port) < kLoPrivileged)
+            return false;
+        }
+        if (i == 0) first_has_name = true;
+        addrs[i] = peer.storage;
+        m.msg_name = &addrs[i];
+        m.msg_namelen = peer.len;
+      }
+    }
+  }
+
+  if (!receive) {
+    const int sflags = send_mode.host_flags | MSG_DONTWAIT;
+    int r;
+    {
+      threads::BlockingGuard bg(false);
+      r = sendmmsg(fd, msgs, static_cast<unsigned int>(count), sflags);
+    }
+    if (r == 0) return false;
+    if (r < 0) {
+      if (!first_has_name && net_lo_reconnect(fd)) return false;
+      finish_socket_epipe(send_mode, r);
+      Address first_peer;
+      if (first_has_name) {
+        first_peer.storage = addrs[0];
+        first_peer.len = msgs[0].msg_hdr.msg_namelen;
+      }
+      *out = send_result(fd, first_peer, first_has_name, false, r, first_size);
+      return true;
+    }
+    uint64_t done = 0;
+    for (int i = 0; i < r; ++i) {
+      uint64_t datalen = msgs[i].msg_len;
+      if (!copy_out(addr + static_cast<uint64_t>(i) * kSize + 48, &datalen, sizeof datalen)) {
+        if (!done) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        break;
+      }
+      ++done;
+    }
+    *out = Sys::ok(done);
+    return true;
+  }
+
+  const int rflags = flags | MSG_DONTWAIT;
+  int r;
+  {
+    threads::BlockingGuard bg(false);
+    WaitingCall call(fd);
+    do {
+      r = recvmmsg(fd, msgs, static_cast<unsigned int>(count), rflags, nullptr);
+    } while (call.again(r));
+  }
+  if (r < 0) {
+    *out = Sys::fail(d::err(errno));
+    return true;
+  }
+  uint64_t done = 0;
+  for (int i = 0; i < r; ++i) {
+    DarwinMsgHeader& h = hdrs[i];
+    const msghdr& m = msgs[i].msg_hdr;
+    if (h.name) {
+      Address peer;
+      peer.storage = addrs[i];
+      peer.len = m.msg_namelen;
+      if (!peer.write(h.name, &h.name_len)) {
+        if (!done) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        break;
+      }
+    }
+    h.control_len = 0;
+    h.flags = darwin_msg_flags(m.msg_flags);
+    uint64_t datalen = msgs[i].msg_len;
+    uint64_t slot = addr + static_cast<uint64_t>(i) * kSize;
+    if (!copy_out(slot, &h, sizeof h) || !copy_out(slot + 48, &datalen, sizeof datalen)) {
+      if (!done) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      break;
+    }
+    ++done;
+  }
+  *out = Sys::ok(done);
+  return true;
 }
 
 Sys open_socket(int domain, int type, int protocol) {
@@ -6953,6 +7195,29 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       int flags = message_flags(a[3]);
       uint64_t done = 0;
+      if (receive && !(flags & MSG_DONTWAIT)) {
+        const int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+          // Wait for the first packet outside the batch path so later buffers are
+          // checked for vm_copy protection right before a nonblocking recvmmsg.
+          Sys r = socket_message(fd, a[1], flags, true);
+          if (r.err) {
+            *out = r;
+            return true;
+          }
+          if (!copy_out(a[1] + 48, &r.v0, sizeof r.v0)) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+          done = 1;
+          flags |= MSG_DONTWAIT;
+        }
+      }
+      if (done < count &&
+          try_socket_message_batch(fd, a[1] + done * kSize, count - done, flags, receive, out)) {
+        if (done) *out = Sys::ok(done + (out->err ? 0 : out->v0));
+        return true;
+      }
       for (; done < count; ++done) {
         uint64_t m = a[1] + done * kSize;
         Sys r = socket_message(fd, m, done ? (flags | MSG_DONTWAIT) : flags, receive);
