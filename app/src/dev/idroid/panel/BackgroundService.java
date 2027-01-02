@@ -84,11 +84,15 @@ public class BackgroundService extends Service {
                 && c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BACKGROUND_AUDIO, false);
     }
 
-    /** Takes over the link of a panel that leaves the screen. False: the caller ends it. */
-    static boolean keepAudio(AudioLink link) {
+    /**
+     * Takes over the link of a panel that stops. `recreated`: only for its activity to be made
+     * again (a new theme), which is not leaving. False: the caller ends it.
+     */
+    static boolean keepAudio(AudioLink link, boolean recreated) {
         BackgroundService s = running;
         if (s == null || !audioWanted(s)) return false;
         s.audio = link;
+        if (!recreated) link.left();
         link.listen(new AudioLink.Listener() {
             @Override public void onPlaying() { s.main.post(s::audioChanged); }
             // iOS does not know of Android's focus and would play on unheard.
@@ -100,10 +104,12 @@ public class BackgroundService extends Service {
         return true;
     }
 
-    /** The held link, for the panel that is back on the screen; null: there is none. */
+    /** The held link, for the panel that starts; null: there is none. */
     static AudioLink takeAudio() {
         BackgroundService s = running;
-        return s == null ? null : s.releaseAudio();
+        AudioLink link = s == null ? null : s.releaseAudio();
+        if (link != null) link.returned();
+        return link;
     }
 
     /** A sound setting changed while the panel is away (main thread). */

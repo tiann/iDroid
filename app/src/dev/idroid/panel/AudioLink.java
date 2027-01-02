@@ -97,7 +97,9 @@ final class AudioLink {
     // racing an in-flight request cannot leave a stopped activity holding focus.
     private boolean focusGranted;   // grant received, currently owns focus
     private boolean focusPending;   // DELAYED request awaiting a GAIN callback
-    private volatile boolean focusLostForBurst;  // permanent loss: no retry until the next burst
+    private volatile boolean focusLostForBurst;  // permanent loss: no retry until the next burst, or askAgain
+    private boolean away;  // the panel has left the screen, guarded by this
+    private volatile boolean askAgain;  // back on the screen: this burst's next sound asks for the lost focus
     private volatile boolean trackWantsFocus;  // a playback burst is active and needs focus
     private long nextFocusRetryMs;  // retry deadline for an outright FAILED request
 
@@ -144,8 +146,8 @@ final class AudioLink {
                     break;
                 case android.media.AudioManager.AUDIOFOCUS_LOSS:
                     // Permanent loss is NOT auto-restored. Unregister the request so a late
-                    // GAIN cannot resurrect it, stay muted for the rest of the burst, and
-                    // re-request only when a new burst starts.
+                    // GAIN cannot resurrect it, stay muted, and re-request only when a new
+                    // burst starts or, within this one, once the panel has left and is back.
                     focusLostForBurst = true;
                     releaseClaimLocked();
                     Listener l = listener;
@@ -171,6 +173,40 @@ final class AudioLink {
         if (l != null && trackWantsFocus && focusLostForBurst) l.onFocusLost();
     }
 
+    /** The panel leaves the screen, and not only for its activity to be made again. */
+    synchronized void left() {
+        away = true;
+        askAgain = false;
+    }
+
+    /**
+     * A panel has the link again. If it had left the screen, a sound that never paused, such as
+     * a game's, begins no new burst: it is to ask for the focus it lost for good, as a new
+     * link's would. An activity made again in view changes nothing.
+     */
+    synchronized void returned() {
+        if (away) askAgain = trackWantsFocus && focusLostForBurst;
+        away = false;
+    }
+
+    /** Not for the silence that iOS sends for a while after a pause: Android's music may be on. */
+    private void askAgainIfHeard(byte[] pcm, int length, int bits) {
+        if (!sounds(pcm, length, bits)) return;
+        synchronized (this) {  // with the request: the panel may be leaving
+            if (!askAgain) return;
+            askAgain = false;
+            requestFocus();
+        }
+    }
+
+    /** Whether a sample is above 16-bit PCM's last bit. A float mix may hold -0, or a filter's tail. */
+    static boolean sounds(byte[] pcm, int length, int bits) {
+        ByteBuffer b = ByteBuffer.wrap(pcm, 0, length).order(ByteOrder.LITTLE_ENDIAN);
+        while (b.hasRemaining())
+            if (bits == 32 ? Math.abs(b.getFloat()) > 1f / 32768 : Math.abs(b.getShort()) > 1) return true;
+        return false;
+    }
+
     /** Whether iOS is playing something that this device lets be heard. */
     boolean playing() {
         return trackWantsFocus && !focusLostForBurst;
@@ -179,6 +215,7 @@ final class AudioLink {
     private void setPlaying(boolean on) {
         if (trackWantsFocus == on) return;
         if (on) focusLostForBurst = false;  // a loss was the last burst's
+        askAgain = false;
         trackWantsFocus = on;
         Listener l = listener;
         if (l != null) l.onPlaying();
@@ -304,7 +341,7 @@ final class AudioLink {
             focusPending = delayed;  // DELAYED waits for a GAIN callback, does not retry
             setFocusGainLocked(granted ? 1f : 0f);
             // Retry only an outright FAILED request, never a DELAYED one (it has a
-            // callback) and never a permanent loss (wait for the next burst).
+            // callback) and never a permanent loss (wait for the next burst or askAgain).
             long retryAt = (!granted && !delayed)
                     ? android.os.SystemClock.elapsedRealtime() + FOCUS_RETRY_MS : 0;
             if (!granted && !delayed) {
@@ -409,8 +446,8 @@ final class AudioLink {
     private void abandonFocus() {
         if (audioManager == null) return;
         synchronized (this) {
-            // focusLostForBurst is deliberately kept: a permanent LOSS must last until a
-            // new burst calls requestFocus(), not be cleared by its drain's abandon.
+            // focusLostForBurst is deliberately kept: a permanent LOSS must last until
+            // requestFocus() is called for a new burst or askAgain, not be cleared by its drain's abandon.
             releaseClaimLocked();
             nextFocusRetryMs = 0;
         }
@@ -673,6 +710,7 @@ final class AudioLink {
                         latencyMs = clampSyncMs(halLatencyMs + (int) (written * 1000L / rate));
                         s.setSoTimeout(IDLE_MS);
                     } else {
+                        if (askAgain) askAgainIfHeard(buf, usable, bits);
                         int head = track.getPlaybackHeadPosition();
                         int delta = head - lastHead;
                         if (delta > 0) {

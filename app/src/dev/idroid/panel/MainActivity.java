@@ -2214,7 +2214,7 @@ public class MainActivity extends Activity {
             inputFocus(false);
         }
         if (volume != null) volume.stop();
-        if (sound != null && !(visible == self && BackgroundService.keepAudio(sound))) sound.stop();
+        if (sound != null && !(visible == self && BackgroundService.keepAudio(sound, isChangingConfigurations()))) sound.stop();
         if (panel != null && panel.guestLockPending()) {
             // A lock asked for above is still settling (a quick wake-and-leave): the
             // link must stay up to hear the power report and press if iOS finished
