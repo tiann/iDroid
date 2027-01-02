@@ -195,6 +195,16 @@ void share_after_fork();
 // are) does not count as one that makes the cache's kept pages dirty.
 bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = false);
 
+// Code written over the shared cache or put beside it is memory of this process's own, which
+// every fork copies the page tables of, for all the processes started from here. Before a
+// fork, once there is enough of it, settle_code puts the same bytes there from a memory file,
+// mapped privately: a fork copies nothing of that. The unchanged pages between two of the
+// same `text` range go along where they are few, so that a child finds its pages in a few
+// mappings instead of one each. The caller holds off write_code.
+void note_code(uint64_t addr, uint64_t len);  // executable memory made otherwise than by write_code
+void settle_code(const Range* text, int ntext);
+void forget_code();  // the cache is mapped anew
+
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write

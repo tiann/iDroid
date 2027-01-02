@@ -17,6 +17,10 @@
 #include "../../kernel/ipc.cpp"
 #include "../../kernel/mig.cpp"
 
+namespace idroid::isa_compat {
+void settle_code() {}
+}  // namespace idroid::isa_compat
+
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
 bool thread_ending() { return false; }

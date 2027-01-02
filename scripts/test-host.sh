@@ -29,6 +29,7 @@ PREBUILT_TESTS="
   displaygeometrytest
   displayreleasetest
   displayrelaytest
+  settlecodetest
   statusmemtest
   fsynctest
   gpuperftest
@@ -152,6 +153,7 @@ HOST_TESTS="
   vulkanshimtest
   gpuperftest
   memwarmtest
+  settlecodetest
   readaheadtest
   cputopotest
   startordertest
@@ -423,6 +425,7 @@ if [ -x "$CXX" ]; then
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test vmforktest     tests/host/vmforktest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test settlecodetest tests/host/settlecodetest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test forklocktest   -Wl,--wrap=_ZN6idroid4wifi12on_fd_closedEi,--wrap=_ZN6idroid8fileport11before_forkEv tests/host/forklocktest.cpp "$OBJ/fileport.o" "$OBJ/wifi.o" "$OBJ/bsd_net.o" "$OBJ/hostlink.o" "$OBJ/ipc.o" \
     "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o" "$OBJ/darwin.o" "$OBJ/commpage.o"
   link_test vmfixedclaimtest tests/host/vmfixedclaimtest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"

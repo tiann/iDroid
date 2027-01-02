@@ -39,6 +39,8 @@ void note_code(uint64_t lo, uint64_t hi);
 void forget(uint64_t addr, uint64_t len);
 // The address space starts anew (exec); and in a fork's child, whose images stay.
 void forget_all();
+// Before a fork, after before_fork: vm::settle_code, with no thread rewriting code.
+void settle_code();
 void reset_after_fork();
 
 }  // namespace idroid::isa_compat

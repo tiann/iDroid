@@ -67,6 +67,7 @@ namespace loader {
 void patch_pacga(uint64_t, uint32_t) {}
 bool is_pacga_branch(uint64_t, uint32_t) { return false; }
 void corecrypto_trap(uint64_t) {}
+void settle_code() {}
 }  // namespace loader
 
 namespace trap {

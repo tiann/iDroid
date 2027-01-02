@@ -41,6 +41,7 @@ void wake_timers() {}
 bool watch_network(int) { return false; }
 }
 namespace loader { void stop_cache_prefetch() {} }
+namespace isa_compat { void settle_code() {} }
 namespace mig { void before_fork() {} void after_fork(bool) {} }
 namespace path { const char* root() { return "/"; } void fork_child() {} }
 namespace sandbox { void before_fork() {} void after_fork(bool) {} }

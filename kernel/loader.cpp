@@ -756,6 +756,7 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
     return false;
   }
   vm::mark(tramp, tramp_len, true);
+  vm::note_code(tramp, tramp_len);
   return true;
 }
 
@@ -844,6 +845,7 @@ bool emit_host_reads(TSDSites& sites, uint32_t off) {
     return false;
   }
   vm::mark(addr, len, true);
+  vm::note_code(addr, len);
   g_ro_ranges[g_nro_ranges++] = {addr, addr + len};
   sites.swap(branches);
   return true;
@@ -1183,6 +1185,7 @@ void reserve_pacga_regions() {
       continue;
     }
     vm::mark(lo, kPacgaRegionBytes, true);
+    vm::note_code(lo, kPacgaRegionBytes);
     g_ro_ranges[g_nro_ranges++] = {lo, lo + kPacgaRegionBytes};
     pacga::Region& r = g_pacga_regions[g_npacga_regions++];
     r.lo = lo;
@@ -1231,15 +1234,17 @@ static const char* kept_dyld_path(const char* name, uint64_t& off);
 
 const char* cache_region_path(const char* name, uint64_t lo, uint64_t hi, uint64_t& off) {
   if (const char* dyld = kept_dyld_path(name, off)) return dyld;
-  if (strcmp(name, "/memfd:ikernel-tsd (deleted)") && strcmp(name, "/memfd:ikernel-tsd")) return name;
+  const bool code = !strncmp(name, "/memfd:ikernel-code", 19);  // vm::settle_code
+  if (!code && strcmp(name, "/memfd:ikernel-tsd (deleted)") && strcmp(name, "/memfd:ikernel-tsd")) return name;
   // Subcaches have the same layout in every guest process. A later
   // mprotect may have split a run, so use the queried VMA's start.
   for (int i = 0; i < g_nexec_maps; ++i) {
     const auto r = g_exec_maps[i];
-    if (lo < r.lo || hi > r.hi || off > lo - r.lo) continue;
+    if (lo < r.lo || hi > r.hi || (!code && off > lo - r.lo)) continue;
     off = g_exec_sources[i].file_off + (lo - r.lo);
     return g_exec_sources[i].host_path.c_str();
   }
+  if (code) return "";  // stubs beside the cache: no file of the guest's
   return name;
 }
 
@@ -1467,6 +1472,24 @@ void corecrypto_trap(uint64_t pc) {
   each_cache_code_section(g_corecrypto, [](uint64_t lo, uint64_t hi) { isa_compat::note_code(lo, hi); });
 }
 
+void settle_code() {
+  if (!g_cache_ready || g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
+  // (corecrypto checks its own bytes: they stay the cache's.)
+  vm::Range text[kMaxExecMaps + 1];
+  int n = 0;
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    const vm::Range r = g_exec_maps[i];
+    if (g_corecrypto.lo >= r.lo && g_corecrypto.hi <= r.hi && g_corecrypto.hi) {
+      text[n++] = {r.lo, vm::round_down(g_corecrypto.lo)};
+      text[n++] = {vm::round_up(g_corecrypto.hi), r.hi};
+    } else {
+      text[n++] = r;
+    }
+  }
+  vm::settle_code(text, n);
+  g_pacga_lock.clear(std::memory_order_release);
+}
+
 void patch_pacga(uint64_t site, uint32_t insn) {
   if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return;
   // A thread that finds another patching goes on trapping here until a later run.
@@ -1561,6 +1584,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
                                 : "another set of patches");
   vm::reset();
   vm::clear_ro_cache_dirty();
+  vm::forget_code();
   map_shared_cache(guest_dir);
 }
 

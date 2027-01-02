@@ -50,6 +50,7 @@ namespace vm {
 bool is_free(uint64_t addr, uint64_t len) {
   return room && !used && addr == stub && len == kPage;
 }
+void note_code(uint64_t, uint64_t) {}
 void mark(uint64_t addr, uint64_t len, bool in_use) {
   CHECK(is_free(addr, len) && in_use);
   used = true;

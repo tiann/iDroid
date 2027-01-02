@@ -23,6 +23,7 @@ void idroid::logf(const char*, ...) {}
 void idroid::fatal(const char*, ...) { std::abort(); }
 extern "C" void idroid_fast_svc_entry() {}
 void idroid::vm::mark(uint64_t, uint64_t, bool) {}
+void idroid::vm::note_code(uint64_t, uint64_t) {}
 bool idroid::vm::write_code(uint64_t, const void*, size_t, bool) { return false; }
 static char shm_path[256];
 const char* idroid::path::shm_dir() { return shm_path; }

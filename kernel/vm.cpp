@@ -10,12 +10,15 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <mutex>
 #include <new>
+#include <vector>
 
 #include "commpage.h"
 #include "identity.h"
@@ -934,6 +937,98 @@ int deallocate(uint64_t a, uint64_t size) {
   return 0;
 }
 
+namespace {
+bool pwrite_all(int fd, const uint8_t* buf, size_t len, uint64_t off) {
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pwrite(fd, buf + done, len - done, static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+constexpr int kMaxCodePages = 4096;
+constexpr uint64_t kBridgePages = (384 << 10) / kPage;
+constexpr int kSettlePages = 8;  // fewer do not pay for the mappings
+uint32_t g_code_pages[kMaxCodePages];
+std::atomic<int> g_ncode_pages{0};
+bool g_code_settles = true;
+}  // namespace
+
+void note_code(uint64_t addr, uint64_t len) {
+  if (addr < kSharedRegionBase || addr + len > kNestingStart) return;  // (settle_code looks closer)
+  for (uint64_t page = round_down(addr); page < addr + len; page += kPage) {
+    const int i = g_ncode_pages.load(std::memory_order_relaxed) < kMaxCodePages ? g_ncode_pages.fetch_add(1) : kMaxCodePages;
+    if (i < kMaxCodePages) g_code_pages[i] = static_cast<uint32_t>(page / kPage);
+  }
+}
+
+void forget_code() { g_ncode_pages.store(0); }
+
+void settle_code(const Range* text, int ntext) {
+  const int noted = std::min(g_ncode_pages.load(), kMaxCodePages);
+  if (noted < kSettlePages || !g_code_settles || ro_cache_dirty()) return;
+  std::sort(g_code_pages, g_code_pages + noted);
+  // Only what is kept with the cache is sure to be there still: not a plugin's code, say.
+  const auto end = std::remove_if(g_code_pages, std::unique(g_code_pages, g_code_pages + noted),
+                                  [](uint32_t page) { return !overlaps_ro_cache(page * kPage, kPage); });
+  const int n = static_cast<int>(end - g_code_pages);
+  g_ncode_pages.store(n);
+  if (n < kSettlePages) return;
+  // Each page at its address's place in the file: runs of them stay one mapping.
+  const uint64_t first = g_code_pages[0] * kPage;
+  const uint64_t size = (g_code_pages[n - 1] + uint64_t{1}) * kPage - first;
+  struct rlimit limit;  // (past the program's, a write would raise SIGXFSZ)
+  if (getrlimit(RLIMIT_FSIZE, &limit) || size > limit.rlim_cur) return;
+  const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-code", 1 /*MFD_CLOEXEC*/));
+  if (fd < 0) return;
+  static const uint8_t kZeros[4096] = {};
+  std::vector<Range> runs;
+  for (int i = 0; i < n; ++i) {
+    const uint64_t lo = g_code_pages[i] * kPage, hi = lo + kPage;
+    const auto joins = [&](uint64_t from) {
+      if (lo == from) return true;
+      if (lo - from > kBridgePages * kPage) return false;
+      for (int k = 0; k < ntext; ++k)
+        if (from > text[k].lo && from <= text[k].hi && hi <= text[k].hi) return true;
+      return false;
+    };
+    if (!runs.empty() && joins(runs.back().hi)) runs.back().hi = hi;
+    else runs.push_back({lo, hi});
+  }
+  bool ok = ftruncate(fd, static_cast<off_t>(size)) == 0;
+  for (const Range& r : runs)
+    for (uint64_t at = r.lo; ok && at < r.hi; at += sizeof kZeros) {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(at);
+      if (memcmp(bytes, kZeros, sizeof kZeros)) ok = pwrite_all(fd, bytes, sizeof kZeros, at - first);
+    }
+  // A host that lets no memory file be executed says so here, with everything still in place.
+  void* probe = ok ? mmap(nullptr, kPage, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+  if (probe == MAP_FAILED) {
+    g_code_settles = false;
+    close(fd);
+    return;
+  }
+  munmap(probe, kPage);
+  for (const auto& [lo, hi] : runs) {
+    const uint64_t len = hi - lo;
+    // In one step: other threads may be running in it.
+    if (mmap(reinterpret_cast<void*>(lo), len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd,
+             static_cast<off_t>(lo - first)) == MAP_FAILED)
+      fatal("map code at %#llx: %s", static_cast<unsigned long long>(lo), strerror(errno));
+    __builtin___clear_cache(reinterpret_cast<char*>(lo), reinterpret_cast<char*>(hi));
+  }
+  close(fd);
+  g_ncode_pages.store(0);
+  memobj::bump_maps_gen();
+  ILOG(kLoad, "shared cache: %d pages of rewritten code in a file (%zu runs)", n, runs.size());
+}
+
 bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
   memobj::prepare_write(page, len);
@@ -954,6 +1049,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
     }
   }
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
+  note_code(page, len);
   memobj::bump_maps_gen();
   return true;
 }
@@ -973,20 +1069,6 @@ int64_t monotonic_ns() {
   timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return ts.tv_sec * 1000000000ll + ts.tv_nsec;
-}
-
-bool pwrite_all(int fd, const uint8_t* buf, size_t len, uint64_t off) {
-  size_t done = 0;
-  while (done < len) {
-    ssize_t n = pwrite(fd, buf + done, len - done, static_cast<off_t>(off + done));
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    if (n == 0) return false;
-    done += static_cast<size_t>(n);
-  }
-  return true;
 }
 
 enum class ShareSource { kAlreadyShared, kPrivateAnon, kOther };

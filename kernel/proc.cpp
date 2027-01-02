@@ -53,6 +53,7 @@
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "ipc.h"
+#include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -98,6 +99,7 @@ bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   start_boost::begin(start_boost::kForkNs);
+  isa_compat::settle_code();
   loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();

@@ -56,6 +56,7 @@ bool is_pacga_branch(uint64_t site, uint32_t insn);
 // corecrypto code is noted for isa_compat to rewrite page by page like a program's. The
 // next exec keeps those pages, and puts the file's back for a program that runs the test.
 void corecrypto_trap(uint64_t pc);
+void settle_code();  // vm::settle_code, with no PACGA site being patched
 
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64

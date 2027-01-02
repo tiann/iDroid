@@ -536,6 +536,11 @@ void forget(uint64_t addr, uint64_t len) {
 
 void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
 
+void settle_code() {
+  Hold hold(g_ranges_lock);
+  loader::settle_code();
+}
+
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
