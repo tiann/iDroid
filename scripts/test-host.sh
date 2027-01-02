@@ -68,6 +68,9 @@ PREBUILT_TESTS="
   vulkanadapttest
   vulkanshimtest
   waittest
+  writegentest
+  purgeabletest
+  fpfsevicttest
   writenofollowtest
 "
 
@@ -93,6 +96,7 @@ HOST_TESTS="
   procstatparsetest
   backlighttest
   xattrtest
+  datalesstest
   pkgspawntest
   bundletest
   bluetoothtest
@@ -226,6 +230,9 @@ HOST_TESTS="
   disknodeopentest
   openbyidtest
   taskporttest
+  writegentest
+  purgeabletest
+  fpfsevicttest
 "
 
 have_prebuilt_tests() {
@@ -318,6 +325,9 @@ if [ -x "$CXX" ]; then
   link_syscall_test disknodeopentest -Wl,--wrap=_ZN6idroid5iokit9disk_nodeEPKcPbPj
   link_test sysvmsgtest    tests/host/sysvmsgtest.cpp "$OBJ/sysv_msg.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_syscall_test openbyidtest
+  link_syscall_test writegentest -Wl,--wrap=getxattr,--wrap=setxattr,--wrap=sync_file_range,--wrap=utimensat
+  link_syscall_test purgeabletest -Wl,--wrap=fstat,--wrap=sync_file_range,--wrap=utimensat
+  link_syscall_test fpfsevicttest -Wl,--wrap=getxattr,--wrap=removexattr,--wrap=fsync,--wrap=truncate
   link_syscall_test attributeeventtest -Wl,--wrap=fsetxattr,--wrap=removexattr
   link_test sysvsemtest    tests/host/sysvsemtest.cpp "$OBJ/sysv_sem.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test sysvshmtest    tests/host/sysvshmtest.cpp "$OBJ/sysv_shm.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
@@ -340,6 +350,7 @@ if [ -x "$CXX" ]; then
   link_test bsdifmibtest   tests/host/bsdifmibtest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test datalesstest   -Wl,--wrap=fstat,--wrap=lstat,--wrap=fgetxattr,--wrap=getxattr,--wrap=lgetxattr tests/host/datalesstest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test pkgspawntest  tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code -Wl,--wrap=open,--wrap=getpid tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
@@ -459,8 +470,8 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
-  link_test dirstatstest   -Wl,--wrap=stat,--wrap=lstat tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/codesign.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test dirstatstest   -Wl,--wrap=stat,--wrap=lstat tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/codesign.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test methodreplytest tests/host/methodreplytest.cpp
   link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workermasktest tests/host/workermasktest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
@@ -547,6 +558,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/datalesstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -I. -Ikernel \
+    -Wl,--wrap=fstat,--wrap=lstat,--wrap=fgetxattr,--wrap=getxattr,--wrap=lgetxattr \
+    tests/host/datalesstest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp -o build/host/datalesstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -920,14 +936,14 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/diskimagetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
+    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/codesign.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/diskimagetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/dirstatstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wl,--wrap=stat,--wrap=lstat tests/host/dirstatstest.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
+    -Wl,--wrap=stat,--wrap=lstat tests/host/dirstatstest.cpp kernel/bsd_fs.cpp kernel/codesign.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/dirstatstest
 fi

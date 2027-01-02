@@ -4,8 +4,10 @@
 // links, ownership and modes, times, extended attributes (host user.* attributes),
 // getattrlist, pipes, process groups and credentials.
 #include <climits>
+#include <optional>
 #include <vector>
 #include <poll.h>
+#include <signal.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -29,11 +31,13 @@
 #include <mutex>
 #include <new>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
 #include "cred.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "dataless.h"
 #include "diskimage.h"
 #include "download.h"
 #include "fsevents.h"
@@ -582,6 +586,9 @@ int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scr
     d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
   } else if (S_ISDIR(st.st_mode)) {
     if (depth > 64) return d::ELOOP_;
+    if (dataless::active() && dataless::has_marker(src, false)) {
+      if (int de = dataless::dir_enum_error()) return de;
+    }
     if (mkdir(dst, (st.st_mode & 07777) | 0700) != 0) return d::err(errno);
     if (copy_acl) {
       static_assert(sizeof scratch.value >= d::kAclMaxSize);
@@ -624,6 +631,10 @@ int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scr
   } else if (S_ISREG(st.st_mode)) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
+    if (dataless::pending_uncached(in)) {
+      close(in);
+      return d::EAGAIN_;
+    }
     if (!depth && download::importing(g_exe_path, src)) {
       if (int error = download::snapshot(in, st)) {
         close(in);
@@ -905,6 +916,52 @@ class AttrHold {
   shm::Lock *first_ = nullptr, *second_ = nullptr;
 };
 
+// How far a provider got with filling a placeholder (F_MOVEDATAEXTENTS), kept on the inode so
+// that it survives the provider: size is -1 until all bytes are there and on the disk. Only a
+// finished fill may lose its marker. The token tells a fill that another one replaced.
+constexpr char kFillKey[] = "user.idroid.fill";
+struct Fill { uint64_t token; int64_t size; };
+
+bool read_fill(const char* proc, Fill* fill) {
+  const ssize_t n = getxattr(proc, kFillKey, fill, sizeof *fill);
+  if (n == static_cast<ssize_t>(sizeof *fill)) return true;
+  if (n >= 0) errno = EIO;
+  return false;
+}
+
+// Under the inode's AttrHold.
+int drop_fill(const char* proc) {
+  return removexattr(proc, kFillKey) == 0 || errno == ENODATA || errno == ENOTSUP ? 0 : errno;
+}
+
+// The fault record's size is the one of the version the record was made for. The provider may
+// have fetched a newer one and does not rewrite the record first, so the fill's own size counts.
+// An empty file is complete only if the record says so, or if a source without bytes was moved.
+bool fill_complete(const char* proc, const struct stat& st, int64_t logical) {
+  Fill fill;
+  if (read_fill(proc, &fill)) return fill.size >= 0 && fill.size == st.st_size;
+  return errno == ENODATA && st.st_size == 0 && logical == 0;
+}
+
+// Takes the marker off a file whose contents are complete, or off a folder. A Linux errno:
+// ENODATA without a marker, EBUSY for a file that is not complete.
+int clear_fault(const char* proc, struct stat st) {
+  AttrHold lock(st);
+  if (stat(proc, &st)) return errno;
+  int64_t logical = 0;
+  if (int rc = dataless::inspect(proc, -1, true, logical)) return rc;
+  if (S_ISREG(st.st_mode) && !fill_complete(proc, st, logical)) {
+    logf("ikernel: dataless marker kept for %s (pid %d): %lld bytes there, record says %lld", g_exe_path,
+         proc::self_pid(), static_cast<long long>(st.st_size), static_cast<long long>(logical));
+    return EBUSY;
+  }
+  dataless::note_marker_removed();
+  const int e = removexattr(proc, dataless::key) == 0 ? 0 : errno;
+  dataless::note_marker_removed();
+  if (!e) drop_fill(proc);
+  return e;
+}
+
 size_t ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kInoCacheSize);
 }
@@ -989,6 +1046,365 @@ bool folds_names(const char* host_path, int fd, const struct stat& st, bool* kno
   return ok && (flags & FS_CASEFOLD_FL);
 }
 
+// ATTR_CMN_GEN_COUNT: a monotonic counter that advances when file contents change.
+// Queries compare size and mtime against the stored record in user.idroid.writegen.
+// Ordinary callers use matching records directly. Only the two provider entitlements
+// request writeback to catch repeated writes through a shared mapping.
+struct WriteGenRecord { int64_t seconds, size; uint32_t nanos, count; };
+static constexpr char kWriteGenKey[] = "user.idroid.writegen";
+
+static bool flush_for_generation() {
+  if (!g_exe_path[0]) return false;
+  char value[16]{};
+  return trap::entitlement(g_exe_path, "com.apple.private.vfs.dataless-manipulation", value, sizeof value) ||
+         trap::entitlement(g_exe_path, "com.apple.private.vfs.dataless-resolver", value, sizeof value);
+}
+
+// An ordinary query cannot tell whether a shared page is still writable.
+// Keep its fast path, but never let that sample authorize CHECK_GEN or eviction.
+constexpr uint32_t kUnverifiedTime = 1u << 31;
+static bool same_contents(const WriteGenRecord& r, const struct stat& st, bool ordinary = false) {
+  const uint32_t nanos = ordinary ? r.nanos & ~kUnverifiedTime : r.nanos;
+  return r.seconds == st.st_mtim.tv_sec && nanos == static_cast<uint32_t>(st.st_mtim.tv_nsec) &&
+         r.size == st.st_size;
+}
+
+static bool same_state(const struct stat& a, const struct stat& b) {
+  return a.st_size == b.st_size && a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+
+// Stored count for `proc`, or zero when never queried.
+static int read_write_generation(const char* proc, WriteGenRecord* r) {
+  const ssize_t n = getxattr(proc, kWriteGenKey, r, sizeof *r);
+  if (n < 0 && errno != ENODATA) return d::err(errno);
+  if (n >= 0 && (n != sizeof *r || !r->count)) return d::EIO_;
+  if (n < 0) *r = {};
+  return 0;
+}
+
+// Proves `kWriteGenKey` is absent when getxattr fails (e.g. EACCES on a write-only file).
+static bool has_no_write_generation(const char* proc) {
+  std::vector<char> names(65536);  // XATTR_LIST_MAX
+  const ssize_t n = listxattr(proc, names.data(), names.size());
+  if (n < 0) return errno == ENOTSUP;
+  for (const char *p = names.data(), *end = p + n; p < end; p += strlen(p) + 1)
+    if (!strcmp(p, kWriteGenKey)) return false;
+  return true;
+}
+
+// Host filesystem timestamps advance per kernel tick (~4-10 ms). Wait out the tick
+// before recording a settled timestamp so a later write cannot share the same mtime.
+static constexpr int64_t kWriteTick = 12'000'000;
+
+static int64_t write_tick_left(const struct stat& st) {
+  timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  if (now.tv_sec - st.st_mtim.tv_sec > 1 || st.st_mtim.tv_sec - now.tv_sec > 1) return 0;
+  const int64_t age = (now.tv_sec - st.st_mtim.tv_sec) * 1'000'000'000ll + now.tv_nsec - st.st_mtim.tv_nsec;
+  return age < 0 || age > kWriteTick ? 0 : kWriteTick - age + 1;
+}
+
+// Records pre-store ctime as guest crtime before setxattr moves Linux ctime (caller holds AttrHold).
+// Unsettled or same-tick states use UINT32_MAX nanos so the next query counts again.
+static int store_write_generation(const char* proc, const struct stat& st, uint32_t count,
+                                  bool settled = true, bool ordinary = false) {
+  // Never replace an existing birth time on a transient read error.
+  if (getxattr(proc, "user.idroid.crtime", nullptr, 0) < 0) {
+    if (errno != ENODATA) return d::err(errno);
+    if (int e = d::set_guest_crtime(proc, -1, st.st_ctim.tv_sec, st.st_ctim.tv_nsec, true)) return e;
+  }
+  uint32_t nanos = static_cast<uint32_t>(st.st_mtim.tv_nsec);
+  if (!settled || write_tick_left(st)) nanos = UINT32_MAX;
+  else if (ordinary && S_ISREG(st.st_mode)) nanos |= kUnverifiedTime;
+  const WriteGenRecord r{st.st_mtim.tv_sec, st.st_size, nanos, count};
+  return setxattr(proc, kWriteGenKey, &r, sizeof r, 0) ? d::err(errno) : 0;
+}
+
+// Always flushes via a fresh descriptor in an isolated fd table so we never drop the caller's
+// POSIX record locks and never consume a pending writeback error from the guest's open file.
+static bool clean_pages(int fd) {
+  constexpr unsigned kWhole = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
+  struct Request { int fd; char proc[40]; } request{fd, {}};
+  path::format_proc_self_fd(request.proc, sizeof request.proc, fd);
+  auto run = [](void* arg) -> int {
+    const auto& r = *static_cast<Request*>(arg);
+    close(r.fd ? 0 : 1);  // free a slot if the table is full
+    const int file = open(r.proc, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    return file < 0 || sync_file_range(file, 0, 0, kWhole) ? 1 : 0;
+  };
+  alignas(16) char stack[16384];
+  const int pid = proc::clone_helper(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+  shm::clear_tid_cache();
+  if (pid < 0) return false;
+  int status, result;
+  do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
+  return result >= 0 && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+static bool settled_state(int fd, struct stat& st) {
+  for (int left = 8; left; --left) {
+    struct stat before;
+    if (fstat(fd, &before)) return false;
+    if (const int64_t wait = write_tick_left(before)) {
+      timespec pause{0, static_cast<long>(wait)};
+      nanosleep(&pause, nullptr);
+      continue;
+    }
+    if (!clean_pages(fd) || fstat(fd, &st)) return false;
+    if (same_state(before, st)) return true;
+  }
+  return false;
+}
+
+// A provider must have asked for this generation before it can drop its bytes.
+static constexpr char kSeenKey[] = "user.idroid.seen";
+static constexpr char kPinnedKey[] = "user.com.apple.fileprovider.pinned#PX";
+
+// Storage is optional on a query. Never return an uncommitted count.
+// An unreadable record, on the other hand, might be protecting an edit.
+static int write_generation(int fd, uint32_t* out, struct stat& st) {
+  *out = 0;
+  if (fstat(fd, &st)) return d::err(errno);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  char proc[40];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  const bool flush = S_ISREG(st.st_mode) && flush_for_generation();
+  const bool provider = flush && d::g_ios_fpfs && dataless::caller_is_manipulator();
+  WriteGenRecord r;
+  auto read = [&] {
+    const int e = read_write_generation(proc, &r);
+    if (e && has_no_write_generation(proc)) { r = {}; return 0; }
+    return e;
+  };
+  if (!flush) {
+    if (int e = read()) return e;
+    if (r.count && same_contents(r, st, true)) {
+      *out = r.count;
+      return 0;
+    }
+  }
+  const bool clean = !flush || settled_state(fd, st);
+  for (int left = 8;; --left) {
+    if (left && !flush) {
+      if (const int64_t wait = write_tick_left(st)) {
+        timespec pause{0, static_cast<long>(wait)};
+        nanosleep(&pause, nullptr);
+      }
+    }
+    AttrHold hold(st);
+    const auto before = st;
+    if (fstat(fd, &st)) return d::err(errno);
+    if (!flush && left && write_tick_left(st)) continue;
+    if (int e = read()) return e;
+    const bool settled = clean && (!flush || same_state(before, st));
+    if (r.count && dataless::active() && dataless::has_marker(proc)) {
+      *out = r.count;
+      return 0;
+    }
+    if (!settled || !r.count || !same_contents(r, st, !flush)) {
+      if (!++r.count) r.count = 1;
+      if (store_write_generation(proc, st, r.count, settled, !flush)) return 0;
+    }
+    if (provider && settled && !dataless::has_marker(proc)) {
+      uint32_t seen = 0;
+      if (getxattr(proc, kSeenKey, &seen, sizeof seen) != sizeof seen || seen != r.count)
+        setxattr(proc, kSeenKey, &r.count, sizeof r.count, 0);
+    }
+    *out = r.count;
+    return 0;
+  }
+}
+
+// The APFS 'J' setters (68, 79, 111) and their flag masks follow the iOS
+// FileProvider calls in _fpfs_set_evictable, _fpfs_set_purgeable_non_evictable
+// and _fpfs_update_purgency. The getter layouts (71, 109, 123) follow the words
+// read by _fpfs_eviction_properties, _fpfs_get_purgeable_info and
+// _fpfs_t_fget_pristine_time. The on-disk record below is private to iDroid.
+static constexpr char kPurgeableKey[] = "user.idroid.purgeable";
+constexpr uint64_t kPurgeableFault = 0x100ull;
+constexpr uint64_t kPurgeableMark = 0x10000ull;
+constexpr uint64_t kPurgeableCheckGen = 0x20000ull;
+constexpr uint64_t kPurgeableUpdate = 0x400000ull;
+constexpr uint64_t kPurgeableStoredMask = 0x0001ffffull;
+struct PurgeableRecord {
+  uint64_t flags;
+  uint64_t syncroot;
+  uint64_t pristine_ns;
+  int64_t content_sec;
+  int64_t content_size;
+  uint32_t content_nsec;
+  uint32_t gen_count;
+  uint8_t residency;
+  uint8_t reserved[3];
+};
+
+
+// A mark is not permission to discard data. Never trust a fault mark
+// without the generation of the regular file that was marked.
+static bool read_purgeable(const char* proc, const struct stat& st, PurgeableRecord* out) {
+  PurgeableRecord pr{};
+  if (getxattr(proc, kPurgeableKey, &pr, sizeof pr) != sizeof pr || !(pr.flags & kPurgeableMark))
+    return false;
+  if (dataless::active() && dataless::has_marker(proc)) return false;
+  if (pr.gen_count) {
+    WriteGenRecord wg{};
+    if (read_write_generation(proc, &wg) || wg.count != pr.gen_count || !same_contents(wg, st))
+      return false;
+  } else if (S_ISREG(st.st_mode) && (pr.flags & kPurgeableFault)) {
+    return false;
+  }
+  if (out) *out = pr;
+  return true;
+}
+
+// A leased timestamp change temporarily invalidates the stored timestamp.
+// Read the stat and both records under the same lock, but never flush under it.
+static int query_purgeable(int fd, const struct stat& st, PurgeableRecord* out) {
+  *out = {};
+  char proc[40];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  for (bool flushed = false;; flushed = true) {
+    {
+      AttrHold hold(st);
+      struct stat now;
+      if (fstat(fd, &now)) return d::err(errno);
+      PurgeableRecord pr{};
+      if (!read_purgeable(proc, now, &pr)) return 0;
+      if (flushed || !S_ISREG(now.st_mode) || !pr.gen_count) {
+        *out = pr;
+        return 0;
+      }
+    }
+    if (!clean_pages(fd)) return d::EIO_;
+  }
+}
+
+static bool purgeable_flags(int fd, const struct stat& st) {
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return false;
+  PurgeableRecord pr{};
+  return !query_purgeable(fd, st, &pr) && (pr.flags & kPurgeableMark);
+}
+
+// FileProvider stages a decmpfs template before asking to evict a resident
+// file. Keep it private to the process. Publishing it would hide real bytes.
+struct PurgeRecord {
+  dev_t dev;
+  ino_t ino;
+  off_t size;
+  timespec mtime, ctime;
+  size_t length;
+  char bytes[3802];
+};
+static shm::Lock g_purge_lock;
+static PurgeRecord g_purge_records[8];
+static size_t g_purge_next;
+
+// The caller holds the inode's AttrHold. A rejected or superseded template
+// must never let a later purge reuse the previous one.
+static void stage_purge(const struct stat& st, const char* bytes = nullptr, size_t length = 0) {
+  shm::Hold hold(g_purge_lock);
+  PurgeRecord* slot = nullptr;
+  for (auto& r : g_purge_records) {
+    if (r.length && r.dev == st.st_dev && r.ino == st.st_ino) {
+      slot = &r;
+      slot->length = 0;
+      break;
+    }
+  }
+  if (!bytes || !length || length > sizeof PurgeRecord{}.bytes) return;
+  if (!slot) slot = &g_purge_records[g_purge_next++ % std::size(g_purge_records)];
+  *slot = {st.st_dev, st.st_ino, st.st_size, st.st_mtim, st.st_ctim, length, {}};
+  memcpy(slot->bytes, bytes, length);
+}
+
+static bool staged_purge(const struct stat& st, PurgeRecord& out) {
+  shm::Hold hold(g_purge_lock);
+  for (const auto& r : g_purge_records) {
+    if (!r.length || r.dev != st.st_dev || r.ino != st.st_ino) continue;
+    out = r;
+    return true;
+  }
+  return false;
+}
+
+// Writes an unsettled generation before updating times so a kill right after utimensat
+// cannot hide an edit behind a restored mtime. Fails without changing times if storing fails.
+static int set_times_counted(const char* proc, const timespec* ts, const struct stat& before,
+                             WriteGenRecord r, bool sure) {
+  const bool same = sure && same_contents(r, before);
+  const WriteGenRecord old = r;
+  if (!same && !++r.count) r.count = 1;
+  if (!same && d::g_ios_fpfs) stage_purge(before);
+  if (int e = store_write_generation(proc, before, r.count, false)) return e;
+  if (utimensat(AT_FDCWD, proc, ts, 0)) {
+    const int e = d::err(errno);
+    if (same) setxattr(proc, kWriteGenKey, &old, sizeof old, 0);
+    return e;
+  }
+  struct stat after;
+  if (sure && !stat(proc, &after) && after.st_size == before.st_size) {
+    if (same) {
+      // Wait out the tick while the lease is still held so utimes(NULL) / touch stays settled.
+      if (const int64_t wait = write_tick_left(after)) {
+        timespec pause{0, static_cast<long>(wait)};
+        nanosleep(&pause, nullptr);
+      }
+      if (stat(proc, &after) || after.st_size != before.st_size) return 0;
+    }
+    store_write_generation(proc, after, r.count);
+  }
+  return 0;
+}
+
+// Finish writeback before taking either the attribute stripe or the lease.
+// A count first created during this step cannot be treated as settled.
+static bool pre_flush_mtime(int held, const char* proc, const timespec* ts, const struct stat& st) {
+  if (!d::g_ios_write_gen || (ts && ts[1].tv_nsec == UTIME_OMIT) || !S_ISREG(st.st_mode)) return false;
+  WriteGenRecord r;
+  return !read_write_generation(proc, &r) && r.count && clean_pages(held);
+}
+
+// Under AttrHold. Only an unchanged regular file with a read lease can keep
+// its count. The helper has its own descriptor table to preserve POSIX locks.
+static int update_mtime_under_hold(int held, const char* proc, const timespec* ts, const struct stat& hint,
+                                   bool flushed) {
+  auto plain = [&] { return utimensat(AT_FDCWD, proc, ts, 0) ? d::err(errno) : 0; };
+  if (!d::g_ios_write_gen || (ts && ts[1].tv_nsec == UTIME_OMIT) ||
+      (!S_ISREG(hint.st_mode) && !S_ISDIR(hint.st_mode))) return plain();
+  WriteGenRecord r;
+  if (int e = read_write_generation(proc, &r)) return has_no_write_generation(proc) ? plain() : e;
+  if (!r.count) return plain();
+  if (S_ISDIR(hint.st_mode) || !flushed) return set_times_counted(proc, ts, hint, r, false);
+  struct Request {
+    int held;
+    const char* proc;
+    const timespec* ts;
+    WriteGenRecord r;
+    int err = 0;
+  } req{held, proc, ts, r};
+  auto run = [](void* arg) -> int {
+    auto& q = *static_cast<Request*>(arg);
+    close(q.held ? 0 : 1);
+    const int f = open(q.proc, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0 || fcntl(f, F_SETSIG, SIGURG) || fcntl(f, F_SETLEASE, F_RDLCK)) return 1;
+    fcntl(f, F_SETOWN, 0);
+    struct stat before;
+    if (fstat(f, &before)) return 1;
+    q.err = set_times_counted(q.proc, q.ts, before, q.r, true);
+    return 0;  // Exiting closes the private file and drops the lease.
+  };
+  alignas(16) char stack[16384];
+  const int pid = proc::clone_helper(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &req);
+  shm::clear_tid_cache();
+  if (pid >= 0) {
+    int status, result;
+    do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
+    if (result < 0 || !WIFEXITED(status)) return d::EIO_;
+    if (!WEXITSTATUS(status)) return req.err;
+  }
+  return set_times_counted(proc, ts, hint, r, false);
+}
+
 // Keep the final component's metadata only for this getattrlist(at) call.
 struct AttrLookup {
   struct stat st;
@@ -1034,10 +1450,12 @@ uint32_t user_access(const char* host_path, const char* guest_path, const struct
   }
   return static_cast<uint32_t>(granted);
 }
+int hold_file(int fd);
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, const AttrLookup* lookup = nullptr,
                    BulkDirectory* bulk = nullptr) {
+  const uint64_t epoch = dataless::epoch();
   if (!bulk && size && !vm::range_in_guest(buf, size)) return Sys::fail(d::EFAULT_);
   uint32_t single[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   if (!bulk && !copy_in(single, alist, sizeof single)) return Sys::fail(d::EFAULT_);
@@ -1051,18 +1469,43 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
        vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool dir_only = lookup && lookup->dir_only;
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
-  // A name can be replaced between stat and the document ID query. Pin
+  // A name can be replaced between stat and an ID or generation query. Pin
   // the same inode for both, including no-follow bulk directory entries.
   struct Pin {
     int fd = -1;
     ~Pin() { if (fd >= 0) close(fd); }
   } pin;
+  Mount mnt = mount_of(guest_path);
+  const bool want_wg = d::g_ios_write_gen && (common & 0x80000) && !strcmp(mnt.on, "/private/var");
+  const bool want_mark = d::g_ios_write_gen && (ext & kCmnExtFlags) && !strcmp(mnt.on, "/private/var");
+  bool can_wg = want_wg;
+  bool can_mark = want_mark;
   const char* locked_path = fd < 0 && d::tracks_documents() && (common & 0x100000) ? host_path : nullptr;
-  AttrHold order(locked_path, locked_path);
-  if (locked_path) {
+  std::optional<AttrHold> order;
+  if (locked_path) order.emplace(locked_path, locked_path);
+  if (locked_path || (fd < 0 && (want_wg || want_mark))) {
     pin.fd = open(host_path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
-    if (pin.fd < 0) return Sys::fail(d::err(errno));
-    fd = pin.fd;
+    if (pin.fd < 0) {
+      if (!locked_path && (errno == EMFILE || errno == ENFILE)) can_wg = can_mark = false;
+      else return Sys::fail(d::err(errno));
+    } else {
+      fd = pin.fd;
+    }
+  } else if (fd >= 0 && (want_wg || want_mark)) {
+    // Pin the open file description before any wait/flush so another thread closing and
+    // reusing the fd number cannot redirect write_generation to an unrelated file.
+    int h = hold_file(fd);
+    if (h < 0) {
+      if (errno == ENOENT || errno == EBADF) return Sys::fail(d::EBADF_);
+      can_wg = can_mark = false;
+    } else {
+      pin.fd = h;
+      fd = pin.fd;
+      char wg_guest[path::kMax];
+      const bool data_file = !fd_guest_path(pin.fd, wg_guest) && !strcmp(mount_of(wg_guest).on, "/private/var");
+      can_wg &= data_file;
+      can_mark &= data_file;
+    }
   }
   struct stat st;
   const char* name = strrchr(guest_path, '/');
@@ -1109,6 +1552,60 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool is_dir = S_ISDIR(st.st_mode);
   uint32_t rc = common & kCmnKnown, rv = vol & vol_known, rd = is_dir ? dir & kDirKnown : 0,
            rf = is_dir ? 0 : file & kFileKnown;
+  uint32_t ret_rc = rc;
+  const bool listed = bulk != nullptr;
+  const int32_t devid = joined_dev(mnt.fsid);  // one mount snapshot
+  // FSOPT_RETURN_REALDEV (bsd/sys/attr.h): return the physical mount's dev/fsid in
+  // ATTR_CMN_DEVID and ATTR_CMN_FSID (used by statfs_ext(STATFS_EXT_NOBLOCK)), while
+  // keeping inode-path cache entries indexed under the logical device.
+  const int32_t report_dev = (options & kFsoptReturnRealDev) ? mnt.fsid : devid;
+  bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
+  if (sealed_sys) {
+    mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+    d::whole_second_times(st);         // as stat reports them (darwin.h)
+  }
+  uint32_t flags = 0, document = 0, generation = 0;
+  if (d::tracks_documents() && (rc & 0x100000)) {
+    AttrHold hold(st);
+    if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
+  } else if (rc & 0x40000) {
+    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
+  }
+  int count_error = 0;
+  if (can_wg) {
+    order.reset();  // The pinned inode survives renames while we wait.
+    struct stat counted;
+    if (int e = write_generation(fd, &generation, counted)) {
+      if (!bulk) return Sys::fail(e);
+      // Keep the entry. Report its error when requested, else omit the count.
+      ret_rc &= ~0x80000u;
+      if (!(options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/)) rc &= ~0x80000u;
+      if (rc & 0x20000000u) count_error = e;
+    } else {
+      st.st_size = counted.st_size;
+      st.st_blocks = counted.st_blocks;
+      st.st_atim = counted.st_atim;
+      st.st_mtim = counted.st_mtim;
+      st.st_ctim = counted.st_ctim;
+    }
+  }
+  int64_t logical_size = st.st_size;
+  if (dataless::active() && !strcmp(mnt.on, "/private/var")) {
+    if (S_ISREG(st.st_mode) && ((rc & 0x40000) || (rf & 0x202))) {
+      if (int e = dataless::describe(host_path, fd, !nofollow, logical_size, flags)) return Sys::fail(d::err(e));
+      struct stat now;  // finished between the two lookups: as in do_stat
+      if (!(flags & 0x40000000u) && dataless::epoch() != epoch &&
+          !(fd >= 0 ? fstat(fd, &now) : nofollow ? lstat(host_path, &now) : stat(host_path, &now)) &&
+          now.st_ino == st.st_ino) {
+        logical_size = st.st_size = now.st_size;
+        st.st_blocks = now.st_blocks;
+        st.st_mtim = now.st_mtim;
+        st.st_ctim = now.st_ctim;
+      }
+    } else if (S_ISDIR(st.st_mode) && (rc & 0x40000)) {
+      if (int e = dataless::describe_dir(host_path, fd, !nofollow, flags)) return Sys::fail(d::err(e));
+    }
+  }
   // Size of the fixed part, to place variable data after it.
   uint32_t fixed = 4 + (returned ? 20 : 0);
   for (int b = 0; b < 31; ++b)
@@ -1158,31 +1655,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // the caller cannot tell from the returned set what is there (no returned set asked
   // for, or FSOPT_PACK_INVAL_ATTRS): otherwise it is neither packed nor reported, though
   // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
-  const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+  const bool error_packed = (rc & 0x20000000u) && (count_error || !returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
   if (returned) {
-    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, ext};
+    uint32_t set[5] = {(error_packed ? ret_rc : ret_rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, ext};
     o.put(set, 20);
   }
-  if (error_packed) o.put32(0);
-  const bool listed = bulk != nullptr;
-  Mount mnt = mount_of(guest_path);
-  const int32_t devid = joined_dev(mnt.fsid);  // one mount snapshot
-  // FSOPT_RETURN_REALDEV (bsd/sys/attr.h): return the physical mount's dev/fsid in
-  // ATTR_CMN_DEVID and ATTR_CMN_FSID (used by statfs_ext(STATFS_EXT_NOBLOCK)), while
-  // keeping inode-path cache entries indexed under the logical device.
-  const int32_t report_dev = (options & kFsoptReturnRealDev) ? mnt.fsid : devid;
-  bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
-  if (sealed_sys) {
-    mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-    d::whole_second_times(st);         // as stat reports them (darwin.h)
-  }
-  uint32_t flags = 0, document = 0;
-  if (d::tracks_documents() && (rc & 0x100000)) {
-    AttrHold hold(st);
-    if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
-  } else if (rc & 0x40000) {
-    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
-  }
+  if (error_packed) o.put32(count_error);
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   const uint64_t root_ino = (options & kFsoptReturnRealDev) ? 2 : mount_root_id(mnt);  // as volume_dev's real
@@ -1257,7 +1735,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(flags); break;
-      case 0x80000: o.put32(0); break;
+      case 0x80000: o.put32(generation); break;
       case 0x100000: o.put32(document); break;
       case 0x200000: o.put32(user_access(host_path, guest_path, st, mnt.flags)); break;
       case 0x400000: {  // ATTR_CMN_EXTENDED_SECURITY: the stored kauth_filesec, if any
@@ -1345,8 +1823,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                                       (d::g_ios_documents && !strcmp(mnt.on, "/private/var")))
                                          ? 0x80000u
                                          : 0u;
+          // iOS Data advertises VOL_CAP_FMT_WRITE_GENERATION_COUNT (0x100000).
+          const uint32_t write_gen = (d::g_ios_write_gen && !strcmp(mnt.on, "/private/var")) ? 0x100000u : 0u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
-                                    0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 | documents |
+                                    0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 | documents | write_gen |
                                     (joined ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/ : 0u) |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
@@ -1425,6 +1905,20 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x1: o.put32(1); break;
         case 0x2: {
           uint32_t n = 0;
+          if (dataless::active() && !strcmp(mnt.on, "/private/var") && !dataless::caller_is_manipulator()) {
+            int64_t hint = 0;
+            int rc_d = dataless::inspect(host_path, fd, !nofollow, hint);
+            if (rc_d != ENODATA) {
+              if (rc_d == 0 && hint > 0) {
+                uint64_t u = static_cast<uint64_t>(hint);
+                n = u > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(u);
+              } else {
+                n = 1;
+              }
+              o.put32(n);
+              break;
+            }
+          }
           if (DIR* dd = opendir(host_path)) {
             while (dirent* e = readdir(dd))
               if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
@@ -1445,7 +1939,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       if (!(rf & (1u << b))) continue;
       switch (1u << b) {
         case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
-        case 0x2: case 0x200: o.put64(static_cast<uint64_t>(st.st_size)); break;
+        case 0x2: case 0x200: o.put64(static_cast<uint64_t>(logical_size)); break;
         case 0x4: case 0x400: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
         case 0x8: case 0x10: o.put32(4096); break;
         case 0x20:  // ATTR_FILE_DEVTYPE
@@ -1483,7 +1977,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   // EF_*, each a promise about the file (no xattrs, shared blocks, ...): none is made. Every program
   // asks for its directory's as it starts, and complains to syslogd where there is no answer.
-  if (ext & kCmnExtFlags) o.put64(0);
+  if (ext & kCmnExtFlags) {
+    order.reset();
+    o.put64(can_mark && purgeable_flags(fd, st) ? 0x8ull : 0);  // EF_IS_PURGEABLE
+  }
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/))
     total = static_cast<uint32_t>(std::min<uint64_t>(size, UINT32_MAX));
@@ -1560,6 +2057,33 @@ bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
 constexpr uint32_t kCasBsdFlags = 0xc00c4114;
 struct CasBsdFlags { uint32_t expected, desired, actual; };
 
+// Only a provider may expose a completed file. The caller pins its inode.
+int remove_marker(int pin) {
+  char proc[64];
+  path::format_proc_self_fd(proc, sizeof proc, pin);
+  struct stat st{};
+  if (fstat(pin, &st)) return d::err(errno);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return d::ENOATTR_;
+  {
+    // Check and remove under the eviction lock. A new marker must never
+    // disappear between publishing it and dropping the resident bytes.
+    AttrHold hold(st);
+    if (!dataless::has_marker(proc)) {
+      if (!d::g_ios_fpfs) return d::ENOATTR_;
+      if (!removexattr(proc, dataless::key)) {
+        dataless::note_marker_removed();
+        return 0;
+      }
+      return errno == ENODATA || errno == ENOTSUP ? d::ENOATTR_ : d::err(errno);
+    }
+    if (!d::g_ios_fpfs || !dataless::caller_is_manipulator())
+      return S_ISREG(st.st_mode) ? d::EBUSY_ : d::EPERM_;
+  }
+  // clear_fault takes the same lock again and verifies the current fill.
+  const int rc = clear_fault(proc, st);
+  return !rc ? 0 : rc == ENODATA ? d::ENOATTR_ : rc == EIO ? d::EBUSY_ : d::err(rc);
+}
+
 Sys change_flags(int held, uint64_t arg, bool cas) {
   if (sandbox::fd_denied(held, true)) return Sys::fail(d::EPERM_);
   if (d::is_read_only_fd(held)) return Sys::fail(d::EROFS_);
@@ -1577,9 +2101,24 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
   }
   {
     AttrHold hold(st);
+    // Computed flags must match the value returned by stat. Store only
+    // mutable flags so removing the fault clears its derived bits.
+    int64_t logical;
+    bool fault = dataless::active() &&
+                 (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+                 dataless::lookup(file, -1, true, logical);
+    if (fault) {
+      if (cas && (flags.expected & dataless::flags) != dataless::flags) {
+        flags.actual = d::get_guest_flags(file, -1) | dataless::flags;
+        return copy_out(arg, &flags, sizeof flags) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      }
+      flags.expected &= ~dataless::flags;
+      flags.desired &= ~dataless::flags;
+    }
     int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
                                          flags.expected, flags.desired, &flags.actual)
                 : d::set_guest_flags(file, -1, flags.desired);
+    if (fault) flags.actual |= dataless::flags;
     if (e) return Sys::fail(e);
   }
   // Report the previous flags on both a match and a mismatch.
@@ -1791,6 +2330,14 @@ void event_created(const char* host) {
 Sys rename_files(const char* from, const char* to, unsigned flags, EventFile* before, EventFile* after) {
   if (holds_fold_mount(from) || holds_fold_mount(to)) return Sys::fail(d::EBUSY_);
   if (crosses_fold_mount(from, to)) return Sys::fail(d::EXDEV_);
+  // Prevent silent replacement of an unmaterialized dataless directory on Linux
+  // (where an empty directory target can be overwritten by rename). When fpfs is
+  // off after placeholders exist, also guard lingering dataless regular files.
+  // RENAME_EXCHANGE (2) swaps without destroying; RENAME_NOREPLACE (1) fails EEXIST.
+  if (dataless::active() && !(flags & 3u) && !dataless::caller_is_manipulator()) {
+    if (dataless::pending_dir_path(to)) return Sys::fail(d::ENOTEMPTY_);
+    if (!d::g_ios_fpfs && dataless::pending_reg_path(to)) return Sys::fail(d::EBUSY_);
+  }
   auto perform = [&] {
     struct stat over;
     bool over_lnk = !(flags & 3u) && g_symlink_modes &&
@@ -2027,12 +2574,17 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   new_mode &= 07777u;
   if (has_mode && new_mode == (st.st_mode & 07777u)) has_mode = false;
   if (has_mode && !owner) return Sys::fail(d::EACCES_);  // not EPERM: tests/abi/setattrlist.c
+  const bool flushed = !is_link && pre_flush_mtime(held, host_path, ts, st);
   AttrHold attr_hold(st);
   if (is_link) has_flags = false;
   // XNU's vnode_authattr requires ownership to replace a file's ACL (EPERM for others).
   if (has_acl && !owner) return Sys::fail(d::EPERM_);
   const uint32_t old_flags = is_link ? 0 : d::get_guest_flags(host_path, fd, follow);
   if (has_flags) {
+    int64_t logical;
+    if (dataless::active() &&
+        (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+        dataless::lookup(host_path, fd, follow, logical)) new_flags &= ~dataless::flags;
     if (new_flags == old_flags) has_flags = false;
     // The upper half (SF_*) is the superuser's.
     else if (!owner || (!root && ((new_flags ^ old_flags) & 0xffff0000u))) return Sys::fail(d::EPERM_);
@@ -2081,7 +2633,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
     if (int e = d::set_guest_acl(host_path, fd, follow, acl_data, acl_len)) return Sys::fail(e);
   }
   if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) {
-    if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
+    if (is_link) {
+      if (utimensat(AT_FDCWD, host_path, ts, 0) != 0) return Sys::fail(d::err(errno));
+    } else if (int e = update_mtime_under_hold(held, host_path, ts, before, flushed)) {
+      return Sys::fail(e);
+    }
   }
   // A symbolic link keeps no creation time here: Linux has no user.* xattrs on one, where
   // XNU keeps the link's own (tests/abi/deviations.txt). Its creation time stays the change
@@ -2199,11 +2755,20 @@ void reset_volume_uuid_cache_after_fork() {
   for (CachedVolUuid& e : g_vol_uuid_cache) e = {};
 }
 
+// Which file had a document ID when it was last seen. Only a hint: document_inode checks it.
+struct Documents {
+  static constexpr uint32_t kSlots = 1024;
+  shm::Lock lock;
+  struct { uint32_t id; uint64_t ino; } slots[kSlots];
+};
+static Documents* g_documents = nullptr;
+
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
   if (!g_symlink_modes) g_symlink_modes = shm::make<SymlinkModeTable>();
   if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
+  if (!g_documents && d::g_ios_documents) g_documents = shm::make<Documents>();
   d::g_read_only_folders = read_only_folders;
   d::g_on_attached_volume = on_attached_volume;
   d::g_set_symlink_mode = set_symlink_mode;
@@ -3487,6 +4052,60 @@ Sys named_sem_unlink(const char* nm) {
   return host(unlink(hp));
 }
 
+static int open_purgeable_target(int fd, uint64_t path_addr, uint64_t options, bool write_access,
+                                 int* out_pin, struct stat* out_st) {
+  *out_pin = -1;
+  if (fd >= 0) {
+    int p = hold_file(fd);
+    if (p < 0) return errno == ENOENT ? d::EBADF_ : d::err(errno);
+    if (sandbox::fd_denied(p, write_access)) { close(p); return d::EPERM_; }
+    if (fstat(p, out_st)) { int e = d::err(errno); close(p); return e; }
+    *out_pin = p;
+    return 0;
+  }
+  if (options & kFsoptRestrictedLookup) return d::ENOTSUP_;
+  char name[kDarwinPathMax], hp[path::kMax];
+  if (int e = copy_in_path(path_addr, name)) return e;
+  const bool no_links = (options & kFsoptNoFollowAny) != 0;
+  const bool dir_only = name[0] && name[strlen(name) - 1] == '/';
+  const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
+  if (int e = path::resolve(name, follow, hp, nullptr, nullptr, no_links)) return e;
+  if (sandbox::host_path_denied(hp, write_access)) return d::EPERM_;
+  int p = open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW | (dir_only ? O_DIRECTORY : 0));
+  if (p < 0) return d::err(errno);
+  if (fstat(p, out_st)) { int e = d::err(errno); close(p); return e; }
+  if (dir_only && !S_ISDIR(out_st->st_mode)) { close(p); return d::ENOTDIR_; }
+  *out_pin = p;
+  return 0;
+}
+
+// Serialize Keep Downloaded with the check and truncate in purge_file.
+// The operation stays on a pinned inode for paths, file descriptors and O_PATH.
+static Sys change_pin(int fd, uint64_t path_addr, uint64_t opts, bool remove,
+                      uint64_t value = 0, uint64_t size = 0, int flags = 0) {
+  if (size > 65536) return Sys::fail(d::E2BIG_);
+  std::vector<char> bytes(size);
+  if (size && !copy_in(bytes.data(), value, size)) return Sys::fail(d::EFAULT_);
+  struct Pin { int fd = -1; ~Pin() { if (fd >= 0) close(fd); } } pin;
+  struct stat st{};
+  if (int e = open_purgeable_target(fd, path_addr, opts & 1, true, &pin.fd, &st)) return Sys::fail(e);
+  if (d::is_read_only_fd(pin.fd)) return Sys::fail(d::EROFS_);
+  if (S_ISLNK(st.st_mode)) return Sys::fail(remove ? d::ENOATTR_ : d::EPERM_);
+  char proc[64];
+  path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+  AttributeEvent attr(remove ? fsevents::kXattrRemoved : fsevents::kXattrModified);
+  attr.remember(pin.fd, nullptr);
+  {
+    AttrHold hold(st);
+    int rc = remove ? removexattr(proc, kPinnedKey)
+                    : setxattr(proc, kPinnedKey, bytes.data(), bytes.size(), flags);
+    if (rc < 0 && (errno == ENODATA || (remove && errno == ENOTSUP))) return Sys::fail(d::ENOATTR_);
+    if (rc < 0) return host(rc);
+  }
+  attr.post(pin.fd, nullptr);
+  return Sys::ok();
+}
+
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
@@ -3599,6 +4218,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
+      if (dataless::pending_dir_path(hp) && !dataless::caller_is_manipulator()) {
+        *out = Sys::fail(d::ENOTEMPTY_);
+        return true;
+      }
       {
         const EventFile gone(fsevents::kDelete, hp);
         *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
@@ -3620,6 +4243,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
+      if (rmd && !(a[2] & d::AT_REMOVEDIR_DATALESS_) && dataless::pending_dir_path(hp) &&
+          !dataless::caller_is_manipulator()) {
+        *out = Sys::fail(d::ENOTEMPTY_);
+        return true;
+      }
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       EventFile gone(fsevents::kDelete);
       if (rmd) gone.look(hp);
@@ -3834,15 +4462,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_utimes: case B_futimes: {
-      struct timeval tv[2], *tp = nullptr;
+      struct timespec ts[2], *tp = nullptr;
       auto read_times = [&] {
         if (!a[1]) return true;
         // Darwin struct timeval has 64-bit tv_sec and 32-bit tv_usec followed by 4 bytes of padding.
         struct { int64_t sec; int32_t usec; int32_t pad; } dtv[2];
         if (!copy_in(dtv, a[1], sizeof dtv)) { *out = Sys::fail(d::EFAULT_); return false; }
-        tv[0] = {dtv[0].sec, dtv[0].usec};
-        tv[1] = {dtv[1].sec, dtv[1].usec};
-        tp = tv;
+        if (dtv[0].usec < 0 || dtv[0].usec >= 1000000 || dtv[1].usec < 0 || dtv[1].usec >= 1000000) {
+          *out = Sys::fail(d::EINVAL_);
+          return false;
+        }
+        ts[0] = {dtv[0].sec, static_cast<long>(dtv[0].usec) * 1000L};
+        ts[1] = {dtv[1].sec, static_cast<long>(dtv[1].usec) * 1000L};
+        tp = ts;
         return true;
       };
       // A modification time before the creation time takes the creation time back with it
@@ -3851,12 +4483,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // its /proc/self/fd/N name.
       int held;
       if (n == B_futimes) {
-        if (!read_times()) return true;
         int fd = static_cast<int>(a[0]);
         if (sandbox::fd_denied(fd, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
         held = hold_file(fd);
         if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
+        if (!read_times()) { close(held); return true; }
       } else {
         // XNU utimes() runs namei(path) before getutimes(times): a path that does not exist
         // fails with ENOENT without ever reading the user times pointer.
@@ -3873,9 +4505,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (fstat(held, &before) != 0) {
         *out = Sys::fail(d::err(errno));
       } else {
+        const bool flushed = pre_flush_mtime(held, name, tp, before);
         AttrHold attr_hold(before);
         fstat(held, &before);
-        *out = host(utimes(name, tp));
+        const int uerr = update_mtime_under_hold(held, name, tp, before, flushed);
+        *out = uerr ? Sys::fail(uerr) : Sys::ok();
         if (!out->err) d::lower_guest_crtime(name, -1, before.st_ctim);
       }
       close(held);
@@ -3894,6 +4528,29 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path,
              static_cast<int>(a[0]));
         *out = Sys::ok();
+        return true;
+      }
+      if (dataless::pending(static_cast<int>(a[0]))) {
+        *out = [&]() -> Sys {
+          if (!d::g_ios_fpfs || !dataless::caller_is_manipulator() || static_cast<off_t>(a[1]) != 0)
+            return Sys::fail(d::EBUSY_);
+          const int fd = static_cast<int>(a[0]);
+          const int mode = fcntl(fd, F_GETFL);
+          if (mode < 0 || (mode & O_PATH) || (mode & O_ACCMODE) == O_RDONLY) return Sys::fail(d::EBADF_);
+          struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } } pin{hold_file(fd)};
+          if (pin.fd < 0) return Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno));
+          struct stat st{};
+          if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+          if (!S_ISREG(st.st_mode)) return Sys::fail(d::EBUSY_);
+          char proc[64];
+          path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+          AttrHold hold(st);
+          // Keep the reset and token removal on one inode, even across dup2.
+          int64_t logical;
+          if (dataless::inspect(proc, -1, true, logical)) return Sys::fail(d::EBUSY_);
+          if (int e = drop_fill(proc)) return Sys::fail(d::err(e));
+          return host(truncate(proc, 0));
+        }();
         return true;
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
@@ -4307,6 +4964,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok(0);
         return true;
       }
+      if (dataless::pending_dir(dfd)) {
+        if (int de = dataless::dir_enum_error()) {
+          *out = Sys::fail(de);
+          return true;
+        }
+      }
       // XNU accepts bulk listings only with the required attributes and no volume
       // group; check the whole attrlist before reading entries, whose offset moves.
       uint32_t al[6];
@@ -4380,7 +5043,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if (r.err) {
             // A failed document lookup must not silently hide a file.
             // Return completed records first, then retry from this entry.
-            if (d::tracks_documents() && (al[1] & 0x100000) && r.err != d::ENOENT_) {
+            if (r.err != d::ENOENT_ && (dataless::active() || (d::tracks_documents() && (al[1] & 0x100000)))) {
               lseek(dfd, pos, SEEK_SET);
               *out = count ? Sys::ok(count) : r;
               return true;
@@ -4450,14 +5113,31 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
+      if (d::g_ios_write_gen &&
+          (!strcmp(nm, kSeenKey) || !strcmp(nm, kWriteGenKey) || !strcmp(nm, kPurgeableKey))) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      // Only a completed transfer can publish the fill record.
+      if (d::g_ios_documents && !strcmp(nm, kFillKey)) { *out = Sys::fail(d::EPERM_); return true; }
       // decmpfs's attribute, as on a file system without it (XNU: ENOTSUP): nothing here
       // decompresses a read. AppleFSCompression writes it first, before it truncates the file
       // and sets UF_COMPRESSED, so a refusal here leaves the file whole (pkgbuild's BOM).
-      if (!strcmp(raw_name, "com.apple.decmpfs")) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      // A provider may replace the record of a file that is a placeholder already.
+      if (!strcmp(raw_name, "com.apple.decmpfs")) {
+        *out = replace_fault(n == B_fsetxattr ? static_cast<int>(a[0]) : -1, a[0], a[2], a[3], a[5]);
+        return true;
+      }
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
       int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
+      if (d::g_ios_fpfs && !strcmp(nm, kPinnedKey)) {
+        const int fd = n == B_fsetxattr ? static_cast<int>(a[0]) : -1;
+        *out = n == B_fsetxattr && fd < 0 ? Sys::fail(d::EBADF_)
+                 : change_pin(fd, a[0], a[5], false, a[2], a[3], flags);
+        return true;
+      }
       AttributeEvent attr(fsevents::kXattrModified);
       int r;
       if (n == B_fsetxattr) {
@@ -4488,11 +5168,34 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
+      if (d::g_ios_write_gen &&
+          (!strcmp(nm, kSeenKey) || !strcmp(nm, kWriteGenKey) || !strcmp(nm, kPurgeableKey))) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      // Only a completed transfer can publish the fill record.
+      if (d::g_ios_documents && !strcmp(nm, kFillKey)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (d::g_ios_fpfs && !strcmp(nm, kPinnedKey)) {
+        const int fd = n == B_fremovexattr ? static_cast<int>(a[0]) : -1;
+        *out = n == B_fremovexattr && fd < 0 ? Sys::fail(d::EBADF_)
+                 : change_pin(fd, a[0], a[2], true);
+        return true;
+      }
       AttributeEvent attr(fsevents::kXattrRemoved);
       int r;
       if (n == B_fremovexattr) {
         if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        if (dataless::active() && !strcmp(nm, dataless::key)) {
+          int pin = hold_file(static_cast<int>(a[0]));
+          if (pin < 0) { *out = Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno)); return true; }
+          attr.remember(pin, nullptr);
+          const int err = remove_marker(pin);
+          if (!err) attr.post(pin, nullptr);
+          close(pin);
+          *out = err ? Sys::fail(err) : Sys::ok();
+          return true;
+        }
         attr.remember(static_cast<int>(a[0]), nullptr);
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
@@ -4503,6 +5206,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        if (dataless::active() && !strcmp(nm, dataless::key)) {
+          // Removing the only fault record from an empty backing file
+          // would publish an apparently complete empty document.
+          int pin = open(hp, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+          if (pin < 0) { *out = Sys::fail(d::err(errno)); return true; }
+          attr.remember(pin, nullptr);
+          const int err = remove_marker(pin);
+          if (!err) attr.post(pin, nullptr);
+          close(pin);
+          *out = err ? Sys::fail(err) : Sys::ok();
+          return true;
+        }
         attr.remember(-1, hp);
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
@@ -4712,6 +5427,441 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   }
 }
 
+static constexpr const char* kProviderRoots[] = {
+    "/private/var/mobile/Library/Mobile Documents/", "/private/var/mobile/Library/CloudStorage/"};
+
+// The general inode cache also follows moves out of provider folders.
+// Validate the actual name of the pin before accepting either kind of hit.
+static bool document_candidate(int fd, int32_t fsid, char* guest, struct stat& st, uint32_t& document) {
+  if (fd < 0 || fstat(fd, &st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return false;
+  AttrHold hold(st);
+  if (fd_guest_path(fd, guest) || mount_of(guest).fsid != fsid) return false;
+  for (const char* folder : kProviderRoots) {
+    if (strncmp(guest, folder, strlen(folder))) continue;
+    uint32_t flags = 0;
+    // Do not assign new IDs during a scan.
+    if (d::read_guest_flags(nullptr, fd, true, &flags, &document)) document = 0;
+    return true;
+  }
+  return false;
+}
+
+// Walk relative to each open directory. Never follow a replacement symlink.
+static bool find_document(int parent, const char* name, char* guest, int32_t fsid, uint32_t id,
+                          int depth, int* budget, uint64_t* ino) {
+  int dir_fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) return false;
+  DIR* dir = fdopendir(dir_fd);
+  if (!dir) { close(dir_fd); return false; }
+  bool found = false;
+  while (dirent* de = readdir(dir)) {
+    if (--*budget <= 0) break;
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    if (de->d_type != DT_REG && de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
+    struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } }
+        pin{openat(dir_fd, de->d_name, O_PATH | O_NOFOLLOW | O_CLOEXEC)};
+    struct stat st;
+    uint32_t document = 0;
+    if (!document_candidate(pin.fd, fsid, guest, st, document)) continue;
+    if (document && g_documents) {
+      shm::Hold h(g_documents->lock);
+      g_documents->slots[document % Documents::kSlots] = {document, st.st_ino};
+    }
+    if (document == id) {
+      record_inode_path(fsid, st.st_ino, guest);
+      *ino = st.st_ino;
+      found = true;
+      break;
+    }
+    if (S_ISDIR(st.st_mode) && depth < 32 &&
+        (found = find_document(pin.fd, ".", guest, fsid, id, depth + 1, budget, ino))) break;
+    if (*budget <= 0) break;
+  }
+  closedir(dir);
+  return found;
+}
+
+[[gnu::noinline]] static bool document_inode(int32_t fsid, uint32_t id, uint64_t* ino) {
+  if (!id) return false;
+  char host[path::kMax], guest[path::kMax];
+  uint64_t seen = 0;
+  if (g_documents) {
+    shm::Hold h(g_documents->lock);
+    const auto& slot = g_documents->slots[id % Documents::kSlots];
+    if (slot.id == id) seen = slot.ino;
+  }
+  if (seen && lookup_inode_path(fsid, seen, guest, sizeof guest) && !path::resolve(guest, false, host)) {
+    int fd = open(host, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    uint32_t document = 0;
+    bool match = document_candidate(fd, fsid, guest, st, document) && st.st_ino == seen && document == id;
+    if (fd >= 0) close(fd);
+    if (match) {
+      *ino = seen;
+      return true;
+    }
+  }
+  int budget = 1 << 16;
+  for (const char* folder : kProviderRoots) {
+    if (budget <= 0) break;
+    if (path::resolve(folder, true, host) || !identity_matches(fsid, host)) continue;
+    if (find_document(AT_FDCWD, host, guest, fsid, id, 0, &budget, ino)) return true;
+  }
+  return false;
+}
+
+static Sys set_purgeable_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options) {
+  if (!data) return Sys::fail(d::EINVAL_);
+  uint64_t in_flags = 0, syncroot = 0;
+  if (req == 0xc0184a4fu) {
+    uint64_t args[3]{};
+    if (!copy_in(args, data, sizeof args)) return Sys::fail(d::EFAULT_);
+    in_flags = args[0];
+    syncroot = args[1];
+    if (!flush_for_generation()) return Sys::fail(d::EPERM_);
+  } else if (req == 0xc0084a44u) {
+    if (!copy_in(&in_flags, data, sizeof in_flags)) return Sys::fail(d::EFAULT_);
+  } else {
+    uint64_t args[6]{};
+    if (!copy_in(args, data, sizeof args)) return Sys::fail(d::EFAULT_);
+    in_flags = args[0];
+  }
+  if ((in_flags & kPurgeableFault) && !flush_for_generation()) return Sys::fail(d::EPERM_);
+
+  struct Pin { int fd = -1; ~Pin() { if (fd >= 0) close(fd); } } pin;
+  struct stat st{};
+  if (int e = open_purgeable_target(fd, path_addr, options, true, &pin.fd, &st)) return Sys::fail(e);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTSUP_);
+  char proc[64], guest[path::kMax];
+  path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+  if (fd_guest_path(pin.fd, guest) || strcmp(mount_of(guest).on, "/private/var"))
+    return Sys::fail(d::ENOTSUP_);
+  if (d::is_read_only_fd(pin.fd)) return Sys::fail(d::EROFS_);
+  struct stat owner = st;
+  d::apply_guest_mode(owner, proc, -1, true);
+  if (proc::cred().euid && proc::cred().euid != owner.st_uid) return Sys::fail(d::EPERM_);
+
+  if (in_flags == 0) {
+    AttrHold hold(st);
+    struct stat now{};
+    if (fstat(pin.fd, &now)) return Sys::fail(d::err(errno));
+    PurgeableRecord old_pr{};
+    if (read_purgeable(proc, now, &old_pr) &&
+        (old_pr.flags & kPurgeableFault) && !flush_for_generation())
+      return Sys::fail(d::EPERM_);
+    if (removexattr(proc, kPurgeableKey) && errno != ENODATA) return Sys::fail(d::err(errno));
+    if (d::g_ios_fpfs) stage_purge(st);
+    if (req == 0xc0084a44u) {
+      uint64_t zero = 0;
+      if (!copy_out(data, &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
+    }
+    return Sys::ok();
+  }
+
+  if (dataless::active() && dataless::has_marker(proc)) return Sys::fail(d::ENOTSUP_);
+  if (!(in_flags & kPurgeableMark)) return Sys::fail(d::EINVAL_);
+  const bool is_fault = (in_flags & kPurgeableFault) != 0;
+  const bool check_gen = (in_flags & kPurgeableCheckGen) != 0;
+  const bool is_update = (in_flags & kPurgeableUpdate) != 0;
+  const uint32_t want_gen = static_cast<uint32_t>(in_flags >> 32);
+
+  // Wait outside the inode lock. A writer can still race the acquisition.
+  const bool track = check_gen || ((is_fault || is_update) && S_ISREG(st.st_mode));
+  struct stat settled{};
+  if (track && S_ISREG(st.st_mode) && !settled_state(pin.fd, settled))
+    return Sys::fail(d::EBUSY_);
+
+  AttrHold hold(st);
+  struct stat now{};
+  if (fstat(pin.fd, &now)) return Sys::fail(d::err(errno));
+  if (dataless::active() && dataless::has_marker(proc)) return Sys::fail(d::ENOTSUP_);
+  if (track && S_ISREG(now.st_mode) && !same_state(settled, now))
+    return Sys::fail(d::EBUSY_);
+
+  PurgeableRecord old_pr{};
+  const bool had_valid = read_purgeable(proc, now, &old_pr);
+  if (had_valid && (old_pr.flags & kPurgeableFault) && !flush_for_generation())
+    return Sys::fail(d::EPERM_);
+  // Urgency-only updates (_fpfs_update_purgency, 0x400000) must not resurrect cleared state.
+  if (is_update && (!had_valid || !(old_pr.flags & kPurgeableFault)))
+    return Sys::fail(d::ENOTSUP_);
+
+  uint32_t rec_gen = 0;
+  if (track) {
+    WriteGenRecord wg{};
+    if (int e = read_write_generation(proc, &wg)) return Sys::fail(e);
+    const bool match = wg.count && same_contents(wg, now);
+    if (check_gen && (!match || wg.count != want_gen)) return Sys::fail(d::EBUSY_);
+    if (!match) {
+      if (!++wg.count) wg.count = 1;
+      if (int e = store_write_generation(proc, now, wg.count)) return Sys::fail(e);
+    }
+    rec_gen = wg.count;
+  }
+
+  PurgeableRecord rec{};
+  if (is_update) {
+    constexpr uint64_t urgency = 0x8e00ull;
+    rec = old_pr;
+    rec.flags = (rec.flags & ~urgency) | (in_flags & urgency);
+  } else {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    rec.flags = in_flags & kPurgeableStoredMask;
+    rec.syncroot = syncroot;
+    rec.pristine_ns = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + ts.tv_nsec;
+    rec.content_sec = now.st_mtim.tv_sec;
+    rec.content_size = now.st_size;
+    rec.content_nsec = static_cast<uint32_t>(now.st_mtim.tv_nsec);
+    rec.gen_count = rec_gen;
+    rec.residency = static_cast<uint8_t>((in_flags >> 28) & 0xfu);
+  }
+  if (setxattr(proc, kPurgeableKey, &rec, sizeof rec, 0)) return Sys::fail(d::err(errno));
+  if (req == 0xc0084a44u && !copy_out(data, &rec.flags, sizeof rec.flags)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+static Sys get_purgeable_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options) {
+  if (!data) return Sys::fail(d::EINVAL_);
+  PurgeableRecord pr{};
+  bool valid = false;
+  struct Pin { int fd = -1; ~Pin() { if (fd >= 0) close(fd); } } pin;
+  struct stat st{};
+  if (int e = open_purgeable_target(fd, path_addr, options, false, &pin.fd, &st)) return Sys::fail(e);
+  char guest[path::kMax];
+  if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+      !fd_guest_path(pin.fd, guest) && !strcmp(mount_of(guest).on, "/private/var")) {
+    if (int e = query_purgeable(pin.fd, st, &pr)) return Sys::fail(e);
+    valid = (pr.flags & kPurgeableMark) != 0;
+  }
+  if (req == 0x40084a47u) {
+    uint64_t out_flags = valid ? pr.flags : 0;
+    return copy_out(data, &out_flags, sizeof out_flags) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  }
+  if (req == 0x40304a6du) {
+    uint64_t out_ext[6]{};
+    if (valid) {
+      out_ext[0] = pr.flags;
+      out_ext[2] = pr.pristine_ns;
+      out_ext[3] = pr.gen_count;
+      out_ext[4] = pr.syncroot;
+    }
+    return copy_out(data, out_ext, sizeof out_ext) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  }
+  uint64_t out_info[2]{};
+  if (valid && (pr.flags & kPurgeableFault)) {
+    out_info[0] = (1ull << 48) | (static_cast<uint64_t>(pr.residency & 0xfu) << 50);
+    out_info[1] = pr.pristine_ns;
+  }
+  return copy_out(data, out_info, sizeof out_info) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+// Only a provider can update the record of an existing placeholder.
+Sys replace_fault(int fd, uint64_t path_addr, uint64_t value, uint64_t length, uint64_t options) {
+  constexpr uint64_t kNoFollow = 1, kCreate = 2;
+  if (!d::g_ios_fpfs || !dataless::active() || (options & kCreate) || !dataless::caller_is_manipulator())
+    return Sys::fail(d::ENOTSUP_);
+  char bytes[3802];
+  if (length < 20 || length > sizeof bytes) return Sys::fail(d::EINVAL_);
+  if (!copy_in(bytes, value, length)) return Sys::fail(d::EFAULT_);
+  int64_t logical;
+  if (!dataless::decode(bytes, length, logical)) return Sys::fail(d::ENOTSUP_);
+  struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } } pin{-1};
+  if (fd >= 0) {
+    pin.fd = hold_file(fd);
+    if (pin.fd < 0) return Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno));
+    if (sandbox::fd_denied(pin.fd, true)) return Sys::fail(d::EPERM_);
+  } else {
+    char gpath[path::kMax], hp[path::kMax];
+    int e = copy_in_path(path_addr, gpath);
+    if (e || (e = path::resolve(gpath, !(options & kNoFollow), hp))) return Sys::fail(e);
+    if (sandbox::host_path_denied(hp, true)) return Sys::fail(d::EPERM_);
+    pin.fd = open(hp, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (pin.fd < 0) return Sys::fail(d::err(errno));
+  }
+  if (d::is_read_only_fd(pin.fd)) return Sys::fail(d::EROFS_);
+  char proc[64];
+  path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+  struct stat st{};
+  if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+  const bool is_dir = S_ISDIR(st.st_mode);
+  if (!S_ISREG(st.st_mode) && !is_dir) return Sys::fail(d::ENOTSUP_);
+  d::apply_guest_mode(st, proc, -1, true);
+  if (proc::cred().euid && proc::cred().euid != st.st_uid) return Sys::fail(d::EPERM_);
+  struct stat ready{};
+  const bool stable = fd >= 0 && !is_dir && !options && !dataless::has_marker(proc) &&
+                      settled_state(pin.fd, ready);
+  AttrHold lock(st);
+  if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+  const ssize_t existing = getxattr(proc, dataless::key, nullptr, 0);
+  if (existing < 0) {
+    if (errno != ENODATA) return Sys::fail(d::err(errno));
+    if (!is_dir) stage_purge(st);
+    // After clearing the marker a provider sends the file's metadata again.
+    // Accept a matching template without marking the resident file as absent.
+    if (fd >= 0 && options == 0 && (is_dir || st.st_size == logical)) {
+      if (stable && same_state(ready, st)) stage_purge(st, bytes, length);
+      return Sys::ok();
+    }
+    return Sys::fail(d::ENOTSUP_);
+  }
+  // The bytes of a download that did not finish belong to the old record: they go first, and a
+  // fill that is still running loses its token. The marker is there throughout.
+  if (!is_dir) {
+    int64_t previous;
+    if (int e = dataless::inspect(proc, -1, true, previous)) return Sys::fail(d::err(e));
+    if (int e = drop_fill(proc)) return Sys::fail(d::err(e));
+    if (st.st_size && truncate(proc, 0)) return Sys::fail(d::err(errno));
+  }
+  if (setxattr(proc, dataless::key, bytes, length, XATTR_REPLACE))
+    return Sys::fail(errno == ENODATA ? d::ENOTSUP_ : d::err(errno));
+  dataless::note_marker_created(fd, is_dir);
+  return Sys::ok();
+}
+
+// FileProvider 24B156, ffsctl 0xc0204a5f. Input flags at 0, bytes freed at 0x18.
+// A private descriptor table keeps the lease and commit on one description.
+// It also avoids closing a guest descriptor and losing the caller's POSIX locks.
+// The parent holds the open and attribute locks while this helper runs.
+struct Purge {
+  int fd;
+  const PurgeRecord& record;
+  uint64_t freed = 0;
+  bool discard = false;
+
+  int run() {
+    char proc[64];
+    path::format_proc_self_fd(proc, sizeof proc, fd);
+    struct stat now{};
+    if (fstat(fd, &now)) return d::err(errno);
+    if (now.st_dev != record.dev || now.st_ino != record.ino) return d::EBADF_;
+    struct Lease {
+      int fd, sig, owner;
+      bool held = false;
+      explicit Lease(int f) : fd(f), sig(fcntl(f, F_GETSIG)), owner(fcntl(f, F_GETOWN)) {}
+      int acquire() {
+        if (sig < 0 || fcntl(fd, F_SETSIG, SIGURG)) return d::ENOTSUP_;
+        if (fcntl(fd, F_SETLEASE, F_WRLCK)) return errno == EAGAIN ? d::EBUSY_ : d::ENOTSUP_;
+        held = true;
+        return fcntl(fd, F_SETOWN, 0) ? d::ENOTSUP_ : 0;
+      }
+      bool end() {
+        if (held && fcntl(fd, F_SETLEASE, F_UNLCK)) return false;
+        if (held) fcntl(fd, F_SETOWN, owner);
+        if (sig >= 0) fcntl(fd, F_SETSIG, sig);
+        held = false;
+        sig = -1;
+        return true;
+      }
+      ~Lease() { end(); }
+    } lease(fd);
+    if (int e = lease.acquire()) return e;
+    if (fstat(fd, &now)) return d::err(errno);
+    auto same = [](const timespec& a, const timespec& b) {
+      return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+    };
+    discard = true;
+    if (now.st_nlink != 1 || now.st_size != record.size ||
+        !same(now.st_mtim, record.mtime) || !same(now.st_ctim, record.ctime)) return d::EBUSY_;
+    WriteGenRecord count{};
+    if (int e = read_write_generation(proc, &count)) return e;
+    PurgeableRecord mark{};
+    uint32_t seen = 0;
+    if (!count.count || !same_contents(count, now) || !read_purgeable(proc, now, &mark) ||
+        !(mark.flags & kPurgeableFault) || mark.gen_count != count.count ||
+        getxattr(proc, kSeenKey, &seen, sizeof seen) != sizeof seen || seen != count.count)
+      return d::EBUSY_;
+
+    // Keep Downloaded. Only absence and explicit false authorize eviction.
+    char pin;
+    const ssize_t n = getxattr(proc, kPinnedKey, &pin, sizeof pin);
+    if (n < 0 ? errno != ENODATA : n != 1 || (pin != 0 && pin != '0')) return d::EBUSY_;
+    if (int e = drop_fill(proc)) return d::err(e);
+    if (setxattr(proc, dataless::key, record.bytes, record.length, XATTR_CREATE))
+      return errno == EEXIST ? d::EBUSY_ : d::err(errno);
+    dataless::note_marker_created(fd);
+    // Persist the marker before dropping any bytes. Recheck a writer sharing
+    // this same description, which the lease alone cannot rule out.
+    struct stat last{};
+    int error = fsync(fd) ? errno : 0;
+    if (!error && (fstat(fd, &last) || !same_state(last, now) || last.st_nlink != 1 ||
+                   fcntl(fd, F_GETLEASE) != F_WRLCK)) error = EBUSY;
+    if (!lease.end()) error = EBUSY;
+    const bool cut = !error;
+    if (cut && truncate(proc, 0)) error = errno;
+    struct stat after{};
+    if (error) {
+      // A failed truncate can already have changed the length. Keep the
+      // marker unless the original contents are still present.
+      if (!cut || (!fstat(fd, &after) && after.st_size == now.st_size)) {
+        dataless::note_marker_removed();
+        removexattr(proc, dataless::key);
+        dataless::note_marker_removed();
+      }
+      return d::err(error);
+    }
+    removexattr(proc, kPurgeableKey);
+    const timespec times[2] = {{0, UTIME_OMIT}, now.st_mtim};
+    utimensat(AT_FDCWD, proc, times, 0);
+    if (!fstat(fd, &after)) store_write_generation(proc, after, count.count);
+    freed = static_cast<uint64_t>(now.st_blocks) * 512;
+    return 0;
+  }
+};
+
+static Sys purge_file(int fd, uint64_t data) {
+  uint32_t args[8];
+  if (!d::g_ios_fpfs || !dataless::active() || !g_open_mode_lock) return Sys::fail(d::ENOTSUP_);
+  if (!copy_in(args, data, sizeof args)) return Sys::fail(d::EFAULT_);
+  if (args[0]) return Sys::fail(d::EINVAL_);
+  if (!dataless::caller_is_manipulator()) return Sys::fail(d::EPERM_);
+  if (!copy_out(data, args, sizeof args)) return Sys::fail(d::EFAULT_);
+  struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } } pin{hold_file(fd)};
+  if (pin.fd < 0) return Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno));
+  if (sandbox::fd_denied(pin.fd, true)) return Sys::fail(d::EPERM_);
+  if (d::is_read_only_fd(pin.fd)) return Sys::fail(d::EROFS_);
+  char proc[64], guest[path::kMax];
+  path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+  struct stat st{};
+  if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+  if (!S_ISREG(st.st_mode) || fd_guest_path(pin.fd, guest) || strcmp(mount_of(guest).on, "/private/var"))
+    return Sys::fail(d::ENOTSUP_);
+  if (st.st_nlink != 1) return Sys::fail(d::err(EMLINK));
+  // A later boot with the switch off must still see that placeholders exist.
+  if (!dataless::g_stamp_written.load(std::memory_order_acquire) &&
+      !dataless::ensure_stamp(dataless::g_stamp_path)) return Sys::fail(d::err(errno));
+  if (fsync(fd)) return Sys::fail(d::err(errno));
+  uint64_t freed = 0;
+  {
+    // An open may be waiting for our lease, so take the mode lock first.
+    shm::Hold opens(*g_open_mode_lock);
+    AttrHold hold(st);
+    struct stat pinned{};
+    if (fstat(pin.fd, &pinned)) return Sys::fail(d::err(errno));
+    if (st.st_dev != pinned.st_dev || st.st_ino != pinned.st_ino) return Sys::fail(d::EBADF_);
+    struct stat owner = pinned;
+    d::apply_guest_mode(owner, proc, -1, true);
+    if (proc::cred().euid && proc::cred().euid != owner.st_uid) return Sys::fail(d::EPERM_);
+    PurgeRecord record;
+    if (dataless::has_marker(proc) || !staged_purge(st, record)) return Sys::fail(d::ENOTSUP_);
+    Purge request{fd, record};
+    alignas(16) char stack[32768];
+    const int pid = proc::clone_helper([](void* arg) -> int {
+      return static_cast<Purge*>(arg)->run();
+    }, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    shm::clear_tid_cache();
+    if (pid < 0) return Sys::fail(d::err(errno));
+    int status, result;
+    do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
+    if (request.discard) stage_purge(st);
+    if (result < 0 || !WIFEXITED(status)) return Sys::fail(d::EIO_);
+    if (int e = WEXITSTATUS(status)) return Sys::fail(e);
+    freed = request.freed;
+  }
+  memcpy(args + 6, &freed, sizeof freed);
+  return copy_out(data, args, sizeof args) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
 // APFS fsctl ('J' group) requests used by iOS spaceattributiond during
 // Settings > General > iPhone Storage sizing.
 // Interface provenance (CONTRIBUTING.md):
@@ -4726,6 +5876,171 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
 bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options, Sys* out) {
   char hp[path::kMax], gpath[path::kMax];
   int e = 0;
+  // GenerationalStorage asks the volume which file has a document ID: that is how fileproviderd
+  // opens a file for "Keep Downloaded". It asks revisiond for one that is not found here.
+  if (req == 0xc0104a5du && d::g_ios_documents) {
+    *out = [&]() -> Sys {
+      if ((e = fd < 0 ? control_path(path_addr, options, gpath) : fd_guest_path(fd, gpath))) return Sys::fail(e);
+      const Mount& m = mount_of(gpath);
+      struct { uint32_t id, version; uint64_t ino; } arg;
+      if (!copy_in(&arg, data, sizeof arg)) return Sys::fail(d::EFAULT_);
+      if (arg.version != 1 || strcmp(m.on, "/private/var") || !document_inode(m.fsid, arg.id, &arg.ino))
+        return Sys::fail(d::ENOTSUP_);
+      return copy_out(data, &arg, sizeof arg) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }();
+    return true;
+  }
+  if (d::g_ios_write_gen) {
+    if (req == 0xc0204a5fu) {
+      if (fd < 0) {
+        const int err = control_path(path_addr, options, gpath);
+        *out = Sys::fail(err ? err : d::ENOTSUP_);
+      } else {
+        *out = purge_file(fd, data);
+      }
+      return true;
+    }
+    if (req == 0xc0184a4fu || req == 0xc0084a44u || req == 0xc0304a6fu) {
+      *out = set_purgeable_fsctl(fd, path_addr, req, data, options);
+      return true;
+    }
+    if (req == 0x40084a47u || req == 0x40304a6du || req == 0x40104a7bu) {
+      *out = get_purgeable_fsctl(fd, path_addr, req, data, options);
+      return true;
+    }
+  }
+  // FileProvider uses APFS 'J' 32, version 1. The fifth word is the generation.
+  if (req == 0xc0284a20u && d::g_ios_write_gen) {
+    if (fd < 0) {
+      e = control_path(path_addr, options, nullptr);
+      *out = Sys::fail(e ? e : d::ENOTSUP_);
+      return true;
+    }
+    *out = [&]() -> Sys {
+      if (!data) return Sys::fail(d::EINVAL_);
+      uint64_t fields[5]{};
+      if (!copy_in(fields, data, sizeof fields)) return Sys::fail(d::EFAULT_);
+      if (fields[0] != 1) return Sys::fail(d::ENOTSUP_);
+      struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } } pin{hold_file(fd)};
+      if (pin.fd < 0) return Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno));
+      if (sandbox::fd_denied(pin.fd, false)) return Sys::fail(d::EPERM_);
+      struct stat st{};
+      if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+      if (!S_ISREG(st.st_mode)) return Sys::fail(d::ENOTSUP_);
+      char guest[path::kMax];
+      if (fd_guest_path(pin.fd, guest) || strcmp(mount_of(guest).on, "/private/var"))
+        return Sys::fail(d::ENOTSUP_);
+      fields[1] = fields[2] = 0;
+      fields[3] = st.st_ino;
+      uint32_t generation = 0;
+      if (int err = write_generation(pin.fd, &generation, st)) return Sys::fail(err);
+      fields[4] = generation;
+      return copy_out(data, fields, sizeof fields) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }();
+    return true;
+  }
+  if (req == 0x80104a39u && d::g_ios_fpfs && fd < 0) {
+    e = control_path(path_addr, options, nullptr);
+    *out = Sys::fail(e ? e : d::ENOTSUP_);
+    return true;
+  }
+  // FileProvider _fpfs_unset_dataless_cmpfs_attrs clears dataless state via ffsctl(0x80044a7a).
+  // Intercept even when fpfs is off so it never falls through to the generic ok() handler.
+  if (req == 0x80044a7au) {
+    if (fd < 0) {
+      e = control_path(path_addr, options, nullptr);
+      *out = Sys::fail(e ? e : d::ENOTSUP_);
+      return true;
+    }
+    *out = [&]() -> Sys {
+      if (!d::g_ios_fpfs) return Sys::fail(d::ENOTSUP_);
+      uint32_t flag_val = 0;
+      if (!copy_in(&flag_val, data, sizeof flag_val)) return Sys::fail(d::EFAULT_);
+      if (flag_val != 0) return Sys::fail(d::EINVAL_);
+      if (!dataless::caller_is_manipulator()) return Sys::fail(d::EPERM_);
+      struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } } pin{hold_file(fd)};
+      if (pin.fd < 0) return Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno));
+      if (sandbox::fd_denied(pin.fd, true)) return Sys::fail(d::EPERM_);
+      if (d::is_read_only_fd(pin.fd)) return Sys::fail(d::EROFS_);
+      char proc[64];
+      path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+      struct stat st{};
+      if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+      const bool is_reg = S_ISREG(st.st_mode);
+      const bool is_dir = S_ISDIR(st.st_mode);
+      if (!is_reg && !is_dir) return Sys::fail(d::EINVAL_);
+      char guest[path::kMax];
+      if (fd_guest_path(pin.fd, guest) || strcmp(mount_of(guest).on, "/private/var"))
+        return Sys::fail(d::ENOTSUP_);
+      int mode = fcntl(fd, F_GETFL);
+      if (mode < 0 || (mode & O_PATH) || (is_reg && (mode & O_ACCMODE) == O_RDONLY))
+        return Sys::fail(d::EBADF_);
+      d::apply_guest_mode(st, proc, -1, true);
+      if (proc::cred().euid && proc::cred().euid != st.st_uid) return Sys::fail(d::EPERM_);
+      const int rc = clear_fault(proc, st);
+      if (!rc || rc == ENODATA) return Sys::ok();
+      return Sys::fail(rc == EBUSY ? d::EINVAL_ : d::err(rc));
+    }();
+    return true;
+  }
+  if (req == 0x80104a39u && d::g_ios_fpfs) {
+    *out = [&]() -> Sys {
+      struct { uint64_t address, length; } in{};
+      if (!copy_in(&in, data, sizeof in)) return Sys::fail(d::EFAULT_);
+      char bytes[3802];
+      if (in.length > sizeof bytes || in.length < 20) return Sys::fail(d::EINVAL_);
+      if (!copy_in(bytes, in.address, in.length)) return Sys::fail(d::EFAULT_);
+      int64_t logical;
+      if (!dataless::decode(bytes, in.length, logical)) return Sys::fail(d::ENOTSUP_);
+      struct Pin { int fd; ~Pin() { if (fd >= 0) close(fd); } } pin{hold_file(fd)};
+      if (pin.fd < 0) return Sys::fail(errno == ENOENT ? d::EBADF_ : d::err(errno));
+      if (sandbox::fd_denied(pin.fd, true)) return Sys::fail(d::EPERM_);
+      if (d::is_read_only_fd(pin.fd)) return Sys::fail(d::EROFS_);
+      char proc[64];
+      path::format_proc_self_fd(proc, sizeof proc, pin.fd);
+      struct stat st{};
+      if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+      const bool is_reg = S_ISREG(st.st_mode);
+      const bool is_dir = S_ISDIR(st.st_mode);
+      if (!is_reg && !is_dir) return Sys::fail(d::EINVAL_);
+      char guest[path::kMax];
+      if (fd_guest_path(pin.fd, guest) || strcmp(mount_of(guest).on, "/private/var"))
+        return Sys::fail(d::ENOTSUP_);
+      int mode = fcntl(fd, F_GETFL);
+      if (mode < 0 || (mode & O_PATH) || (is_reg && (mode & O_ACCMODE) == O_RDONLY))
+        return Sys::fail(d::EBADF_);
+      d::apply_guest_mode(st, proc, -1, true);
+      if (proc::cred().euid && proc::cred().euid != st.st_uid) return Sys::fail(d::EPERM_);
+      AttrHold lock(st);
+      // Never replace a different marker, including one installed concurrently.
+      if (fstat(pin.fd, &st)) return Sys::fail(d::err(errno));
+      if (is_reg ? (st.st_size || st.st_nlink != 1)
+                 : (st.st_nlink != 2 || !dataless::dir_is_empty(pin.fd)))
+        return Sys::fail(d::EINVAL_);
+      if (is_reg && !dataless::has_marker(proc))
+        if (int e = drop_fill(proc)) return Sys::fail(d::err(e));
+      if (!setxattr(proc, dataless::key, bytes, in.length, XATTR_CREATE)) {
+        removexattr(proc, kPurgeableKey);
+        dataless::note_marker_created(fd, is_dir);
+        return Sys::ok();
+      }
+      if (errno != EEXIST) return Sys::fail(d::err(errno));
+      char prior[sizeof bytes];
+      ssize_t n = getxattr(proc, dataless::key, prior, sizeof prior);
+      if (n < 0) return Sys::fail(d::err(errno));
+      if (static_cast<uint64_t>(n) != in.length) return Sys::fail(d::EBUSY_);
+      if (memcmp(prior, bytes, in.length)) {
+        // FileProvider repeats the eviction record with a new flags word.
+        memcpy(prior + 16, bytes + 16, 4);
+        if (memcmp(prior, bytes, in.length) || !dataless::caller_is_manipulator())
+          return Sys::fail(d::EBUSY_);
+        if (setxattr(proc, dataless::key, bytes, in.length, XATTR_REPLACE)) return Sys::fail(d::err(errno));
+        dataless::note_marker_created(fd, is_dir);
+      }
+      return Sys::ok();
+    }();
+    return true;
+  }
   if (req == 0x40024a6cu /*APFSIOC_GET_VOLUME_ROLE*/) {
     if (fd < 0) {
       if ((e = control_path(path_addr, options, gpath))) { *out = Sys::fail(e); return true; }
@@ -4828,6 +6143,145 @@ Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t 
   else res = do_setattrlist(held, alist, buf, size, options);
   close(held);
   return res;
+}
+
+// fcntl(F_MOVEDATAEXTENTS): the staged download's bytes go into the placeholder in place. No
+// reader sees them before the marker is cleared (clear_fault). Each piece is written under the
+// inode's AttrHold while the fill still holds the token, so a second fill, a new record or a
+// truncation leaves nothing of this one behind.
+Sys fill_placeholder(int src, int dst, int dst_flags, const struct stat& st_src, const struct stat& st_dst,
+                     const void* src_watch, const void* dst_watch, UnreplacedFn run_step) {
+  auto with_unreplaced = [&](auto&& fn) -> ssize_t {
+    using Fn = std::remove_reference_t<decltype(fn)>;
+    return run_step(src_watch, dst_watch, [](void* p) -> ssize_t { return (*static_cast<Fn*>(p))(); }, &fn);
+  };
+  static std::atomic<uint32_t> serial{0};
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  Fill mine{(static_cast<uint64_t>(getpid()) << 32 | ++serial) ^ (static_cast<uint64_t>(now.tv_nsec) << 20), -1};
+  char proc[64];
+  path::format_proc_self_fd(proc, sizeof proc, dst);
+  // Every descriptor check and I/O step executes under ordered fd_slot locks (with_unreplaced)
+  // after AttrHold(st_dst), preventing concurrent close/dup2 reuse from truncating or writing
+  // to an unrelated file while preserving Linux POSIX record locks on the guest descriptors.
+  auto held_locked = [&](off_t size) -> int {
+    struct stat st{}, ss{};
+    Fill fill;
+    if (fstat(dst, &st) || st.st_ino != st_dst.st_ino || st.st_dev != st_dst.st_dev ||
+        fstat(src, &ss) || ss.st_ino != st_src.st_ino || ss.st_dev != st_src.st_dev)
+      return EBADF;
+    if (!read_fill(proc, &fill) || fill.token != mine.token || !dataless::pending_uncached(dst)) return EBUSY;
+    return st.st_size == size ? 0 : EIO;
+  };
+  {
+    AttrHold hold(st_dst);
+    int step_err = 0;
+    const ssize_t r = with_unreplaced([&]() -> ssize_t {
+      struct stat st{}, ss{};
+      if (fstat(dst, &st) || st.st_ino != st_dst.st_ino || st.st_dev != st_dst.st_dev ||
+          fstat(src, &ss) || ss.st_ino != st_src.st_ino || ss.st_dev != st_src.st_dev) {
+        step_err = EBADF;
+        return -1;
+      }
+      int64_t logical;
+      if (int e = dataless::inspect(nullptr, dst, true, logical)) {
+        step_err = e == ENODATA ? ENOTSUP : e;
+        return -1;
+      }
+      if (dataless::pending_uncached(src)) { step_err = EAGAIN; return -1; }
+      if (setxattr(proc, kFillKey, &mine, sizeof mine, 0)) { step_err = errno; return -1; }
+      if (ftruncate(dst, 0)) { step_err = errno; return -1; }
+      return 0;
+    });
+    if (r < 0) return Sys::fail(d::err(step_err ? step_err : errno));
+  }
+  const off_t total = st_src.st_size;
+  off_t done = 0;
+  static std::atomic<bool> no_clone{false};
+  if (total && !(dst_flags & O_APPEND) && !no_clone.load(std::memory_order_relaxed)) {
+    AttrHold hold(st_dst);
+    int step_err = 0;
+    const ssize_t r = with_unreplaced([&]() -> ssize_t {
+      if (int e = held_locked(0)) { step_err = e; return -1; }
+      if (ioctl(dst, 0x40049409 /*FICLONE*/, src) == 0) {
+        done = total;
+        return 0;
+      }
+      if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS || errno == EACCES ||
+          errno == EPERM)
+        no_clone.store(true, std::memory_order_relaxed);
+      return 0;
+    });
+    if (r < 0) return Sys::fail(d::err(step_err ? step_err : errno));
+  }
+  bool by_hand = dst_flags & O_APPEND;
+  uint8_t buf[16384];
+  while (done < total) {
+    AttrHold hold(st_dst);
+    int step_err = 0;
+    const ssize_t r = with_unreplaced([&]() -> ssize_t {
+      if (int e = held_locked(done)) { step_err = e; return -1; }
+      if (!by_hand) {
+        const size_t want = static_cast<size_t>(std::min<off_t>(total - done, 64 * 1024));
+        loff_t from = done, to = done;
+        ssize_t k = syscall(SYS_copy_file_range, src, &from, dst, &to, want, 0);
+        if (k > 0) { done += k; return 0; }
+        if (k < 0 && errno == EINTR) return 0;
+        if (k < 0 && (errno == ENOSPC || errno == EDQUOT || errno == EIO)) { step_err = errno; return -1; }
+        by_hand = true;
+      }
+      const size_t want = static_cast<size_t>(std::min<off_t>(total - done, sizeof buf));
+      ssize_t got = pread(src, buf, want, done);
+      if (got < 0 && errno == EINTR) return 0;
+      if (got < 0) { step_err = errno; return -1; }
+      if (got == 0) { step_err = EIO; return -1; }  // the staged file got shorter
+      for (ssize_t put = 0; put < got;) {
+        ssize_t w = pwrite(dst, buf + put, static_cast<size_t>(got - put), done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { step_err = w ? errno : EIO; return -1; }
+        put += w;
+        done += w;
+      }
+      return 0;
+    });
+    if (r < 0) return Sys::fail(d::err(step_err ? step_err : errno));
+  }
+  // On the disk before anything can take the marker off: otherwise a power loss could leave an
+  // unmarked file without its bytes. (The guest's own fsync does not reach the disk.)
+  {
+    int step_err = 0;
+    const ssize_t r = with_unreplaced([&]() -> ssize_t {
+      struct stat st{};
+      if (fstat(dst, &st) || st.st_ino != st_dst.st_ino || st.st_dev != st_dst.st_dev) {
+        step_err = EBADF;
+        return -1;
+      }
+      if (fdatasync(dst)) { step_err = errno; return -1; }
+      return 0;
+    });
+    if (r < 0) return Sys::fail(d::err(step_err ? step_err : errno));
+  }
+  {
+    AttrHold hold(st_dst);
+    int step_err = 0;
+    const ssize_t r = with_unreplaced([&]() -> ssize_t {
+      if (int e = held_locked(total)) { step_err = e; return -1; }
+      struct stat after{};
+      if (fstat(src, &after)) { step_err = errno; return -1; }
+      if (after.st_ino != st_src.st_ino || after.st_dev != st_src.st_dev || after.st_size != total ||
+          after.st_mtim.tv_sec != st_src.st_mtim.tv_sec || after.st_mtim.tv_nsec != st_src.st_mtim.tv_nsec ||
+          after.st_ctim.tv_sec != st_src.st_ctim.tv_sec || after.st_ctim.tv_nsec != st_src.st_ctim.tv_nsec) {
+        step_err = EIO;
+        return -1;
+      }
+      if (dataless::pending_uncached(src)) { step_err = EAGAIN; return -1; }
+      mine.size = total;
+      if (setxattr(proc, kFillKey, &mine, sizeof mine, XATTR_REPLACE)) { step_err = errno; return -1; }
+      return 0;
+    });
+    if (r < 0) return Sys::fail(d::err(step_err ? step_err : errno));
+  }
+  return Sys::ok();
 }
 
 }  // namespace idroid::trap

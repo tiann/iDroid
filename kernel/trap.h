@@ -18,6 +18,7 @@
 #include "fsevents.h"
 
 namespace idroid {
+namespace shm { class Lock; }
 struct ThreadHost;
 namespace darwin {
 struct stat64_;
@@ -113,6 +114,10 @@ bool responsibility_code_info(int32_t pid, ResponsibilityCodeInfo* out);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 
+// A writer checks the mode and placeholder marker under this same lock
+// before opening a file. Eviction holds it until truncation is complete.
+inline shm::Lock* g_open_mode_lock = nullptr;
+
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
 Sys set_fd_nosigpipe(int fd, bool on);
@@ -124,6 +129,12 @@ void reset_volume_uuid_cache_after_fork();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
+// Runs `fn(ctx)` while holding ordered fd_slot locks for both watched descriptors,
+// failing with EBADF if either was closed or replaced.
+using UnreplacedFn = ssize_t (*)(const void* a, const void* b, ssize_t (*fn)(void*), void* ctx);
+// F_MOVEDATAEXTENTS onto a placeholder (bsd_fs.cpp), serialized against concurrent close/dup2.
+Sys fill_placeholder(int src, int dst, int dst_flags, const struct stat& st_src, const struct stat& st_dst,
+                     const void* src_watch, const void* dst_watch, UnreplacedFn run_step);
 bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();
@@ -340,6 +351,7 @@ Sys named_sem_unlink(const char* name);
 
 // APFS fsctl/ffsctl handlers, path getattrlist, and fd setattrlist (bsd_fs.cpp).
 bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options, Sys* out);
+Sys replace_fault(int fd, uint64_t path_addr, uint64_t value, uint64_t length, uint64_t options);
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
 Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
 
@@ -347,5 +359,11 @@ const char* bsd_name(int num);
 const char* mach_name(int num);
 bool is_internal_exec_fd(int fd);
 void reset_darwin_proc_prio();
+// Dataless materialization policy (XNU bsd/vfs/vfs_syscalls.c):
+// 0 = default, 1 = IOPOL_MATERIALIZE_DATALESS_FILES_OFF, 2 = ON.
+int iopol_materialize_dataless();
+bool is_dataless_manipulator();
+void reset_dataless_manipulator();
+int dataless_dir_enum_error();
 
 }  // namespace idroid::trap

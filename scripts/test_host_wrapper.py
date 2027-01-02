@@ -38,6 +38,7 @@ EXPECTED_HOST_ORDER = [
     "procstatparsetest",
     "backlighttest",
     "xattrtest",
+    "datalesstest",
     "pkgspawntest",
     "bundletest",
     "bluetoothtest",
@@ -171,6 +172,9 @@ EXPECTED_HOST_ORDER = [
     "disknodeopentest",
     "openbyidtest",
     "taskporttest",
+    "writegentest",
+    "purgeabletest",
+    "fpfsevicttest",
     "workqtest",
     "locktest",
 ]
