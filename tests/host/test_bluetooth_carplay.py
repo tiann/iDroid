@@ -87,7 +87,26 @@ STUBS = {
         public String getName() { return "OEM"; }
         public int bondStateCalls, bredrCalls;
         public boolean bredrOnceNull;
-        public int getBondState() { ++bondStateCalls; return bondState; }
+        public boolean bondOnceUnbonded;
+        public volatile boolean bondNextUnbonded;
+        public Runnable bondHook;
+        public volatile java.util.concurrent.CountDownLatch bondGate, bondEntered;
+        public int getBondState() {
+            ++bondStateCalls;
+            int value = (bondOnceUnbonded && bondStateCalls == 1) ? 10 : bondState;
+            if (bondNextUnbonded) {
+                bondNextUnbonded = false;
+                value = 10;
+            }
+            Runnable hook = bondHook;
+            if (hook != null) hook.run();
+            java.util.concurrent.CountDownLatch g = bondGate;
+            if (g != null) {
+                if (bondEntered != null) bondEntered.countDown();
+                try { g.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            return value;
+        }
         public Object getBondStatus(int transport) {
             ++bredrCalls;
             if (bredrOnceNull && bredrCalls == 1) return null;
@@ -257,8 +276,24 @@ STUBS = {
         static int targetCreations;
         static int handoffCalls;
         static int cancels;
-        static Object route() { return activeRoute; }
-        static int requestSession() { return pendingSession; }
+        static int routeCalls;
+        static volatile boolean holdPublish;
+        static volatile Runnable heldPublish;
+        static Object route() { ++routeCalls; return activeRoute; }
+        static volatile java.util.concurrent.CountDownLatch sessionGate, sessionEntered;
+        static volatile int sessionCalls;
+        static int requestSession() {
+            // The value a caller would have seen when it entered, so a gated call models a read
+            // taken before the handler published the request.
+            int entered = pendingSession;
+            int n = ++sessionCalls;
+            java.util.concurrent.CountDownLatch g = sessionGate;
+            if (g != null && n == 1) {
+                if (sessionEntered != null) sessionEntered.countDown();
+                try { g.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            return entered;
+        }
         static BluetoothHandoff.Target handoffTarget() {
             ++targetCreations;
             return new BluetoothHandoff.Target() {
@@ -271,13 +306,18 @@ STUBS = {
                     ++handoffCalls;
                     boolean fail = failNextHandoff;
                     failNextHandoff = false;
-                    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    Runnable publish = () -> {
                         if (!fail) {
                             pendingSession = 1;
                             joined = true;
                         }
                         requested = true;
-                    });
+                    };
+                    if (holdPublish) {
+                        heldPublish = publish;
+                    } else {
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(publish);
+                    }
                 }
                 @Override public boolean requested() { return requested; }
                 @Override public boolean requestSpent() { return requested && !joined; }
@@ -941,6 +981,74 @@ public class BluetoothCarPlaySessionTest {
         CarPlay.pendingSession = 0;
         CarPlay.activeRoute = null;
 
+        // 15. Two handoff reads that finish in the other order: the newer one answers for both.
+        CarPlay.pendingSession = 0;
+        CarPlay.activeRoute = null;
+        CarPlay.failNextHandoff = false;
+        BluetoothSocket orderSock = new BluetoothSocket(car);
+        PipedOutputStream orderOut = new PipedOutputStream();
+        orderSock.in = new PipedInputStream(orderOut);
+        BluetoothCarPlay.Session orderSession = new BluetoothCarPlay.Session(act, orderSock, 16);
+        orderSession.attachOwner();
+        Handler.drain();
+        orderSession.open(new BluetoothRfcomm.GuestPort() {
+            @Override public void send(byte[] d) {}
+            @Override public void disconnected() {}
+        });
+        int orderBefore = CarPlay.handoffCalls;
+        orderOut.write(new byte[]{0x7f});
+        orderOut.flush();
+        for (int i = 0; i < 200 && CarPlay.handoffCalls == orderBefore; ++i) {
+            orderSession.pump();
+            Thread.sleep(2);
+        }
+        Handler.drain();
+        // The handoff went through, so the answer now turns on the route and the session alone.
+        CarPlay.activeRoute = new Object();
+        CarPlay.pendingSession = 99;
+        CarPlay.sessionCalls = 0;
+        java.util.concurrent.CountDownLatch orderGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch orderEntered = new java.util.concurrent.CountDownLatch(1);
+        CarPlay.sessionEntered = orderEntered;
+        CarPlay.sessionGate = orderGate;
+        boolean[] older = new boolean[1];
+        Thread slow = new Thread(() -> older[0] = orderSession.isHandoffSpent());
+        slow.start();
+        orderEntered.await(5, java.util.concurrent.TimeUnit.SECONDS);
+        CarPlay.activeRoute = null;
+        CarPlay.pendingSession = 0;
+        boolean newer = orderSession.isHandoffSpent();
+        CarPlay.sessionGate = null;
+        orderGate.countDown();
+        slow.join(5000);
+        check(newer, "the newer read sees the handoff spent");
+        check(older[0], "a read that started first must not answer over the newer one");
+        orderSession.close();
+        CarPlay.sessionCalls = 0;
+
+        // 16. A check that fails on a socket which has since been replaced is not a lost link.
+        BluetoothDevice unbonded = new BluetoothDevice("AA:BB:CC:00:11:22");
+        unbonded.bondState = 10;
+        BluetoothSocket staleSock = new BluetoothSocket(unbonded);
+        BluetoothSocket bondedSock = new BluetoothSocket(new BluetoothDevice("AA:BB:CC:00:11:22"));
+        BluetoothCarPlay.Session staleSession = new BluetoothCarPlay.Session(act, staleSock, 16);
+        staleSession.attachOwner();
+        Handler.drain();
+        java.util.concurrent.CountDownLatch bondGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch bondEntered = new java.util.concurrent.CountDownLatch(1);
+        unbonded.bondGate = bondGate;
+        unbonded.bondEntered = bondEntered;
+        int[] staleSize = {Integer.MIN_VALUE};
+        Thread probe = new Thread(() -> staleSize[0] = staleSession.keySize());
+        probe.start();
+        bondEntered.await(5, java.util.concurrent.TimeUnit.SECONDS);
+        check(staleSession.tryReattach(bondedSock, 16), "the replacement stages while the bond check is in flight");
+        unbonded.bondGate = null;
+        bondGate.countDown();
+        probe.join(5000);
+        check(staleSize[0] == 16, "a check that failed on the replaced socket must not drop the session");
+        staleSession.close();
+
         // 14. A bond refusal logs the values from the single check, even when a later lookup would differ.
         Build.VERSION.SDK_INT = 37;
         BluetoothDevice flaky = new BluetoothDevice("AA:BB:CC:DD:EE:99");
@@ -955,6 +1063,110 @@ public class BluetoothCarPlaySessionTest {
         check(BluetoothCarPlay.bondRefusal(flakySock) == null,
                 "the next check sees the later bond result");
         Build.VERSION.SDK_INT = 36;
+
+        // 17. A bond check that fails inside the reconnect window, on a socket that was replaced
+        // while it ran, is not a lost link: the newer snapshot answers and the replacement stays.
+        SystemClock.nowMs = 1_500_000L;
+        CarPlay.targetCreations = 0;
+        CarPlay.handoffCalls = 0;
+        CarPlay.pendingSession = 0;
+        CarPlay.activeRoute = null;
+        CarPlay.requestApproved = false;
+        BluetoothDevice windowPeer = new BluetoothDevice("AA:BB:CC:DD:EE:77");
+        BluetoothSocket windowSock = new BluetoothSocket(windowPeer);
+        windowSock.in = new ByteArrayInputStream(new byte[]{0x01});
+        BluetoothCarPlay.Session windowSession = new BluetoothCarPlay.Session(act, windowSock, 16);
+        int[] windowDisc = {0};
+        windowSession.open(new BluetoothRfcomm.GuestPort() {
+            @Override public void send(byte[] d) {}
+            @Override public void disconnected() { ++windowDisc[0]; }
+        });
+        for (int i = 0; i < 200 && windowDisc[0] == 0; ++i) { windowSession.pump(); Thread.sleep(5); }
+        check(windowDisc[0] == 1 && windowSession.keySize() == 16,
+                "the reconnect window is open before the bond check");
+        BluetoothSocket windowNext = new BluetoothSocket(windowPeer);
+        final boolean[] stagedOnce = {false};
+        final boolean[] stagedOk = {false};
+        windowPeer.bondNextUnbonded = true;
+        windowPeer.bondHook = () -> {
+            if (stagedOnce[0]) return;
+            stagedOnce[0] = true;
+            stagedOk[0] = windowSession.tryReattach(windowNext, 16);
+        };
+        int windowSize = windowSession.keySize();
+        windowPeer.bondHook = null;
+        check(stagedOnce[0] && stagedOk[0], "the replacement staged while the bond check was in flight");
+        check(windowSize >= 0, "a bond failure on the replaced socket must not report a lost link");
+        check(!windowNext.closed, "the replacement staged during the bond check stays open");
+        windowSession.close();
+
+        // 18. A request published while the spent check is running is not marked spent: the
+        // session is read again once the request is observed.
+        SystemClock.nowMs = 1_600_000L;
+        CarPlay.pendingSession = 0;
+        CarPlay.activeRoute = null;
+        CarPlay.requestApproved = false;
+        CarPlay.failNextHandoff = false;
+        CarPlay.handoffCalls = 0;
+        CarPlay.holdPublish = true;
+        BluetoothSocket lateSock = new BluetoothSocket(car);
+        PipedOutputStream lateOut = new PipedOutputStream();
+        lateSock.in = new PipedInputStream(lateOut);
+        BluetoothCarPlay.Session lateSession = new BluetoothCarPlay.Session(act, lateSock, 16);
+        lateSession.attachOwner();
+        Handler.drain();
+        lateSession.open(new BluetoothRfcomm.GuestPort() {
+            @Override public void send(byte[] d) {}
+            @Override public void disconnected() {}
+        });
+        lateOut.write(new byte[]{0x7f});
+        lateOut.flush();
+        for (int i = 0; i < 200 && CarPlay.handoffCalls == 0; ++i) { lateSession.pump(); Thread.sleep(2); }
+        check(CarPlay.handoffCalls == 1 && CarPlay.pendingSession == 0,
+                "the handoff is posted and the request is not published yet (calls=" + CarPlay.handoffCalls
+                        + " session=" + CarPlay.pendingSession + ")");
+        CarPlay.sessionCalls = 0;
+        java.util.concurrent.CountDownLatch lateGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch lateEntered = new java.util.concurrent.CountDownLatch(1);
+        CarPlay.sessionEntered = lateEntered;
+        CarPlay.sessionGate = lateGate;
+        boolean[] lateSpent = new boolean[1];
+        Thread lateReader = new Thread(() -> lateSpent[0] = lateSession.isHandoffSpent());
+        lateReader.start();
+        lateEntered.await(5, java.util.concurrent.TimeUnit.SECONDS);
+        CarPlay.heldPublish.run();
+        check(CarPlay.pendingSession == 1, "the request is published while the spent check runs");
+        CarPlay.sessionGate = null;
+        lateGate.countDown();
+        lateReader.join(5000);
+        check(!lateSpent[0], "a request published during the spent check is not spent");
+        CarPlay.holdPublish = false;
+        lateSession.close();
+
+        // 19. A pump with no staged replacement asks the stack nothing.
+        SystemClock.nowMs = 1_700_000L;
+        CarPlay.pendingSession = 0;
+        CarPlay.activeRoute = null;
+        CarPlay.requestApproved = false;
+        BluetoothSocket quietSock = new BluetoothSocket(car);
+        quietSock.in = new ByteArrayInputStream(new byte[]{0x01, 0x02});
+        BluetoothCarPlay.Session quietSession = new BluetoothCarPlay.Session(act, quietSock, 16);
+        quietSession.attachOwner();
+        Handler.drain();
+        quietSession.open(new BluetoothRfcomm.GuestPort() {
+            @Override public void send(byte[] d) {}
+            @Override public void disconnected() {}
+        });
+        int routeBefore = CarPlay.routeCalls;
+        for (int i = 0; i < 5; ++i) quietSession.pump();
+        check(CarPlay.routeCalls == routeBefore,
+                "a pump with no staged replacement asks ConnectivityManager nothing");
+        BluetoothSocket quietNext = new BluetoothSocket(car);
+        check(quietSession.tryReattach(quietNext, 16), "a replacement stages for the quiet session");
+        int routeMid = CarPlay.routeCalls;
+        quietSession.pump();
+        check(CarPlay.routeCalls > routeMid, "a pump with a staged replacement does ask the stack");
+        quietSession.close();
 
         System.out.println("BluetoothCarPlaySessionTest: ok");
     }
