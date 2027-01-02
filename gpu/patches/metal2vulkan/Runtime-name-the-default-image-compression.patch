@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: abdallah-swe <359582192+abdallah-swe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:31:37 +0200
+Subject: [PATCH] Runtime: name the default image compression
+
+MediaTek's builds of Arm's driver ask a service in another process
+(arm.mali.platform.ICompression) whether to compress each image, in
+vkCreateImage and in vkGetDeviceImageMemoryRequirements, and the calling
+thread waits for the answer: some 65 us an image on a Mali-G615 (r44p1)
+against 1 us.
+
+An image that names its compression is not asked about. Where a device
+offers VK_EXT_image_compression_control, name VK_IMAGE_COMPRESSION_DEFAULT_EXT
+for the images the runtime places itself. It is what an image without the
+structure has: on that driver 912 kinds of image have the same size,
+alignment, memory types and compression either way.
+
+Linear images over host memory and dma-bufs are made as before, and so are
+the images of a driver whose colour compression is avoided
+(DriverBug::OptimalColorAfbc).
+
+Upstream-Status: Pending
+Signed-off-by: abdallah-swe <359582192+abdallah-swe@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs  | 24 +++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/texture.rs | 12 ++++++++++-
+ 2 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b14acdbf225315b31dc0291f999a2784af7a5698..9bd514693ff5a2893a8c6c196573853812590ccd 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -371,6 +371,12 @@ pub(crate) struct Core {
+     /// allowing `VK_IMAGE_COMPRESSION_DISABLED_EXT` without adding `MUTABLE_FORMAT | STORAGE`
+     /// (which would also disable Mali Transaction Elimination / CRC on PanVK).
+     pub(crate) avoid_optimal_color_afbc_via_ext: bool,
++    /// `VK_EXT_image_compression_control` is enabled, and not for `avoid_optimal_color_afbc`: the
++    /// images the runtime places itself, and the questions about their size, name
++    /// `VK_IMAGE_COMPRESSION_DEFAULT_EXT`. It is what an image has without the structure, but there
++    /// a driver may look elsewhere first: MediaTek's builds of Arm's ask a service in another
++    /// process (`arm.mali.platform.ICompression`), and the calling thread waits for the answer.
++    pub(crate) name_default_compression: bool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -899,8 +905,13 @@ impl Device {
+             .contains(&floor::DriverBug::OptimalColorAfbc);
+         let mut image_compression_control =
+             vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
+-        let mut avoid_optimal_color_afbc_via_ext = false;
+-        if avoid_optimal_color_afbc
++        let mut compression_control = false;
++        // (a consumer that asks for the extension chains its features itself: `extension::choose`)
++        let asked = options
++            .extensions
++            .iter()
++            .any(|ext| ext.name() == ash::ext::image_compression_control::NAME);
++        if (avoid_optimal_color_afbc || !asked)
+             && queried
+                 .extensions
+                 .iter()
+@@ -914,15 +925,17 @@ impl Device {
+             unsafe { vk_instance.get_physical_device_features2(raw, &mut queried_features) };
+             if queried.image_compression_control == vk::TRUE {
+                 image_compression_control.image_compression_control = vk::TRUE;
+-                avoid_optimal_color_afbc_via_ext = true;
++                compression_control = true;
+             }
+         }
+-        if avoid_optimal_color_afbc_via_ext {
++        let avoid_optimal_color_afbc_via_ext = compression_control && avoid_optimal_color_afbc;
++        let name_default_compression = compression_control && !avoid_optimal_color_afbc;
++        if compression_control {
+             features = features.push_next(&mut image_compression_control);
+         }
+         let mut pointers: Vec<*const c_char> =
+             extensions.iter().map(|name| name.as_ptr()).collect();
+-        if avoid_optimal_color_afbc_via_ext
++        if compression_control
+             && !extensions
+                 .iter()
+                 .any(|name| name.as_c_str() == ash::ext::image_compression_control::NAME)
+@@ -1270,6 +1283,7 @@ impl Device {
+                 false => Err(replay_gap(&capabilities.driver_bugs)),
+             },
+             avoid_optimal_color_afbc_via_ext,
++            name_default_compression,
+             capabilities,
+             replay_identity: crate::replay::of_parts(
+                 vulkan11.device_uuid,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 529bd971a4fb8e41f6e7f986efe994f987f0f680..9acde1d2fdfd1504a4a3a5d66698e41125bcdb93 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8454,7 +8454,12 @@ fn image_requirements(
+     plan: &Plan,
+ ) -> (vk::MemoryRequirements, bool) {
+     let mut list = plan.format_list();
+-    let info = image_info(d, shape, plan, &mut list);
++    let mut default_compression = vk::ImageCompressionControlEXT::default();
++    let mut info = image_info(d, shape, plan, &mut list);
++    if core.name_default_compression {
++        // As [`Parts::image`] makes it.
++        info = info.push_next(&mut default_compression);
++    }
+     let mut dedicated = vk::MemoryDedicatedRequirements::default();
+     let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+     let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+@@ -8547,6 +8552,7 @@ impl Parts {
+         let mut list = plan.format_list();
+         let mut compression =
+             vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
++        let mut default_compression = vk::ImageCompressionControlEXT::default();
+         let mut info = image_info(d, shape, plan, &mut list);
+         if core.has_bug(crate::floor::DriverBug::OptimalColorAfbc)
+             && matches!(bind, Bind::Pooled | Bind::Heap { .. })
+@@ -8582,6 +8588,10 @@ impl Parts {
+                     info.usage = try_usage;
+                 }
+             }
++        } else if core.name_default_compression
++            && matches!(bind, Bind::Pooled | Bind::Transient | Bind::Heap { .. })
++        {
++            info = info.push_next(&mut default_compression);
+         }
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+         let planes = explicit_planes(bind);
