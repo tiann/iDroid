@@ -427,13 +427,17 @@ int main() {
     check(!kevent::kevent(ctx, 369, add_args).err, "long 30 s EVFILT_TIMER deleted");
   }
 
-  // 2c. NOTE_LEEWAY coalescing: a 60 ms timer with 80 ms leeway coalesces with a strict 100 ms timer.
+  // 2c. Darwin NOTE_LEEWAY (0x10) coalescing, plus NOTE_CRITICAL (0x20) and NOTE_BACKGROUND (0x40).
   {
+    constexpr uint32_t kNoteLeeway = 0x10;
+    constexpr uint32_t kNoteCritical = 0x20;
+    constexpr uint32_t kNoteBackground = 0x40;
+
     Kevent64 pair[2]{};
     pair[0].ident = 45;
     pair[0].filter = -7;
     pair[0].flags = 0x11;   // EV_ADD | EV_ONESHOT
-    pair[0].fflags = 0x40;  // NOTE_LEEWAY (ms)
+    pair[0].fflags = kNoteLeeway;
     pair[0].data = 60;
     pair[0].ext[1] = 80;    // window [60, 140] ms
     pair[1].ident = 46;
@@ -451,9 +455,44 @@ int main() {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
     check(!cres.err && cres.v0 == 2 && ms >= 90 && ms < 250,
-          "NOTE_LEEWAY coalesces overlapping timers into one wake");
+          "NOTE_LEEWAY (0x10) coalesces overlapping timers into one wake");
     if (cres.err || cres.v0 != 2 || ms < 90)
       printf("  coalesce: err=%d n=%llu ms=%ld\n", cres.err, (unsigned long long)cres.v0, ms);
+
+    // NOTE_CRITICAL (0x20) overrides NOTE_LEEWAY and fires promptly at deadline.
+    Kevent64 crit{};
+    crit.ident = 47;
+    crit.filter = -7;
+    crit.flags = 0x11;
+    crit.fflags = kNoteLeeway | kNoteCritical;
+    crit.data = 40;
+    crit.ext[1] = 400;
+    Kevent64 single{};
+    uint64_t sargs[8] = {kq, reinterpret_cast<uint64_t>(&crit), 1,
+                         reinterpret_cast<uint64_t>(&single), 1, 0,
+                         reinterpret_cast<uint64_t>(&cto), 0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    auto r_crit = kevent::kevent(ctx, 369, sargs);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const long crit_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    check(!r_crit.err && r_crit.v0 == 1 && single.ident == 47 && crit_ms < 200,
+          "NOTE_CRITICAL (0x20) ignores NOTE_LEEWAY and fires at deadline");
+
+    // NOTE_BACKGROUND (0x40) without NOTE_LEEWAY does not treat ext[1] as leeway.
+    Kevent64 bg{};
+    bg.ident = 48;
+    bg.filter = -7;
+    bg.flags = 0x11;
+    bg.fflags = kNoteBackground;
+    bg.data = 40;
+    bg.ext[1] = 400;
+    sargs[1] = reinterpret_cast<uint64_t>(&bg);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    auto r_bg = kevent::kevent(ctx, 369, sargs);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const long bg_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    check(!r_bg.err && r_bg.v0 == 1 && single.ident == 48 && bg_ms < 200,
+          "NOTE_BACKGROUND (0x40) without NOTE_LEEWAY ignores ext[1]");
   }
 
   // A disabled repeating timer accumulates expirations without keeping

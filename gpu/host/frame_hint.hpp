@@ -317,6 +317,7 @@ class FrameHint {
   // Registered guest threads stay remembered so sessions rebuild on the next visible frame.
   void set_showing(bool showing) {
     std::lock_guard<std::mutex> hold(lock_);
+    showing_ = showing;
     if (showing) return;
     if (session_) {
       if (seams_.close) seams_.close(session_);
@@ -350,7 +351,7 @@ class FrameHint {
   // cheap sparse (e.g. 10 Hz or 1 Hz idle Home Screen) updates until active, busy, or resumed work.
   bool needs_snapshot(int64_t actual_ns) {
     std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
-    if (!hold || unsupported_) return false;
+    if (!hold || unsupported_ || !showing_) return false;
     const int64_t now = seams_.now();
     if (threads_at_ < 0 || now - threads_at_ < kThreadRefreshNs) return false;
     if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) return false;
@@ -372,7 +373,7 @@ class FrameHint {
   void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
-    if (unsupported_ || !load()) return;
+    if (unsupported_ || !showing_ || !load()) return;
     const int64_t now = seams_.now();
     const int64_t effective_target = (period_ns * 3) / 4;
     // Record the panel-derived target before session creation so APerformanceHint_createSession
@@ -1242,6 +1243,7 @@ class FrameHint {
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
+  bool showing_ = true;
   bool idle_boost_spent_ = false;
   bool idle_suppressed_ = false;
   int64_t initial_target_ns_ = 0;

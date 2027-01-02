@@ -5981,15 +5981,18 @@ int main(int argc, char** argv) {
     check(ipc::mk_timer_arm(t1, base + 40 * ticks_per_ms, 80 * ticks_per_ms) == 0 &&
               ipc::mk_timer_arm(t2, base + 90 * ticks_per_ms, 0) == 0,
           "mk_timer_arm with leeway succeeds");
-    // Advance fake clock past t1's early deadline (40 ms) while real time is < 90 ms:
-    // timer_main is sleeping until 90 ms (t2's strict ceiling), so t1 must not fire early.
-    usleep(50000);
+    // Advance fake clock past t1's early deadline (40 ms) *before* an uncoalesced 40 ms
+    // sleep would end, then hold past 40 ms (65 ms total real wait < 90 ms): an implementation
+    // that ignored leeway would wake at 40 ms and fire t1 here, whereas coalescing stays asleep
+    // until t2's 90 ms strict ceiling.
+    usleep(10000);
     g_test_abs_time.store(base + 50 * ticks_per_ms, std::memory_order_release);
+    usleep(55000);
     uint8_t msg[64] = {};
     uint32_t osz = 0;
     const bool early_t1 =
         ipc::receive_into(t1, 0, reinterpret_cast<uint64_t>(msg), sizeof msg, &osz) == 0;
-    // Now advance fake clock to 90 ms and let the single 90 ms sleep complete: both fire together.
+    // Now advance fake clock past t2's 90 ms deadline and let the single 90 ms sleep complete.
     g_test_abs_time.store(base + 95 * ticks_per_ms, std::memory_order_release);
     int waited_ms = 0;
     while (waited_ms < 500) {

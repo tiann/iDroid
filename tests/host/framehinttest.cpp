@@ -2603,11 +2603,17 @@ void test_slow_idle_and_hidden_session() {
   check(fake.workload_increases.size() == 4 && fake.reports.back() == 3000000,
         "follow-up active frame does not repeat boost");
 
-  // Hiding the display closes both ADPF sessions; showing and reporting recreates them cleanly.
+  // Hiding the display closes both ADPF sessions; late in-flight frames while hidden must not
+  // reopen either session, and showing and reporting recreates them cleanly.
   const int closes_before = fake.closes;
   const int creates_before = fake.creates;
+  const size_t reports_before = fake.reports.size();
   hint.set_showing(false);
   check(fake.closes == closes_before + 2, "hiding display closes host and guest ADPF sessions");
+  check(!hint.needs_snapshot(3000000), "needs_snapshot declines work while hidden");
+  frame(16);
+  check(fake.creates == creates_before && fake.reports.size() == reports_before,
+        "in-flight report while hidden does not reopen ADPF sessions");
   hint.set_showing(true);
   frame(500);
   check(fake.creates == creates_before + 2, "resuming visible display recreates host and guest sessions");
