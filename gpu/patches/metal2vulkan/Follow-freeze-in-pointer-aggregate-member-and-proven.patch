@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:24:31 +0800
+Subject: [PATCH] Follow freeze in pointer aggregate member and provenance
+ walks
+
+Based on Dennis Aleynikov's visionOS work in tiann/iDroid#3576 (f04eb4f3473e2406811ff9dbfb326daaafacfa96).
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/arith/aggregate.rs | 16 +++++----
+ crates/metal2vulkan/src/memory/provenance.rs  | 34 +++++++++++--------
+ .../src/memory/provenance/cells.rs            | 17 +++++++---
+ .../src/tests/engine_arith_causes.rs          |  4 +--
+ 5 files changed, 45 insertions(+), 28 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..e9df141c5ebfc058f280a7c76c7f260432b75196 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2730;
++pub const SEMANTICS_VERSION: u32 = 2731;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index 976378c145442533f614337cc4e3e17fd968ab1e..ecb81038b1a508cd3ae08fbef8103de568a322c4 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -40,7 +40,7 @@
+ //! a member of it cannot be read alone, is refused, not implemented
+ //! (`Unsupported{Lowering(Arith), NotImplemented}`), naming it ([`ArithCause`]): a `phi` or `select`
+ //! ([`refuse_supplier`], `PointerAggregateSelect`), a load of one (an access's leaf,
+-//! [`refuse_load`], `PointerAggregateLoad`), and a `freeze` or any other instruction
++//! [`refuse_load`], `PointerAggregateLoad`), and any other unsupported instruction
+ //! (`PointerAggregateOther`); and so is an `extractvalue` whose member such an instruction, or a
+ //! parameter (`PointerAggregateParameter`), supplies, wherever the selection meets it first. A store or
+ //! return of such an aggregate is refused by the memory analysis.
+@@ -73,10 +73,12 @@ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{DemoteTy, Value as SValue};
+ 
+-/// Whether `inst` is an `insertvalue` or `extractvalue` on an aggregate that holds a pointer.
++/// Whether `inst` is an `insertvalue`, `freeze`, or `extractvalue` on an aggregate that holds a pointer.
+ pub fn involved(cx: &SelectCx<'_>, inst: &Inst) -> bool {
+     let agg = match &inst.kind {
+-        InstKind::InsertValue { agg, .. } | InstKind::ExtractValue { agg, .. } => *agg,
++        InstKind::InsertValue { agg, .. }
++        | InstKind::ExtractValue { agg, .. }
++        | InstKind::Freeze(agg) => *agg,
+         _ => return false,
+     };
+     cx.value_ty(agg)
+@@ -285,6 +287,9 @@ fn member(cx: &SelectCx<'_>, agg: Value, path: &[u32]) -> Result<Member, Error>
+                 InstKind::Phi { .. } | InstKind::Select { .. } => {
+                     return opaque(cx, agg, ArithCause::PointerAggregateSelect)
+                 }
++                InstKind::Freeze(inner) => {
++                    agg = *inner;
++                }
+                 InstKind::Load { .. } => return opaque(cx, agg, ArithCause::PointerAggregateLoad),
+                 _ => return opaque(cx, agg, ArithCause::PointerAggregateOther),
+             },
+@@ -325,13 +330,12 @@ fn joined() -> Error {
+     Unsupported::access(AccessCause::PointerJoin).into()
+ }
+ 
+-/// Refuse `inst` when it is a `phi` or `select` (`PointerAggregateSelect`) or a `freeze`
+-/// (`PointerAggregateOther`) of an aggregate that holds a pointer, which no SPIR-V value holds and
++/// Refuse `inst` when it is a `phi` or `select` (`PointerAggregateSelect`)
++/// of an aggregate that holds a pointer, which no SPIR-V value holds and
+ /// whose members [`member`] does not follow through it.
+ pub fn refuse_supplier(cx: &SelectCx<'_>, inst: &Inst) -> Result<(), Error> {
+     let cause = match inst.kind {
+         InstKind::Phi { .. } | InstKind::Select { .. } => ArithCause::PointerAggregateSelect,
+-        InstKind::Freeze(_) => ArithCause::PointerAggregateOther,
+         _ => return Ok(()),
+     };
+     match pointer_aggregate(cx, inst.ty) {
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+index ef1b0b55692a0ad3a6fa7d14fe0ee2d98024b92f..8e1918262e5e115421348acbe559ead0fd2dbdc9 100644
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -1467,21 +1467,27 @@ impl Chains {
+             let mut v = Value::Inst(top);
+             let mut depth = 0u32;
+             while let Value::Inst(id) = v {
+-                let Some(InstKind::InsertValue { agg, val, indices }) =
+-                    body.insts.get(id).map(|i| &i.kind)
+-                else {
+-                    break;
+-                };
+-                m.tick(1)?;
+-                if !inserts.contains_key(&**indices) {
+-                    self.charge(
+-                        map_entry_bytes::<Box<[u32]>, (u32, Value)>() + path_bytes(indices.len()),
+-                        m,
+-                    )?;
+-                    inserts.insert(Box::<[u32]>::from(&**indices), (depth, *val));
++                match body.insts.get(id).map(|i| &i.kind) {
++                    Some(InstKind::Freeze(inner)) => {
++                        m.tick(1)?;
++                        v = *inner;
++                        continue;
++                    }
++                    Some(InstKind::InsertValue { agg, val, indices }) => {
++                        m.tick(1)?;
++                        if !inserts.contains_key(&**indices) {
++                            self.charge(
++                                map_entry_bytes::<Box<[u32]>, (u32, Value)>()
++                                    + path_bytes(indices.len()),
++                                m,
++                            )?;
++                            inserts.insert(Box::<[u32]>::from(&**indices), (depth, *val));
++                        }
++                        depth = depth.saturating_add(1);
++                        v = *agg;
++                    }
++                    _ => break,
+                 }
+-                depth = depth.saturating_add(1);
+-                v = *agg;
+             }
+             self.read.insert(top, Chain { inserts, base: v });
+         }
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+index d7b36a9184608f80d33598afd86fb3636cbce97d..6735476c4d204e8e3e8be3c40b4229fd58ea3f2c 100644
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -1301,15 +1301,18 @@ fn pointer_bits(cx: &mut Cx<'_>, m: &mut Meter) -> Result<Bits, Error> {
+ }
+ 
+ /// The `insertvalue`s whose aggregate stays a value (module doc): every use of it, and of each
+-/// aggregate built on it, is an `extractvalue`, the aggregate operand of an `insertvalue`, or an
++/// aggregate built on it, is an `extractvalue`, a `freeze`, the aggregate operand of an `insertvalue`, or an
+ /// incoming value of a `phi` of such aggregates. One work unit per instruction and per aggregate
+ /// that leaves; the set is charged to the ledger, which [`verify`] returns.
+ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<InstId>, Error> {
+     let types = cx.e.module.types();
+-    // An `insertvalue` or a `phi` of an aggregate that holds a pointer.
++    // An `insertvalue`, `freeze`, or `phi` of an aggregate that holds a pointer.
+     let builds = |v: Value| match v {
+         Value::Inst(c) => body.insts.get(c).is_some_and(|i| {
+-            matches!(i.kind, InstKind::InsertValue { .. } | InstKind::Phi { .. })
++            matches!(
++                i.kind,
++                InstKind::InsertValue { .. } | InstKind::Phi { .. } | InstKind::Freeze(_)
++            )
+                 && types.get(i.ty).is_some_and(Type::is_aggregate)
+                 && types.holds_pointer(i.ty)
+         }),
+@@ -1322,7 +1325,9 @@ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<I
+     for (_, inst) in body.insts.iter() {
+         m.tick(1)?;
+         let keeps = |v: Value| match &inst.kind {
+-            InstKind::ExtractValue { agg, .. } | InstKind::InsertValue { agg, .. } => *agg == v,
++            InstKind::ExtractValue { agg, .. }
++            | InstKind::InsertValue { agg, .. }
++            | InstKind::Freeze(agg) => *agg == v,
+             // A `phi` of an aggregate that holds a pointer is itself such an aggregate.
+             InstKind::Phi { .. } => true,
+             _ => false,
+@@ -1342,7 +1347,9 @@ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<I
+     while let Some(c) = work.pop() {
+         m.tick(1)?;
+         let (agg, incoming) = match body.insts.get(c).map(|i| &i.kind) {
+-            Some(InstKind::InsertValue { agg, .. }) => (Some(*agg), &[][..]),
++            Some(InstKind::InsertValue { agg, .. } | InstKind::Freeze(agg)) => {
++                (Some(*agg), &[][..])
++            }
+             Some(InstKind::Phi { incoming, .. }) => (None, &incoming[..]),
+             _ => (None, &[][..]),
+         };
+diff --git a/crates/metal2vulkan/src/tests/engine_arith_causes.rs b/crates/metal2vulkan/src/tests/engine_arith_causes.rs
+index b25ea133c5b24309e303ca24a052e5e0f9cdc490..79f08d59a0c99466cedbdfeddc8eaefaa8edd5ab 100644
+--- a/crates/metal2vulkan/src/tests/engine_arith_causes.rs
++++ b/crates/metal2vulkan/src/tests/engine_arith_causes.rs
+@@ -10,7 +10,7 @@
+ //! - `k_load`: a pack loaded from `raw`, refused at the load;
+ //! - `k_load_wide`: a pack loaded through a pointer loaded from `raw` (a wide pointer, which the
+ //!   dynamic access takes), refused at the same leaf;
+-//! - `k_freeze`: a `freeze` of a pack, another instruction, refused at the `freeze`;
++//! - `k_freeze`: a `freeze` of a pack, followed through to its texture member and compiled;
+ //! - `k_phi_load`: a phi of a pack loaded in the entry from `raw` and one loaded there in a block
+ //!   laid out after the phi's, refused at a load.
+ //!
+@@ -192,7 +192,6 @@ fn each_pointer_aggregate_refusal_names_its_supplier() {
+     for (cause, entry) in [
+         ("PointerAggregateLoad", "k_load"),
+         ("PointerAggregateLoad", "k_load_wide"),
+-        ("PointerAggregateOther", "k_freeze"),
+         ("PointerAggregateLoad", "k_phi_load"),
+     ] {
+         let line = match compile(&bitcode, entry, &m3) {
+@@ -230,6 +229,7 @@ fn each_pointer_aggregate_refusal_names_its_supplier() {
+         }
+     }
+     for entry in [
++        "k_freeze",
+         "k_select",
+         "k_select_late",
+         "k_select_large",
