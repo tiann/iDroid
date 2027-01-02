@@ -153,7 +153,16 @@ STUBS = {
         public boolean enabled = true;
         public volatile BluetoothServerSocket lastServer;
         public volatile int listenCount;
+        public static final int SCAN_MODE_NONE = 0, SCAN_MODE_CONNECTABLE = 1, SCAN_MODE_CONNECTABLE_DISCOVERABLE = 2;
+        public int scanMode = SCAN_MODE_CONNECTABLE;
+        public final java.util.List<String> scanModeCalls = new java.util.ArrayList<>();
         public boolean isEnabled() { return enabled; }
+        public int getScanMode() { return scanMode; }
+        public boolean setScanMode(int mode, int seconds) {
+            scanModeCalls.add(mode + ":" + seconds);
+            scanMode = mode;
+            return true;
+        }
         public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
             ++listenCount;
             lastServer = new BluetoothServerSocket();
@@ -309,6 +318,7 @@ STUBS = {
 DRIVER = """package dev.idroid.panel;
 
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
@@ -383,6 +393,25 @@ public class BluetoothCarPlaySessionTest {
         Handler.queue.clear();
         SystemClock.nowMs = 1_000L;
         Activity act = new Activity();
+        // 16. The window makes the adapter discoverable for its length and puts the mode that was
+        //     there before back when the last listener closes, instead of assuming it was OFF.
+        BluetoothAdapter radio = BluetoothLink.adapter(act);
+        radio.scanMode = BluetoothAdapter.SCAN_MODE_CONNECTABLE;
+        radio.scanModeCalls.clear();
+        String window = "[2:" + BluetoothDiscovery.BondWindow.VISIBLE_SECONDS + "]";
+        BluetoothCarPlay.Discoverable.acquire(radio);
+        check(radio.scanModeCalls.toString().equals(window),
+                "the window makes the adapter discoverable for its length: " + radio.scanModeCalls);
+        BluetoothCarPlay.Discoverable.acquire(radio);
+        check(radio.scanModeCalls.toString().equals(window),
+                "a second listener does not reprogram the adapter: " + radio.scanModeCalls);
+        BluetoothCarPlay.Discoverable.release();
+        check(radio.scanModeCalls.toString().equals(window),
+                "the adapter stays discoverable while a listener is still live: " + radio.scanModeCalls);
+        BluetoothCarPlay.Discoverable.release();
+        check(radio.scanModeCalls.toString().equals("[2:" + BluetoothDiscovery.BondWindow.VISIBLE_SECONDS + ", 1:0]"),
+                "the mode from before the window comes back when the last listener closes: " + radio.scanModeCalls);
+
         BluetoothDevice car = new BluetoothDevice("AA:BB:CC:DD:EE:01");
         BluetoothDevice stranger = new BluetoothDevice("AA:BB:CC:DD:EE:02");
 

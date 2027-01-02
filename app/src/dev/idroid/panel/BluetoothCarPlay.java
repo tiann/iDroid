@@ -26,6 +26,7 @@ import android.util.Log;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.UUID;
@@ -95,6 +96,9 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 close();
                 return;
             }
+            // A car finds this phone by Classic inquiry, and an inquiry is only answered while
+            // the adapter is discoverable. The mode is put back in close(), whatever closed it.
+            Discoverable.acquire(adapter);
             IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_ENCRYPTION_CHANGE);
             filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
             filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
@@ -262,6 +266,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         main.removeCallbacks(timeout);
         if (registered) activity.unregisterReceiver(this);
         release(server);
+        Discoverable.release();
         release(incoming.replace(null));
         sizes.clear();
         Session live = activeSession;
@@ -270,6 +275,57 @@ final class BluetoothCarPlay extends BroadcastReceiver {
 
     private static void release(Closeable socket) {
         if (socket != null) try { socket.close(); } catch (IOException ignored) { }
+    }
+
+    // The mode read before the first hold is the mode put back, never an assumed CONNECTABLE:
+    // the guest, a pairing dialog or the user may have left the adapter in any of them. Android
+    // expires a discoverable window by itself, but not at a time this code can rely on, so the
+    // restore is explicit and the framework duration is only a second line of defence.
+    static final class Discoverable {
+        private static final Object lock = new Object();
+        private static int holds;
+        private static BluetoothAdapter held;
+        private static int restore;
+
+        static void acquire(BluetoothAdapter adapter) {
+            synchronized (lock) {
+                if (holds++ > 0) return;
+                int mode = adapter.getScanMode();
+                // Already discoverable: that window is the guest's or a pairing dialog's, and
+                // this listener cannot know when it ends, so it is left alone.
+                if (mode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+                        || !setScanMode(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE,
+                                BluetoothDiscovery.BondWindow.VISIBLE_SECONDS)) {
+                    holds = 0;
+                    return;
+                }
+                held = adapter;
+                restore = mode;
+            }
+        }
+
+        static void release() {
+            synchronized (lock) {
+                if (holds == 0 || --holds > 0) return;
+                BluetoothAdapter adapter = held;
+                held = null;
+                if (adapter != null) setScanMode(adapter, restore, 0);
+            }
+        }
+
+        // setScanMode is a system API with no public form, and the SDK this app compiles against
+        // has no such method, so it is looked up at run time. A build that refuses the call
+        // leaves the adapter exactly as it was and only logs it.
+        private static boolean setScanMode(BluetoothAdapter adapter, int mode, int seconds) {
+            try {
+                Method method = BluetoothAdapter.class.getMethod("setScanMode", int.class, int.class);
+                if (Boolean.TRUE.equals(method.invoke(adapter, mode, seconds))) return true;
+                Log.w(TAG, "CarPlay scan mode " + mode + " refused");
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                Log.w(TAG, "CarPlay scan mode " + mode + " unavailable", unavailable);
+            }
+            return false;
+        }
     }
 
     // One selected car session. Keeps the virtual ACL alive while Wi-Fi CarPlay is
