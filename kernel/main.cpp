@@ -81,7 +81,7 @@ void usage() {
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--lan-listen-ports PORTS] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
-          "[--p-cores PROGRAMS] [--e-cores PROGRAMS] "
+          "[--p-cores PROGRAMS] [--e-cores PROGRAMS] [--background-util N] "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -275,6 +275,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
+    else if (!strcmp(argv[i], "--background-util") && i + 1 < argc)
+      start_boost::g_background_util = static_cast<uint32_t>(std::clamp(atoi(argv[++i]), 0, 1023));
     else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
       spin_given = true;
       const int us = atoi(argv[++i]);

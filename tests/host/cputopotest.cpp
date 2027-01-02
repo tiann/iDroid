@@ -103,6 +103,39 @@ static void test_start_boost() {
   check(!sb::active() && calls == 1, "start boost: a host that refuses is asked once");
 }
 
+// On the host's own scheduler, in a thread of its own.
+static void test_background() {
+  namespace sb = idroid::start_boost;
+  cpu_topo::init();
+  const auto& cpus = cpu_topo::g_info;
+  const auto mask = [] { cpu_set_t m; CPU_ZERO(&m); sched_getaffinity(0, sizeof m, &m); return m; };
+  const cpu_set_t before = mask();
+  sb::sys_set_background(0, false);
+  cpu_set_t now = mask();
+  check(CPU_EQUAL(&now, &before), "background: a thread that never was keeps its CPUs");
+  sb::sys_set_background(0, true);
+  if (!sb::sys_capped(0)) {
+    puts("skip background: no utilization clamps here");
+    return;
+  }
+  now = mask();
+  cpu_set_t outside;
+  CPU_XOR(&outside, &now, &cpus.e_mask);
+  CPU_AND(&outside, &outside, &now);
+  check(!cpus.heterogeneous || !CPU_COUNT(&outside), "background: on the small cores only");
+  sb::begin(sb::kExecNs);
+  check(!sb::active() && !sb::g_refused.load(), "background: starts a program without a boost, and others keep theirs");
+  sb::sys_set_background(0, false);
+  now = mask();
+  check(!sb::sys_capped(0) && CPU_EQUAL(&now, &before), "background: and back on all of them");
+  sb::begin(sb::kExecNs);
+  check(sb::active() && sb::sys_clamped() == sb::kFastest, "background: where it can be boosted");
+  sb::sys_set_background(0, true);
+  check(sb::sys_capped(0) && sb::sys_clamped() == 0, "background: which ends when it becomes background again");
+  sb::end();
+  check(sb::sys_capped(0), "background: the end of the window changes nothing");
+}
+
 static cpu_topo::Policy make_policy(long max_khz, const char* list) {
   cpu_topo::Policy p{};
   p.max_khz = max_khz;
@@ -121,6 +154,7 @@ static bool has_exact_cpus(const cpu_set_t& set, std::initializer_list<int> want
 }
 
 int main() {
+  std::thread(test_background).join();
   test_start_boost();
   {
     check(!home_cores::before_clone().owns_lock(), "no placement lock without a watcher");

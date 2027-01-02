@@ -12,6 +12,7 @@
 // shells doing so at once, 28 % faster.
 #pragma once
 
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -19,6 +20,7 @@
 #include <cstdint>
 
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "shm.h"
 
 namespace idroid::start_boost {
@@ -50,6 +52,32 @@ inline long sys_clamped() {
   return syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) ? -1 : static_cast<long>(a.util_min);
 }
 
+// Background work, on the other hand, is not to have the fast cores at their full speed: XNU keeps
+// it on the efficiency cores. With nothing else to run, niceness alone would leave it there, and
+// a phone hot for minutes after a start (Spotlight's index). The host is asked for no more
+// than this much of its most capable CPU: a small core where there are, a large one running
+// slowly where there are none. 0: no limit (--background-util).
+inline uint32_t g_background_util = 256;
+
+inline bool sys_capped(int32_t tid) {
+  SchedAttr a{};
+  return g_background_util && !syscall(SYS_sched_getattr, tid, &a, sizeof a, 0) && a.util_max == g_background_util;
+}
+
+// Of a thread that becomes background work, or no longer is. The clamp alone is a wish: with the
+// small cores busy, the host goes back to the large ones.
+inline void sys_set_background(int32_t tid, bool background) {
+  if (!g_background_util || (!background && !sys_capped(tid))) return;
+  SchedAttr a{};
+  a.size = sizeof a;
+  a.flags = 0x08 | 0x10 | 0x40;  // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MAX
+  a.util_max = background ? g_background_util : 1024;
+  if (background) a.flags |= 0x20;  // (a minimum above it would be refused)
+  if (syscall(SYS_sched_setattr, tid, &a, 0)) return;  // no clamps here: nothing would tell a capped thread
+  const auto& cpus = cpu_topo::g_info;
+  if (cpus.heterogeneous) sched_setaffinity(tid, sizeof(cpu_set_t), background ? &cpus.e_mask : &cpus.all_mask);
+}
+
 // The counter itself, with nothing to order it: this is read at traps of a window, and the
 // host's clock_gettime costs a third of the shortest ones.
 inline int64_t sys_now() {
@@ -66,6 +94,7 @@ inline int64_t sys_ticks(int64_t ns) {
 // (Replaced by the unit test.)
 inline long (*g_clamp)(uint32_t) = sys_clamp;
 inline long (*g_clamped)() = sys_clamped;
+inline bool (*g_capped)() = [] { return sys_capped(0); };
 inline int64_t (*g_now)() = sys_now;
 inline int64_t (*g_ticks)(int64_t) = sys_ticks;
 
@@ -102,6 +131,7 @@ inline void begin(int64_t ns, uint32_t level = kFastest) {
   if (before > static_cast<long>(level)) level = static_cast<uint32_t>(before);
   if (!active()) {
     if (before < 0 || g_clamp(level) != 0) {
+      if (before >= 0 && g_capped()) return;  // a background thread starts its programs as one
       g_refused.store(true, std::memory_order_relaxed);
       return;
     }

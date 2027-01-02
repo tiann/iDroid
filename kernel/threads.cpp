@@ -28,6 +28,7 @@
 #include "lock.h"
 #include "kevent.h"
 #include "shm.h"
+#include "start_boost.h"
 #include "start_order.h"
 
 
@@ -48,6 +49,13 @@ int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
 void apply_nice_tid(int32_t tid, int32_t* cached, int delta) {
   if (!g_nice_usable) return;
+  const int32_t was = cached ? __atomic_load_n(cached, __ATOMIC_RELAXED) : INT32_MIN;
+  const bool background = delta == qos_nice::kNiceBackground;
+  if (start_boost::g_background_util && (was == INT32_MIN || background != (was == qos_nice::kNiceBackground))) {
+    const int saved = errno;
+    start_boost::sys_set_background(tid, background);
+    errno = saved;
+  }
   const int target = qos_nice::target_nice(g_base_nice, g_min_nice, delta);
   const int eff = target - g_base_nice;
   if (cached && __atomic_load_n(cached, __ATOMIC_RELAXED) == eff) return;
