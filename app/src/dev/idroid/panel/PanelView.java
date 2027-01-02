@@ -1233,8 +1233,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mouseSplashPress = false;
         if (pointerTouchpad != null) pointerTouchpad.cancel();
         touchpadSwipe.reset();
+        if (mac) macTouchpad.drop(now);
         if (pen.reset() | mouseButtons != 0) {  // a pen's right click lets go too
-            mouseButtons = 0;
+            mouseButtons = capturedMouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
         }
     }
@@ -2324,7 +2325,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         mouseHasLast = false;
-        mouseButtons = 0;
+        mouseButtons = capturedMouseButtons = padButtons = 0;
+        macTouchpad.forget();
+        removeCallbacks(macFling);
         if (pointerTouchpad != null) pointerTouchpad.cancel();
         touchpadSwipe.reset();
         // A press that began on the splash stays suppressed when the connection opens.
@@ -3536,9 +3539,189 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override public boolean onCapturedPointerEvent(MotionEvent e) {
-        if (watch || mac || vision != null) return false;
+        if (mac) return macCaptured(e);
+        if (watch || vision != null) return false;
         if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) return true;
         return Mouse.motion(e) && mouseEvent(e, true);
+    }
+
+    /** Whether macOS gets the touchpad's own gestures, which Android keeps otherwise. */
+    static final String MAC_TOUCHPAD = "mac_touchpad_gestures";
+
+    private final MacTouchpad macTouchpad = new MacTouchpad(new MacTouchpad.Output() {
+        @Override public void pointer(long nanos, int buttons, float dx, float dy) {
+            padButtons = buttons;
+            capturedPointer(nanos, dx, dy);
+        }
+
+        @Override public void wheel(float dy, float dx) {
+            if (link != null) link.wheel(dy, dx);
+        }
+
+        /** macOS's own keys for its swipes: Mission Control, App Expose and the next desktop. */
+        @Override public void swipe(int direction) {
+            int arrow = direction == MacTouchpad.SWIPE_UP ? MacKeyMap.HID_UP
+                    : direction == MacTouchpad.SWIPE_DOWN ? MacKeyMap.HID_DOWN
+                    : direction == MacTouchpad.SWIPE_LEFT ? MacKeyMap.HID_RIGHT : MacKeyMap.HID_LEFT;
+            if (macSwipe != null) macSwipe.accept(arrow);
+        }
+    });
+    // The buttons the captured touchpad and a captured mouse hold, each its own: one that lets
+    // go leaves the other's held. mouseButtons is both.
+    private int padButtons, capturedMouseButtons;
+    /** The devices whose press the splash took: theirs until they let go (mouseSplashPress). */
+    private final java.util.Set<Integer> capturedSplash = new java.util.HashSet<>();
+    private java.util.function.IntConsumer macSwipe;
+
+    /** Who presses Control and an arrow for a swipe: the owner of the keys held in macOS. */
+    void setMacSwipe(java.util.function.IntConsumer swipe) { macSwipe = swipe; }
+
+    private void capturedPointer(long nanos, float dx, float dy) {
+        mouseHasLast = false;  // an uncaptured mouse's next position counts again
+        mouseButtons = padButtons | capturedMouseButtons;
+        if (link != null) link.pointer(nanos, mouseButtons, 0, dx, dy);
+    }
+
+    private void releaseCapturedMouse(long nanos) {
+        if (capturedMouseButtons == 0) return;
+        capturedMouseButtons = 0;
+        capturedPointer(nanos, 0, 0);
+    }
+    private final Runnable macFling = new Runnable() {
+        @Override public void run() {
+            if (macTouchpad.fling(System.nanoTime())) postOnAnimation(this);
+        }
+    };
+
+    /**
+     * Captures the pointer for macOS while `wanted` (the panel has the input and no toolbar is
+     * open) and a touchpad is there: Android then recognizes none of its gestures on it, where
+     * three fingers would go Home or to the recent apps.
+     */
+    void captureMacTouchpad(boolean wanted) {
+        if (!mac) return;
+        boolean external;
+        synchronized (lock) { external = externalHolder != null; }
+        if (!wanted || external || !macTouchPrefs.getBoolean(MAC_TOUCHPAD, true) || !touchpadThere()) {
+            if (hasPointerCapture()) releasePointerCapture();
+        } else if (!hasPointerCapture() && hasWindowFocus() && requestFocus()) {
+            // Before Android 17 a captured touchpad always tells where its fingers are.
+            if (Build.VERSION.SDK_INT >= 37) requestPointerCapture(POINTER_CAPTURE_MODE_ABSOLUTE);
+            else requestPointerCapture();
+        }
+    }
+
+    private static boolean touchpadThere() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d != null && !d.isVirtual() && (Build.VERSION.SDK_INT < 27 || d.isEnabled())
+                    && d.supportsSource(InputDevice.SOURCE_TOUCHPAD)
+                    && !d.supportsSource(InputDevice.SOURCE_GAMEPAD)) return true;
+        }
+        return false;
+    }
+
+    private boolean macCaptured(MotionEvent e) {
+        int action = e.getActionMasked();
+        boolean pad = e.isFromSource(InputDevice.SOURCE_TOUCHPAD);
+        boolean over = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+        boolean holds = !over && (pad || mouseButtonMask(e) != 0);
+        synchronized (lock) {
+            if (splashStart != 0) {
+                if (holds) capturedSplash.add(e.getDeviceId());
+                else capturedSplash.remove(e.getDeviceId());
+                if (up(SystemClock.uptimeMillis()) && splashFade == 0
+                        && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)) {
+                    splashFade = SystemClock.uptimeMillis();
+                    post(this::keepMoving);
+                }
+                return true;
+            }
+        }
+        // A press the splash took is not the desktop's until it is let go; a touchpad's first
+        // finger is a new one.
+        if (capturedSplash.contains(e.getDeviceId())) {
+            boolean fresh = pad && action == MotionEvent.ACTION_DOWN;
+            if (fresh || !holds) capturedSplash.remove(e.getDeviceId());
+            if (!fresh) return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            if (pad) macTouchpad.cancel(timeOf(e));
+            else releaseCapturedMouse(timeOf(e));
+            return true;
+        }
+        if (!pad) {
+            capturedMouse(e, action);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN) macTouchpad.down();
+        InputDevice d = e.getDevice();
+        float kx = millimetres(d, MotionEvent.AXIS_X), ky = millimetres(d, MotionEvent.AXIS_Y);
+        int left = action == MotionEvent.ACTION_POINTER_UP ? e.getActionIndex() : -1;
+        int n = action == MotionEvent.ACTION_UP ? 0 : e.getPointerCount() - (left < 0 ? 0 : 1);
+        int[] ids = new int[n];
+        float[] x = new float[n], y = new float[n];
+        float width, scale = pixelScale;
+        synchronized (lock) { width = scale > 0 ? screen.width() / scale : getWidth(); }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            if ((e.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
+                macTouchpad.canceledLift();
+            } else {
+                int all = e.getPointerCount();
+                int[] id = new int[all];
+                float[] lx = new float[all], ly = new float[all];
+                for (int i = 0; i < all; i++) {
+                    id[i] = e.getPointerId(i);
+                    lx[i] = kx * e.getX(i);
+                    ly[i] = ky * e.getY(i);
+                }
+                macTouchpad.lifting(timeOf(e), all, id, lx, ly, mouseButtonMask(e), width);
+            }
+        }
+        int history = action == MotionEvent.ACTION_MOVE ? e.getHistorySize() : 0;
+        for (int h = 0; h <= history; h++) {
+            for (int i = 0, k = 0; k < n; i++) {
+                if (i == left) continue;
+                ids[k] = e.getPointerId(i);
+                x[k] = kx * (h < history ? e.getHistoricalX(i, h) : e.getX(i));
+                y[k++] = ky * (h < history ? e.getHistoricalY(i, h) : e.getY(i));
+            }
+            macTouchpad.frame(h < history ? timeOf(e, h) : timeOf(e), n, ids, x, y, mouseButtonMask(e), width);
+        }
+        removeCallbacks(macFling);
+        if (n == 0) postOnAnimation(macFling);
+        return true;
+    }
+
+    /** One of the touchpad's own units; a touchpad that does not say is taken as 100 mm wide. */
+    private static float millimetres(InputDevice d, int axis) {
+        InputDevice.MotionRange r = d == null ? null : d.getMotionRange(axis, InputDevice.SOURCE_TOUCHPAD);
+        if (r != null && r.getResolution() > 0) return 1f / r.getResolution();
+        InputDevice.MotionRange wide = d == null ? null
+                : d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD);
+        return wide != null && wide.getRange() > 0 ? 100f / wide.getRange() : 0.05f;
+    }
+
+    /** A mouse beside the touchpad is captured with it, and says only how far it moved. */
+    private void capturedMouse(MotionEvent e, int action) {
+        if (link == null) return;
+        if (action == MotionEvent.ACTION_SCROLL) {
+            float sign = naturalScroll ? 1f : -1f;
+            link.wheel(e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 3f * sign,
+                    -e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 3f * sign);
+            return;
+        }
+        float dx = e.getX(), dy = e.getY();
+        for (int h = 0; h < e.getHistorySize(); h++) {
+            dx += e.getHistoricalX(h);
+            dy += e.getHistoricalY(h);
+        }
+        int buttons = mouseButtonMask(e);
+        boolean moves = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE;
+        if (!moves) dx = dy = 0;
+        if (dx == 0 && dy == 0 && buttons == capturedMouseButtons) return;
+        capturedMouseButtons = buttons;
+        capturedPointer(timeOf(e), dx, dy);
     }
 
     private boolean mouseEvent(MotionEvent e, boolean captured) {
@@ -3604,6 +3787,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void updateMouseCapture() {
+        if (mac) return;  // captureMacTouchpad's
         if (!mice.shouldCapture() || iosDesktop()) {
             if (hasPointerCapture()) releasePointerCapture();
         } else if (!hasPointerCapture() && hasWindowFocus()) {
@@ -3614,6 +3798,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override public void onPointerCaptureChange(boolean captured) {
         super.onPointerCaptureChange(captured);
+        if (mac) {
+            android.util.Log.i("iDroid", "touchpad " + (captured ? "captured for macOS" : "left to Android"));
+            if (!captured) {
+                long now = System.nanoTime();
+                macTouchpad.cancel(now);
+                releaseCapturedMouse(now);
+                capturedSplash.clear();
+            }
+            return;
+        }
         if (captured) updateMouseCapture();
         else mice.reset();
     }

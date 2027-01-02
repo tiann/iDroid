@@ -307,6 +307,7 @@ public class MainActivity extends Activity {
             @Override
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                syncMacTouchpad();
                 syncDisplayRefreshRate();
             }
 
@@ -336,6 +337,9 @@ public class MainActivity extends Activity {
         });
         macControls = newMacControls();
         all.addView(macControls);
+        panel.setMacSwipe(arrow -> {
+            if (macControls != null) macControls.swipe(arrow);
+        });
         keyCapture = new KeyboardCapture(this, (code, down) -> {
             if (macControls != null) macControls.handleRawKey(code, down);
         });
@@ -391,9 +395,15 @@ public class MainActivity extends Activity {
     }
 
     private MacControls newMacControls() {
-        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
+        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this), () -> {
+            unpinIfPinned();  // a pinned task cannot go to the back
+            moveTaskToBack(true);
+        }, () -> SystemActionsKt.confirmShutDownAll(this));
         if (external != null) controls.setOnExternalToggle(external::toggle);
-        controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
+        controls.setOnBarChange(() -> {
+            syncPerformanceOverlay(isInPictureInPictureMode());
+            syncMacTouchpad();
+        });
         return controls;
     }
 
@@ -1039,7 +1049,10 @@ public class MainActivity extends Activity {
             };
 
     private void inputDevicesChanged() {
-        if (mac) return;
+        if (mac) {
+            syncMacTouchpad();
+            return;
+        }
         panel.mouseDevicesChanged();
         link.keyboard.devicesChanged();
         gamepad.devicesChanged();
@@ -1052,8 +1065,16 @@ public class MainActivity extends Activity {
             keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode());
     }
 
+    /** The touchpad's gestures are macOS's while its window has the input; an open bar needs Android's pointer. */
+    private void syncMacTouchpad() {
+        if (!mac || panel == null) return;
+        panel.captureMacTouchpad(resumed && hasWindowFocus() && !isInPictureInPictureMode()
+                && (macControls == null || !macControls.isBarOpen()));
+    }
+
     private void inputFocus(boolean focused) {
         syncKeyCapture();
+        syncMacTouchpad();
         if (watch || mac || link == null) return;
         if (tv && panel != null) panel.tvInputFocus(focused);
         link.keyboard.focus(focused);
@@ -1509,6 +1530,7 @@ public class MainActivity extends Activity {
         super.onMultiWindowModeChanged(multi, config);
         desktopArrived();
         if (panel != null) panel.windowModeChanged();
+        syncMacTouchpad();
     }
 
     @Override
@@ -1552,6 +1574,7 @@ public class MainActivity extends Activity {
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
         if (panel != null) panel.windowModeChanged();
+        syncMacTouchpad();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();

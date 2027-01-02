@@ -106,6 +106,7 @@ final class MacControls extends FrameLayout {
     private final MacKeyMap.HeldKeys pressedKeys = new MacKeyMap.HeldKeys();
     /** The device of KeyboardCapture's keys in pressedKeys: no InputDevice has this id. */
     private static final int RAW_KEYBOARD = Integer.MIN_VALUE;
+    private static final int SWIPE_KEYS = Integer.MIN_VALUE + 1;
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
@@ -114,7 +115,8 @@ final class MacControls extends FrameLayout {
     };
     private final Runnable enterBlackout = () -> setBlackout(true);
 
-    MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard) {
+    /** `leave` goes back to Android with macOS still running; `quit` asks, then shuts it down. */
+    MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard, Runnable leave, Runnable quit) {
         super(context);
         this.linkSupplier = linkSupplier;
         this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
@@ -268,6 +270,14 @@ final class MacControls extends FrameLayout {
         styleChip(swapAltCmdBtn, swapAltCmd);
         bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> closeBar()));
+        bar.addView(keyChip(context.getString(R.string.mac_bar_leave), v -> {
+            closeBar();
+            leave.run();
+        }));
+        bar.addView(keyChip(context.getString(R.string.mac_bar_quit), v -> {
+            closeBar();
+            quit.run();
+        }));
         barScroll.addView(bar);
 
         // Keep editing actions in this window so the IME keeps its focus.
@@ -776,6 +786,17 @@ final class MacControls extends FrameLayout {
             PanelLink link = linkSupplier.get();
             if (link != null) link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
         }
+    }
+
+    /**
+     * A touchpad's swipe as macOS's own keys for it: Control and an arrow. Held as by a keyboard
+     * of its own, so that a Control the user holds stays down after it.
+     */
+    void swipe(int arrow) {
+        keyboardUsage(SWIPE_KEYS, MacKeyMap.HID_LCTRL, true);
+        keyboardUsage(SWIPE_KEYS, arrow, true);
+        keyboardUsage(SWIPE_KEYS, arrow, false);
+        keyboardUsage(SWIPE_KEYS, MacKeyMap.HID_LCTRL, false);
     }
 
     private void keyboardUsage(int deviceId, int usage, boolean down) {

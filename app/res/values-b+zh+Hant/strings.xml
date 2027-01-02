@@ -251,6 +251,10 @@
     <string name="settings_mac_capture_keys_on">iDroid 在前景時，實體鍵盤只歸 macOS 使用：Win/Command、Ctrl、Alt 和它們的快捷鍵（Command-Tab、Control-空白鍵…）都會直接傳給 Mac，Android 不會攔截。</string>
     <string name="settings_mac_capture_keys_needs_bridge">需要下方的特權橋接（Shizuku 或 Root）。在那之前，Win/Command、Alt-Tab、Ctrl-空白鍵等系統快捷鍵仍由 Android 自己處理。</string>
     <string name="mac_bar_handle_desc">展開 Mac 控制列</string>
+    <string name="mac_bar_leave">返回 Android</string>
+    <string name="mac_bar_quit">結束 iDroid</string>
+    <string name="settings_mac_touchpad">觸控板手勢交給 macOS</string>
+    <string name="settings_mac_touchpad_on">macOS 在前景時，外接觸控板的手勢由 macOS 回應，Android 不再回應。三指或四指向上滑會開啟指揮中心，向下滑會顯示目前 App 的視窗，左右滑會切換桌面。用手指點開頂端控制列，可暫時恢復 Android 的指標。</string>
     <string name="settings_refresh">重新整理率</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">按此螢幕的重新整理率繪製</string>
