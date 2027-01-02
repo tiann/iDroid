@@ -905,6 +905,62 @@ class AttrHold {
   shm::Lock *first_ = nullptr, *second_ = nullptr;
 };
 
+// A pathname socket's filesystem inode is distinct from the descriptor's.
+// Keep its guest uid through chmod, close and rename, until the last unlink.
+// All processes share the buckets. Never evict a live endpoint under pressure.
+struct SocketOwner {
+  dev_t dev;
+  ino_t ino;
+  uint32_t uid;
+  SocketOwner* next;
+};
+struct SocketOwners {
+  shm::Lock lock;
+  SocketOwner* buckets[256];
+
+  SocketOwner** find(const struct stat& st) {
+    auto** p = &buckets[st.st_ino % std::size(buckets)];
+    while (*p && ((*p)->ino != st.st_ino || (*p)->dev != st.st_dev)) p = &(*p)->next;
+    return p;
+  }
+};
+SocketOwners* g_socket_owners = nullptr;
+
+int bind_socket_node(const char* name, uint32_t uid, const std::function<int()>& bind) {
+  // Take the same name lock as unlink and rename, including when bind uses
+  // a temporary short name. Readers wait until the final node has its uid.
+  AttrHold order(name, name);
+  shm::Hold hold(g_socket_owners->lock);
+  if (bind() != 0) return -1;
+  struct stat st;
+  if (!lstat(name, &st) && S_ISSOCK(st.st_mode)) {
+    auto** p = g_socket_owners->find(st);
+    if (!*p) *p = shm::make<SocketOwner>();
+    **p = {st.st_dev, st.st_ino, uid, (*p)->next};
+  }
+  return 0;
+}
+
+bool socket_uid(const struct stat& st, uint32_t* uid) {
+  shm::Hold hold(g_socket_owners->lock);
+  auto* entry = *g_socket_owners->find(st);
+  if (!entry) return false;
+  *uid = entry->uid;
+  return true;
+}
+
+// The open O_PATH descriptor pins the inode against reuse until removal.
+void forget_socket(int fd) {
+  struct stat st;
+  if (!g_socket_owners || fstat(fd, &st) || st.st_nlink) return;
+  shm::Hold hold(g_socket_owners->lock);
+  auto** p = g_socket_owners->find(st);
+  if (auto* entry = *p) {
+    *p = entry->next;
+    shm::free(entry);
+  }
+}
+
 size_t ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kInoCacheSize);
 }
@@ -1674,6 +1730,12 @@ Sys unlink_file(const char* name, EventFile* gone) {
     uint32_t flags;
     e = d::read_guest_flags(nullptr, fd, true, &flags, nullptr, true);
   }
+  if (!e && d::g_macos_ssv && S_ISSOCK(st.st_mode)) {
+    Sys r = host(path::unlink_file(name));
+    if (!r.err) forget_socket(fd);
+    close(fd);
+    return r;
+  }
   close(fd);
   if (e) return Sys::fail(e);
   Sys r = host(path::unlink_file(name));
@@ -1852,6 +1914,11 @@ Sys rename_files(const char* from, const char* to, unsigned flags, EventFile* be
   File dst(to);
   if (dst.fd < 0 && errno != ENOENT) return Sys::fail(d::err(errno));
   if (fstat(src.fd, &src.st) || (dst.fd >= 0 && fstat(dst.fd, &dst.st))) return Sys::fail(d::err(errno));
+  if (d::g_macos_ssv && !swap && dst.fd >= 0 && S_ISSOCK(dst.st.st_mode)) {
+    Sys result = perform();
+    if (!result.err) forget_socket(dst.fd);
+    return result;
+  }
   const bool source = src.regular(), target = dst.regular();
   if (!source && !(target && swap)) return perform();
   AttrHold hold(source ? src.st : dst.st, source && target ? &dst.st : nullptr);
@@ -2203,6 +2270,9 @@ void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
   if (!g_symlink_modes) g_symlink_modes = shm::make<SymlinkModeTable>();
+  if (!g_socket_owners) g_socket_owners = shm::make<SocketOwners>();
+  d::g_bind_socket_node = bind_socket_node;
+  d::g_socket_uid = socket_uid;
   if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
   d::g_read_only_folders = read_only_folders;
   d::g_on_attached_volume = on_attached_volume;
