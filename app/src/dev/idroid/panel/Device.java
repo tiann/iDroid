@@ -282,6 +282,12 @@ enum Device {
         }
     }
 
+    static PhoneDisplay phoneDisplay(Context c) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        return phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH),
+                prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE));
+    }
+
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         // iOS 18's UIKit marks a size no iPhone has, and its apps do not fill one: fwprep's

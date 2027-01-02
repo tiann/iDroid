@@ -254,6 +254,19 @@ public class BootStatsTest {
                 || BootStats.dynamicIslandOverride(java.util.Arrays.asList("--only", "--dynamic-island")) != null
                 || !"always".equals(BootStats.dynamicIslandOverride(java.util.Arrays.asList("--dynamic-island", "always"))))
             throw new AssertionError("dynamic island mode resolution");
+        BootStats renderer = new BootStats(100, 0);
+        if (renderer.cpuDisplay()) throw new AssertionError("renderer unresolved");
+        renderer.launched = 101;
+        if (!renderer.cpuDisplay()) throw new AssertionError("CPU only");
+        renderer.gpu = true;
+        if (renderer.cpuDisplay()) throw new AssertionError("successful GPU");
+        renderer.serviceGpu = true;
+        if (!renderer.cpuDisplay()) throw new AssertionError("wallpaper GPU");
+        renderer.failed = true;
+        if (renderer.cpuDisplay()) throw new AssertionError("stale renderer");
+        if (!BootStats.cpuDisplay(null, true)) throw new AssertionError("reattached CPU guest");
+        if (BootStats.cpuDisplay(null, false)) throw new AssertionError("reattached GPU guest");
+        if (BootStats.cpuDisplay(renderer, true)) throw new AssertionError("reattachment outlived a boot");
         if (BootStats.optionWidth("--lan-listen-ports") != 2
                 || !BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--lan-listen-ports", "2222,8050", "--gpu", "@host"))
                 || !"".equals(BootStats.parseLanListenPorts(null))

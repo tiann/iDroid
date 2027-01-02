@@ -255,6 +255,11 @@
     <string name="settings_refresh">重新整理率</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">按此螢幕的重新整理率繪製</string>
+    <string name="settings_refresh_high_detail">下次啟動時的重新整理率上限，實際影格率受 Android 限制</string>
+    <string name="settings_refresh_240">240 Hz</string>
+    <string name="settings_refresh_144">144 Hz</string>
+    <string name="settings_refresh_120">120 Hz</string>
+    <string name="settings_refresh_90">90 Hz</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">畫面更平穩，也更省電</string>
     <string name="settings_refresh_30">30 Hz（低配裝置）</string>

@@ -6,7 +6,7 @@
     <string name="phone_immersive">Immersive</string>
     <string name="phone_immersive_detail">Fills phones taller than 21:9 (up to 22.5:9) instead of leaving black bars above and below the picture.</string>
     <string name="phone_pixel_perfect">Pixel-perfect display</string>
-    <string name="phone_pixel_perfect_detail">Shows the iPhone\'s picture at 1:1 where it fits, with black bars around it.</string>
+    <string name="phone_pixel_perfect_detail">Centers the iPhone display at 1:1 when it fits. Turning this on may set the interface width to Auto to match the screen. Smaller windows scale the picture down.</string>
     <string name="phone_points_iphone14">iPhone 14 · 390 × 844 pt for apps with keyboard overlap</string>
     <string name="phone_zoom_detail">Fewer points enlarge the interface</string>
     <string name="phone_points_native">%1$d pt wide · matches this screen\'s resolution at 3×</string>

@@ -302,6 +302,11 @@
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_high_detail">Upper limit on the next boot, subject to Android’s refresh rate policy</string>
+    <string name="settings_refresh_240">240 Hz</string>
+    <string name="settings_refresh_144">144 Hz</string>
+    <string name="settings_refresh_120">120 Hz</string>
+    <string name="settings_refresh_90">90 Hz</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">Steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>

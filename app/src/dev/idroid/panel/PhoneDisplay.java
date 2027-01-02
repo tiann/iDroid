@@ -274,6 +274,25 @@ final class PhoneDisplay {
 
     boolean nativeFit() { return shortSide > 0 && width == shortSide && height == usableHeight; }
 
+    PhoneDisplay autoWidth(boolean cpu) {
+        return new PhoneDisplay(AUTO, cpu ? 2 : scale, false, shortSide, longSide,
+                longSide - usableHeight, fillTall);
+    }
+
+    /** The width to use when enabling 1:1, or null if neither choice can show it. */
+    Integer pixelPerfectWidth(boolean cpu, boolean canResize) {
+        PhoneDisplay frame = cpu && scale != 2
+                ? new PhoneDisplay(requestedWidth, 2, false, shortSide, longSide,
+                        longSide - usableHeight, fillTall)
+                : this;
+        if (frame.fitsPhysicalPanel()) return requestedWidth;
+        // iOS 18 always uses iPhone 14 dimensions, even with Auto saved.
+        return canResize && autoWidth(cpu).nativeFit() ? AUTO : null;
+    }
+
+    /** Whether the iPhone's rendered pixels fit within the physical portrait area without downscaling. */
+    boolean fitsPhysicalPanel() { return shortSide > 0 && usableHeight > 0 && width <= shortSide && height <= usableHeight; }
+
     /**
      * Classifies how an Auto width relates to the host panel: exact 1:1 native fit, fitting inside
      * the available portrait area, falling back to the smallest supported width (320 pt) because no

@@ -46,6 +46,8 @@ final class Kernel {
     private static final String SERIAL_FIRST = "CDFGHJKMNP";
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
     static volatile BootStats stats;
+    /** Whether the system that an earlier app process booted, which has no BootStats, is drawn on the CPU. */
+    static volatile boolean reattachedCpu;
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static volatile Process process;  // the first ikernel process (launchd), if this app process started it
@@ -179,6 +181,7 @@ final class Kernel {
             // with the alarm choice that guest booted with.
             if (WatchActivity.companion) resumeClockRelay(c, new File(home(c), CLOCK_BOOT));
             if (current.wifiBridge()) WifiLink.start(c);
+            reattachedCpu = new File(home(c), CPU_BOOT).exists();
             reattach(c.getApplicationContext(), new File(home(c), "ikernel.reboot"));
             return State.RUNNING;
         }
@@ -189,6 +192,7 @@ final class Kernel {
         }
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
+        reattachedCpu = false;
         File home = home(c);
         Device device = Device.current(c);
         if (!safe) BootedSettings.remember(c);
@@ -469,6 +473,7 @@ final class Kernel {
             String hole = device.iphone() && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;
             if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
+            markCpuBoot(new File(home, CPU_BOOT), !requestsGpu || gpu.contains("--gpu-only"));
             process = builder
                     .directory(home)
                     .redirectErrorStream(true)
@@ -559,6 +564,9 @@ final class Kernel {
     // it on the next focus change, Home Screen notification or recreation.
     /** In a device home: this boot loaded the native clock adapter ("alarms" when it syncs alarms too). */
     private static final String CLOCK_BOOT = "native-clock.boot";
+
+    /** In a device home, while its system is drawn on the CPU: for an app process that reattaches to it. */
+    private static final String CPU_BOOT = "cpu-display.boot";
 
     private static void writeClockBoot(File f, boolean alarms) {
         try {
@@ -676,6 +684,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        reattachedCpu = false;
         activeMacPanelSpec = null;
         saveMacPanelSpec(c, null);
         // The processes are ending, not ended: the new device's system starts once the old
@@ -1290,6 +1299,27 @@ final class Kernel {
         }
     }
 
+    /**
+     * How the running system is drawn, for Settings restored by an app process that has neither
+     * booted nor reattached to one. True if that changed. Not on the main thread.
+     */
+    static synchronized boolean recallCpuDisplay(Context c) {
+        if (stats != null || process != null || reattached != null) return false;
+        boolean cpu = new File(home(c), CPU_BOOT).exists() && panelAnswers(c);
+        if (cpu == reattachedCpu) return false;
+        reattachedCpu = cpu;
+        return true;
+    }
+
+    private static void markCpuBoot(File marker, boolean cpu) {
+        try {
+            if (cpu) marker.createNewFile();
+            else java.nio.file.Files.deleteIfExists(marker.toPath());
+        } catch (IOException e) {
+            Log.w(TAG, "Cannot record the display renderer", e);
+        }
+    }
+
     private static void watchReattached(Context app, File marker, Reattached system) {
         final int boot = system.boot;
         final long[] identity = system.launchd;
@@ -1306,6 +1336,7 @@ final class Kernel {
                     continue;
                 }
                 synchronized (Kernel.class) {  // no boot in between: it would take what is left for iOS
+                    if (reattached == system) reattachedCpu = false;
                     if (reattached == system && guestEnded(app, null, marker, boot))
                         guestFailed(app, null, boot, false);
                 }
@@ -1331,6 +1362,7 @@ final class Kernel {
         stats = null;
         process = null;
         reattached = null;
+        reattachedCpu = false;
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();

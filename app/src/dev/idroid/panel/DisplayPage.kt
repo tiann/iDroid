@@ -57,11 +57,12 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
 
     override fun sections(): List<Section> = buildList {
         val device = device
+        val cpuDisplay = Gpu.cpuDisplay(a)
         add(appearance())
-        if (device.iphone()) phone()
+        if (device.iphone()) phone(cpuDisplay)
         add(brightness(device))
         if (device == Device.MAC) add(mac())
-        graphics(device)
+        graphics(device, cpuDisplay)
     }
 
     private fun appearance() = Section(
@@ -83,12 +84,10 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
         a.changed()
     }
 
-    private fun MutableList<Section>.phone() {
+    private fun MutableList<Section>.phone(cpuDisplay: Boolean) {
         val prefs = a.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
-        val now = Device.phoneDisplay(
-            a, prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH),
-            prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE),
-        )
+        val now = Device.phoneDisplay(a)
+        val fit = now.autoWidth(cpuDisplay)
         val widths = listOf(PhoneDisplay.AUTO, PhoneDisplay.IPHONE_14) + PhoneDisplay.WIDTHS.toList()
         val scales = listOf(PhoneDisplay.AUTO, 2, 3)
         val islands = listOf("off", "activities", "always")
@@ -100,11 +99,11 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
                 ChoiceItem(
                     text(R.string.phone_zoom),
                     when (now.requestedWidth) {
-                        PhoneDisplay.AUTO -> "$auto · ${points(fit(now).points)}"
+                        PhoneDisplay.AUTO -> "$auto · ${points(fit.points)}"
                         PhoneDisplay.IPHONE_14 -> "iPhone 14"
                         else -> points(now.points)
                     },
-                    { widths.map { width(it, now) } },
+                    { widths.map { width(it, fit, cpuDisplay) } },
                     widths.indexOf(now.requestedWidth),
                     note = text(R.string.phone_zoom_detail),
                     keywords = "zoom points display size resolution 缩放 显示大小 分辨率",
@@ -146,22 +145,28 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
             R.string.phone_immersive, R.string.phone_immersive_detail, prefs, PhoneDisplay.IMMERSIVE,
             "tall screen immersive aspect black bars 全屏 黑边",
         )
-        switch(
-            R.string.phone_pixel_perfect, R.string.phone_pixel_perfect_detail, prefs, PhoneDisplay.PIXEL_PERFECT,
-            "pixel perfect alignment 像素 精确 对齐",
-        )
+        now.pixelPerfectWidth(cpuDisplay, device.latest())?.let { width ->
+            add(Section(
+                footer = text(R.string.phone_pixel_perfect_detail),
+                items = listOf(SwitchItem(
+                    text(R.string.phone_pixel_perfect), prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
+                    "pixel perfect alignment 像素 精确 对齐",
+                ) { enabled ->
+                    val edit = prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, enabled)
+                    if (enabled && width != now.requestedWidth) edit.putInt(PhoneDisplay.WIDTH, width)
+                    edit.apply()
+                    a.changed()
+                }),
+            ))
+        }
         switch(
             R.string.settings_lock_screen, R.string.settings_lock_screen_detail, panel, LockScreen.LOCK_PREF,
             "lock screen cover sheet passcode wake sleep side button 锁屏 锁定 密码 唤醒 鎖定畫面 密碼",
         )
     }
 
-    /** What Auto makes of this screen: on the CPU at 2x, whatever the quality above says (Kernel.boot). */
-    private fun fit(now: PhoneDisplay): PhoneDisplay =
-        Device.phoneDisplay(a, PhoneDisplay.AUTO, if (Gpu.cpuChosen(a)) 2 else now.scale)
-
     /** A width of the interface size's menu. */
-    private fun width(requested: Int, now: PhoneDisplay): Option {
+    private fun width(requested: Int, fit: PhoneDisplay, cpuDisplay: Boolean): Option {
         if (requested == PhoneDisplay.IPHONE_14) return option(R.string.phone_points_iphone14)
         if (requested != PhoneDisplay.AUTO) {
             val native = Device.phoneDisplay(a, requested, 3).nativeFit()
@@ -170,8 +175,7 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
                 if (native) option(R.string.phone_points_native, requested).detail else null,
             )
         }
-        val fit = fit(now)
-        if (Gpu.cpuChosen(a)) return option(R.string.phone_points_auto_cpu, fit.points, fit.mode())
+        if (cpuDisplay) return option(R.string.phone_points_auto_cpu, fit.points, fit.mode())
         return option(
             when (fit.autoFit()) {
                 PhoneDisplay.AutoFit.NATIVE -> R.string.phone_points_auto_native
@@ -244,15 +248,17 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
         )
     }
 
-    private fun MutableList<Section>.graphics(device: Device) {
-        val refresh = Gpu.RefreshMode.current(a)
+    private fun MutableList<Section>.graphics(device: Device, cpuDisplay: Boolean) {
+        val modes = Gpu.RefreshMode.supported(a, device, cpuDisplay)
+        val refresh = Gpu.RefreshMode.effective(Gpu.RefreshMode.selected(a, device), modes, cpuDisplay)
+        val rates = modes.filter { it.hz > 0 }.joinToString(" ") { "${it.hz}hz" }
         add(Section(listOfNotNull(
             // visionOS draws at 60 Hz, whatever is chosen (Gpu.options).
             if (device == Device.VISION) null else ChoiceItem(
                 text(R.string.settings_refresh), text(refresh.label),
-                { Gpu.RefreshMode.entries.map { Option(text(it.label), text(it.detail)) } }, refresh.ordinal,
-                keywords = "refresh rate hz 120hz 90hz 60hz 30hz fps promotion 刷新率 高刷 限帧 卡顿",
-            ) { Gpu.RefreshMode.entries[it].save(a); a.changed() },
+                { modes.map { Option(text(it.label), text(it.detail)) } }, modes.indexOf(refresh),
+                keywords = "refresh rate hz $rates fps promotion 刷新率 高刷 限帧 卡顿",
+            ) { modes[it].save(a); a.changed() },
             SwitchItem(text(R.string.settings_performance), PerformanceOverlay.enabled(a), "fps frame rate overlay 性能 浮层 帧率") {
                 PerformanceOverlay.setEnabled(a, it)
                 a.changed()
