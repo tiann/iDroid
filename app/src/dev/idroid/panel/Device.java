@@ -481,7 +481,9 @@ enum Device {
     static int[] macPanelGeometry(Context c) {
         android.view.Display external = ExternalDisplay.pickBootDisplay(c);
         int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
-        boolean portrait = external == null && MacOrientation.current(c) == MacOrientation.PORTRAIT;
+        MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(c);
+        boolean portrait = MacDesktop.rotationUsesLocalPortrait(strategy.name(),
+                external == null && MacOrientation.current(c) == MacOrientation.PORTRAIT);
         return MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
                 dm[0], dm[1], dm[2], portrait);

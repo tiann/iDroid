@@ -232,6 +232,88 @@ final class MacDesktop {
         return cfg != null && cfg.enabled && cfg.naturalScroll;
     }
 
+    /** The selected rotation policy that affects a boot, with compatibility off preserving Mac behavior. */
+    static String effectiveRotationStrategyName(boolean compatibilityEnabled, String savedName) {
+        if (!compatibilityEnabled) return "MACOS";
+        if ("VISION_PRO".equals(savedName) || "APPLE_TV".equals(savedName)) return savedName;
+        return "MACOS";
+    }
+
+    static String activeRotationStrategyName(String bootedName, boolean compatibilityEnabled, String savedName) {
+        return bootedName == null ? effectiveRotationStrategyName(compatibilityEnabled, savedName)
+                : effectiveRotationStrategyName(true, bootedName);
+    }
+
+    static boolean rotationUsesSelectedDisplay(String strategyName) {
+        return "APPLE_TV".equals(strategyName);
+    }
+
+    static boolean rotationUsesLocalPortrait(String strategyName, boolean portraitPreference) {
+        return "MACOS".equals(strategyName) && portraitPreference;
+    }
+
+    static boolean hasDisplayIdentity(String identity) {
+        return identity != null && !identity.isEmpty();
+    }
+
+    /** A target token is valid only for one app process and one uninterrupted display connection. */
+    static String displayConnectionIdentity(String processSession, int displayId, long generation) {
+        if (!hasDisplayIdentity(processSession) || displayId < 0 || generation <= 0) return "";
+        return processSession + ":" + displayId + ":" + generation;
+    }
+
+    static boolean matchesDisplayIdentity(String expected, String actual) {
+        return hasDisplayIdentity(expected) && hasDisplayIdentity(actual) && expected.equals(actual);
+    }
+
+    /** A picker snapshot is saveable only while this display ID and connection token are still live. */
+    static boolean isCurrentDisplayConnection(int selectedDisplayId, String selectedIdentity,
+                                              int[] connectedDisplayIds, String[] connectedIdentities) {
+        if (selectedDisplayId < 0 || !hasDisplayIdentity(selectedIdentity)
+                || connectedDisplayIds == null || connectedIdentities == null) return false;
+        int count = Math.min(connectedDisplayIds.length, connectedIdentities.length);
+        for (int i = 0; i < count; ++i)
+            if (connectedDisplayIds[i] == selectedDisplayId
+                    && matchesDisplayIdentity(selectedIdentity, connectedIdentities[i])) return true;
+        return false;
+    }
+
+    static boolean hasSavedDisplayTarget(int savedDisplayId, String savedIdentity) {
+        return savedDisplayId >= 0 || hasDisplayIdentity(savedIdentity);
+    }
+
+    static String activeRotationTargetIdentity(boolean hasSnapshot, String bootedIdentity, String savedIdentity) {
+        String identity = hasSnapshot ? bootedIdentity : savedIdentity;
+        return hasDisplayIdentity(identity) ? identity : "";
+    }
+
+    static boolean activeRotationTargetConfigured(boolean hasSnapshot, int bootedDisplayId,
+                                                  String bootedIdentity, int savedDisplayId,
+                                                  String savedIdentity) {
+        return hasSnapshot ? hasSavedDisplayTarget(bootedDisplayId, bootedIdentity)
+                : hasSavedDisplayTarget(savedDisplayId, savedIdentity);
+    }
+
+    /** 0 means no saved target, -1 means a saved target is unavailable or unverifiable. */
+    static int selectedDisplayChoiceIndex(int savedDisplayId, String savedIdentity,
+                                          List<String> connectedIdentities) {
+        if (!hasSavedDisplayTarget(savedDisplayId, savedIdentity)) return 0;
+        if (!hasDisplayIdentity(savedIdentity) || connectedIdentities == null) return -1;
+        for (int i = 0; i < connectedIdentities.size(); ++i)
+            if (matchesDisplayIdentity(savedIdentity, connectedIdentities.get(i))) return i + 1;
+        return -1;
+    }
+
+    /** Only an active Apple TV-style target can affect the next boot or its restart prompt. */
+    static String rotationTargetConnectionToken(String strategyName, String targetIdentity) {
+        return rotationUsesSelectedDisplay(strategyName) && hasDisplayIdentity(targetIdentity)
+                ? targetIdentity : "";
+    }
+
+    static boolean showRotationExternalWarning(boolean compatibilityEnabled, boolean externalDisplayMode) {
+        return compatibilityEnabled && externalDisplayMode;
+    }
+
     static int clampWidth(int w) {
         int clamped = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, w));
         return clamped & ~1;

@@ -402,11 +402,13 @@ public class MainActivity extends Activity {
         if (!mac) return;
         int displayId = ExternalDisplay.activityDisplayId(this);
         ExternalDisplay.setLaunchDisplayId(displayId);
-        // A saved preference applies to the next boot. Never rotate a live guest
-        // to that preference, and let the boot/reattach worker resolve the actual
-        // dimensions (including Desktop/external and --panel overrides).
+        MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.active(this);
         int requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-        if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+        if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) {
+            requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+        } else if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+            requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER;
+        } else if (displayId == android.view.Display.DEFAULT_DISPLAY) {
             Boolean portrait = BootStats.macPanelPortrait(Kernel.cachedMacPanelSpec());
             requested = portrait == null ? getRequestedOrientation()
                     : portrait ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT

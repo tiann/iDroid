@@ -1037,7 +1037,8 @@ final class Gpu {
     }
 
     private static float allowedRate(Context c, Device device, boolean saver) {
-        Display d = device == Device.MAC || device == Device.TV ? ExternalDisplay.pickDisplay(c) : null;
+        Display d = device == Device.MAC ? ExternalDisplay.pickMacSessionDisplay(c)
+                : device == Device.TV ? ExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
             DisplayManager dm = c.getSystemService(DisplayManager.class);

@@ -59,6 +59,13 @@ STUBS = {
                 try { do Thread.sleep(Math.min(ms, 5)); while (held); } catch (InterruptedException e) { throw new AssertionError(e); }
             }
         }""",
+    "dev/idroid/panel/BootedSettings.java": """package dev.idroid.panel;
+        import android.content.Context;
+        final class BootedSettings {
+            static void restoreActiveRotationSnapshot(Context c) {}
+            static void remember(Context c) {}
+            static void clearActiveRotationSnapshot(Context c) {}
+        }""",
     "dev/idroid/panel/Stubs.java": """package dev.idroid.panel;
         import android.content.Context;
         class BackgroundService { static volatile boolean running; static void stop() { running = false; } }

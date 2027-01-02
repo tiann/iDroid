@@ -33,8 +33,10 @@ import androidx.compose.ui.unit.dp
 import dev.idroid.panel.ui.ChoiceItem
 import dev.idroid.panel.ui.CustomItem
 import dev.idroid.panel.ui.LocalPalette
+import dev.idroid.panel.ui.Mark
 import dev.idroid.panel.ui.Option
 import dev.idroid.panel.ui.Palette
+import dev.idroid.panel.ui.RowItem
 import dev.idroid.panel.ui.Section
 import dev.idroid.panel.ui.Sign
 import dev.idroid.panel.ui.Signs
@@ -207,34 +209,160 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
 
     private fun mac(): Section {
         // The monitor of a computer decides both while iDroid shows macOS there.
-        val elsewhere = text(R.string.settings_mac_resolution_desktop_override)
-            .takeIf { MacDesktopPrefs.load(a).enabled }
+        val desktop = MacDesktopPrefs.load(a)
+        val elsewhere = text(R.string.settings_mac_resolution_desktop_override).takeIf { desktop.enabled }
+        val externalDisplayMode = desktop.enabled && desktop.mode == MacDesktop.Mode.EXTERNAL_DISPLAY
+        val compatibilityEnabled = MacDesktopPrefs.rotationCompatibilityEnabled(a)
+        val strategy = MacDesktopPrefs.RotationStrategy.current(a)
         val turned = Device.MacOrientation.current(a)
         val orientations = Device.MacOrientation.entries
         val (w, h, dpi) = Device.macLocalDisplayMetrics(a)
         val caps = MacDesktop.localResolutionChoiceCaps(
             Device.MacResolutionCap.entries.map { it.maxWidth }.toIntArray(), w, h, dpi,
         )
-        val cap = MacDesktop.selectedLocalResolutionIndex(caps, Device.MacResolutionCap.current(a).maxWidth, w, h, dpi)
+        val localResolutionCap = Device.MacResolutionCap.current(a)
+        val cap = MacDesktop.selectedLocalResolutionIndex(caps, localResolutionCap.maxWidth, w, h, dpi)
+        val portrait = MacDesktop.rotationUsesLocalPortrait(
+            strategy.name, turned == Device.MacOrientation.PORTRAIT,
+        )
         val sizes = caps.map {
-            val (x, y) = MacDesktop.resolveLocalGeometry(it, w, h, dpi, turned == Device.MacOrientation.PORTRAIT)
+            val (x, y) = MacDesktop.resolveLocalGeometry(it, w, h, dpi, portrait)
             Option(if (it == 0) text(R.string.settings_mac_resolution_auto_detail, "$x×$y") else "$x×$y")
         }
+        val targetDisplays = ExternalDisplay.presentationDisplays(a)
+        val savedTargetId = MacDesktopPrefs.targetDisplayId(a)
+        val targetConnectionTokens = targetDisplays.map { ExternalDisplay.displayConnectionToken(a, it) }
+        val savedTargetIdentity = MacDesktopPrefs.targetDisplayConnectionToken(a)
+        val hasSavedTarget = MacDesktop.hasSavedDisplayTarget(savedTargetId, savedTargetIdentity)
+        val targetIndex = targetDisplays.indices.firstOrNull {
+            MacDesktop.matchesDisplayIdentity(savedTargetIdentity, targetConnectionTokens[it])
+        }
+        val target = targetIndex?.let { targetDisplays[it] }
+        val targetValue = target?.let { "${ExternalDisplay.formatLabel(it)} · #${it.displayId}" }
+            ?: if (!hasSavedTarget) text(R.string.settings_mac_rotation_target_none)
+            else text(R.string.settings_mac_rotation_target_unavailable)
+        val targetControlsResolution = strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV && target != null
+        val geometry = if (strategy == MacDesktopPrefs.RotationStrategy.MACOS)
+            MacDesktop.resolveLocalGeometry(caps[cap], w, h, dpi, portrait)
+        else Device.macPanelGeometry(a)
+        val geometryLabel = "${geometry[0]}×${geometry[1]}"
+        val resolutionValue = when {
+            elsewhere != null -> elsewhere
+            targetControlsResolution -> geometryLabel
+            localResolutionCap == Device.MacResolutionCap.AUTO -> text(R.string.settings_mac_resolution_auto_detail, geometryLabel)
+            else -> geometryLabel
+        }
+        val orientationManaged = elsewhere != null || strategy != MacDesktopPrefs.RotationStrategy.MACOS
+        val orientationValue = elsewhere ?: if (orientationManaged)
+            text(R.string.settings_mac_orientation_strategy) else text(turned.label)
         return Section(
             header = text(R.string.phone_display),
-            footer = text(R.string.settings_mac_resolution_help),
-            items = listOf(
+            footer = listOf(
+                text(R.string.settings_mac_rotation_strategy_detail),
+                text(R.string.settings_mac_resolution_help),
+                words(R.string.settings_waiting_detail),
+            ).joinToString("\n\n"),
+            items = buildList {
+                add(SwitchItem(
+                    text(R.string.settings_mac_rotation_compatibility_mode), compatibilityEnabled,
+                ) { enabled ->
+                    if (!enabled) {
+                        MacDesktopPrefs.setRotationCompatibilityEnabled(a, false)
+                        a.changed()
+                    } else if (MacDesktopPrefs.RotationStrategy.saved(a) == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+                        confirmAppleTvImpact {
+                            MacDesktopPrefs.setRotationCompatibilityEnabled(a, true)
+                            a.changed()
+                        }
+                    } else {
+                        MacDesktopPrefs.setRotationCompatibilityEnabled(a, true)
+                        a.changed()
+                    }
+                })
+                if (compatibilityEnabled) {
+                    val strategies = MacDesktopPrefs.RotationStrategy.entries
+                    add(ChoiceItem(
+                        text(R.string.settings_mac_rotation_strategy), text(strategy.label),
+                        { strategies.map { Option(text(it.label)) } }, strategy.ordinal,
+                        note = text(R.string.settings_mac_rotation_strategy_detail),
+                    ) { index ->
+                        val picked = strategies[index]
+                        if (picked == strategy) return@ChoiceItem
+                        if (picked == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+                            confirmAppleTvImpact { picked.save(a); a.changed() }
+                        } else {
+                            picked.save(a)
+                            a.changed()
+                        }
+                    })
+                    if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV) add(ChoiceItem(
+                        text(R.string.settings_mac_rotation_target_display), targetValue,
+                        {
+                            listOf(Option(text(R.string.settings_mac_rotation_target_none))) +
+                                targetDisplays.map { display ->
+                                    Option(
+                                        ExternalDisplay.formatLabel(display).ifBlank {
+                                            text(R.string.settings_mac_rotation_target_display)
+                                        }, "#${display.displayId}",
+                                    )
+                                }
+                        }, MacDesktop.selectedDisplayChoiceIndex(
+                            savedTargetId, savedTargetIdentity, targetConnectionTokens,
+                        ),
+                        note = text(R.string.settings_mac_rotation_target_reselect_note),
+                    ) { index ->
+                        if (index == 0) {
+                            MacDesktopPrefs.setTargetDisplay(a, -1, null)
+                        } else {
+                            val display = targetDisplays.getOrNull(index - 1) ?: run {
+                                a.changed()
+                                return@ChoiceItem
+                            }
+                            val token = targetConnectionTokens.getOrNull(index - 1) ?: run {
+                                a.changed()
+                                return@ChoiceItem
+                            }
+                            val currentDisplays = ExternalDisplay.presentationDisplays(a)
+                            if (!MacDesktop.isCurrentDisplayConnection(
+                                    display.displayId,
+                                    token,
+                                    currentDisplays.map { it.displayId }.toIntArray(),
+                                    currentDisplays.map { ExternalDisplay.displayConnectionToken(a, it) }.toTypedArray(),
+                                )) {
+                                a.changed()
+                                return@ChoiceItem
+                            }
+                            MacDesktopPrefs.setTargetDisplay(a, display.displayId, token)
+                        }
+                        a.changed()
+                    })
+                    if (MacDesktop.showRotationExternalWarning(compatibilityEnabled, externalDisplayMode)) add(RowItem(
+                        text(R.string.settings_mac_rotation_external_warning_title),
+                        text(R.string.settings_mac_rotation_external_warning), mark = Mark.WARNING,
+                    ))
+                }
                 ChoiceItem(
-                    text(R.string.settings_mac_orientation), elsewhere ?: text(turned.label),
-                    { orientations.map { Option(text(it.label)) } }, turned.ordinal, enabled = elsewhere == null,
+                    text(R.string.settings_mac_orientation), orientationValue,
+                    { orientations.map { Option(text(it.label)) } }, turned.ordinal,
+                    enabled = !orientationManaged,
                     keywords = "display orientation portrait landscape vertical horizontal 方向 横屏 竖屏",
-                ) { orientations[it].save(a); a.changed() },
+                ) { orientations[it].save(a); a.changed() }.let(::add)
                 ChoiceItem(
-                    text(R.string.settings_mac_resolution), elsewhere ?: sizes[cap].label, { sizes }, cap,
-                    enabled = elsewhere == null, keywords = "display resolution scale dpi 分辨率 缩放 显示",
-                ) { Device.MacResolutionCap.fromMaxWidth(caps[it]).save(a); a.changed() },
-            ),
+                    text(R.string.settings_mac_resolution), resolutionValue, { sizes }, cap,
+                    enabled = elsewhere == null && !targetControlsResolution,
+                    keywords = "display resolution scale dpi 分辨率 缩放 显示",
+                ) { Device.MacResolutionCap.fromMaxWidth(caps[it]).save(a); a.changed() }.let(::add)
+            },
         )
+    }
+
+    private fun confirmAppleTvImpact(confirmed: () -> Unit) {
+        Dialogs.builder(a)
+            .setTitle(R.string.settings_mac_rotation_apple_tv_impact_title)
+            .setMessage(R.string.settings_mac_rotation_apple_tv_impact_message)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.settings_mac_rotation_apple_tv_confirm) { _, _ -> confirmed() }
+            .show()
     }
 
     private fun MutableList<Section>.graphics(device: Device) {
