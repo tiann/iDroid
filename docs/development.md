@@ -192,6 +192,42 @@ tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a separate
 local port (`PANEL_PORT`, default `27142`).
 
+**Docker web viewer (port `8080`).** The [Docker image](../README.md#running-in-docker)
+uses `docker/web-panel.py` to turn the panel's RGBA frames into JPEGs. On a remote
+connection, add `-e IDROID_WEB_WIDTH=540` to `docker run` before the image name to
+reduce the bytes per frame. The default width limit is 720 pixels. This scales the web
+image only; the guest's resolution and normalized touch coordinates stay the same.
+
+The page includes the latest frame when one exists. Enable WebSocket upgrades for
+`/ws` on a reverse proxy and preserve the original `Host` and `Origin` headers. The
+status line shows **WebSocket** when the upgrade succeeds. Touch events travel in
+order without waiting for a reply after each event. At a round-trip time (RTT) of
+200 ms, waiting for each reply would limit input to five updates per second.
+
+The viewer maps up to five simultaneous pointers to the panel's finger slots (0–4).
+Controls become active once a transport is ready, and long presses on the screen
+go to the guest. **Fullscreen** hides the toolbar and keeps the stats visible.
+If native fullscreen is unavailable, the viewer expands inside the browser tab.
+Use **Exit fullscreen** to restore the toolbar.
+
+The small readout above the screen shows decoded frames per second and the time
+for a ping to travel to the viewer and back. A stationary screen can show 0 FPS:
+the panel sends only changes. The MJPEG fallback estimates FPS from the panel's
+frame counter and times its status requests. Neither delay includes iOS processing
+or the time to display a response to a touch.
+
+The browser acknowledges each JPEG after loading it or discarding it for a newer one.
+Each connection can have three unacknowledged images. When a slot opens, the server
+sends the latest available image, skipping intermediate frames. If the upgrade fails,
+the viewer uses **MJPEG** (a stream of JPEGs) and HTTP controls. Keep the port private
+or put access control in front of it: anyone who can open the page can send input.
+
+`/api/status` reports the panel connection and frame count. A first frame can be the
+boot logo. A fresh Docker volume also needs a firmware download and `fwprep install`
+before the web server starts. Check those timings separately in the container log.
+Run `python3 -m unittest scripts.test_web_panel` with Pillow and wsproto installed to
+test the viewer without a guest.
+
 **Audio link (port `27043`):** streams stereo 48 kHz PCM (Float32 on iPhone, signed 16-bit on
 iPad and Mac) from `/dev/idroid-audio`
 whenever iOS plays sound, on the port after the panel link's (the app's system: on

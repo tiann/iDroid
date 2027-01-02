@@ -55,6 +55,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       zlib1g \
       python3 \
       python3-pil \
+      python3-wsproto \
       tini \
     && rm -rf /var/lib/apt/lists/*
 

@@ -251,6 +251,12 @@ interactive web viewer. See [Dockerfile](Dockerfile) and
 [docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
 components.
 
+To use the [web viewer in this checkout](docker/web-panel.py),
+run `docker compose up --build` from the repository root. The prebuilt image above
+ships its own viewer. The local viewer supports up to five fingers, forwards long
+presses to iOS, and shows FPS, round-trip time and a **Fullscreen** button above
+the display.
+
 ### Troubleshooting & bug reports
 
 Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. Right after the problem,
