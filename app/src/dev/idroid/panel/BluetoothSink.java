@@ -497,8 +497,10 @@ final class BluetoothSink {
     }
 
     private void media(byte[] p) throws IOException {
+        // START 创建解码器，SUSPEND 保留它，关闭时清空。暂停后晚到的包仍须完整校验，
+        // 但不再送往耳机。下次 START 会使用全新的解码器。
         // Four-byte L2CAP header, plain RTP v2 and a whole number of SBC frames.
-        require(streaming && p.length >= 17 && (p[4] & 255) == 0x80 && p[16] > 0 && p[16] <= 15);
+        require(decoder != null && p.length >= 17 && (p[4] & 255) == 0x80 && p[16] > 0 && p[16] <= 15);
         int pos = 17, count = 0;
         for (int i = 0; i < p[16]; ++i) {
             pos = decoder.decode(p, pos, pcm, count);
@@ -506,6 +508,6 @@ final class BluetoothSink {
             count += 256;
         }
         require(pos == p.length);
-        output.play(rate, pcm, count);
+        if (streaming) output.play(rate, pcm, count);
     }
 }

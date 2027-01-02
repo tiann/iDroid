@@ -478,12 +478,19 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         rejects(packet(66, data));
         send(65, 0x80,9,4);
         expect(322, 0x82,9);
+        // 暂停前已发出的完整音频包可以晚到。不能播放，也不能让整个连接中断。
         data[12] = 2;
-        rejects(packet(66, data));
-        check(samples == 512 && pauses == 1);
+        rejects(packet(66, Arrays.copyOf(data, data.length - 1)));
+        sink.receive(packet(66, data));
+        check(samples == 512 && pauses == 1 && replies.isEmpty());
+        send(65, 0xa0,7,4);
+        expect(322, 0xa2,7);
+        sink.receive(packet(66, data));
+        check(samples == 1024 && rate == 44100 && pauses == 1);
         send(65, 0x90,8,4);
         expect(322, 0x92,8);
-        check(replies.isEmpty());
+        rejects(packet(66, data));
+        check(samples == 1024 && pauses == 2 && replies.isEmpty());
     }
 
     public static void main(String[] args) throws IOException, InterruptedException {
