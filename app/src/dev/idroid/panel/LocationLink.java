@@ -197,13 +197,21 @@ final class LocationLink {
         if (resetFilter) lastPreciseFixNs = 0;
     }
 
+    private static boolean preferFused(LocationManager lm) {
+        // 系统定位关闭时保留原监听，等待恢复，不额外请求 GPS 或网络定位。
+        return !lm.isLocationEnabled() || lm.isProviderEnabled(LocationManager.FUSED_PROVIDER);
+    }
+
     private static void startInternal(Context c, boolean carPlayNav, boolean highAccuracy, boolean resetFilter) {
         if (listener != null || !granted(c)) return;
         Context app = c.getApplicationContext();
         LocationManager lm = app.getSystemService(LocationManager.class);
         if (lm == null) return;
         if (resetFilter) lastPreciseFixNs = 0;
-        LocationListener l = new LocationListener() {
+        boolean hasFused = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER);
+        class ProviderListener implements LocationListener {
+            boolean fusedPreferred;
+
             @Override
             public void onLocationChanged(Location loc) {
                 onFix(this, loc);
@@ -214,14 +222,24 @@ final class LocationLink {
             public void onStatusChanged(String provider, int status, Bundle extras) {}
 
             @Override
-            public void onProviderEnabled(String provider) {}
+            public void onProviderEnabled(String provider) { providerChanged(provider); }
 
             @Override
-            public void onProviderDisabled(String provider) {}
-        };
+            public void onProviderDisabled(String provider) { providerChanged(provider); }
+
+            private void providerChanged(String provider) {
+                if (!hasFused || !LocationManager.FUSED_PROVIDER.equals(provider)) return;
+                synchronized (LocationLink.class) {
+                    // 注册已停用的定位源也会收到停用通知。只在实际状态变化时重新选择。
+                    if (listener != this || fusedPreferred == preferFused(lm)) return;
+                    removeUpdatesLocked(app, false);
+                    reconcileLocked(false, null);
+                }
+            }
+        }
+        ProviderListener l = new ProviderListener();
         boolean fine = c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
-        boolean hasFused = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER);
         java.util.List<String> available = lm.getAllProviders();
         boolean any = false;
         Location best = null;
@@ -232,7 +250,6 @@ final class LocationLink {
         // when available (Android 12+), falling back to direct providers if registration fails.
         // Isolate per-provider errors so coarse-only users or a failing provider never drop
         // other working providers or an earlier last-known fix.
-        boolean fusedOk = false;
         String[][] passes = carPlayNav
                 ? new String[][] {
                     hasFused
@@ -252,8 +269,7 @@ final class LocationLink {
                 };
         for (int pass = 0; pass < passes.length; pass++) {
             String[] providers = passes[pass];
-            boolean runCarPlayFallback = pass > 0 && carPlayNav && hasFused && fine && !fusedOk;
-            if ((any && !runCarPlayFallback) || providers.length == 0) continue;
+            if (pass > 0 && l.fusedPreferred) break;
             for (String p : providers) {
                 if (available == null || !available.contains(p)) continue;
                 try {
@@ -270,7 +286,11 @@ final class LocationLink {
                         lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
                     }
                     any = true;
-                    if (LocationManager.FUSED_PROVIDER.equals(p)) fusedOk = true;
+                    if (LocationManager.FUSED_PROVIDER.equals(p)) {
+                        // 注册完成后再读状态，避免错过注册期间的恢复通知。
+                        l.fusedPreferred = preferFused(lm);
+                        if (!l.fusedPreferred) continue;
+                    }
                     if (resetFilter) {
                         Location known = lm.getLastKnownLocation(p);
                         // The newest by when each was made (the clock the record carries, not the

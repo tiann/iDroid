@@ -108,6 +108,12 @@ STUBS = {
         public final java.util.Set<String> failSecurity = new java.util.HashSet<>();
         public final java.util.Map<String, Location> lastKnown = new java.util.HashMap<>();
         public LocationListener activeListener;
+        public boolean locationEnabled = true, fusedEnabled = true;
+        public boolean enableFusedOnRegister;
+        public boolean isLocationEnabled() { return locationEnabled; }
+        public boolean isProviderEnabled(String p) {
+            return locationEnabled && (!FUSED_PROVIDER.equals(p) || fusedEnabled);
+        }
         public boolean hasProvider(String p) { return FUSED_PROVIDER.equals(p) || GPS_PROVIDER.equals(p); }
         public java.util.List<String> getAllProviders() {
             return java.util.Arrays.asList(GPS_PROVIDER, FUSED_PROVIDER, NETWORK_PROVIDER);
@@ -120,6 +126,7 @@ STUBS = {
         }
         public void requestLocationUpdates(String p, LocationRequest req, java.util.concurrent.Executor ex, LocationListener l) {
             if (failSecurity.contains(p)) throw new SecurityException("denied: " + p);
+            if (FUSED_PROVIDER.equals(p) && enableFusedOnRegister) fusedEnabled = true;
             registered.add(p);
             qualities.add(req.getQuality());
             activeListener = l;
@@ -178,8 +185,93 @@ public class LocationFilterTest {
         if (!ok) throw new AssertionError(msg);
     }
 
+    private static void checkDisabledFused(long t0) {
+        Context app = new Context();
+        PanelLink owner = new PanelLink();
+        android.os.Build.VERSION.SDK_INT = 36;
+        android.os.SystemClock.elapsedNs = t0 + 1_000_000_000L;
+        LocationLink.attach(app, owner);
+        LocationLink.setDemand(app, owner, LocationLink.DEMAND_HIGH);
+        // 融合定位已停用时，注册仍可成功。保留它的监听以便恢复，同时从可用源取点。
+        CarPlay.active = null;
+        app.lm.fusedEnabled = false;
+        BatteryLink.posted.clear();
+        LocationLink.start(app);
+        LocationListener fallback = app.lm.activeListener;
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER,
+                LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)),
+                "disabled FUSED blocked direct providers: " + app.lm.registered);
+        fallback.onProviderDisabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.activeListener == fallback, "initial disabled callback must not re-register");
+        fallback.onLocationChanged(new Location(t0, true, 6f));
+        check(BatteryLink.posted.size() == 1, "direct fix was lost");
+        app.lm.fusedEnabled = true;
+        fallback.onProviderEnabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER)),
+                "FUSED recovery must release direct providers");
+        LocationListener recovered = app.lm.activeListener;
+        recovered.onLocationChanged(new Location(t0 + 1_000_000_000L, true, 120f));
+        check(BatteryLink.posted.size() == 1, "switching providers lost the precise fix filter");
+        fallback.onProviderEnabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.activeListener == recovered, "retired listener changed the registration");
+        app.lm.fusedEnabled = false;
+        recovered.onProviderDisabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.registered.contains(LocationManager.NETWORK_PROVIDER),
+                "disabling FUSED while active must start fallback");
+        LocationListener retired = app.lm.activeListener;
+        LocationLink.stop(app);
+        app.lm.fusedEnabled = true;
+        retired.onProviderEnabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.activeListener == null, "late provider callback restarted background location");
+
+        app.lm.locationEnabled = false;
+        LocationLink.start(app);
+        app.lm.activeListener.onProviderDisabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER)),
+                "system location off must not add direct providers");
+        LocationLink.stop(app);
+        app.lm.locationEnabled = true;
+
+        // 注册时已经恢复的定位源不会再单独通知新监听器。
+        app.lm.fusedEnabled = false;
+        app.lm.enableFusedOnRegister = true;
+        LocationLink.start(app);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER)),
+                "FUSED recovered during registration but direct providers stayed active: " + app.lm.registered);
+        app.lm.enableFusedOnRegister = false;
+        app.lm.fusedEnabled = false;
+        app.lm.activeListener.onProviderDisabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.registered.contains(LocationManager.NETWORK_PROVIDER),
+                "listener must compare availability against the post-registration state");
+        LocationLink.stop(app);
+
+        // 导航期间已有 GPS，融合定位不可用时只需补上网络定位。
+        CarPlay.active = new CarPlay.Link();
+        app.lm.fusedEnabled = false;
+        LocationLink.start(app);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER,
+                LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER)),
+                "CarPlay needs NETWORK alongside GPS while FUSED is disabled");
+        app.lm.fusedEnabled = true;
+        app.lm.activeListener.onProviderEnabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER, LocationManager.FUSED_PROVIDER)),
+                "CarPlay recovery must keep GPS and release NETWORK");
+        LocationLink.stop(app);
+        CarPlay.active = null;
+        app.fineGranted = false;
+        app.lm.fusedEnabled = false;
+        app.lm.failSecurity.add(LocationManager.GPS_PROVIDER);
+        LocationLink.start(app);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER))
+                        && !app.lm.qualities.contains(LocationRequest.QUALITY_HIGH_ACCURACY),
+                "disabled FUSED must preserve coarse-only fallback and quality");
+        LocationLink.stop(app);
+        LocationLink.setDemand(app, owner, LocationLink.DEMAND_OFF);
+    }
+
     public static void main(String[] args) {
         long t0 = 10_000_000_000L; // 10 s
+        checkDisabledFused(t0);
         // Before any high-precision fix, accept coarse or unknown fixes.
         check(LocationLink.shouldAcceptFix(true, 120f, t0, 0), "initial coarse fix");
         check(LocationLink.shouldAcceptFix(false, 0f, t0, 0), "initial unknown-acc fix");
@@ -443,9 +535,9 @@ class LocationLinkTest(unittest.TestCase):
                 package, name = qualified.rsplit(".", 1)
                 kind = "interface" if name in interfaces else "class"
                 (folder / (name + ".java")).write_text(
-                    f"package {package}; public {kind} {name}{base.get(name, '')} {{{body}}}\n")
-            (folder / "LocationFilterTest.java").write_text(DRIVER)
-            subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
+                    f"package {package}; public {kind} {name}{base.get(name, '')} {{{body}}}\n", encoding="utf-8")
+            (folder / "LocationFilterTest.java").write_text(DRIVER, encoding="utf-8")
+            subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"),
                             PANEL / "LocationLink.java",
                             PANEL / "LocationProviders.java"], check=True)
