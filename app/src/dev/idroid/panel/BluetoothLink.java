@@ -55,7 +55,9 @@ final class BluetoothLink {
 
     /** Whether the device's firmware takes the transport: ikernel has it for 27.2.1's bluetoothd (bluetooth::supported). */
     static boolean guest(Device device) {
-        return device.iphone() && device.latest();
+        // The two 24B156 roots share the mobile H4 transport. ikernel also
+        // checks the actual machine/build before it publishes a controller.
+        return device == Device.PAD || (device.iphone() && device.latest());
     }
 
     static boolean permitted(Context c) {

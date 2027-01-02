@@ -165,12 +165,14 @@ import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 final class BluetoothLink {
     static BluetoothLink lastOpened;
+    static boolean available = true;
     int closeCalls;
+    static boolean guest(Device d) { return d == Device.PHONE || d == Device.PAD; }
     static BluetoothLink open(Activity a, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
         lastOpened = new BluetoothLink();
         return lastOpened;
     }
-    static Object scanner(Activity a) { return new Object(); }
+    static Object scanner(Activity a) { return available ? new Object() : null; }
     static boolean permitted(Activity a) { return true; }
     static BluetoothAdapter adapter(Activity a) { return new BluetoothAdapter(); }
     void close() { closeCalls++; }
@@ -193,9 +195,10 @@ final class BluetoothPairing {
 package dev.idroid.panel;
 import android.content.Context;
 enum Device {
-    PHONE;
-    static Device current(Context c) { return PHONE; }
-    boolean iphone() { return this == PHONE; }
+    PHONE, PAD, MAC, PHONE_18;
+    static Device selected = PHONE;
+    static Device current(Context c) { return selected; }
+    boolean iphone() { return this == PHONE || this == PHONE_18; }
 }
 """,
     "dev/idroid/panel/Dialogs.java": """
@@ -216,14 +219,19 @@ final class Dialogs {
 package dev.idroid.panel;
 import android.content.Context;
 final class HomeReady {
-    static boolean isSince(Context c, long ms) { return false; }
+    static boolean ready;
+    static boolean isSince(Context c, long ms) { return ready; }
 }
 """,
     "dev/idroid/panel/Installer.java": """
 package dev.idroid.panel;
 import android.content.Context;
 final class Installer {
-    static void quickAction(Context c, byte action) {}
+    static int offs;
+    static void quickAction(Context c, byte action) {
+        if (action != 'B') throw new AssertionError("unexpected action");
+        offs++;
+    }
 }
 """,
     "dev/idroid/panel/Kernel.java": """
@@ -282,6 +290,26 @@ public class BluetoothPowerReceiverHarness {
         // Calling stop() again is a no-op and does not double-close.
         power.stop();
         if (second.closeCalls != 1) throw new AssertionError("unexpected double close");
+
+        // 4. iPad reconciles missing radio access once SpringBoard is ready.
+        activity.throwOnUnregister = false;
+        Device.selected = Device.PAD;
+        BluetoothLink.available = false;
+        power.focus(true);
+        if (Installer.offs != 0) throw new AssertionError("iPad not ready");
+        HomeReady.ready = true;
+        power.reconcile();
+        if (Installer.offs != 1) throw new AssertionError("iPad should reconcile missing radio");
+        BluetoothLink.available = true;
+        power.reconcile();
+        if (Installer.offs != 1) throw new AssertionError("available radio should stay on");
+        BluetoothLink.available = false;
+        Device.selected = Device.MAC;
+        power.reconcile();
+        Device.selected = Device.PHONE_18;
+        power.reconcile();
+        if (Installer.offs != 1) throw new AssertionError("no mobile power command for unsupported guests");
+        power.stop();
     }
 }
 """

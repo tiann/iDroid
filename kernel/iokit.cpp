@@ -978,13 +978,21 @@ void add_virtual_services() {
   // it was after the wait. A Mac's registry says so in its device tree (tools/fwprep/macos.go).
   if (!identity::mac()) service("AppleDiagnosticDataAccessReadOnly");
   if (bluetooth::socket_path) {
-    // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
-    // tiann/iDroid#1684. The firmware selects its own radio image.
+    // iPhone14,7 and iPad14,1 / 24B156 service matches and HWIdentifiers
+    // reported in tiann/iDroid#1684. The firmware selects its own radio
+    // image under /usr/share/firmware/bluetooth/ from (C, s, P, V).
     Value chip, ids;
     chip.t = Value::kNumber;
     chip.num = 0x4387;
     ids.t = Value::kDict;
-    ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+    const auto& model = identity::get();
+    // Select by the underlying root. A --device-model override only changes
+    // the guest-visible name and cannot change the physical board's firmware.
+    const bool pad = identity::ios() && !identity::phone() && model.bt_product[0];
+    const char* step = (pad && model.bt_step[0]) ? model.bt_step : "C2";
+    const char* vendor = (pad && model.bt_vendor[0]) ? model.bt_vendor : "USI";
+    ids.dict = {{"C", chip}, {"s", str(step)}, {"P", str(pad ? model.bt_product : "Koa")},
+                {"V", str(vendor)}};
     service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
     service("AppleBluetoothModule");
     service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");

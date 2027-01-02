@@ -214,6 +214,11 @@ the phone's path: an OS cryptex, personas, SpringBoard, the phone's daemons and 
 and the phone's code patches (chosen by the cache's UUID; the functions are the same ones).
 `identity::ios()` is what `ikernel` asks where a phone and an iPad agree. What differs:
 
+- **Bluetooth.** The iPad mini 6 Wi-Fi shares the 24B156 H4 transport with the iPhone.
+  Its own socket is in the pad home. Before dropping the WLAN node, fwprep reads
+  the board's module identifier, matches it to installed BCM4387 PCIe radio image
+  names and records the selectors for AppleOLYHAL. The pad-15 registry refresh
+  also applies to existing roots with a retained device tree.
 - **Identity and registry.** The identity file names the iPad and its 1488×2266 panel at
   326 ppi; `chosen` has the phone's fuse state and `display-scale` 2.
 - **A backlight driver.** The iPad's panel is an LCD. BrightnessControl and CoreBrightness
@@ -561,13 +566,13 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 ### Bluetooth discovery, pairing and GATT
 
 On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
-iPhone guest. Android asks for **Nearby devices** access on first use. If its
+iPhone or iPad guest. Android asks for **Nearby devices** access on first use. If its
 radio is off, Android asks whether to turn it on. Turning Bluetooth off in
 iOS stops guest scans, the guest's GATT client and guest headset playback. Android's radio and
 other connections stay on.
 The firmware remembers the iOS switch across restarts.
 
-With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
+With iPhone14,7 or iPad14,1 on 24B156, `--bluetooth-socket` publishes the radio module in
 IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
 Safe mode and unsupported devices keep the idle VM path. The stock daemon
 handles apps and their iOS permissions. On this build, Settings uses Classic

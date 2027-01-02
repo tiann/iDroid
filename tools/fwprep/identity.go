@@ -18,6 +18,74 @@ const identityFile = "identity"
 
 const phoneModel = "iPhone14,7"
 
+// The J310AP and D27AP device trees in 24B156 identify the same BCM4387
+// PCIe controller and transport, but different module-instance values.
+// Read that value before buildRegistry drops wlan. Match the board against
+// the names of the installed radio images, without reading firmware bytes.
+func padRadio(root string, dt *dtNode) (product, stepping, vendor string) {
+	var module string
+	for _, bus := range dt.children {
+		if name, _ := bus.prop("name"); cstr(name) != "arm-io" {
+			continue
+		}
+		for _, node := range bus.children {
+			if name, _ := node.prop("name"); cstr(name) == "wlan" {
+				value, _ := node.prop("module-instance")
+				module = cstr(value)
+				break
+			}
+		}
+	}
+	if len(module) < 2 || len(module) >= 32 || strings.IndexFunc(module, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+	}) >= 0 {
+		return "", "", ""
+	}
+	// The device tree uses lowercase. Prefer the exact spelling, revision
+	// and vendor in a matching image over the mobile controller defaults.
+	product = strings.ToUpper(module[:1]) + module[1:len(module)-1] + strings.ToUpper(module[len(module)-1:])
+	stepping, vendor = "C2", "USI"
+	dir := walkRealDirs(root, "usr", "share", "firmware", "bluetooth")
+	if dir == "" {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	best := 0
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".bin") {
+			continue
+		}
+		parts := strings.Split(strings.TrimSuffix(entry.Name(), ".bin"), "_")
+		chip := strings.ToUpper(parts[0])
+		if len(chip) != 9 || !strings.HasPrefix(chip, "BCM4387") ||
+			chip[7] < 'A' || chip[7] > 'Z' || chip[8] < '0' || chip[8] > '9' {
+			continue
+		}
+		for i := 1; i+2 < len(parts); i++ {
+			if parts[i] != "PCIE" || !strings.EqualFold(parts[i+1], module) {
+				continue
+			}
+			for _, tag := range parts[i+2:] {
+				v := strings.ToUpper(tag)
+				if v != "USI" && v != "MUR" && v != "AMKOR" && v != "GEN" {
+					continue
+				}
+				score := 1
+				if chip[7:] == "C2" {
+					score += 2
+				}
+				if v == "USI" {
+					score++
+				}
+				if score > best {
+					product, stepping, vendor, best = parts[i+1], chip[7:], v, score
+				}
+			}
+		}
+	}
+	return
+}
+
 // The built-in panels, in pixels and pixels an inch, by model (Apple's published sizes).
 var panels = map[string][3]int{
 	// Monocular guest display, not the resolution of either physical panel.
@@ -77,6 +145,11 @@ func writeIdentity(dir string, dt *dtNode) error {
 	}
 	if strings.HasPrefix(model, "iPad") {
 		lines = append(lines, "hostname=iPad")
+	}
+	if model == "iPad14,1" && sv.ProductBuildVersion == "24B156" {
+		if product, step, vendor := padRadio(root, dt); product != "" {
+			lines = append(lines, "bt_product="+product, "bt_step="+step, "bt_vendor="+vendor)
+		}
 	}
 	if sv.ProductVersion != "" {
 		lines = append(lines, "os_version="+sv.ProductVersion, "os_build="+sv.ProductBuildVersion)

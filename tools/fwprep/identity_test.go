@@ -66,6 +66,63 @@ func TestWriteIdentityPhone(t *testing.T) {
 	}
 }
 
+func TestPadBluetoothModule(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	sv := filepath.Join(root, "System/Library/CoreServices")
+	fw := filepath.Join(root, "usr/share/firmware/bluetooth")
+	for _, d := range []string{dir, sv, fw} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dt := identityTree(map[string]string{"model": "iPad14,1", "compatible": "J310AP"})
+	bus := identityTree(map[string]string{"name": "arm-io"})
+	wlan := identityTree(map[string]string{"name": "wlan", "module-instance": "samplea"})
+	dt.children = []*dtNode{bus}
+	bus.children = []*dtNode{wlan}
+	check := func(prod, step, vendor string) {
+		t.Helper()
+		p, s, v := padRadio(root, dt)
+		if p != prod || s != step || v != vendor {
+			t.Fatalf("unexpected selectors %q %q %q", p, s, v)
+		}
+	}
+	for _, name := range []string{"BCM4387C2_1_PCIE_Wrong_OS_USI.bin", "BCM4378B1_1_PCIE_SampleA_OS_MUR.bin",
+		"BCM4387C2_1_PCIE_SampleA_OS_X.bin", "BCM4387C2_1_PCIE_SampleA_OS_MUR.ptb"} {
+		if err := os.WriteFile(filepath.Join(fw, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("SampleA", "C2", "USI")
+	if err := os.WriteFile(filepath.Join(fw, "BCM4387B1_1_PCIE_Samplea_CLPC_OS_MUR_1.bin"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("Samplea", "B1", "MUR")
+	if err := os.WriteFile(filepath.Join(fw, "BCM4387C2_1_PCIE_SampleA_CLPC_OS_USI_2.bin"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("SampleA", "C2", "USI")
+	for _, build := range []string{"24B156", "22G100"} {
+		xml := "<plist version=\"1.0\"><dict><key>ProductVersion</key><string>27.2.1</string><key>ProductBuildVersion</key><string>" + build + "</string></dict></plist>"
+		if err := os.WriteFile(filepath.Join(sv, "SystemVersion.plist"), []byte(xml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeIdentity(dir, dt); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, identityFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "bt_product=SampleA\nbt_step=C2\nbt_vendor=USI\n") != (build == "24B156") {
+			t.Fatalf("wrong Bluetooth identity for %s", build)
+		}
+	}
+	bus.children = []*dtNode{identityTree(map[string]string{"name": "wlan", "module-instance": "board\nhostname=Bad"})}
+	check("", "", "")
+}
+
 func TestWriteIdentityDevices(t *testing.T) {
 	for _, c := range []struct {
 		model, board, target string

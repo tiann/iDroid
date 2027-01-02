@@ -1251,7 +1251,7 @@ const watchRegistryVersion = "3.9\n"
 const macRegistryVersion = "mac-15\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-14\n"
+const padRegistryVersion = "pad-15\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

@@ -328,6 +328,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 final class BluetoothLink {
     static BluetoothAdapter adapter;
+    static boolean guest(Device d) { return d == Device.PHONE; }
     static BluetoothAdapter adapter(Context c) { return adapter; }
     static boolean permitted(Context c) { return true; }
 }

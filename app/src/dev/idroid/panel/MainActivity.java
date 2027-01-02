@@ -247,6 +247,7 @@ public class MainActivity extends Activity {
     private boolean watch;
     private WatchTimerWake timerWake;
     private boolean mac;
+    private boolean pad;
     private android.widget.FrameLayout macRoot;
     private int lastDensityDpi;
     private MacControls macControls;
@@ -547,6 +548,7 @@ public class MainActivity extends Activity {
         vision = device == Device.VISION;
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        pad = device == Device.PAD;
         phone = device.iphone();
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
@@ -1006,6 +1008,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pad && (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
+                || e.getActionMasked() == android.view.MotionEvent.ACTION_UP))
+            bluetooth.input();
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
         else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
@@ -1017,6 +1022,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (pad && (e.getActionMasked() == android.view.MotionEvent.ACTION_BUTTON_PRESS
+                || e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN))
+            bluetooth.input();
         if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
                 || gamepad.motion(e))) return true;
         return super.dispatchGenericMotionEvent(e);

@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "../../kernel/bluetooth.h"
+#include "../../kernel/identity.h"
+#include "../../kernel/path.h"
 #include "../../kernel/signals.h"
 
 namespace {
@@ -78,9 +80,23 @@ static Bytes event(int fd) {
 
 int main() {
   signal(SIGPIPE, SIG_IGN);
+  // Optionally replay the full H4 exchange with an iPad identity from fwprep.
+  if (const char* pad = getenv("IDROID_TEST_PAD_ROOT")) {
+    idroid::path::set_root(pad);
+    const auto& model = idroid::identity::get();
+    assert(idroid::identity::ios() && !idroid::identity::phone() && !idroid::identity::mac());
+    assert(!strcmp(model.machine, "iPad14,1") && !strcmp(model.os_build, "24B156"));
+    assert(model.bt_product[0] && model.bt_step[0] && model.bt_vendor[0]);
+    assert(supported(model.machine, model.os_build, "/tmp/pad/discovery.sock"));
+  }
   assert(!socket_path && daemon("/usr/sbin/bluetoothd") && !daemon("/tmp/bluetoothd"));
   assert(supported("iPhone14,7", "24B156", "/tmp/bt"));
-  assert(!supported("iPad14,1", "24B156", "/tmp/bt"));
+  assert(supported("iPad14,1", "24B156", "/tmp/pad/discovery.sock"));
+  assert(!supported("iPad14,2", "24B156", "/tmp/bt"));
+  assert(!supported("iPad14,1", "other", "/tmp/bt"));
+  assert(!supported("iPad14,1", "24B156", nullptr));
+  assert(!supported("iPad14,1", "24B156", "relative"));
+  assert(!supported("iPhone14,7", "22G100", "/tmp/bt"));
   assert(!supported("iPhone14,7", "other", "/tmp/bt"));
   assert(!supported("iPhone14,7", "24B156", nullptr));
   assert(!supported("iPhone14,7", "24B156", ""));

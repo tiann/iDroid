@@ -322,11 +322,12 @@ package dev.idroid.panel;
 import android.content.Context;
 import java.io.File;
 enum Device {
-    PHONE;
-    static Device current(Context c) { return PHONE; }
-    File home(Context c) { return c.getFilesDir(); }
-    boolean iphone() { return this == PHONE; }
-    boolean latest() { return true; }
+    PHONE, PHONE_18, PAD, MAC, WATCH;
+    static Device selected = PHONE;
+    static Device current(Context c) { return selected; }
+    File home(Context c) { return this == PAD ? new File(c.getFilesDir(), "pad") : c.getFilesDir(); }
+    boolean iphone() { return this == PHONE || this == PHONE_18; }
+    boolean latest() { return this != PHONE_18; }
 }
 """,
 }
@@ -342,8 +343,18 @@ import android.system.OsConstants;
 
 public class BluetoothLinkInitHarness {
     public static void main(String[] args) {
+        if (!BluetoothLink.guest(Device.PHONE) || !BluetoothLink.guest(Device.PAD)
+                || BluetoothLink.guest(Device.PHONE_18) || BluetoothLink.guest(Device.MAC)
+                || BluetoothLink.guest(Device.WATCH))
+            throw new AssertionError("wrong Bluetooth guest capabilities");
         Activity activity = new Activity();
         BluetoothPairing pairing = new BluetoothPairing();
+        java.io.File phonePath = BluetoothLink.path(activity);
+        Device.selected = Device.PAD;
+        if (!BluetoothLink.path(activity).equals(new java.io.File(activity.filesDir, "pad/discovery.sock"))
+                || phonePath.equals(BluetoothLink.path(activity)))
+            throw new AssertionError("iPad socket isolation");
+        Device.selected = Device.PHONE;
 
         // 1. lstat failure (non-ENOENT) must not allocate or leak a LocalSocket.
         LocalSocket.created = 0;
