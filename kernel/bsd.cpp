@@ -54,6 +54,7 @@
 #include "diskimage.h"
 #include "fsevents.h"
 #include "fileport.h"
+#include "given_back.h"
 #include "gpu.h"
 #include "iosurface.h"
 #include "lock.h"
@@ -5510,7 +5511,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // private anonymous memory only, which is the only kind this is safe for.
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
         uint64_t plo = (a[0] + 4095) & ~4095ull, phi = (a[0] + a[1]) & ~4095ull;
-        if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
+        // Not again for a block it was told of a moment ago (given_back.h).
+        static GivenBack given_back;
+        if (plo < phi && given_back.tell(plo, phi - plo, static_cast<uint64_t>(readahead::monotonic_ns())))
+          madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
       }
       int ladvice = 0;
       if (readahead::darwin_madvise_to_linux(a[2], &ladvice) && a[1]) {
