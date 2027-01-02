@@ -1022,20 +1022,73 @@ void* shared_slot(const char* name, size_t size) {
   return nullptr;
 }
 
-void set_pty_owner(unsigned n, uint32_t uid) {
-  auto* owners = static_cast<std::atomic<uint32_t>*>(shared_slot("ptys", sizeof(uint32_t) * kMaxPtys));
-  if (owners && n < kMaxPtys) owners[n].store(uid + 1, std::memory_order_relaxed);
+namespace {
+struct PtySlot {
+  static constexpr uint32_t kHasOwner = 1u << 16;
+  static constexpr uint32_t kHasMode = 1u << 17;
+  std::atomic<uint64_t> owner;  // (uint64_t(uid) << 32) | gid
+  std::atomic<uint32_t> state;  // flags | (mode & 07777)
+};
+
+PtySlot* pty_slots() {
+  return static_cast<PtySlot*>(shared_slot("ptys", sizeof(PtySlot) * kMaxPtys));
+}
+}  // namespace
+
+void grant_pty(unsigned n, uint32_t uid) {
+  auto* slots = pty_slots();
+  if (!slots || n >= kMaxPtys) return;
+  const uint64_t packed = (static_cast<uint64_t>(uid) << 32) | 4u;
+  slots[n].owner.store(packed, std::memory_order_relaxed);
+  slots[n].state.store(PtySlot::kHasOwner | PtySlot::kHasMode | 0620u, std::memory_order_release);
 }
 
-void forget_pty_owner(unsigned n) {
-  auto* owners = static_cast<std::atomic<uint32_t>*>(shared_slot("ptys", sizeof(uint32_t) * kMaxPtys));
-  if (owners && n < kMaxPtys) owners[n].store(0, std::memory_order_relaxed);
+void set_pty_owner(unsigned n, uint32_t uid, uint32_t gid) {
+  auto* slots = pty_slots();
+  if (!slots || n >= kMaxPtys) return;
+  const uint64_t packed = (static_cast<uint64_t>(uid) << 32) | gid;
+  slots[n].owner.store(packed, std::memory_order_relaxed);
+  slots[n].state.fetch_or(PtySlot::kHasOwner, std::memory_order_release);
 }
 
-uint32_t pty_owner(unsigned n) {
-  auto* owners = static_cast<std::atomic<uint32_t>*>(shared_slot("ptys", sizeof(uint32_t) * kMaxPtys));
-  const uint32_t v = owners && n < kMaxPtys ? owners[n].load(std::memory_order_relaxed) : 0;
-  return v ? v - 1 : cred().ruid;
+bool set_pty_mode(unsigned n, uint16_t mode) {
+  auto* slots = pty_slots();
+  if (!slots || n >= kMaxPtys) return false;
+  uint32_t cur = slots[n].state.load(std::memory_order_relaxed);
+  for (;;) {
+    const uint32_t next = (cur & ~07777u) | PtySlot::kHasMode | (mode & 07777u);
+    if (slots[n].state.compare_exchange_weak(cur, next, std::memory_order_release,
+                                             std::memory_order_relaxed))
+      return true;
+  }
+}
+
+void forget_pty(unsigned n) {
+  auto* slots = pty_slots();
+  if (slots && n < kMaxPtys) slots[n].state.store(0, std::memory_order_release);
+}
+
+void pty_attrs(unsigned n, uint32_t* uid, uint32_t* gid, uint16_t* mode, bool* has_mode) {
+  uint32_t u = cred().ruid;
+  uint32_t g = 4u;
+  uint16_t m = 0;
+  bool hm = false;
+  if (auto* slots = pty_slots(); slots && n < kMaxPtys) {
+    const uint32_t st = slots[n].state.load(std::memory_order_acquire);
+    if (st & PtySlot::kHasOwner) {
+      const uint64_t packed = slots[n].owner.load(std::memory_order_relaxed);
+      u = static_cast<uint32_t>(packed >> 32);
+      g = static_cast<uint32_t>(packed & 0xffffffffu);
+    }
+    if (st & PtySlot::kHasMode) {
+      m = static_cast<uint16_t>(st & 07777u);
+      hm = true;
+    }
+  }
+  if (uid) *uid = u;
+  if (gid) *gid = g;
+  if (mode) *mode = m;
+  if (has_mode) *has_mode = hm;
 }
 
 // The daemons tweaks are loaded into, besides SpringBoard and the apps: those a tweak's
@@ -1088,7 +1141,7 @@ void init_first(int32_t pid) {
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 32 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
-  shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
+  shared_slot("ptys", sizeof(PtySlot) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
   Proc& p = g->procs[0];
   p.used = true;

@@ -32,15 +32,20 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
-// The owner of a pseudo-terminal's far end (/dev/ttysNNN, the host's /dev/pts/N): XNU's
-// grantpt (TIOCPTYGRANT) gives it to the caller's real user, with the group tty. Terminals
-// numbered kMaxPtys and above, and one not granted, are the caller's own.
+// The owner, group and mode of a pseudo-terminal's far end (/dev/ttysNNN, the host's
+// /dev/pts/N): XNU's grantpt (TIOCPTYGRANT) gives it to the caller's real user, group
+// tty (4), mode 0620, and chown/chmod update those attributes in shared memory because
+// Android SELinux denies setattr on devpts and devpts carries no user.* xattrs. Terminals
+// numbered kMaxPtys and above, and one not granted or chowned, belong to the caller's
+// real user, group tty.
 inline constexpr unsigned kMaxPtys = 1024;
-void set_pty_owner(unsigned n, uint32_t uid);
-// A new pair took number n (an open of /dev/ptmx): the grant of the pair that had it before
-// is gone with that pair.
-void forget_pty_owner(unsigned n);
-uint32_t pty_owner(unsigned n);
+void grant_pty(unsigned n, uint32_t uid);
+void set_pty_owner(unsigned n, uint32_t uid, uint32_t gid);
+bool set_pty_mode(unsigned n, uint16_t mode);
+// A new pair took number n (an open of /dev/ptmx): the attributes of the pair that had it
+// before are gone with that pair.
+void forget_pty(unsigned n);
+void pty_attrs(unsigned n, uint32_t* uid, uint32_t* gid, uint16_t* mode, bool* has_mode);
 
 // The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
 // futex-woken after the events it follows: exec, fork and exit of the processes it has

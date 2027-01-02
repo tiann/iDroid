@@ -9,6 +9,7 @@
 // allowed for anyone holding the descriptor.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -362,6 +363,128 @@ int main() {
     if (lost_updates) fprintf(stderr, "  lost_updates=%d chown_errs=%d\n", lost_updates, chown_errs);
     close(race_fd);
     unlink(race_path);
+  }
+
+  // PTY slave (/dev/pts/N) ownership and mode are virtualized in shared memory so
+  // sshd-session's chown(/dev/ttysNNN, uid, 4) + chmod(/dev/ttysNNN, 0620) succeed even
+  // when Android SELinux denies setattr on devpts, and non-owners are still refused.
+  {
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) {
+      fprintf(stderr, "FAIL open(/dev/ptmx): %s\n", strerror(errno));
+      ++failures;
+    } else {
+      unsigned int ptn = 0;
+      int unlock = 0;
+      char slave_path[64];
+      int slave = -1;
+      bool pty_open_ok = ioctl(master, 0x80045430u /*TIOCGPTN*/, &ptn) == 0 &&
+                         ioctl(master, 0x40045431u /*TIOCSPTLCK*/, &unlock) == 0;
+      if (pty_open_ok) {
+        snprintf(slave_path, sizeof slave_path, "/dev/pts/%u", ptn);
+        slave = open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+      }
+      check(pty_open_ok && slave >= 0, "open /dev/ptmx and /dev/pts/N slave");
+      if (slave >= 0) {
+        proc::forget_pty(ptn);
+        proc::grant_pty(ptn, 0);
+        check(guest_state(slave, &mode, &uid, &gid) && uid == 0 && gid == 4 && mode == 0620,
+              "grant_pty sets uid=0, gid=tty(4), mode=0620");
+
+        check(chown_fd_or_path(slave_path, -1, 501, 4, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0620,
+              "root chown on PTY updates virtualized owner and keeps mode");
+        check(chmod_fd_or_path(slave_path, -1, 0620, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0620,
+              "root chmod 0620 on PTY succeeds without devpts setattr");
+        check(chmod_fd_or_path(slave_path, -1, 0600, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0600,
+              "root chmod 0600 on PTY updates virtualized mode");
+        // Path-based stat("/dev/pts/N") passes an immutable /dev/* path and may request mode alone.
+        {
+          struct stat pst{};
+          bool path_ok = stat(slave_path, &pst) == 0;
+          if (path_ok) {
+            darwin::apply_guest_mode(pst, slave_path, -1, true);
+            path_ok = pst.st_uid == 501 && pst.st_gid == 4 && (pst.st_mode & 07777) == 0600;
+          }
+          struct stat mode_only{};
+          bool mode_only_ok = stat(slave_path, &mode_only) == 0;
+          if (mode_only_ok) {
+            darwin::apply_guest_mode(mode_only, slave_path, -1, true, /*need_owner=*/false,
+                                     /*need_mode=*/true);
+            mode_only_ok = (mode_only.st_mode & 07777) == 0600;
+          }
+          check(path_ok && mode_only_ok,
+                "path-based apply_guest_mode on /dev/pts/N returns virtualized owner and mode");
+        }
+        check(chmod_fd_or_path(nullptr, slave, 0620, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0620,
+              "root fchmod on PTY updates virtualized mode");
+        check(chown_fd_or_path(nullptr, slave, 0xffffffffu, 20, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 20 && mode == 0620,
+              "root fchown gid-only on PTY keeps uid and updates gid");
+        check(fchmod_extended(slave, 501, 4, 0600) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0600,
+              "root fchmod_extended on PTY updates owner, group, and mode");
+
+        // Verify non-owner rejection and owner allowance using proc::assume_identity.
+        check(proc::assume_identity(502, 502) == 0 &&
+                  chmod_fd_or_path(slave_path, -1, 0666, true) == EPERM &&
+                  chmod_fd_or_path(nullptr, slave, 0666, true) == EPERM &&
+                  fchmod_extended(slave, 0xffffffffu, 0xffffffffu, 0666) == EPERM &&
+                  chown_fd_or_path(slave_path, -1, 502, 4, true) == EPERM &&
+                  proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0600,
+              "non-owner cannot chmod or chown another user's PTY");
+
+        check(proc::assume_identity(501, 501) == 0 &&
+                  chmod_fd_or_path(slave_path, -1, 0620, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0620 &&
+                  fchmod_extended(slave, 0xffffffffu, 0xffffffffu, 0600) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 501 && gid == 4 && mode == 0600 &&
+                  proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0,
+              "PTY owner may chmod and fchmod_extended their own PTY");
+
+        // sshd teardown restores 0:0 mode 0666; gid 0 must persist rather than falling back to tty.
+        check(chown_fd_or_path(slave_path, -1, 0, 0, true) == 0 &&
+                  chmod_fd_or_path(slave_path, -1, 0666, true) == 0 &&
+                  guest_state(slave, &mode, &uid, &gid) && uid == 0 && gid == 0 && mode == 0666,
+              "root teardown chown 0:0 + chmod 0666 persists on PTY");
+
+        // Resetting on /dev/ptmx reuse drops the previous pair's virtualized owner/mode.
+        proc::forget_pty(ptn);
+        struct stat raw_st{};
+        check(fstat(slave, &raw_st) == 0 && guest_state(slave, &mode, &uid, &gid) &&
+                  uid == 0 && gid == 4 && mode == (raw_st.st_mode & 07777),
+              "forget_pty clears owner/group/mode on pair reuse");
+
+        // Boundary check at kMaxPtys: the last in-range slot stores mode, while kMaxPtys
+        // reports false so set_guest_mode falls back instead of acknowledging an unstored mode.
+        {
+          uint32_t puid = 0, pgid = 0;
+          uint16_t pmode = 0;
+          bool has_mode = true;
+          proc::forget_pty(proc::kMaxPtys - 1);
+          bool last_ok = proc::set_pty_mode(proc::kMaxPtys - 1, 0600);
+          proc::pty_attrs(proc::kMaxPtys - 1, &puid, &pgid, &pmode, &has_mode);
+          bool last_read_ok = has_mode && pmode == 0600;
+          proc::forget_pty(proc::kMaxPtys - 1);
+          proc::pty_attrs(proc::kMaxPtys - 1, &puid, &pgid, &pmode, &has_mode);
+          bool last_cleared = !has_mode;
+
+          has_mode = true;
+          pmode = 0777;
+          bool oob_rejected = !proc::set_pty_mode(proc::kMaxPtys, 0600);
+          proc::pty_attrs(proc::kMaxPtys, &puid, &pgid, &pmode, &has_mode);
+          bool oob_default = !has_mode && puid == proc::cred().ruid && pgid == 4;
+          check(last_ok && last_read_ok && last_cleared && oob_rejected && oob_default,
+                "set_pty_mode enforces kMaxPtys boundary and rejects out-of-range slots");
+        }
+        close(slave);
+      }
+      close(master);
+    }
   }
 
   // Drop the process credentials (keeping supplementary group 505) to confirm non-root

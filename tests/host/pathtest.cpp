@@ -1161,6 +1161,106 @@ int main() {
     }
   }
 
+  // Same-directory `<name>` -> `<name>.old` backup links (e.g. OpenSSH hostfile_replace_entries
+  // backing up known_hosts to known_hosts.old before replacing known_hosts via rename(2)).
+  {
+    auto write_file_str = [](const std::string& path, const char* data, size_t len) -> bool {
+      int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd < 0) return false;
+      bool ok = write(fd, data, len) == static_cast<ssize_t>(len);
+      return close(fd) == 0 && ok;
+    };
+    auto read_file_str = [](const std::string& path, std::string& out) -> bool {
+      int fd = open(path.c_str(), O_RDONLY);
+      if (fd < 0) return false;
+      char buf[64];
+      ssize_t n = read(fd, buf, sizeof buf);
+      close(fd);
+      if (n < 0) return false;
+      out.assign(buf, static_cast<size_t>(n));
+      return true;
+    };
+    std::string ssh_dir = std::string(root) + "/ssh-backup";
+    mkdir(ssh_dir.c_str(), 0700);
+    std::string kh = ssh_dir + "/known_hosts";
+    std::string kh_old = ssh_dir + "/known_hosts.old";
+    bool ok_old = write_file_str(kh, "localhost ssh-ed25519 AAAA\n", 27);
+    bool have_xattr = false;
+    if (ok_old) {
+      have_xattr = setxattr(kh.c_str(), "user.com.example.ssh", "ok", 2, 0) == 0;
+      if (!have_xattr && errno != ENOTSUP && errno != EOPNOTSUPP) ok_old = false;
+      ok_old = ok_old &&
+               darwin::set_owner(kh.c_str(), -1, 501, 20, false, true) == 0 &&
+               darwin::set_guest_mode(kh.c_str(), -1, 0600, false) == 0;
+    }
+    int r1 = ok_old ? path::link_fallback(kh.c_str(), kh_old.c_str(), EACCES) : -1;
+    int r_dup = ok_old ? path::link_fallback(kh.c_str(), kh_old.c_str(), EACCES) : -1;
+    std::string got;
+    struct stat st_old{};
+    ok_old = ok_old && r1 == 0 && r_dup == EEXIST &&
+             read_file_str(kh_old, got) && got == "localhost ssh-ed25519 AAAA\n" &&
+             lstat(kh_old.c_str(), &st_old) == 0;
+    if (ok_old) {
+      darwin::apply_guest_mode(st_old, kh_old.c_str(), -1, false);
+      char xbuf[8] = {};
+      ok_old = (st_old.st_mode & 07777) == 0600 &&
+               (!have_xattr || (st_old.st_uid == 501 && st_old.st_gid == 20 &&
+                                getxattr(kh_old.c_str(), "user.com.example.ssh", xbuf, sizeof xbuf) == 2 &&
+                                memcmp(xbuf, "ok", 2) == 0));
+    }
+    // Reject chained `.old.old`, non-matching error, cross-directory, symlink, directory,
+    // out-of-root, multi-linked, and WebKit cache paths.
+    std::string kh_old2 = ssh_dir + "/known_hosts.old.old";
+    std::string sym = ssh_dir + "/sym";
+    std::string dir_src = ssh_dir + "/sub";
+    std::string other_dir = std::string(root) + "/ssh-backup-other";
+    mkdir(other_dir.c_str(), 0700);
+    ok_old = ok_old &&
+             path::link_fallback(kh_old.c_str(), kh_old2.c_str(), EACCES) == EACCES &&
+             path::link_fallback(kh.c_str(), (ssh_dir + "/other.old").c_str(), EACCES) == EACCES &&
+             path::link_fallback(kh.c_str(), kh_old.c_str(), EXDEV) == EXDEV &&
+             path::link_fallback(kh.c_str(), (other_dir + "/known_hosts.old").c_str(), EACCES) == EACCES &&
+             path::link_fallback(kh.c_str(), (std::string(root) + "-outside.old").c_str(), EACCES) == EACCES &&
+             path::link_fallback((std::string(root) + "-outside").c_str(),
+                                 (std::string(root) + "-outside.old").c_str(), EACCES) == EACCES &&
+             symlink("known_hosts", sym.c_str()) == 0 &&
+             path::link_fallback(sym.c_str(), (sym + ".old").c_str(), EACCES) == EACCES &&
+             mkdir(dir_src.c_str(), 0755) == 0 &&
+             path::link_fallback(dir_src.c_str(), (dir_src + ".old").c_str(), EACCES) == EPERM;
+    unlink(kh_old.c_str());
+    if (ok_old) {
+      std::string multi = ssh_dir + "/multi";
+      std::string multi_alias = ssh_dir + "/multi-alias";
+      if (write_file_str(multi, "m", 1) && link(multi.c_str(), multi_alias.c_str()) == 0) {
+        struct stat ms{};
+        ok_old = path::link_fallback(multi.c_str(), (multi + ".old").c_str(), EACCES) == EACCES &&
+                 lstat((multi + ".old").c_str(), &ms) != 0;
+        unlink(multi_alias.c_str());
+      }
+      unlink(multi.c_str());
+    }
+    at("/NetworkCache", p); mkdir(p, 0700);
+    at("/NetworkCache/Blobs", p); mkdir(p, 0700);
+    std::string wk_src = std::string(root) + "/NetworkCache/Blobs/known_hosts";
+    std::string wk_old = std::string(root) + "/NetworkCache/Blobs/known_hosts.old";
+    ok_old = ok_old && write_file_str(wk_src, "w", 1) &&
+             path::link_fallback(wk_src.c_str(), wk_old.c_str(), EACCES) == EACCES;
+    unlink(wk_src.c_str());
+    at("/NetworkCache/Blobs", p); rmdir(p);
+    at("/NetworkCache", p); rmdir(p);
+    unlink(kh.c_str());
+    unlink(sym.c_str());
+    rmdir(dir_src.c_str());
+    rmdir(other_dir.c_str());
+    ok_old = ok_old && rmdir(ssh_dir.c_str()) == 0;
+    if (!ok_old) {
+      fprintf(stderr, "FAIL same-dir .old backup link_fallback checks\n");
+      ++failures;
+    } else {
+      printf("ok same-dir .old backup link_fallback checks\n");
+    }
+  }
+
   // An app stages a completed file in its container's tmp/ and publishes it with a hard link
   // (#4336, WhatsApp media). Android SELinux denies link on app_data_file; copy only the
   // staging publications that stay in the app's tmp/ or go to Shared/AppGroup. Links from tmp/

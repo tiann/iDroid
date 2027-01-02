@@ -891,6 +891,28 @@ bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_nam
   return false;
 }
 
+// Matches same-directory `<name>` -> `<name>.old` backup links (e.g. OpenSSH
+// hostfile_replace_entries backing up known_hosts to known_hosts.old before
+// replacing known_hosts via rename(2)).
+bool same_dir_old_backup_link(const char* src, const char* dst) {
+  if (!in_guest_root(src) || !in_guest_root(dst)) return false;
+  if (webkit_cache_dir(src + g_root_len)) return false;
+  const char* src_slash = strrchr(src, '/');
+  const char* dst_slash = strrchr(dst, '/');
+  if (!src_slash || !dst_slash) return false;
+  const size_t dir_len = static_cast<size_t>(src_slash - src);
+  if (dir_len != static_cast<size_t>(dst_slash - dst) || memcmp(src, dst, dir_len) != 0)
+    return false;
+  const std::string_view src_name(src_slash + 1);
+  const std::string_view dst_name(dst_slash + 1);
+  static constexpr std::string_view kOld = ".old";
+  if (src_name.empty() || src_name == "." || src_name == ".." || src_name.ends_with(kOld))
+    return false;
+  return dst_name.size() == src_name.size() + kOld.size() &&
+         dst_name.starts_with(src_name) &&
+         dst_name.ends_with(kOld);
+}
+
 bool staged_tmp_publish_link(const char* src, const char* dst) {
   if (!in_guest_root(src) || !in_guest_root(dst)) return false;
   if (webkit_cache_dir(src + g_root_len)) return false;
@@ -1224,6 +1246,9 @@ int link_fallback(const char* src, const char* dst, int error) {
     return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);
   }
   if (staged_tmp_publish_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
+  }
+  if (same_dir_old_backup_link(src, dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   if (app_tmp_appgroup_publish_link(src, dst)) {

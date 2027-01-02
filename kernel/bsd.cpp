@@ -1431,9 +1431,9 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   if (fd >= 0 && creating) event_created(host_path);
-  // A new pair: its number may be one a closed pair had, whose grant is not this one's.
+  // A new pair: its number may be one a closed pair had, whose attributes are not this one's.
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
-    proc::forget_pty_owner(ptn);
+    proc::forget_pty(ptn);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
@@ -5239,8 +5239,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (req == 0x20007454u) {  // TIOCPTYGRANT: a pty's master alone has it, as it alone
         unsigned int ptn = 0;      // answers Linux's TIOCGPTN.
         if (ioctl(fd, 0x80045430u, &ptn) == 0) {
-          // XNU's pty_grant gives the far end to the caller's real user, group tty.
-          proc::set_pty_owner(ptn, proc::cred().ruid);
+          // XNU's pty_grant gives the far end to the caller's real user, group tty, mode 0620.
+          proc::grant_pty(ptn, proc::cred().ruid);
           return Sys::ok();
         }
         // Of anything else that is open the host's refusal varies (an app's policy says

@@ -3175,8 +3175,15 @@ int chmod_fd_or_path(const char* hp, int fd, uint32_t mode, bool follow, bool as
   int r;
   {
     AttrHold attr_hold(st);
-    r = S_ISLNK(st.st_mode) ? d::set_guest_mode(nullptr, held, mode, false)
-                            : d::set_guest_mode(proc_path, -1, mode, true);
+    if (S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
+      d::apply_guest_mode(st, proc_path, -1, true, /*need_owner=*/true, /*need_mode=*/false);
+      const proc::Cred& cr = proc::cred();
+      r = (cr.euid != 0 && st.st_uid != cr.euid) ? d::EPERM_
+                                                 : d::set_guest_mode(proc_path, -1, mode, true);
+    } else {
+      r = S_ISLNK(st.st_mode) ? d::set_guest_mode(nullptr, held, mode, false)
+                              : d::set_guest_mode(proc_path, -1, mode, true);
+    }
   }
   close(held);
   return r;
@@ -3207,6 +3214,9 @@ int fchmod_extended(int held, uint32_t uid, uint32_t gid, int32_t mode, const vo
   if (uid != 0xffffffffu && uid != st.st_uid && cr.euid != 0) return d::EPERM_;
   if (gid != 0xffffffffu && gid != st.st_gid && cr.euid != 0 &&
       (st.st_uid != cr.euid || gid != cr.egid))
+    return d::EPERM_;
+  if (mode != -1 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136 &&
+      cr.euid != 0 && st.st_uid != cr.euid)
     return d::EPERM_;
   if (acl && ((cr.euid != 0 && st.st_uid != cr.euid) || (d::get_guest_flags(file, -1) & kNoChange)))
     return d::EPERM_;

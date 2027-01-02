@@ -15,6 +15,15 @@
 
 #include "path.h"
 
+namespace idroid::proc {
+// proc.cpp's; weak, so that a program built with this file and not that one (the host
+// tests) shows a terminal as any other device.
+void set_pty_owner(unsigned n, uint32_t uid, uint32_t gid) __attribute__((weak));
+bool set_pty_mode(unsigned n, uint16_t mode) __attribute__((weak));
+void pty_attrs(unsigned n, uint32_t* uid, uint32_t* gid, uint16_t* mode, bool* has_mode)
+    __attribute__((weak));
+}  // namespace idroid::proc
+
 namespace idroid::darwin {
 
 int err(int e) {
@@ -148,6 +157,12 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (S_ISLNK(st.st_mode)) {
     if (g_set_symlink_mode)
       g_set_symlink_mode(st.st_dev, st.st_ino, static_cast<uint16_t>(perms));
+    return 0;
+  }
+  if (S_ISCHR(st.st_mode) && major(st.st_rdev) == 136 && proc::set_pty_mode &&
+      proc::set_pty_mode(minor(st.st_rdev), static_cast<uint16_t>(perms))) {
+    // Android SELinux denies setattr (chmod/fchmod) on devpts:chr_file with EACCES,
+    // and devpts carries no user.* xattrs. Keep the guest mode in the shared PTY table.
     return 0;
   }
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
@@ -764,6 +779,14 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
+  if (!is_new && proc::set_pty_owner) {
+    struct ::stat st;
+    int sr = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+    if (sr == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
+      proc::set_pty_owner(minor(st.st_rdev), uid, gid);
+      return 0;
+    }
+  }
   uint32_t v[2] = {uid, gid};
   // Only a pair apply_guest_mode reports where nothing is recorded may go unrecorded, and on a
   // Mac only root's. XNU keeps a file's owner across a rename, and darwin's files move out of
@@ -796,16 +819,6 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   return 0;
 }
 
-}  // namespace idroid::darwin
-
-namespace idroid::proc {
-// proc.cpp's; weak, so that a program built with this file and not that one (the host
-// tests) shows a terminal as any other device.
-uint32_t pty_owner(unsigned n) __attribute__((weak));
-}  // namespace idroid::proc
-
-namespace idroid::darwin {
-
 // fgetxattr, also of an O_PATH descriptor: it has no xattrs of its own (EBADF), and its
 // /proc/self/fd/N name leads to the same open file.
 static ssize_t open_file_xattr(int fd, const char* key, void* data, size_t size) {
@@ -837,12 +850,22 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     }
   }
   if (!need_owner && !need_mode) return;
-  if (need_owner && proc::pty_owner && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
+  if (proc::pty_attrs && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
     // A pseudo-terminal's far end (Linux's devpts major; the minor is its number): the
-    // user grantpt gave it to, with the group tty, as XNU's pty_grant makes it. The host's
-    // node is the app's user's, whom the guest sees as root. Its mode is the host's.
-    st.st_uid = proc::pty_owner(minor(st.st_rdev));
-    st.st_gid = 4;
+    // owner, group and mode set by grantpt / chown / chmod in shared memory. The host's
+    // node belongs to the app's user (whom the guest sees as root) and SELinux forbids
+    // chmod on it.
+    uint32_t puid = 0, pgid = 0;
+    uint16_t pmode = 0;
+    bool has_mode = false;
+    proc::pty_attrs(minor(st.st_rdev), &puid, &pgid, &pmode, &has_mode);
+    if (need_owner) {
+      st.st_uid = puid;
+      st.st_gid = pgid;
+    }
+    if (need_mode && has_mode) {
+      st.st_mode = (st.st_mode & S_IFMT) | (pmode & 07777);
+    }
     return;
   }
   if (immutable) {
