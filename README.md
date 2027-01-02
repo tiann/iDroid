@@ -245,7 +245,9 @@ docker run --rm -it \
 The image contains no Apple firmware: on first start, it downloads the required iOS
 firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
 rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
-interactive web viewer. See [Dockerfile](Dockerfile) and
+interactive web viewer. The viewer encodes a picture only while a page shows it, at most
+`IDROID_WEB_FPS` (30) a second, and closes its link to the screen after `IDROID_WEB_IDLE`
+(15) seconds without a page; 0 keeps it open. See [Dockerfile](Dockerfile) and
 [docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
 components.
 

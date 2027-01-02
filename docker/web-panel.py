@@ -3,9 +3,12 @@
 """Lightweight interactive web viewer for ikernel's panel link (port 27042)."""
 
 import argparse
+import contextlib
 import io
 import json
 import math
+import os
+import select
 import socket
 import struct
 import threading
@@ -54,7 +57,7 @@ HTML_PAGE = """<!doctype html>
 </head>
 <body>
   <div id="stage">
-    <img id="screen" src="/stream.mjpg" alt="iOS screen" draggable="false">
+    <img id="screen" alt="iOS screen" draggable="false">
     <div id="status">Booting iOS... waiting for backboardd framebuffer</div>
   </div>
   <div class="bar">
@@ -162,9 +165,28 @@ async function pollStatus() {
     statusEl.textContent = 'The viewer does not answer. Reload this page once it runs again.';
     metaEl.textContent = 'Not connected';
   }
-  setTimeout(pollStatus, 1000);
 }
-pollStatus();
+
+// A hidden tab takes no pictures and asks for no status: the server then encodes nothing and,
+// after a while, closes the panel link, so the guest's screen costs nothing while no one looks.
+let shown = 0;  // counts the times the tab was shown or hidden: a poll of an earlier time ends
+async function poll(time) {
+  while (time === shown) {
+    await pollStatus();
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+}
+function follow() {
+  shown++;
+  if (document.hidden) {
+    img.removeAttribute('src');
+  } else {
+    img.src = '/stream.mjpg?' + Date.now();
+    poll(shown);
+  }
+}
+document.addEventListener('visibilitychange', follow);
+follow();
 </script>
 </body>
 </html>
@@ -178,76 +200,226 @@ KEY_CODES = {
 }
 
 
+STALL = 30.0  # seconds the panel link may pause within a record
+
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(min(1 << 20, n - len(buf)))
-        if not chunk:
-            raise EOFError("panel link closed")
-        buf += chunk
+    buf = bytearray(n)
+    recv_into(sock, memoryview(buf))
     return bytes(buf)
 
 
+def recv_into(sock: socket.socket, view: memoryview) -> None:
+    """Fills `view` from the socket: no copy beyond the kernel's own."""
+    got = 0
+    n = len(view)
+    while got < n:
+        r = sock.recv_into(view[got:], min(1 << 20, n - got))
+        if r == 0:
+            raise EOFError("panel link closed")
+        got += r
+
+
+def recv_into_first(sock: socket.socket, buf: bytearray) -> None:
+    """Reads a 16-byte header. A timeout before its first byte is passed on (the caller's chance
+    to look at the clock); once it has begun, the rest is waited for."""
+    view = memoryview(buf)
+    r = sock.recv_into(view)
+    if r == 0:
+        raise EOFError("panel link closed")
+    if r < len(buf):
+        sock.settimeout(STALL)
+        try:
+            recv_into(sock, view[r:])
+        except socket.timeout as e:  # part of a header is lost: only a new link is in step again
+            raise EOFError("panel link stalled within a header") from e
+
+
+def peer_closed(sock: socket.socket) -> bool:
+    """Whether the other end of an HTTP connection has gone (nothing more is read from it)."""
+    try:
+        if not select.select([sock], [], [], 0)[0]:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
+def env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except ValueError:
+        return default
+
+
 class PanelBridge:
+    """The panel link's client. Three things keep its cost down on a host whose CPU is also the
+    guest's GPU:
+
+    - a frame is turned into a JPEG only when a viewer takes it (no viewer: no scaling, no
+      encoding), and at most IDROID_WEB_FPS times a second for each stream;
+    - with no request for IDROID_WEB_IDLE seconds the link is closed, so ikernel stops reading
+      the picture out and sending it (4 bytes a pixel for every changed frame); the next
+      request opens it again;
+    - the picture is received into one of two buffers, and copied only to be encoded.
+    """
+
     def __init__(self, host: str, port: int):
         self.host = host
         self.port = port
+        self.max_fps = env_int("IDROID_WEB_FPS", 30, 1, 60)
+        self.idle_after = env_int("IDROID_WEB_IDLE", 15, 0, 86400)  # 0: never close the link
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.sock: socket.socket | None = None
         self.send_lock = threading.Lock()
         self.input_lock = threading.Lock()
+        self.encode_lock = threading.Lock()
         self.connected = False
         self.power = True
         self.width = 0
         self.height = 0
         self.frames = 0
-        self.jpeg: bytes | None = None
+        self.encoded = 0  # JPEGs made (for /api/status: how many frames a viewer took)
+        self.raw: bytearray | None = None  # the newest frame, RGBA (under lock)
+        self.raw_seq = 0
+        self.jpeg: bytes | None = None  # the JPEG of frame jpeg_seq (under lock)
+        self.jpeg_seq = -1
+        self.last_use = time.monotonic()
+        self.streams = 0
+        self.users = 0  # streams and control requests under way: the link stays open for them
 
     def start(self) -> None:
         t = threading.Thread(target=self._loop, daemon=True)
         t.start()
 
+    def touch_use(self) -> None:
+        """A request came: the link is wanted (and opened again if it was closed)."""
+        with self.cond:
+            self.last_use = time.monotonic()
+            self.cond.notify_all()
+
+    @contextlib.contextmanager
+    def in_use(self, stream: bool = False):
+        """Keeps the link wanted for as long as a stream or a gesture takes; the idle time
+        starts when it ends."""
+        with self.cond:
+            self.users += 1
+            self.streams += stream
+            self.cond.notify_all()
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.users -= 1
+                self.streams -= stream
+                self.last_use = time.monotonic()
+
+    def _wanted(self) -> bool:
+        return (
+            self.idle_after == 0
+            or self.users > 0
+            or time.monotonic() - self.last_use < self.idle_after
+        )
+
+    def wait_connected(self, timeout: float = 3.0) -> bool:
+        """For an input that arrives while the link is closed: wait for it to open."""
+        end = time.monotonic() + timeout
+        with self.cond:
+            while not self.connected:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self.cond.wait(timeout=left)
+        return True
+
     def _loop(self) -> None:
+        spare: bytearray | None = None
         while True:
+            with self.cond:
+                while not self._wanted():
+                    self.cond.wait()
             s = None
             try:
                 s = socket.create_connection((self.host, self.port), timeout=5.0)
-                s.settimeout(None)
-                with self.lock:
+                s.settimeout(1.0)
+                with self.cond:
                     self.sock = s
                     self.connected = True
+                    self.cond.notify_all()
+                hdr = bytearray(16)
                 while True:
-                    magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
+                    try:
+                        s.settimeout(1.0)
+                        recv_into_first(s, hdr)
+                    except socket.timeout:
+                        with self.lock:
+                            if not self._wanted():
+                                raise EOFError("idle: closing the panel link")
+                        continue
+                    s.settimeout(STALL)
+                    magic, a, b, c = struct.unpack("<4I", hdr)
                     if magic == FRAME:
-                        rgba = recv_exact(s, a * b * 4)
-                        img = Image.frombytes("RGBA", (a, b), rgba).convert("RGB")
-                        # Scale down slightly if huge to keep MJPEG responsive
-                        if a > 720:
-                            nh = int(b * 720 / a)
-                            img = img.resize((720, nh), Image.Resampling.BILINEAR)
-                        out = io.BytesIO()
-                        img.save(out, format="JPEG", quality=82)
-                        jpg = out.getvalue()
+                        n = a * b * 4
+                        if spare is None or len(spare) != n:
+                            spare = bytearray(n)
+                        recv_into(s, memoryview(spare))
                         with self.cond:
+                            # Swap buffers: the frame just read becomes the newest, and the one
+                            # it replaces is read into next (an encoder copies what it takes).
+                            spare, self.raw = self.raw, spare
                             self.width = a
                             self.height = b
                             self.frames += 1
-                            self.jpeg = jpg
+                            self.raw_seq = self.frames
+                            idle = not self._wanted()
                             self.cond.notify_all()
+                        if idle:
+                            raise EOFError("idle: closing the panel link")
                     elif magic == POWER:
                         with self.lock:
                             self.power = bool(a)
             except Exception:
-                with self.lock:
+                with self.cond:
                     self.connected = False
                     self.sock = None
+                    # The picture held is no longer the screen's: the next client of the link
+                    # is sent the picture as it is then, and a viewer waits for that one.
+                    spare = None
+                    self.raw = None
+                    self.jpeg = None
+                    self.jpeg_seq = -1
+                    self.cond.notify_all()
                 if s is not None:
                     try:
                         s.close()
                     except Exception:
                         pass
                 time.sleep(1.0)
+
+    def latest_jpeg(self) -> tuple[bytes | None, int]:
+        """The newest frame as a JPEG and its number, encoding it if no one has yet."""
+        with self.encode_lock:
+            with self.lock:
+                if self.raw is None:
+                    return None, 0
+                if self.jpeg_seq == self.raw_seq:
+                    return self.jpeg, self.jpeg_seq
+                seq, w, h = self.raw_seq, self.width, self.height
+                # A copy, made under the lock: frombuffer maps the buffer without copying it,
+                # and the receiver reads a later frame into it once the lock is released.
+                img = Image.frombuffer("RGB", (w, h), self.raw, "raw", "RGBX", 0, 1).copy()
+            if w > 720:
+                nh = max(1, int(h * 720 / w))
+                img = img.resize((720, nh), Image.Resampling.BILINEAR)
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=82)
+            jpg = out.getvalue()
+            with self.lock:
+                self.jpeg = jpg
+                self.jpeg_seq = seq
+                self.encoded += 1
+            return jpg, seq
 
     def send_raw(self, data: bytes) -> bool:
         with self.lock:
@@ -374,7 +546,37 @@ def make_handler(bridge: PanelBridge):
                 return False
             return True
 
+        def _stream(self):
+            last_seq = -1
+            gap = 1.0 / bridge.max_fps
+            while True:
+                with bridge.cond:
+                    while bridge.raw_seq == last_seq or bridge.raw is None:
+                        # A still screen sends nothing, and so no write tells that the viewer
+                        # has gone: look for it, also when another request woke this one.
+                        bridge.cond.wait(timeout=1.0)
+                        if peer_closed(self.connection):
+                            return
+                began = time.monotonic()
+                jpg, last_seq = bridge.latest_jpeg()
+                if not jpg:
+                    continue
+                self.wfile.write(
+                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpg)).encode()
+                    + b"\r\n\r\n"
+                    + jpg
+                    + b"\r\n"
+                )
+                self.wfile.flush()
+                # At most max_fps frames a second: the frames that arrive meanwhile are never
+                # encoded, and the newest is taken next.
+                left = gap - (time.monotonic() - began)
+                if left > 0:
+                    time.sleep(left)
+
         def do_GET(self):
+            bridge.touch_use()
             if self.path in ("/", "/index.html"):
                 body = HTML_PAGE.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -391,6 +593,8 @@ def make_handler(bridge: PanelBridge):
                             "width": bridge.width,
                             "height": bridge.height,
                             "frames": bridge.frames,
+                            "encoded": bridge.encoded,
+                            "streams": bridge.streams,
                         }
                     ).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -399,8 +603,14 @@ def make_handler(bridge: PanelBridge):
                 self.end_headers()
                 self.wfile.write(payload)
             elif self.path == "/frame.jpg":
-                with bridge.lock:
-                    jpg = bridge.jpeg
+                if bridge.raw is None:
+                    bridge.wait_connected(3.0)
+                    end = time.monotonic() + 3.0
+                    with bridge.cond:
+                        # A new client of the link is sent the picture as it is.
+                        while bridge.raw is None and time.monotonic() < end:
+                            bridge.cond.wait(timeout=0.5)
+                jpg, _ = bridge.latest_jpeg()
                 if not jpg:
                     self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "no frame yet")
                     return
@@ -409,31 +619,18 @@ def make_handler(bridge: PanelBridge):
                 self.send_header("Content-Length", str(len(jpg)))
                 self.end_headers()
                 self.wfile.write(jpg)
-            elif self.path == "/stream.mjpg":
+            elif self.path.split("?", 1)[0] == "/stream.mjpg":
                 self.close_connection = True
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                last_seq = -1
-                try:
-                    while True:
-                        with bridge.cond:
-                            while bridge.frames == last_seq or bridge.jpeg is None:
-                                bridge.cond.wait(timeout=2.0)
-                            jpg = bridge.jpeg
-                            last_seq = bridge.frames
-                        self.wfile.write(
-                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                            + str(len(jpg)).encode()
-                            + b"\r\n\r\n"
-                            + jpg
-                            + b"\r\n"
-                        )
-                        self.wfile.flush()
-                except Exception:
-                    pass
+                with bridge.in_use(stream=True):
+                    try:
+                        self._stream()
+                    except Exception:
+                        pass
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -462,6 +659,12 @@ def make_handler(bridge: PanelBridge):
             if not isinstance(data, dict):
                 self.send_error(HTTPStatus.BAD_REQUEST, "control body is not a JSON object")
                 return
+            with bridge.in_use():
+                if not bridge.connected:
+                    bridge.wait_connected(3.0)  # the link was closed for want of a viewer
+                self._control(data)
+
+        def _control(self, data: dict):
             try:
                 if self.path == "/api/touch":
                     phase = int(control_number(data, "phase", 0, 0, 3))
