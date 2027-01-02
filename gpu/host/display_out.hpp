@@ -158,18 +158,12 @@ class DisplayOut {
     if (swap) presents_.posted(swap, mono_ns(), not_before_ns, color);
   }
 
-  // The present of `swap` makes no frame (the device refused it).
-  void forget_presented(uint32_t swap) {
-    std::lock_guard<std::mutex> hold(lock_);
-    if (swap) presents_.refused(swap);
+  // The control service must never wait for a socket send to record a draw.
+  void bind_present(uint32_t swap, uint64_t seqno) {
+    if (swap) presents_.bind(swap, seqno);
   }
-
-  // The present of `swap` saw its picture drawn: no frame queued from now on is an earlier
-  // present's (swap_images.hpp).
-  void note_drawn(uint32_t swap) {
-    std::lock_guard<std::mutex> hold(lock_);
-    if (swap) presents_.drawn(swap, mono_ns());
-  }
+  void forget_presented(uint64_t seqno) { presents_.refused(seqno); }
+  void note_drawn(uint64_t seqno) { presents_.drawn(seqno, mono_ns()); }
 
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
   // 0 where the app that shows it does not tell) and how long before that the screen's

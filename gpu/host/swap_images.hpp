@@ -64,8 +64,8 @@
 // shown and no more, and that present alone is done with.
 //
 // Plain C++ with nothing of Android's, so its test builds it alone
-// (tests/host/swapimagestest.cpp). Every time is CLOCK_MONOTONIC nanoseconds. Not locked: the
-// display's lock is held around it.
+// (tests/host/swapimagestest.cpp). Every time is CLOCK_MONOTONIC nanoseconds.
+// The control service records notices without taking the display's socket lock.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +73,7 @@
 #include <deque>
 #include <iterator>
 #include <map>
+#include <mutex>
 
 // Display colour state staged in the renderer for a presented frame.
 struct DisplayColorState {
@@ -90,7 +91,8 @@ class SwapImages {
   // to show its frame before (0: none). `color`: the display colour state staged for this frame.
   void posted(uint32_t swap, int64_t now_ns, uint64_t not_before_ns,
               const DisplayColorState& color = {}) {
-    presents_.push_back({swap, now_ns, not_before_ns, 0, color});
+    std::lock_guard<std::mutex> hold(lock_);
+    presents_.push_back({swap, now_ns, not_before_ns, 0, color, 0});
     if (presents_.size() > kKept) {
       // It may make its image yet, so it is counted: until that many images have come, or one
       // that is not theirs (image).
@@ -99,20 +101,33 @@ class SwapImages {
     }
   }
 
-  // The present of `swap` makes no image: the device refused it.
-  void refused(uint32_t swap) {
+  // The host serializes posts and notices under present_lock_. An image may already
+  // have consumed this post before the ring returned its sequence number. Never
+  // attach that number to an older post, even if the guest reused a swap id.
+  void bind(uint32_t swap, uint64_t seqno) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (!presents_.empty() && presents_.back().swap == swap && !presents_.back().seqno)
+      presents_.back().seqno = seqno;
+  }
+
+  // A refusal rules out this image even if the caller already stopped waiting.
+  void refused(uint64_t seqno) {
+    std::lock_guard<std::mutex> hold(lock_);
     for (auto it = presents_.begin(); it != presents_.end(); ++it)
-      if (it->swap == swap) {
+      if (it->seqno == seqno) {
         presents_.erase(it);
         break;
       }
   }
 
-  // The present of `swap` saw its picture drawn, at `now_ns`: the image of every present
-  // before it has been queued by then, or never will be.
-  void drawn(uint32_t swap, int64_t now_ns) {
+  // When the service saw the draw, every earlier image had been queued or never will be.
+  void drawn(uint64_t seqno, int64_t now_ns) {
+    std::lock_guard<std::mutex> hold(lock_);
     for (Present& present : presents_)
-      if (present.swap == swap) present.drawn_ns = now_ns;
+      if (present.seqno == seqno) {
+        present.drawn_ns = now_ns;
+        break;
+      }
   }
 
   // The swap to tell of for the image queued at `queued_ns` and taken now, at `now_ns` (0:
@@ -125,6 +140,7 @@ class SwapImages {
   // claims a newer matrix was baked into it.
   uint32_t image(int64_t queued_ns, int64_t now_ns, uint64_t* not_before_ns, bool* sure,
                  DisplayColorState* out_color = nullptr) {
+    std::lock_guard<std::mutex> hold(lock_);
     *not_before_ns = 0;
     *sure = false;
     if (out_color) *out_color = {};
@@ -174,7 +190,10 @@ class SwapImages {
   }
 
   // How many presents wait for their images.
-  size_t waiting() const { return presents_.size(); }
+  size_t waiting() const {
+    std::lock_guard<std::mutex> hold(lock_);
+    return presents_.size();
+  }
 
  private:
   struct Present {
@@ -183,7 +202,9 @@ class SwapImages {
     uint64_t not_before_ns;
     int64_t drawn_ns;  // when its picture was seen drawn (0: not, or not yet)
     DisplayColorState color;
+    uint64_t seqno;
   };
+  mutable std::mutex lock_;
   static constexpr size_t kKept = 16;
   std::deque<Present> presents_;  // those an image may be of yet, oldest first
   uint32_t forgotten_ = 0;        // those kept no longer that may have one to come, less the images since

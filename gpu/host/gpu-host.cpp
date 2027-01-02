@@ -1456,6 +1456,9 @@ class Host {
           if (h.type == kPresentCopied) {
             {
               std::lock_guard<std::mutex> hold(present_lock_);
+              // Record the draw before the image can race the waiter waking up. A
+              // late notice can still identify an image, but cannot release a surface.
+              if (display_out_) display_out_->note_drawn(h.seqno);
               auto pending = copies_.find(h.seqno);
               if (pending != copies_.end()) {
                 pending->second = CopyState::kDrawn;
@@ -5003,6 +5006,7 @@ class Host {
     const DisplayColorState frame_color = sync_display_color_locked();
     display_out_->note_presented(swap, not_before_ns, frame_color);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
+    display_out_->bind_present(swap, seqno);
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     const int drawn_ms = present_drawn_ms_ + render_ms;
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
@@ -5016,20 +5020,15 @@ class Host {
     std::vector<SurfaceReturn> evict;
     evict.swap(present_evictions_);
     if (state == CopyState::kRefused) {
-      display_out_->forget_presented(swap);
       hold.unlock();
       if (!evict.empty()) enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/false);
       return kIOReturnUnsupported;
     }
     const bool drawn = state == CopyState::kDrawn;
     if (drawn) {
-      // No image queued from now on is an earlier present's: the display tells the frames'
-      // swaps by that.
-      display_out_->note_drawn(swap);
       *copied = 1;
     } else {
-      // Its picture may be drawn yet, after the next present is posted: the display then cannot
-      // tell that frame from the next present's, and gives it no time.
+      // The display keeps tracking the image by sequence after the waiter leaves.
       if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
         say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, drawn_ms,
             (unsigned long long)presents_not_drawn_.load());
@@ -5264,6 +5263,7 @@ class Host {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
+      if (display_out_) display_out_->forget_presented(seqno);
       if (auto pending = copies_.find(seqno); pending != copies_.end()) {
         pending->second = CopyState::kRefused;
         copy_changed_.notify_all();
