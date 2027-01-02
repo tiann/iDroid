@@ -356,6 +356,31 @@ func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
 	}
 }
 
+func TestPrimaryServiceProxiesMalformedOrder(t *testing.T) {
+	old := map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.5"}
+	fresh := map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.40"}
+	en0 := map[string]any{"DeviceName": "en0"}
+	services := map[string]any{
+		wifiServiceID: map[string]any{"Interface": en0, "Proxies": old},
+		"off":         map[string]any{"Interface": en0, "__INACTIVE__": true},
+		"wifi":        map[string]any{"Interface": en0},
+		"other":       map[string]any{"Interface": en0, "Proxies": fresh},
+	}
+	for _, order := range [][]any{{42, "wifi"}, {42, "other"}, {"off", 42}} {
+		if got, update := primaryServiceProxies(services, order); update {
+			t.Errorf("order %v would replace the saved proxy with %#v", order, got)
+		}
+	}
+
+	// Once the active service is selected, later entries cannot change the result.
+	if got, update := primaryServiceProxies(services, []any{"other", 42}); !update || !reflect.DeepEqual(got, fresh) {
+		t.Errorf("selected proxy = %#v, update = %t", got, update)
+	}
+	if got, update := primaryServiceProxies(services, []any{"wifi", 42}); !update || got["__INACTIVE__"] != true {
+		t.Errorf("expected the stale proxy to be disabled, got %#v, update = %t", got, update)
+	}
+}
+
 func TestSyncWifiServiceSelectsFirstActiveEn0(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, scPrefsRelPath)

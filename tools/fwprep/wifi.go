@@ -221,7 +221,11 @@ func primaryServiceProxies(services map[string]any, order []any) (map[string]any
 	var sawEn0 bool
 	for _, item := range order {
 		id, ok := item.(string)
-		if !ok || id == wifiServiceID {
+		if !ok {
+			// Like idroid-dns, keep the previous proxy on a malformed service order.
+			return nil, false
+		}
+		if id == wifiServiceID {
 			continue
 		}
 		svc, _ := services[id].(map[string]any)
