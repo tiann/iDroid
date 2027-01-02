@@ -2528,6 +2528,66 @@ static void unix_path_policy() {
   cleanup(listener);
 }
 
+struct Endpoints { uint32_t srcif; uint64_t src; uint32_t src_len; uint64_t dst; uint32_t dst_len; };
+
+// On XNU a loopback TCP connectx can enqueue a first write even when it returns EINPROGRESS.
+static void connectx_data(int listener, uint16_t port, bool nonblocking) {
+  int fd = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
+  if (nonblocking) fcntl(fd, F_SETFL, O_NONBLOCK);
+  darwin_in(kAddr, port, htonl(INADDR_LOOPBACK));
+  *P<Endpoints>(kPeer) = {0, 0, 0, G(kAddr), 16};
+  memcpy(gmem + kData, "hello world", 11);
+  auto* v = P<iovec>(kData + 32);
+  v[0] = {gmem + kData, 5};
+  v[1] = {gmem + kData + 5, 6};
+  auto connect_data = [&](uint64_t vec, uint64_t count, uint64_t sent) {
+    return call(B_connectx, {uint64_t(fd), G(kPeer), 0, 2, vec, count, sent, G(kLen + 8)});
+  };
+  check("connectx data requires a byte count",
+        connect_data(G(kData + 32), 2, 0).err == darwin::EINVAL_);
+  check("connectx invalid vector count", connect_data(G(kData + 32), 1025, G(kLen)).err == darwin::EINVAL_);
+  check("connectx invalid vector address", connect_data(1, 2, G(kLen)).err == darwin::EFAULT_);
+  v[1].iov_base = reinterpret_cast<void*>(1);
+  check("connectx invalid payload address", connect_data(G(kData + 32), 2, G(kLen)).err == darwin::EFAULT_);
+  v[1].iov_base = gmem + kData + 5;
+  *P<size_t>(kLen) = 99;
+  auto result = connect_data(G(kData + 32), 2, G(kLen));
+  check(nonblocking ? "connectx nonblocking initial data" : "connectx blocking initial data",
+        result.err == (nonblocking ? darwin::EINPROGRESS_ : 0) && *P<size_t>(kLen) == 11);
+  check("connectx connection identifier", *P<uint32_t>(kLen + 8) == (nonblocking ? 0u : 1u));
+  int peer = readable(listener, 500) ? accept(listener, nullptr, nullptr) : -1;
+  char bytes[12]{};
+  check("connectx sends both vectors in order", peer >= 0 && readable(peer, 500) &&
+        recv(peer, bytes, sizeof bytes, MSG_DONTWAIT) == 11 && !memcmp(bytes, "hello world", 11));
+  if (peer >= 0) close(peer);
+  trap::net_fd_closed(fd);
+  close(fd);
+}
+
+static void connectx_datagram() {
+  int server = socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof addr;
+  check("connectx datagram listener", !bind(server, reinterpret_cast<sockaddr*>(&addr), len) &&
+        !getsockname(server, reinterpret_cast<sockaddr*>(&addr), &len));
+  int fd = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  darwin_in(kAddr, addr.sin_port, addr.sin_addr.s_addr);
+  *P<Endpoints>(kPeer) = {0, 0, 0, G(kAddr), 16};
+  memcpy(gmem + kData, "ab", 2);
+  auto* v = P<iovec>(kData + 32);
+  v[0] = {gmem + kData, 1};
+  v[1] = {gmem + kData + 1, 1};
+  auto r = call(B_connectx, {uint64_t(fd), G(kPeer), 0, 0, G(kData + 32), 2, G(kLen), 0});
+  char bytes[3]{};
+  check("connectx sends one datagram", !r.err && *P<size_t>(kLen) == 2 && readable(server, 500) &&
+        recv(server, bytes, sizeof bytes, MSG_DONTWAIT) == 2 && !memcmp(bytes, "ab", 2));
+  trap::net_fd_closed(fd);
+  close(fd);
+  close(server);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
@@ -2566,6 +2626,9 @@ int main() {
   check("getsockname", r.err == 0 && port != 0);
   r = call(B_listen, {static_cast<uint64_t>(listener), 8});
   check("listen", r.err == 0);
+  connectx_data(listener, port, false);
+  connectx_data(listener, port, true);
+  connectx_datagram();
 
   int client = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
   darwin_in(kAddr, port, htonl(INADDR_LOOPBACK));
@@ -4586,13 +4649,6 @@ int main() {
       uint32_t seed_if4 = 4;
       memcpy(ro + 256, &seed_if4, sizeof seed_if4);
       // ro+320: valid non-zero Endpoints for connectx (127.0.0.1:9)
-      struct Endpoints {
-        uint32_t srcif;
-        uint64_t src;
-        uint32_t src_len;
-        uint64_t dst;
-        uint32_t dst_len;
-      };
       // ro+384: sockaddr_in 127.0.0.1:9
       ro[384] = 16;
       ro[385] = 2;

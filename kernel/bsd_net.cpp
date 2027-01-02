@@ -3543,6 +3543,19 @@ Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, si
   return lo_sent(dst, dgram, r, size);
 }
 
+// Darwin and the host use the same arm64 iovec layout. Take one snapshot before
+// connectx starts the connection or sendmsg/recvmsg starts the transfer.
+int message_vectors(uint64_t address, int count, std::vector<iovec>& vec) {
+  if (count < 0 || count > 1024) return d::EINVAL_;
+  if (!count) return 0;
+  vec.resize(count);
+  if (!copy_in(vec.data(), address, vec.size() * sizeof(iovec))) return d::EFAULT_;
+  for (const auto& v : vec)
+    if (v.iov_len && !vm::range_in_guest(reinterpret_cast<uint64_t>(v.iov_base), v.iov_len))
+      return d::EFAULT_;
+  return 0;
+}
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
@@ -3556,18 +3569,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   };
   Header h{};
   if (!copy_in(&h, addr, sizeof h)) return Sys::fail(d::EFAULT_);
-  if (h.count < 0 || h.count > 1024) return Sys::fail(d::EINVAL_);
-  std::vector<iovec> iovs(static_cast<size_t>(h.count));
-  if (h.count > 0) {
-    uint64_t iov_addr = reinterpret_cast<uint64_t>(h.iov);
-    if (!copy_in(iovs.data(), iov_addr, static_cast<size_t>(h.count) * sizeof(iovec)))
-      return Sys::fail(d::EFAULT_);
-    for (int32_t i = 0; i < h.count; ++i) {
-      uint64_t base = reinterpret_cast<uint64_t>(iovs[i].iov_base);
-      if (iovs[i].iov_len && !vm::range_in_guest(base, iovs[i].iov_len))
-        return Sys::fail(d::EFAULT_);
-    }
-  }
+  std::vector<iovec> iovs;
+  if (int e = message_vectors(reinterpret_cast<uint64_t>(h.iov), h.count, iovs)) return Sys::fail(e);
   msghdr msg{};
   msg.msg_iov = iovs.empty() ? nullptr : iovs.data();
   msg.msg_iovlen = h.count;
@@ -6669,7 +6672,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!copy_in(&ep, a[1], sizeof ep)) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif && ep.srcif != kInterfaceIndex) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      std::vector<iovec> initial;
+      if (a[4]) {
+        const int count = static_cast<int>(a[5]);
+        if (!count || !a[6]) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (int error = message_vectors(a[4], count, initial)) { *out = Sys::fail(error); return true; }
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
@@ -6692,10 +6701,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
-      *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
+      if (e) { *out = Sys::fail(e); return true; }
+      // A blocking connect may outlive the guest descriptor. Never send the
+      // initial bytes to a different socket that reused its number meanwhile.
+      struct FirstWrite {
+        int fd = -1;
+        ~FirstWrite() { if (fd >= 0) close(fd); }
+      } first;
+      if (!initial.empty()) {
+        first.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (first.fd < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      }
+      *out = lo_connected(fd, dst, connect_socket(fd, dst));
       if (!out->err || out->err == d::EINPROGRESS_) {
         size_t sent = 0;
         uint32_t cid = 1;
+        if (!initial.empty()) {
+          // A first write is part of connectx, even without TCP Fast Open. Never wait
+          // for a nonblocking handshake or claim bytes the host has not accepted.
+          const bool pending = out->err == d::EINPROGRESS_;
+          if (pending) cid = 0;
+          msghdr message{};
+          message.msg_iov = initial.data();
+          message.msg_iovlen = initial.size();
+          threads::BlockingGuard bg(!pending && threads::fd_may_block(first.fd));
+          const int flags = MSG_NOSIGNAL | (pending ? MSG_DONTWAIT : 0);
+          long nbytes = pthread_cancel::use_cancel_syscall()
+              ? pthread_cancel::raw_or_cancel(SYS_sendmsg, first.fd, reinterpret_cast<long>(&message), flags)
+              : sendmsg(first.fd, &message, flags);
+          if (nbytes >= 0) sent = nbytes;
+          else if (!pending || errno != EAGAIN) { *out = Sys::fail(d::err(errno)); return true; }
+        }
         if ((a[6] && !copy_out(a[6], &sent, sizeof sent)) ||
             (a[7] && !copy_out(a[7], &cid, sizeof cid)))
           *out = Sys::fail(d::EFAULT_);
