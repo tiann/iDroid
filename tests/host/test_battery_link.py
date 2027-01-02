@@ -128,11 +128,12 @@ STUBS = {
         public static int w(String tag, String msg, Throwable t) { return 0; }
     """,
     "dev.idroid.panel.Device": """
-        PHONE(true), WATCH(false), MAC(false);
+        PHONE(true), WATCH(false), MAC(false), TV(false), HOMEVIEW(false);
         static volatile Device active = PHONE;
         private final boolean isIos;
         Device(boolean isIos) { this.isIos = isIos; }
         boolean ios() { return isIos; }
+        boolean locationBridge() { return isIos || this == MAC || this == HOMEVIEW; }
         static Device current(android.content.Context c) { return active; }
         java.io.File home(android.content.Context c) { return c.getFilesDir(); }
     """,
@@ -265,6 +266,22 @@ public class BatteryLinkReplay {
         ByteBuffer buf2 = ByteBuffer.wrap(second).order(ByteOrder.LITTLE_ENDIAN);
         check(buf2.getInt(0) == BATTERY_MAGIC && buf2.getInt(40) == LocationLink.MAGIC,
                 "reconnect must keep battery before location");
+
+        // 4. Switching to HomeView forwards location fixes to HomeView, while Apple TV does not.
+        check(BatteryLink.locationAllowed(Device.HOMEVIEW, Device.HOMEVIEW),
+                "HomeView must accept location fixes");
+        check(!BatteryLink.locationAllowed(Device.HOMEVIEW, Device.PHONE),
+                "HomeView socket must not receive fixes after switching to iPhone");
+        check(!BatteryLink.locationAllowed(Device.TV, Device.TV),
+                "Apple TV must not receive location fixes");
+        Device.active = Device.HOMEVIEW;
+        LocalSocket live2 = (LocalSocket) sockField.get(inst);
+        live2.close();
+        byte[] third = waitForWrite(3);
+        check(third.length == 56, "expected 56 bytes on HomeView reconnect, got " + third.length);
+        ByteBuffer buf3 = ByteBuffer.wrap(third).order(ByteOrder.LITTLE_ENDIAN);
+        check(buf3.getInt(0) == BATTERY_MAGIC && buf3.getInt(40) == LocationLink.MAGIC,
+                "HomeView must receive battery followed by location");
     }
 }
 """

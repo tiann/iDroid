@@ -117,7 +117,7 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
 
     private fun permissions(device: Device) = Section(buildList {
         fun state(allowed: Boolean) = text(if (allowed) R.string.permission_allowed else R.string.permission_denied)
-        if (device.ios() || device == Device.MAC) add(link(
+        if (device.locationBridge()) add(link(
             R.string.location_access, state(LocationLink.granted(a)), "gps 位置 权限", a::openPermissions,
         ))
         if (Build.VERSION.SDK_INT >= 37) add(link(R.string.net_lan, state(lan()), "lan 局域网 权限", ::askLan))

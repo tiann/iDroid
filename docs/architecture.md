@@ -494,17 +494,18 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   for an installed Mac. Open or save files there to work with the same files as Finder's
   **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes
   on the other side. Nothing is copied automatically to Android's public Downloads folder.
-- **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
-  fused (or GPS and network) provider's fixes go over the battery link, each with the time
-  Android made it. `ikernel` keeps the latest in the shared arena and serves it as
-  `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
-  `idroid-daemon` (`guest/daemon/`, embedding `guest/location/` on iOS/iPadOS; standalone
-  `idroid-location` on macOS), which hands it to `locationd` as its simulated
+- **Location (`LocationLink.java`).** While iDroid is in front on an iPhone, iPad, Mac, or
+  HomeView, Android's fused (or GPS and network) provider's fixes go over the battery link,
+  each with the time Android made it. `ikernel` keeps the latest in the shared arena and serves
+  it as `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
+  `idroid-daemon` (`guest/daemon/`, embedding `guest/location/` on iOS/iPadOS and HomeView;
+  standalone `idroid-location` on macOS), which hands it to `locationd` as its simulated
   location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
-  root. While a GPS accessory is connected, the location bridge stops its simulation so
-  `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
-  the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
-  which answers as the user allowed each of them.
+  root. On iOS, iPadOS, and macOS, while a GPS accessory is connected, the location bridge
+  stops its simulation so `locationd` can use the receiver, and resumes from the latest Android
+  fix two seconds after the last receiver disconnects (HomeView skips external GPS receiver
+  monitoring on tvOS). Apps still ask `locationd`, which answers as the user allowed each of
+  them.
 - **Mobile signal (`CellularLink.java`).** iOS has no baseband here. Where the user turns this on,
   the phone's SIM cards (signal bars, carrier, network type) go over the battery link while
   iDroid is in front, and `idroid-daemon` (embedding `guest/cellular/`) waits for each report in

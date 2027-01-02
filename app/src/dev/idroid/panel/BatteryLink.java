@@ -210,13 +210,13 @@ final class BatteryLink {
                 }
                 seenPoke = pokeGen;
                 // Always send the battery record first (even if another record type was inserted
-                // into `last` earlier). Location fixes go to iOS, iPadOS, and macOS (never
-                // watchOS). Cellular SIM cards go to iOS/iPadOS only.
+                // into `last` earlier). Location fixes go to iOS, iPadOS, macOS, and HomeView
+                // (never watchOS or Apple TV). Cellular SIM cards go to iOS/iPadOS only.
                 s = socket;
                 if (s == null) device = Device.current(app);
                 Device current = Device.current(app);
                 boolean ios = device.ios() && current.ios();
-                boolean locationOk = ios || (device == Device.MAC && current == Device.MAC);
+                boolean locationOk = locationAllowed(device, current);
                 byte[] battery = fresh.contains(MAGIC) ? last.get(MAGIC) : null;
                 if (battery != null) {
                     if (device == Device.WATCH && !watchOnCharger(app)) {
@@ -294,6 +294,12 @@ final class BatteryLink {
             lost(s);
         }, "battery-link-watch").start();
         return s;
+    }
+
+    /** Whether cached location fixes may be forwarded on a socket bound to {@code socketDevice}. */
+    static boolean locationAllowed(Device socketDevice, Device current) {
+        return (socketDevice.ios() && current.ios())
+                || (socketDevice.locationBridge() && socketDevice == current);
     }
 
     /** The connection `s` (or none yet) is gone: the latest records go over the next. */

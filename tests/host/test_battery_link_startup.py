@@ -192,10 +192,11 @@ package dev.idroid.panel;
 import android.content.Context;
 import java.io.File;
 enum Device {
-    PHONE, WATCH, MAC;
+    PHONE, WATCH, MAC, TV, HOMEVIEW;
     static Device current(Context c) { return PHONE; }
     File home(Context c) { return c.getFilesDir(); }
     boolean ios() { return this == PHONE; }
+    boolean locationBridge() { return ios() || this == MAC || this == HOMEVIEW; }
 }
 """,
     "dev/idroid/panel/BootWait.java": """

@@ -63,6 +63,18 @@ static int demand_generation(void) {
   return 0;
 }
 
+static int tvos_machine(void) {
+  if (!host_location_tvos_machine("HomeAccessory17,1"))
+    return fail("HomeAccessory17,1 should enable tvOS location bridge");
+  if (!host_location_tvos_machine("HomeAccessory17,2"))
+    return fail("HomeAccessory17,2 should enable tvOS location bridge");
+  if (host_location_tvos_machine("AppleTV14,1"))
+    return fail("AppleTV14,1 must not enable tvOS location bridge");
+  if (host_location_tvos_machine("") || host_location_tvos_machine(NULL))
+    return fail("empty/NULL machine must not enable tvOS location bridge");
+  return 0;
+}
+
 // Reads by name and by OID; both must end alike: 0 (with the whole value) or `err`.
 static int read_both(int* err) {
   uint8_t value[64];
@@ -97,7 +109,7 @@ int main(int argc, char** argv) {
     if (err != 0 && err != ENOENT) return fail("the entitled reader is refused");
     return 0;
   }
-  if (receiver_first() || demand_generation() || read_both(&err)) return 1;
+  if (receiver_first() || demand_generation() || tvos_machine() || read_both(&err)) return 1;
   if (err != EPERM) return fail("an unentitled read is not refused");
   uint8_t value[52] = {0};
   errno = 0;

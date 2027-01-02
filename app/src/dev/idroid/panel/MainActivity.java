@@ -576,7 +576,7 @@ public class MainActivity extends Activity {
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
         newLink();
-        if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
+        if (device.ios() || device == Device.HOMEVIEW) LocationLink.ask(this);  // where it is, for guest Location Services (asked once)
         else if (device == Device.MAC) LocationLink.askWifi(this);  // real SSID in macOS Wi-Fi
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
@@ -1845,7 +1845,7 @@ public class MainActivity extends Activity {
         if (external != null) external.start();
         if (Device.current(this).iphone()) motionLink = MotionLink.start(this);
         Device cur = Device.current(this);
-        if (cur.ios() || cur == Device.MAC) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
+        if (cur.locationBridge()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
         CellularLink.start(this);  // the same for the phone's SIM cards, where the user turned that on
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
@@ -1990,7 +1990,7 @@ public class MainActivity extends Activity {
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         else if (request == LocationLink.REQUEST) {
             Device cur = Device.current(this);
-            if (cur.ios() || cur == Device.MAC)
+            if (cur.locationBridge())
                 LocationLink.start(this);
             if (cur == Device.MAC)
                 WifiLink.refresh();

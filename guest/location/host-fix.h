@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 static const int64_t kMaxFirstAgeMs = 2 * 60 * 1000;
 
@@ -54,4 +55,10 @@ static inline uint64_t host_demand_current(const struct HostDemandGate* gate) {
 
 static inline bool host_demand_is_current(const struct HostDemandGate* gate, uint64_t generation) {
   return generation == gate->generation;
+}
+
+// On tvOS (idroid-daemon-tvos), only HomeView (HomeAccessory*) bridges Android
+// Location Services into locationd; Apple TV keeps the bridge inactive.
+static inline bool host_location_tvos_machine(const char* machine) {
+  return machine != NULL && strncmp(machine, "HomeAccessory", 13) == 0;
 }

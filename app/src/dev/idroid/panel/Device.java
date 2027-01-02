@@ -224,6 +224,11 @@ enum Device {
         return ios() || this == MAC;
     }
 
+    /** Whether Android's Location Services feed this guest (iOS, iPadOS, macOS, HomeView). */
+    boolean locationBridge() {
+        return ios() || this == MAC || this == HOMEVIEW;
+    }
+
     /** Whether the firmware is an OTA update, the one member being all of it, and not an IPSW. */
     boolean ota() {
         return this == TV;

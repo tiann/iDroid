@@ -22,7 +22,10 @@
 // stays simulated while no newer one comes, except while a receiver is connected.
 // Coordinates go to no log.
 #import <CoreLocation/CoreLocation.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_TV
 #import <ExternalAccessory/ExternalAccessory.h>
+#endif
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -60,10 +63,12 @@ static const unsigned char kRepeatOnce = 2;
 + (BOOL)isLocationActiveForLocationDictionary:(NSDictionary*)dict;
 @end
 
+#if !TARGET_OS_TV
 // EAAccessory's location capability, from the iOS 27.2.1 Objective-C runtime.
 @interface EAAccessory (Location)
 - (BOOL)supportsLocation;
 @end
+#endif
 
 static const char kEnabledMark[] = "/private/var/db/idroid-location-enabled";
 
@@ -114,6 +119,13 @@ static CLLocation* location_of(const struct Value* v) {
   CLLocationCoordinate2D c = CLLocationCoordinate2DMake(f->latitude, f->longitude);
   const BOOL has_altitude = isfinite(f->altitude);
   NSDate* when = [NSDate dateWithTimeIntervalSinceNow:-(double)(v->age_ms > 0 ? v->age_ms : 0) / 1000.0];
+#if TARGET_OS_TV
+  return [[CLLocation alloc] initWithCoordinate:c
+                                       altitude:has_altitude ? f->altitude : 0
+                             horizontalAccuracy:f->horizontal_accuracy
+                               verticalAccuracy:has_altitude && f->vertical_accuracy > 0 ? f->vertical_accuracy : -1
+                                      timestamp:when];
+#else
   return [[CLLocation alloc] initWithCoordinate:c
                                        altitude:has_altitude ? f->altitude : 0
                              horizontalAccuracy:f->horizontal_accuracy
@@ -121,6 +133,7 @@ static CLLocation* location_of(const struct Value* v) {
                                          course:f->course >= 0 ? f->course : -1
                                           speed:f->speed >= 0 ? f->speed : -1
                                       timestamp:when];
+#endif
 }
 
 // Only the main thread changes the simulation. A disconnect can arrive even when
@@ -280,6 +293,7 @@ static void send_fix(const struct Value* v, BOOL resuming) {
   [simulation startLocationSimulation];
 }
 
+#if !TARGET_OS_TV
 static void update_receivers(NSArray<EAAccessory*>* accessories) {
   BOOL present = NO;
   for (EAAccessory* accessory in accessories) {
@@ -315,6 +329,7 @@ static void update_receivers(NSArray<EAAccessory*>* accessories) {
     }];
   }
 }
+#endif
 
 static void watch_fixes(void) {
   uint32_t wait_gen = 0;
@@ -344,6 +359,14 @@ static void watch_fixes(void) {
 
 #ifdef IDROID_LOCATION_EMBEDDED
 void idroid_location_bridge_start(void) {
+#if TARGET_OS_TV
+  char machine[64] = {0};
+  size_t machine_len = sizeof machine - 1;
+  if (sysctlbyname("hw.machine", machine, &machine_len, NULL, 0) != 0 ||
+      !host_location_tvos_machine(machine)) {
+    return;
+  }
+#endif
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
       if (!dlopen("/System/Library/Frameworks/CoreLocation.framework/CoreLocation", RTLD_NOW)) {
@@ -365,6 +388,7 @@ void idroid_location_bridge_start(void) {
                                dispatch_get_main_queue(), ^(__unused int token) {
         schedule_demand_check();
       });
+#if !TARGET_OS_TV
       EAAccessoryManager* manager = EAAccessoryManager.sharedAccessoryManager;
       for (NSString* name in @[EAAccessoryDidConnectNotification, EAAccessoryDidDisconnectNotification]) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
@@ -374,6 +398,7 @@ void idroid_location_bridge_start(void) {
       }
       [manager registerForLocalNotifications];
       update_receivers(manager.connectedAccessories);
+#endif
       schedule_demand_check();
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ watch_fixes(); });
     }
@@ -401,6 +426,7 @@ int main(void) {
                              dispatch_get_main_queue(), ^(__unused int token) {
       schedule_demand_check();
     });
+#if !TARGET_OS_TV
     EAAccessoryManager* manager = EAAccessoryManager.sharedAccessoryManager;
     for (NSString* name in @[EAAccessoryDidConnectNotification, EAAccessoryDidDisconnectNotification]) {
       [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
@@ -410,6 +436,7 @@ int main(void) {
     }
     [manager registerForLocalNotifications];
     update_receivers(manager.connectedAccessories);
+#endif
     schedule_demand_check();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ watch_fixes(); });
     [NSRunLoop.mainRunLoop run];
