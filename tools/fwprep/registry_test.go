@@ -79,6 +79,37 @@ func TestRefreshRegistry(t *testing.T) {
 	}
 }
 
+// The two supported phone firmwares probe the same ISP through different IOKit
+// class/name matches. Both must find one bridge with the identity ikernel gates on
+// GPU availability, rather than a second service which bypasses that guard.
+func TestCameraServiceMatching(t *testing.T) {
+	services := cameraServices(&ids{0x100000100})
+	var cameras []*regNode
+	for _, service := range services {
+		if slices.Contains(service.chain, "AppleCamera") || slices.Contains(service.chain, "AppleH13CamIn") {
+			cameras = append(cameras, service)
+		}
+	}
+	if len(cameras) != 1 {
+		t.Fatalf("camera matching services = %d, want one bridge", len(cameras))
+	}
+	camera := cameras[0]
+	if camera.name != "iDroidCamera" || camera.class != "AppleCamera" {
+		t.Fatalf("camera bridge identity changed: %s/%s", camera.name, camera.class)
+	}
+	for _, class := range []string{"AppleCamera", "AppleH13CamIn"} {
+		if !slices.Contains(camera.chain, class) {
+			t.Errorf("camera does not conform to %s", class)
+		}
+	}
+	if name, _ := camera.props.get("name"); name != vStr("AppleH13CamIn") {
+		t.Errorf("legacy camera name match = %v", name)
+	}
+	if loaded, _ := camera.props.get("FirmwareLoaded"); loaded != vBool(true) {
+		t.Errorf("camera firmware loaded = %v", loaded)
+	}
+}
+
 // Versions 9 and 10 already had a mouse. With or without the original device tree, the
 // upgraded registry should match a fresh one, except for retained service IDs.
 func TestRefreshMouseRegistry(t *testing.T) {

@@ -927,8 +927,8 @@ var watchCodePatches = []codePatch{
 }
 
 // iOS 18.6.2 (22G100, iPhone14,7): the window server's two, for a boot without a GPU, as the
-// watch's above, and two that are made with a GPU as well. None of codePatches' others has been
-// looked for in this cache.
+// watch's above, two that are made with a GPU as well, and the capture provider selection
+// below. None of codePatches' others has been looked for in this cache.
 const phone18CacheUUID = "e8c275c2b8ac307592b611fa15d0b5c3"
 
 var phone18CodePatches = []codePatch{
@@ -946,6 +946,15 @@ var phone18CodePatches = []codePatch{
 	// none (the count, mov w3, #0) has the pipeline made from the library, as the code after it
 	// does where the archive lacks it.
 	{addr: 0x1E512DA30, withGPU: true, expect: []uint32{0x52800023}, words: []uint32{0x52800003}},
+	// CMCapture selects H13ISP.mediacapture after matching AppleH13CamIn.
+	// That image is in this firmware's shared cache, so a file at its path
+	// still loads the hardware driver. Select our out-of-cache ISP module;
+	// it also exports the H13ISPCaptureDeviceCreate factory the loader asks for.
+	// The aligned path suffix becomes "e/ISP.mediacapture\x00\x00". The path
+	// and factory names were observed at the iOS 18 provider boundary.
+	{addr: 0x1A6841F10, cpuSubcache: ".13", always: true,
+		sum:   "9c30d847ed56fb2e6364fbd20bbdf58ff61cbe55d25dd49ae0ced146b9803bd1",
+		words: []uint32{0x53492F65, 0x656D2E50, 0x63616964, 0x75747061, 0x00006572}},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1).
@@ -1281,6 +1290,9 @@ func saveCPUOverlay(dir string) error {
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
 	id := hex.EncodeToString(uuid[:])
+	if err == nil && id == phone18CacheUUID {
+		return saveCPUFile(main, dir, id, alwaysFile)
+	}
 	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
@@ -1306,7 +1318,11 @@ func saveCPUFile(main, dir, id, name string) error {
 	path := filepath.Join(dir, name)
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
-	for _, p := range codePatches {
+	patches := codePatches
+	if id == phone18CacheUUID {
+		patches = phone18CodePatches
+	}
+	for _, p := range patches {
 		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
 			continue
 		}
@@ -1798,7 +1814,7 @@ var syncCache = func(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
-	phone18PatchVersion    = "ios18-1\n"  // 1: no rear light sensor; Camera without its binary archive (an older fwprep wrote phoneCachePatchVersion here)
+	phone18PatchVersion    = "ios18-2\n"  // 1: no rear light sensor; Camera without its binary archive (an older fwprep wrote phoneCachePatchVersion here); 2: camera provider selection
 	phoneCachePatchVersion = "phone-16\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint; 16: a FileProvider domain that cannot start stays off
 )
 

@@ -443,7 +443,13 @@ func scalerService(id *ids, hdr bool) *regNode {
 func cameraServices(id *ids) []*regNode {
 	return []*regNode{
 		scalerService(id, false),
-		service("iDroidCamera", "AppleCamera", base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
+		// iOS 18.6.2's D27 capture loader probes AppleH13CamIn by class and name
+		// before loading the ISP factory (observed at its IOKit boundary). Keep one
+		// bridge with its existing identity, which ikernel uses for the GPU guard;
+		// the name property also satisfies IONameMatch through name_matches.
+		service("iDroidCamera", "AppleCamera", cat(base, "AppleH13CamIn"), vDict{
+			{"FirmwareLoaded", vBool(true)}, {"name", vStr("AppleH13CamIn")},
+		}, id),
 	}
 }
 

@@ -192,6 +192,117 @@ static void run_small_frames(CFTypeRef stream, bool zeroTimestamps) {
   fclose(input);
 }
 
+static void run_preview_and_still(CFTypeRef stream) {
+  FILE *input = small_frames(false);
+  // The same wire fixture, with its final frame delivered as a still.
+  size_t frameSize = 1 + sizeof(int64_t) + 16 * 16 * 3 / 2;
+  assert(!fseek(input, 2 * sizeof(struct FrameSize) + 2 * frameSize, SEEK_SET));
+  assert(fputc(1, input) == 1);
+  rewind(input);
+  state.control = dup(fileno(input)) + 1;
+  state.pumping = true;
+  pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeBack"));
+  fclose(input);
+}
+
+static void assert_starting_outputs(bool valid) {
+  pthread_mutex_lock(&state.lock);
+  bool hasStill = false;
+  NSArray *outputs = stream_outputs(state.properties, &hasStill, true);
+  if (valid)
+    assert(outputs.count == 2 && hasStill);
+  else
+    assert(outputs == nil);
+  pthread_mutex_unlock(&state.lock);
+}
+
+static void test_incremental_output_registration(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("incremental-outputs");
+  __block int previews = 0, photos = 0;
+  FrameHandler replaced = ^(CVPixelBufferRef image, CMTime pts) { abort(); };
+  FrameHandler preview = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(CVPixelBufferGetWidth(image) == 16 && CVPixelBufferGetHeight(image) == 16);
+    assert(CMTIME_IS_VALID(pts));
+    previews++;
+  };
+  FrameHandler photo = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(CVPixelBufferGetWidth(image) == 16 && CVPixelBufferGetHeight(image) == 16);
+    assert(CMTIME_IS_VALID(pts));
+    assert(!CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+    assert(*(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image, 0) == 42);
+    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    photos++;
+  };
+  NSDictionary *previewHandler = @{@"PixelBufferHandler": [[preview copy] autorelease]};
+  NSDictionary *photoHandler = @{@"PixelBufferHandler": [[photo copy] autorelease]};
+  NSDictionary *config = configuration(16, 16);
+  // iOS 18 registers each consumer separately, then replaces individual entries.
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"PrimaryScaler": @{@"PixelBufferHandler": [[replaced copy] autorelease]}}));
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"StillImage": photoHandler}));
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"PrimaryScaler": previewHandler}));
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"Metadata": @{}}));
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": configuration(8, 8)}));
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"StillImage": config}));
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"PrimaryScaler": config}));
+  assert(!set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{
+      @"PrimaryScaler": @YES, @"StillImage": @YES}));
+  assert_starting_outputs(true);
+  run_preview_and_still(stream);
+  assert(previews == 2 && photos == 1);
+
+  // Check removals and startup validation directly: start_stream's open of
+  // this fixture's unset device would otherwise report the same error.
+  // Restore each entry independently, as a later graph configuration does.
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"PrimaryScaler": [NSNull null]}));
+  assert(!state.properties[@"VideoOutputHandlers"][@"PrimaryScaler"]);
+  assert([state.properties[@"VideoOutputHandlers"][@"StillImage"] isEqual:photoHandler]);
+  assert_starting_outputs(false);
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"PrimaryScaler": previewHandler}));
+  assert_starting_outputs(true);
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"StillImage": [NSNull null]}));
+  assert(!state.properties[@"VideoOutputConfigurations"][@"StillImage"]);
+  assert([state.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"] isEqual:config]);
+  assert_starting_outputs(false);
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"StillImage": config}));
+  assert_starting_outputs(true);
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), NULL));
+  assert(!state.properties[@"VideoOutputHandlers"]);
+  assert_starting_outputs(false);
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"PrimaryScaler": previewHandler}));
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"StillImage": photoHandler}));
+  assert_starting_outputs(true);
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{}));
+  assert([state.properties[@"VideoOutputHandlers"] isEqual:@{}]);
+  assert_starting_outputs(false);
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"PrimaryScaler": previewHandler}));
+  assert(!set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{@"StillImage": photoHandler}));
+  assert_starting_outputs(true);
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), NULL));
+  assert(!state.properties[@"VideoOutputConfigurations"]);
+  assert_starting_outputs(false);
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"PrimaryScaler": config}));
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"StillImage": config}));
+  assert_starting_outputs(true);
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{}));
+  assert([state.properties[@"VideoOutputConfigurations"] isEqual:@{}]);
+  assert_starting_outputs(false);
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"PrimaryScaler": config}));
+  assert(!set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"StillImage": config}));
+  assert_starting_outputs(true);
+  run_preview_and_still(stream);
+  assert(previews == 4 && photos == 2);
+
+  // Enabled outputs are a complete snapshot: omitting StillImage stops
+  // delivery to its retained callback and pool without removing the preview.
+  assert(!set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES}));
+  run_preview_and_still(stream);
+  assert(previews == 6 && photos == 2);
+  stream_dispose(stream);
+}
+
 static void test_three_x_scale(void) {
   // A nominal 3.2x stop need not be represented by exactly 3.2 on the wire.
   const float native = 3.1996703f;
@@ -508,6 +619,7 @@ static void test_bgra_output(bool native, bool zoom) {
 int main(void) {
   @autoreleasepool {
     test_dynamic_outputs();
+    test_incremental_output_registration();
     test_fps_and_flash_commands();
     test_three_x_scale();
     test_optical_zoom();
@@ -517,6 +629,6 @@ int main(void) {
     test_bgra_output(false, true);
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
-    puts("camera: zoom, 3x to 3.2x, NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
+    puts("camera: incremental outputs, zoom, 3x to 3.2x, NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
   }
 }

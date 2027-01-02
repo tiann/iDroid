@@ -200,6 +200,10 @@ file gives `ikernel` the version, and `identity::older()` selects what differs:
 in `kernel/iokit.cpp`). Its shared cache has code patches of its own (`phone18CodePatches`):
 the two for a boot without a GPU, which are the only ones ported from 27.2.1, and two that are
 made with a GPU as well (`withGPU`), for crashes of `backboardd` and of Camera.
+The capture loader matches the camera bridge through `AppleH13CamIn`. A UUID- and
+hash-checked `idroid-always` overlay selects the out-of-cache `ISP.mediacapture`,
+which exports the loader's H13 factory name, instead of the cached hardware driver.
+The camera provider preserves outputs registered one at a time by this firmware.
 
 In the app it is a `Device` of its own, `PHONE_18` (`files/phone18/`), beside the iPhone with
 27.2.1 and its data. Both have the same model, so `files/device` and kept settings name it by

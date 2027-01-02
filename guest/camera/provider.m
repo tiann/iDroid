@@ -796,7 +796,20 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     state->outputsChanged = true;
   send_metering(state, k, (id)v);
   old = [state->properties[(NSString *)k] retain];
-  if (v)
+  if (v && (CFEqual(k, CFSTR("VideoOutputHandlers")) ||
+            CFEqual(k, CFSTR("VideoOutputConfigurations"))) &&
+      [(id)v isKindOfClass:[NSDictionary class]] && [(NSDictionary *)v count]) {
+    // Fig can register one output at a time (observed on iOS 18). Preserve
+    // the other outputs when a later write configures a different consumer.
+    NSMutableDictionary *outputs = [NSMutableDictionary dictionary];
+    if ([old isKindOfClass:[NSDictionary class]]) [outputs addEntriesFromDictionary:old];
+    for (id name in (NSDictionary *)v) {
+      id value = [(NSDictionary *)v objectForKey:name];
+      if (value == [NSNull null]) [outputs removeObjectForKey:name];
+      else outputs[name] = value;
+    }
+    state->properties[(NSString *)k] = [NSDictionary dictionaryWithDictionary:outputs];
+  } else if (v)
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
@@ -1417,6 +1430,13 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
   fprintf(stderr, "camera-provider create %d\n", err);
   return err;
+}
+
+// The iOS 18 D27 loader requests the H13 factory name. Both loader generations
+// use the same device factory arguments at the provider boundary.
+int H13ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
+                              CFTypeRef *out) {
+  return ISPCaptureDeviceCreate(alloc, deviceID, out);
 }
 
 __attribute__((constructor)) static void registerCameraEncoder(void) {

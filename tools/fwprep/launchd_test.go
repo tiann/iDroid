@@ -1044,8 +1044,16 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 // the files ikernel puts words back from.
 func TestPhone18PatchesMadeWithAGPU(t *testing.T) {
 	old := activePatches
+	oldPhone18, oldByCache := phone18CodePatches, patchesByCache[phone18CacheUUID]
+	// This fixture exercises in-place patches and their restore files. Private
+	// overlays have separate subcache/upgrade coverage in TestPhone18OverlayUpgrade.
+	phone18CodePatches = slices.DeleteFunc(slices.Clone(phone18CodePatches), func(p codePatch) bool {
+		return p.cpuSubcache != ""
+	})
+	patchesByCache[phone18CacheUUID] = phone18CodePatches
 	defer func() {
 		activePatches = old
+		phone18CodePatches, patchesByCache[phone18CacheUUID] = oldPhone18, oldByCache
 		replaced.Lock()
 		replaced.uuid, replaced.words = "", map[uint64]uint32{}
 		replaced.Unlock()
