@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="net_lan">Jaringan lokal</string>
+    <string name="net_lan_ports">Port TCP jaringan lokal</string>
+    <string name="net_lan_ports_detail">Hanya port TCP yang terdaftar yang menerima koneksi dari perangkat di jaringan lokal yang sama (misalnya SSH pada 2222 atau verifikasi WeChat pada 8050). Setiap listener lain tetap hanya loopback. Layanan yang terbuka dapat dijangkau oleh perangkat lain di jaringan Wi-Fi Anda.</string>
+    <string name="net_lan_ports_dialog">Masukkan port TCP 1024 hingga 65535 yang dipisahkan koma (maksimal 16), atau biarkan kosong agar semua listener tetap hanya loopback.</string>
+    <string name="net_lan_ports_invalid">Masukkan maksimal 16 port TCP yang valid dari 1024 hingga 65535, dipisahkan koma atau spasi.</string>
     <string name="net_check">Diagnostik jaringan</string>
     <string name="net_host">Android · %s</string>
     <string name="net_validated">Internet terverifikasi</string>

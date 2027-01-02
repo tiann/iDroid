@@ -1,0 +1,11 @@
+# Languages that are complete, and stay complete.
+#
+# A pull request that adds English text without translating it into a language
+# listed here fails scripts/check-translations.py --baseline. Languages that were
+# never complete are not listed: this asks nothing of them, and adding one is a
+# separate decision.
+#
+# One language resource directory per line. A comment starts with #.
+values-b+zh+Hant
+values-in
+values-ja

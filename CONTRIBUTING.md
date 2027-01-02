@@ -15,7 +15,9 @@ bug, and for a pull request what you ran and what you saw.
 For a new setting, a change to user-facing text or a translation-only pull request,
 see [Settings and translations](docs/settings-and-translations.md). Run
 `python3 scripts/check-translations.py` from the repository root to check the resources.
-To see what's missing in a language, add e.g. `--missing values-es`.
+To see what's missing in a language, add e.g. `--missing values-es`. A language listed in
+`scripts/translation-baseline.txt` is one that is complete, and the Test workflow fails if
+new text leaves it short: add your language there when you complete it.
 
 ## License
 

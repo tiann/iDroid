@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Check the app's string resources without an Android SDK. Partial translations are OK."""
+"""Check the app's string resources without an Android SDK.
+
+Partial translations are OK, except in the languages a baseline file holds complete.
+"""
 
 import argparse
 from pathlib import Path
@@ -101,7 +104,20 @@ def read(folder, formatted_plurals=(), formatted_strings=()):
     return entries
 
 
-def check(res, missing, required):
+def read_baseline(path):
+    """The language directories a baseline file holds complete, one per line."""
+    locales = []
+    for number, line in enumerate(Path(path).read_text(encoding='utf-8').splitlines(), 1):
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if not LOCALE.fullmatch(line):
+            raise ValueError(f'{path}:{number}: use a language resource directory, e.g. values-es')
+        locales.append(line)
+    return locales
+
+
+def check(res, missing, required, baseline=None):
     defaults = read(res / 'values')
     if not defaults:
         raise ValueError(f'{res}/values: no default strings')
@@ -114,12 +130,16 @@ def check(res, missing, required):
     formatted_strings = {name for (kind, name), (_, _, _, formatted) in defaults.items()
                          if kind == 'string' and formatted}
     folders = {p for p in res.iterdir() if p.is_dir() and LOCALE.fullmatch(p.name)}
-    for language in required + ([missing] if missing else []):
+    baseline_locales = read_baseline(baseline) if baseline else []
+    for language in required + ([missing] if missing else []) + baseline_locales:
         if not LOCALE.fullmatch(language):
             raise ValueError('use a language resource directory, e.g. values-es')
         folders.add(res / language)
     errors = []
     for folder in sorted(folders):
+        if not folder.is_dir() and folder.name in baseline_locales:
+            errors.append(f'{folder.name}: listed in {baseline}, but there is no {folder}')
+            continue
         translated = read(folder, formatted_plurals, formatted_strings)
         for key, (path, signature, _, _) in translated.items():
             _, name = key
@@ -144,6 +164,13 @@ def check(res, missing, required):
                 print(f'  {defaults[key][0].name}: {key[1]}')
         if absent and folder.name in required:
             errors.append(f'{folder.name}: {len(absent)} missing resources')
+        if absent and folder.name in baseline_locales:
+            names = sorted(key[1] for key in absent)
+            listed = ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
+            errors.append(
+                f'{folder.name}: complete when it was added to {baseline}, now missing '
+                f'{len(absent)} of {len(keys)} ({listed}). Translate them, or take '
+                f'{folder.name} out of the baseline if it is meant to stay incomplete')
     if errors:
         raise ValueError('\n'.join(errors))
 
@@ -154,8 +181,10 @@ if __name__ == '__main__':
     parser.add_argument('--missing', metavar='values-LANG', help='list untranslated keys for a language')
     parser.add_argument('--require-complete', metavar='values-LANG', nargs='+', default=[],
                         help='fail on missing translations in the named directories')
+    parser.add_argument('--baseline', type=Path,
+                        help='file naming the directories that must stay complete, one per line')
     options = parser.parse_args()
     try:
-        check(options.res, options.missing, options.require_complete)
+        check(options.res, options.missing, options.require_complete, options.baseline)
     except (OSError, ValueError) as error:
         sys.exit(str(error))

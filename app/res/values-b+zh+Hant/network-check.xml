@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="net_lan">區域網路</string>
+    <string name="net_lan_ports">區域網路 TCP 埠</string>
+    <string name="net_lan_ports_detail">只有列出的 TCP 埠會接受同一區域網路上其他裝置的連線（例如 2222 的 SSH 或 8050 的 WeChat 驗證）。其他接聽端仍只限回環。已開放的服務可由 Wi-Fi 網路上的其他裝置連線。</string>
+    <string name="net_lan_ports_dialog">輸入以逗號分隔、介於 1024 到 65535 的 TCP 埠（最多 16 個），或留空讓所有接聽端維持僅限回環。</string>
+    <string name="net_lan_ports_invalid">輸入最多 16 個介於 1024 到 65535 的有效 TCP 埠，以逗號或空格分隔。</string>
     <string name="net_check">網路診斷</string>
     <string name="net_host">安卓 · %s</string>
     <string name="net_validated">已驗證網際網路連線</string>

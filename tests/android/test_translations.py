@@ -72,6 +72,34 @@ class TranslationTest(unittest.TestCase):
         """)
         self.check("--require-complete", "values-pt-rBR")
 
+    def test_baseline(self):
+        baseline = Path(self.res.parent) / "translation-baseline.txt"
+        baseline.write_text("# SPDX-License-Identifier: GPL-3.0-or-later\n\nvalues-es\n",
+                            encoding="utf-8")
+        # A listed language that is short fails, and names what it lost.
+        self.write("values-es/menu.xml", '<string name="file_name">%s</string>')
+        out = self.check("--baseline", str(baseline), error="values-es: complete when it was added")
+        self.assertIn("missing 3 of 4", out)
+        for name in ("copy_status", "opacity", "levels"):
+            self.assertIn(name, out)
+        # Complete is complete.
+        self.write("values-es/menu.xml", """
+            <string name="file_name">%s</string>
+            <string name="copy_status">%1$s %2$d%%</string>
+            <string name="opacity">%1$d%%</string>
+            <string-array name="levels"><item>%s</item><item>%d</item></string-array>
+        """)
+        self.check("--baseline", str(baseline))
+        # A language that is not listed may be as short as it likes.
+        self.write("values-fr/menu.xml", '<string name="file_name">%s</string>')
+        self.check("--baseline", str(baseline))
+        # A baseline naming a directory that is not there fails.
+        baseline.write_text("values-pt-rBR\n", encoding="utf-8")
+        self.check("--baseline", str(baseline), error="there is no")
+        # So does one naming something that is not a language directory.
+        baseline.write_text("values-v31\n", encoding="utf-8")
+        self.check("--baseline", str(baseline), error="use a language resource directory")
+
     def test_unknown_and_duplicate(self):
         self.write("values-b+zh+Hant/menu.xml", '<string name="unknown_key">A</string>')
         self.check(error="unknown_key")

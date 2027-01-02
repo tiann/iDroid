@@ -125,7 +125,7 @@ jobs:
                 host_py=true ;;
               tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
                 host=true ;;
-              app/*|tests/android/*|scripts/check-translations.py)
+              app/*|tests/android/*|scripts/check-translations.py|scripts/translation-baseline.txt)
                 android=true ;;
               scripts/install-ipa.sh|scripts/ipa-preflight.py|tools/panel.py|tools/gen_mig_names.py|tools/gen_trap_names.py)
                 host_py=true ;;
@@ -190,6 +190,13 @@ jobs:
         run: |
           python3 tests/android/test_translations.py
           python3 scripts/check-translations.py
+      # A language that is complete stays complete. The baseline names the ones that are, and a
+      # pull request that adds English text without translating it into them fails here instead
+      # of leaving the language short until someone notices weeks later. Languages that were
+      # never complete are not listed: this asks nothing of them.
+      - name: Translations stay complete
+        if: needs.plan.outputs.android == 'true'
+        run: python3 scripts/check-translations.py --baseline scripts/translation-baseline.txt
       # The scripts also run under macOS's /bin/bash, 3.2 (the APK workflow, a developer's Mac),
       # which does not read everything a newer bash does (a case inside a command substitution).
       - name: Scripts as bash 3.2 reads them

@@ -277,6 +277,8 @@
     <string name="mac_bar_handle_desc">Macコントロールバーを開く</string>
     <string name="settings_mac_resolution">画面解像度</string>
     <string name="settings_mac_resolution_auto_detail">自動（%1$s）</string>
+    <string name="settings_mac_resolution_native_detail">ネイティブ（%1$s）</string>
+    <string name="settings_mac_resolution_native_note">画面の実ピクセル（最大4096 px）。GPUとメモリを多く使います</string>
     <string name="settings_mac_resolution_desktop_override">「PCでデスクトップ表示」の設定が優先されます</string>
     <string name="settings_mac_orientation">画面の向き</string>
     <string name="settings_mac_orientation_landscape">横向き</string>

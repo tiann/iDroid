@@ -293,6 +293,8 @@
     <string name="mac_bar_handle_desc">Buka bilah kontrol Mac</string>
     <string name="settings_mac_resolution">Resolusi layar</string>
     <string name="settings_mac_resolution_auto_detail">Otomatis (%1$s)</string>
+    <string name="settings_mac_resolution_native_detail">Native (%1$s)</string>
+    <string name="settings_mac_resolution_native_note">Piksel layar penuh (hingga 4096 px); memakai lebih banyak GPU dan memori</string>
     <string name="settings_mac_resolution_desktop_override">Digantikan oleh Desktop di komputer</string>
     <string name="settings_mac_orientation">Orientasi layar</string>
     <string name="settings_mac_orientation_landscape">Lanskap</string>

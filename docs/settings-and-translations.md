@@ -101,6 +101,10 @@ For example, a translation of the clipboard's title goes in
   placeholders into new locales just to reach full coverage.
 - A translation-only PR can cover one feature. Include the locale, tested screens
   and remaining gaps. Follow the [sign-off rules](../CONTRIBUTING.md#sign-off-developer-certificate-of-origin).
+- When the language reaches complete, add its directory to
+  `scripts/translation-baseline.txt` in the same pull request. From then on the Test
+  workflow fails if new English text leaves it short, instead of the language quietly
+  falling behind.
 - Add a reviewed language to `AppLanguage.TAGS` and its native name to
   `AppLanguage.NATIVE_NAMES` when it should appear in Settings → Language. Offered
   languages should have a complete translation. Check the proposed locale with
@@ -132,6 +136,8 @@ the home page, the download page and the install guide (`site/_lang/ru.txt`, pai
 ```sh
 python3 scripts/check-translations.py
 python3 tests/android/test_translations.py
+# The languages that are complete, and must stay complete.
+python3 scripts/check-translations.py --baseline scripts/translation-baseline.txt
 # Optional: require full coverage for a particular locale (here, Simplified Chinese).
 python3 scripts/check-translations.py --require-complete values-zh
 ```
@@ -141,8 +147,10 @@ language-only directories. It rejects empty text, duplicates, translations witho
 default, translations of non-translatable keys, incompatible format arguments and
 array length changes. Use simple conversions like `%1$s` and `%2$d`. Extend the check
 and its tests before introducing flags, field widths or precision. Mark plain text
-that looks like a format string with `formatted="false"`. Missing translations only fail
-with `--require-complete`. This counts keys present in each named directory, before fallback.
+that looks like a format string with `formatted="false"`. Missing translations fail only
+in a directory named with `--require-complete`, or one listed in
+`scripts/translation-baseline.txt`. This counts keys present in each named directory, before
+fallback.
 
 Review placement and wording separately. Test the applicable device types and one
 unsupported case. Check a long translation, large text, screen reader focus and, for

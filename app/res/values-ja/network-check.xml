@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="net_lan">ローカルネットワーク</string>
+    <string name="net_lan_ports">ローカルネットワークのTCPポート</string>
+    <string name="net_lan_ports_detail">一覧にあるTCPポートだけが、同じローカルネットワーク上の端末からの接続を受け付けます（例: 2222のSSH、8050のWeChat認証）。それ以外の待ち受けはループバック専用のままです。公開したサービスには、Wi-Fiネットワーク上の他の端末から到達できます。</string>
+    <string name="net_lan_ports_dialog">1024から65535までのTCPポートをカンマ区切りで入力してください（最大16個）。空のままにすると、すべての待ち受けがループバック専用のままになります。</string>
+    <string name="net_lan_ports_invalid">1024から65535までの有効なTCPポートを、カンマまたはスペース区切りで最大16個入力してください。</string>
     <string name="net_check">ネットワーク診断</string>
     <string name="net_host">Android · %s</string>
     <string name="net_validated">インターネット接続確認済み</string>
