@@ -119,6 +119,7 @@ Runtime-give-a-compute-pipeline-s-feedback-a-place-f.patch
 Runtime-clamp-maxFragmentDualSrcAttachments-to-1-on-.patch
 Runtime-avoid-capture-replay-on-Samsung-drivers.patch
 Runtime-choose-the-zero-source-memory-type-from-its-.patch
+Runtime-count-Android-physical-devices-first.patch
 Skip-occupancy-checks-for-border-safe-plain-2D-float.patch
 Runtime-keep-a-pass-that-reads-in-place-off-transien.patch
 Runtime-give-memoryless-scratch-with-ShaderRead-usag.patch

@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Thu, 31 Dec 2026 09:12:30 +0000
+Subject: [PATCH] Runtime: count Android physical devices first
+
+The Pixel 10 launch firmware crashes in the Vulkan loader with a
+16-entry device array. The adapter already completes count-then-fill
+enumeration on this path. Use the same sequence in the Android
+runtime by calling ash, which retries on VK_INCOMPLETE.
+
+Exercise this with a loader that rejects spare slots on Android.
+Keep the single-call path for other targets and extension lists.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/src/instance.rs   | 19 +++++++++++++------
+ .../src/tests/instance_calls.rs               | 17 +++++++++++------
+ 2 files changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 07b5a4c6262cb61eafd1b2187b92b929761b9f7a..6b9815a6392fa5db25ca1f21391d3dfae3b67761 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -179,12 +179,19 @@ impl Instance {
+     /// one is opened ([`Device::new`](crate::Device::new)), not here.
+     pub fn physical_devices(&self) -> Result<Vec<PhysicalDevice>, Error> {
+         let instance = &self.shared.instance;
+-        let handles = whole(PHYSICAL_DEVICES, |count, handles| {
+-            // SAFETY: the instance is live, and the buffer holds the count's handles.
+-            unsafe {
+-                (instance.fp_v1_0().enumerate_physical_devices)(instance.handle(), count, handles)
+-            }
+-        })
++        // Android's loader installs dispatch data on every handle the driver reports. The
++        // Pixel 10 launch build faults in the loader with a 16-slot buffer (#5814).
++        // Use ash's count-then-fill enumeration, which also recounts after VK_INCOMPLETE.
++        let handles = if cfg!(target_os = "android") {
++            // SAFETY: the instance is live.
++            unsafe { instance.enumerate_physical_devices() }
++        } else {
++            let enumerate = instance.fp_v1_0().enumerate_physical_devices;
++            whole(PHYSICAL_DEVICES, |count, handles| {
++                // SAFETY: the instance is live, and the buffer holds the count's handles.
++                unsafe { enumerate(instance.handle(), count, handles) }
++            })
++        }
+         .map_err(Error::vulkan("vkEnumeratePhysicalDevices"))?;
+         Ok(handles
+             .into_iter()
+diff --git a/crates/metal2vulkan-runtime/src/tests/instance_calls.rs b/crates/metal2vulkan-runtime/src/tests/instance_calls.rs
+index 2d5e28ef02f3f0e1b9959ce5ec86b73d645ab83e..3672dce979eae620130d7ca3950d57efc439c98a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/instance_calls.rs
++++ b/crates/metal2vulkan-runtime/src/tests/instance_calls.rs
+@@ -2,10 +2,10 @@
+ //! extensions, `vkCreateInstance` and `vkDestroyInstance`, run one at a time in the process, whatever
+ //! threads make and drop instances (`crate::instance`). The loader opens every installed driver at
+ //! each listing and at each creation, so a start creates its instance first, and lists the
+-//! extensions, in one call, only where the loader refuses one; the physical devices are listed in one
+-//! call too. The loader here is the test's own: functions that count the calls inside them, lists
+-//! longer than the buffer they are given, and one that offers what a test says. So the tests need no
+-//! Vulkan loader and no device.
++//! extensions, in one call, only where the loader refuses one. Android counts the physical devices
++//! before listing them. The loader here is the test's own: functions that count the calls inside
++//! them, lists longer than the buffer they are given, and one that offers what a test says. So the
++//! tests need no Vulkan loader and no device.
+ 
+ use crate::instance::{listed, Instance};
+ use crate::Error;
+@@ -102,6 +102,10 @@ unsafe extern "system" fn devices(
+     // SAFETY: the count and the buffer, where there is one, are the caller's, of the count's handles.
+     unsafe {
+         let room = if devices.is_null() { 0 } else { *count };
++        // Model an Android loader that cannot accept spare slots in the output array (#5814).
++        if cfg!(target_os = "android") && u64::from(room) > DEVICES {
++            return vk::Result::ERROR_INITIALIZATION_FAILED;
++        }
+         for at in 0..DEVICES.min(u64::from(room)) {
+             devices
+                 .add(at as usize)
+@@ -213,7 +217,7 @@ fn a_list_of_extensions_longer_than_the_buffer_comes_whole() {
+ 
+ /// Of several threads that make and drop instances at once, no two are inside the loader's listing,
+ /// creation or destruction at the same time, and each start, whose first creation the loader refuses
+-/// an extension, lists the extensions once and creates once more, and lists the physical devices once.
++/// an extension, lists the extensions once and creates once more, then lists the physical devices.
+ #[test]
+ fn instances_are_listed_made_and_destroyed_one_at_a_time() {
+     let gate = Barrier::new(THREADS);
+@@ -241,9 +245,10 @@ fn instances_are_listed_made_and_destroyed_one_at_a_time() {
+         }
+     });
+     let calls = CALLS.each_ref().map(|calls| calls.load(SeqCst));
++    let device_calls = if cfg!(target_os = "android") { 2 } else { 1 };
+     assert_eq!(
+         calls,
+-        [THREADS, 2 * THREADS, THREADS, THREADS],
++        [THREADS, 2 * THREADS, THREADS, device_calls * THREADS],
+         "the listings of extensions, the creations, the destructions and the listings of devices"
+     );
+     assert_eq!(
