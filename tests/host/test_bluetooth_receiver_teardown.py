@@ -399,6 +399,7 @@ final class BluetoothDiscovery {
     }
     boolean tryStart(long now, BooleanSupplier start) { return start.getAsBoolean(); }
     String startFailure(long now, BooleanSupplier start) { return start.getAsBoolean() ? null : "startDiscovery"; }
+    String startFailure(long now, BooleanSupplier start, boolean continuedPad) { return startFailure(now, start); }
     static int accessoryWait(long req, long now) { return 0; }
     static byte[] accessory(byte[] mac, int cod, int rssi, String name) { return new byte[1]; }
     static byte[] bond(byte[] mac, int cod, String name) { return new byte[1]; }

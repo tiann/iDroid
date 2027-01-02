@@ -631,6 +631,15 @@ the `iDroidBluetooth` log counts discovery broadcasts, Classic or dual-mode
 results, those missing RSSI and records sent to the guest. It omits names
 and addresses.
 
+After a tap starts discovery on the iPad, further Classic inquiry rounds
+can refresh the list during the same foreground Bluetooth visit. The
+controller keeps an ID until the guest cancels, resets, turns off page
+scan or starts pairing. The Android panel stops continuing the visit
+on focus or permission loss, after a 20-second gap in requests or two
+minutes after the last tap. Follow-up radio starts are spaced by at least
+ten seconds and share the existing limit of three starts per 30 seconds.
+Pairing still requires a fresh user action.
+
 On 24B156, opening **Settings → Bluetooth** enables page scan and starts
 Inquiry in either order. When both are active the controller sends a
 one-byte `V` on a separate connection. It sends `D` once the first Inquiry

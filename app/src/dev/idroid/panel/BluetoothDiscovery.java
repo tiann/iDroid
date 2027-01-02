@@ -51,6 +51,7 @@ final class BluetoothDiscovery {
     // Each of three slots can be used once per rolling thirty seconds.
     private final long[] available = new long[3];
     private int next;
+    private long nextPadRepeat;
 
     synchronized void input(long now) {
         interaction = now;
@@ -85,16 +86,51 @@ final class BluetoothDiscovery {
         return true;
     }
 
+    // The iPad requests one Classic inquiry per round while its Bluetooth
+    // page stays open. ikernel identifies the visit and reports page scan.
+    // Keep this state on the foreground link, separate from radio quotas.
+    static final class PadInquiryVisit {
+        private long id, entered, last;
+
+        void clear() { id = 0; }
+
+        boolean accept(long visit, boolean pageScan, boolean freshTap, boolean focused, long now) {
+            if (!focused || visit <= 0) {
+                clear();
+                return false;
+            }
+            if (freshTap) {
+                id = visit;
+                entered = last = now;
+                return true;
+            }
+            if (id != visit || !pageScan || now < last || now - last > 20_000 || now - entered > 120_000) {
+                clear();
+                return false;
+            }
+            last = now;
+            return true;
+        }
+    }
+
     // Serialize starts across panel sessions without holding the lock used
     // by input and pause on the UI thread during the Android service call.
     // null means that this request started the radio. A refused start
     // leaves the slot available for the next foreground request.
     String startFailure(long now, BooleanSupplier start) {
+        return startFailure(now, start, false);
+    }
+
+    String startFailure(long now, BooleanSupplier start, boolean continuedPadInquiry) {
         synchronized (available) {
             if (now < available[next]) return "rate limited";
+            // The guest can ask for another round every 5.12 s. Space
+            // automatic rounds so they do not use up the quota at once.
+            if (continuedPadInquiry && now < nextPadRepeat) return "waiting for iPad scan interval";
             if (!start.getAsBoolean()) return "startDiscovery refused";
             available[next] = now + 30_000;
             next = (next + 1) % available.length;
+            nextPadRepeat = now + SCAN_MS;
             return null;
         }
     }

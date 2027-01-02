@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <utility>
 
+#include "identity.h"
 #include "signals.h"
 
 namespace idroid::bluetooth {
@@ -285,7 +287,7 @@ ssize_t send_panel(int fd, const void* p, size_t n) {
 
 // Separate connections for power, each scan, Classic pairing and GATT.
 // A closing peer ends a scan. Android never sends HCI commands.
-int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
+int connect_panel_packet(const uint8_t* request, size_t length) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (!socket_path || strlen(socket_path) >= sizeof addr.sun_path) return -1;
@@ -294,21 +296,49 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   if (fd < 0) return -1;
   ucred peer{};
   socklen_t size = sizeof peer;
-  uint8_t request[8] = {uint8_t(notice)};
-  if (notice == 'C') {
-    std::reverse_copy(target, target + 6, request + 1);
-  } else if (target) {
-    std::reverse_copy(target + 1, target + 7, request + 1);
-    request[7] = target[0];
-  }
-  ssize_t length = notice == 'C' ? 7 : target ? 8 : 1;
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
-      (notice && send_panel(fd, request, length) != length)) {
+      (length && send_panel(fd, request, length) != static_cast<ssize_t>(length))) {
     close(fd);
     return -1;
   }
   return fd;
+}
+
+int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
+  uint8_t request[8] = {uint8_t(notice)};
+  size_t length = notice ? 1 : 0;
+  if (notice == 'C') {
+    std::reverse_copy(target, target + 6, request + 1);
+    length = 7;
+  } else if (target) {
+    std::reverse_copy(target + 1, target + 7, request + 1);
+    request[7] = target[0];
+    length = 8;
+  }
+  return connect_panel_packet(request, length);
+}
+
+// The panel scopes repeated iPad inquiries to one guest Settings visit.
+// A new transport also needs a fresh ID after bluetoothd restarts.
+uint32_t next_pad_visit() {
+  static std::atomic<uint32_t> counter{[] {
+    uint32_t seed;
+    if (getrandom(&seed, sizeof seed, 0) != sizeof seed)
+      seed = static_cast<uint32_t>(Clock::now().time_since_epoch().count()) ^ static_cast<uint32_t>(getpid());
+    return seed;
+  }()};
+  uint32_t id;
+  do { id = counter.fetch_add(1, std::memory_order_relaxed); } while (!id);
+  return id;
+}
+
+int connect_inquiry(uint32_t visit, bool page_scan) {
+  if (!visit) return connect_panel('I');
+  const uint8_t notice[] = {'I', static_cast<uint8_t>(page_scan), static_cast<uint8_t>(visit),
+                            static_cast<uint8_t>(visit >> 8), static_cast<uint8_t>(visit >> 16),
+                            static_cast<uint8_t>(visit >> 24)};
+  return connect_panel_packet(notice, sizeof notice);
 }
 
 // One legacy Android ScanRecord can contain both advertising and scan
@@ -811,6 +841,8 @@ void* serve(void* opaque) {
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
+  uint32_t pad_visit = identity::ios() && !identity::phone() ? next_pad_visit() : 0;
+  auto end_pad_visit = [&] { if (pad_visit) pad_visit = next_pad_visit(); };
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -897,6 +929,7 @@ void* serve(void* opaque) {
         } else if (n > 0 && !waiting && state.pairing && state.pairing_events &&
             (classic.stage == ClassicPairing::Idle || paging)
             && classic_record(record, n, 9)) {
+          end_pad_visit();
           if (!classic.start(events, record, n)) break;
           if (classic.stage == ClassicPairing::Idle) end_offer();
         } else {
@@ -958,6 +991,7 @@ void* serve(void* opaque) {
                !state.pairing || !state.pairing_events) status[3] = 0x0c;
       if (!send_event(events, status, sizeof status)) break;
       if (!status[3]) {
+        end_pad_visit();
         end_offer();
         offered = true;
         if (inquiry >= 0) close(std::exchange(inquiry, -1));
@@ -991,8 +1025,13 @@ void* serve(void* opaque) {
     }
     bool active = state.discovering();
     bool searching = state.inquiring();
+    bool page_was_on = state.page_scan & 2;
     unsigned size = state.command(op, packet + 4, packet[3], event);
     bool reset = op == 0x0c03 && !event[6];
+    // A cancel between natural completions may return Command Disallowed.
+    // It still ends the visit. A natural completion alone keeps its ID.
+    if (reset || (op == 0x0402 && packet[3] == 0) || (page_was_on && !(state.page_scan & 2)))
+      end_pad_visit();
     if (reset) {
       central.reset();
       if (accessory >= 0) close(std::exchange(accessory, -1));
@@ -1023,7 +1062,8 @@ void* serve(void* opaque) {
     }
     if (searching != state.inquiring()) {
       if (inquiry >= 0) close(inquiry);
-      inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging ? connect_panel('I') : -1;
+      inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging
+              ? connect_inquiry(pad_visit, state.page_scan & 2) : -1;
       if (inquiry >= 0 && wireless_iap) {
         // A displayed accessory can be selected after Inquiry Complete.
         // Keep its lifetime separate from the scan, up to reset or teardown.

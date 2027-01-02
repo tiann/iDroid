@@ -219,10 +219,23 @@ int main() {
     assert(event(rx) == Bytes({4,15,4,status,1,1,4}));
   };
   int accessory = -1;
+  const bool pad = idroid::identity::ios() && !idroid::identity::phone();
+  uint32_t visit = 0;
+  bool page_scan = false;
   auto accept_inquiry = [&] {
     assert(ready(server));
     int fd = accept(server, nullptr, nullptr);
-    assert(fd >= 0 && ready(fd) && read(fd, &byte, 1) == 1 && byte == 'I');
+    uint8_t notice[6];
+    assert(fd >= 0 && ready(fd));
+    assert(recv(fd, notice, sizeof notice, MSG_TRUNC) == (pad ? 6 : 1));
+    assert(notice[0] == 'I');
+    if (pad) {
+      assert(notice[1] <= 1);
+      page_scan = notice[1] != 0;
+      visit = uint32_t(notice[2]) | uint32_t(notice[3]) << 8 |
+              uint32_t(notice[4]) << 16 | uint32_t(notice[5]) << 24;
+      assert(visit != 0);
+    }
     if (wireless_iap && accessory < 0) {
       assert(ready(server));
       accessory = accept(server, nullptr, nullptr);
@@ -244,6 +257,7 @@ int main() {
   command(0x0c01, {3,0,0,0,2,64,0,32});
   inquiry(4, 64);  // 24B156 Settings
   int br = accept_inquiry();
+  assert(!page_scan);
   inquiry(4, 64, 0x0c);
   assert(!ready(server, 25));
   Bytes audio{1,2,3,4,5,6,0x18,4,0x24,200,'B','T'};
@@ -292,10 +306,12 @@ int main() {
   }
   inquiry(4);
   br = accept_inquiry();
+  uint32_t before_reset = visit;
   command(0x0c03);
   ended(br);
   inquiry(1);
   br = accept_inquiry();
+  assert(!pad || visit != before_reset);
   assert(event(rx) == Bytes({4,1,1,0}));
   ended(br);
   // Settings' visibility offer requires both page scan and Inquiry.
@@ -315,6 +331,8 @@ int main() {
   inquiry(1);
   int offer = accept_offer();
   br = accept_inquiry();
+  uint32_t before_cancel = visit;
+  assert(!pad || page_scan);
   assert(!ready(offer, 25));  // a system dialog must not preempt the search
   g_send_eintr.store(2);
   assert(event(rx) == Bytes({4,1,1,0}));
@@ -323,6 +341,8 @@ int main() {
   assert(g_send_eintr.load() == 0);
   inquiry(4, 1);
   br = accept_inquiry();
+  assert(visit == before_cancel);
+  assert(!pad || page_scan);
   assert(!ready(server, 25));
   send_bytes(br, audio);
   assert(event(rx) == expected);
@@ -339,10 +359,32 @@ int main() {
   inquiry(4);
   offer = accept_offer();
   br = accept_inquiry();
+  assert(!pad || (page_scan && visit != before_cancel));
   command(0x0402);  // exit before the first search has completed
   ended(br);
   ended(offer);
   command(0x0c1a, {0});
+  // Page scan can end between two natural Inquiry completions without
+  // an Inquiry Cancel. The next visit must distinguish this case as well.
+  command(0x0c1a, {2});
+  inquiry(1, 1);
+  offer = accept_offer();
+  br = accept_inquiry();
+  uint32_t before_page_off = visit;
+  send_bytes(br, audio);
+  assert(event(rx) == expected);
+  assert(event(rx) == Bytes({4,1,1,0}));
+  ended(br);
+  assert(ready(offer) && read(offer, &byte, 1) == 1 && byte == 'D');
+  command(0x0c1a, {0});
+  ended(offer);
+  inquiry(1, 1);
+  br = accept_inquiry();
+  assert(!page_scan && (!pad || visit != before_page_off));
+  send_bytes(br, audio);
+  assert(event(rx) == expected);
+  assert(event(rx) == Bytes({4,1,1,0}));
+  ended(br);
   // A visibility offer can report only one newly bonded peer. No link key
   // or sighting crosses this socket. Even a guest confirmation must be
   // followed by a fresh positive reply from the Android side.
@@ -380,6 +422,7 @@ int main() {
   ended(offer);
   auto incoming = [&] {
     offer = visible();
+    uint32_t before_pairing = visit;
     send_bytes(offer, bond);
     assert(event(rx) == Bytes({4,4,10,6,5,4,3,2,1,12,1,0x38,1}));
     send_bytes(tx, {1,9,4,7,1,2,3,4,5,6,1});  // wrong address
@@ -399,6 +442,7 @@ int main() {
     // bluetoothd itself suspends the search for the incoming SSP prompt.
     inquiry(4);
     int search = accept_inquiry();
+    assert(!pad || visit != before_pairing);
     command(0x0402);
     ended(search);
     assert(!ready(offer, 0));

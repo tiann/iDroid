@@ -25,6 +25,7 @@ public final class Manifest {
 package android.app;
 import android.content.Context;
 public class Activity extends Context {
+    public boolean hasWindowFocus() { return true; }
     public void runOnUiThread(Runnable r) { r.run(); }
 }
 """,
@@ -290,7 +291,7 @@ import android.content.Context;
 import android.system.StructPollfd;
 final class BluetoothInquiry {
     static boolean idle(Context c, BluetoothAdapter a) { return true; }
-    static void scan(Context c, StructPollfd[] fds, BluetoothDiscovery d, BluetoothPairing p, long t) {}
+    static void scan(Context c, StructPollfd[] fds, BluetoothDiscovery d, BluetoothPairing p, long t, boolean repeat) {}
 }
 """,
     "dev/idroid/panel/BluetoothPairing.java": """
