@@ -2472,6 +2472,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Maps each sample directly into this finger's portrait panel coordinates. */
     private void send(long nanos, int finger, int phase, float px, float py) {
+        sendSample(nanos, finger, phase, px, py, false);
+    }
+
+    private void sendSample(long nanos, int finger, int phase, float px, float py, boolean changedOnly) {
         float u, v;
         int q;
         synchronized (lock) {
@@ -2490,12 +2494,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 q = quarterTurns;
             }
         }
+        float oldX = slots.fingerX[finger], oldY = slots.fingerY[finger];
         switch (q & 3) {
             case 1:  slots.fingerX[finger] = 1f - v; slots.fingerY[finger] = u;      break;
             case 2:  slots.fingerX[finger] = 1f - u; slots.fingerY[finger] = 1f - v; break;
             case 3:  slots.fingerX[finger] = v;      slots.fingerY[finger] = 1f - u; break;
             default: slots.fingerX[finger] = u;      slots.fingerY[finger] = v;      break;
         }
+        if (changedOnly && oldX == slots.fingerX[finger] && oldY == slots.fingerY[finger]) return;
         link.touch(nanos, finger, phase, slots.fingerX[finger], slots.fingerY[finger], touchMode != MacTouchMode.TOUCHSCREEN);
     }
 
@@ -3699,6 +3705,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // A pointer joining or leaving can also carry a new position for an existing finger.
+    // Send it before the change so the hand report includes the current position even when
+    // no ACTION_MOVE follows. A held rim contact must land at its original point first.
+    private void sampleOtherFingers(MotionEvent e, int index) {
+        if (mac || isStylus(e, index)) return;
+        if (e.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) rim.others();
+        for (int i = 0; i < e.getPointerCount(); ++i) {
+            if (i == index || isStylus(e, i)) continue;
+            int f = slots.fingerOf(e.getPointerId(i), false);
+            if (f >= 0) sendSample(timeOf(e), f, PanelLink.MOVE, e.getX(i), e.getY(i), true);
+        }
+    }
+
     private void sendContacts(MotionEvent e) {
         int action = e.getActionMasked();
         switch (action) {
@@ -3719,8 +3738,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     sendStylusSample(timeOf(e), PanelLink.STYLUS_DOWN, true, true, e, i, -1);
                 } else {
                     int f = slots.fingerOf(e.getPointerId(i), true);
-                    if (f >= 0) rim.begin(f, timeOf(e), e.getX(i), e.getY(i), atRim(e.getY(i)),
-                            ViewConfiguration.get(getContext()).getScaledTouchSlop(), slots.alone(f));
+                    if (f >= 0) {
+                        if (action == MotionEvent.ACTION_POINTER_DOWN) sampleOtherFingers(e, i);
+                        rim.begin(f, timeOf(e), e.getX(i), e.getY(i), atRim(e.getY(i)),
+                                ViewConfiguration.get(getContext()).getScaledTouchSlop(), slots.alone(f));
+                    }
                 }
                 break;
             }
@@ -3765,6 +3787,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 } else {
                     int f = slots.fingerOf(e.getPointerId(i), false);
                     if (f >= 0) {
+                        if (action == MotionEvent.ACTION_POINTER_UP) sampleOtherFingers(e, i);
                         if (canceled) {
                             if (!rim.cancel(f)) send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i));
                         } else {
