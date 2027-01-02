@@ -275,6 +275,7 @@ enum Device {
     PHONE;
     final String model = "iPhone";
     static Device current(Context c) { return PHONE; }
+    String key() { return model; }
     File home(Context c) { return c.getFilesDir(); }
     CharSequence words(String s) { return s; }
 }
