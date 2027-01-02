@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:22:47 +0800
+Subject: [PATCH] Resolve host heap addresses before guest serialization
+
+Query and cache the host heap base on the first guest gpuAddress read. Keep the guest allocation address for release, retry failed queries and leave intentionally addressless surface buffers unchanged.
+
+Based on Dennis Aleynikov's visionOS work in tiann/iDroid#3576 (f04eb4f3473e2406811ff9dbfb326daaafacfa96).
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxHeap.mm                 | 14 +++-
+ guest/bundle/tests/test_heap_host_address.py | 86 ++++++++++++++++++++
+ 2 files changed, 99 insertions(+), 1 deletion(-)
+ create mode 100644 guest/bundle/tests/test_heap_host_address.py
+
+diff --git a/guest/bundle/src/RgfxHeap.mm b/guest/bundle/src/RgfxHeap.mm
+index d6f748d8062262d3faec640e074c7d1a4d049663..8cd9d43f38794d793f5b6c4c99dda112529a22f2 100644
+--- a/guest/bundle/src/RgfxHeap.mm
++++ b/guest/bundle/src/RgfxHeap.mm
+@@ -70,6 +70,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
+ 	MTLHeapType _type;
+ 	void (^_deallocator)(void); // gives a Shared heap's region or pool block back
+ 	uint64_t _gpuAddress;       // the GPU address its create picked, given back after its destroy
++	uint64_t _hostGpuAddress;   // cached host base, separate from the allocation to release
+ 	BOOL _hostAddress;          // its address is the host's, not a pick: none to give back
+ 	uint8_t *_contents;         // a Shared heap's bytes, its region or pool block's; null for any other
+ 	// An Automatic heap's placements, under _rangesLock; null for a heap of another type.
+@@ -286,7 +287,18 @@ RGFX_ANSWERS(MTLResourceOptions, unfilteredResourceOptions, self.resourceOptions
+ 
+ // The heap's base: a resource placed at offset 0 lies there, as in Metal's (measured on the M3 Max
+ // under macOS 27, a Placement and an Automatic heap alike).
+-RGFX_ANSWERS(uint64_t, gpuAddress, _gpuAddress)
++- (uint64_t)gpuAddress
++{
++	if (_hostAddress)
++		return _gpuAddress;
++	uint64_t host = __atomic_load_n(&_hostGpuAddress, __ATOMIC_RELAXED);
++	if (host == 0 && _serializer != nullptr) {
++		host = _serializer->pagesBufferAddress(_objId);
++		if (host != 0)
++			__atomic_store_n(&_hostGpuAddress, host, __ATOMIC_RELAXED);
++	}
++	return host;
++}
+ 
+ - (MTLStorageMode)storageMode
+ {
+diff --git a/guest/bundle/tests/test_heap_host_address.py b/guest/bundle/tests/test_heap_host_address.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5249234657e6eaeb9bfa73832499c81598119ae
+--- /dev/null
++++ b/guest/bundle/tests/test_heap_host_address.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++"""Exercise the actual heap and buffer address getters with a recording serializer."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1] / "src"
++
++
++def getter(name):
++    text = (ROOT / name).read_text()
++    signature = "- (uint64_t)gpuAddress\n{"
++    start = text.index(signature) + len(signature)
++    end = start
++    depth = 1
++    while depth:
++        depth += (text[end] == "{") - (text[end] == "}")
++        end += 1
++    return text[start:end - 1]
++
++
++class HeapAddress(unittest.TestCase):
++    def test_query_precedes_escape_and_keeps_release_address(self):
++        heap = (ROOT / "RgfxHeap.mm").read_text()
++        self.assertIn("uint64_t address = _hostAddress ? 0 : _gpuAddress;", heap)
++        code = r"""
++#include <cassert>
++#include <cstdint>
++struct Serializer {
++    uint64_t answer = 0;
++    unsigned calls = 0;
++    uint64_t pagesBufferAddress(uint64_t id) { assert(id == 17); ++calls; return answer; }
++};
++struct Heap {
++    uint64_t _gpuAddress = 0x400000001000, _hostGpuAddress = 0, _objId = 17;
++    bool _hostAddress = false;
++    Serializer* _serializer;
++    uint64_t gpuAddress() { HEAP_GETTER }
++};
++constexpr uint64_t RGFX_CONTEXT_VA_BASE = 1ull << 46;
++constexpr uint64_t RGFX_CONTEXT_VA_END = 1ull << 47;
++#define RgfxEndDrawCopies(...) ((void)0)
++#define RgfxEscapes(...) ((void)0)
++struct Buffer {
++    uint64_t _gpuAddress = 0, _hostGpuAddress = 0, _objId = 17;
++    bool _asksAddress = false;
++    Serializer* _serializer;
++    uint64_t gpuAddress() { BUFFER_GETTER }
++};
++int main() {
++    Serializer s;
++    Heap h; h._serializer = &s;
++    const auto allocation = h._gpuAddress;
++    assert(h.gpuAddress() == 0 && s.calls == 1);
++    assert(h._gpuAddress == allocation);
++    s.answer = 0x12345000;
++    const auto serialized = h.gpuAddress();
++    assert(serialized == s.answer && s.calls == 2);
++    assert(h.gpuAddress() == serialized && s.calls == 2);
++    assert(h._gpuAddress == allocation);
++    Heap pooled; pooled._serializer = &s; pooled._hostAddress = true;
++    pooled._gpuAddress = 0x23456000;
++    assert(pooled.gpuAddress() == pooled._gpuAddress && s.calls == 2);
++    Buffer surface; surface._serializer = &s;
++    assert(surface.gpuAddress() == 0 && s.calls == 2);
++    Buffer deferred; deferred._serializer = &s; deferred._asksAddress = true;
++    s.answer = 0;
++    assert(deferred.gpuAddress() == 0 && s.calls == 3);
++    s.answer = 0x34567000;
++    assert(deferred.gpuAddress() == s.answer && s.calls == 4);
++    assert(deferred.gpuAddress() == s.answer && s.calls == 4);
++}
++"""
++        code = code.replace("HEAP_GETTER", getter("RgfxHeap.mm"))
++        code = code.replace("BUFFER_GETTER", getter("RgfxBuffer.mm"))
++        with tempfile.TemporaryDirectory() as work:
++            binary = str(Path(work) / "heap-address")
++            subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
++                            "-x", "c++", "-", "-o", binary],
++                           input=code, text=True, check=True)
++            subprocess.run([binary], check=True)
++
++
++if __name__ == "__main__":
++    unittest.main()
