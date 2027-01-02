@@ -19,6 +19,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   case "$name" in
     avcpreset) extra="-framework AVFoundation -framework CoreMedia" ;;
     bootfixes) extra="-lobjc" ;;
+    dnslookup) extra="-framework CoreFoundation -framework SystemConfiguration" ;;
     network) extra="-framework Network" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;

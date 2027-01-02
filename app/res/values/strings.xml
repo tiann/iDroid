@@ -292,6 +292,8 @@
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
+    <string name="settings_mac_resolution_native_detail">Native (%1$s)</string>
+    <string name="settings_mac_resolution_native_note">Full screen pixels (up to 4096 px); uses more GPU and memory</string>
     <string name="settings_mac_resolution_desktop_override">Overridden by Desktop on a computer</string>
     <string name="settings_mac_orientation">Display orientation</string>
     <string name="settings_mac_orientation_landscape">Landscape</string>

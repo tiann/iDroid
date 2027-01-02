@@ -1094,7 +1094,7 @@ int main() {
       }
       if (!proc::is_protected_daemon("/usr/libexec/idroid-location") ||
           !proc::is_protected_daemon("/usr/libexec/idroid-cellular") ||
-          !proc::is_protected_daemon("/usr/libexec/idroid-anisette") ||
+          !proc::is_protected_daemon("/usr/libexec/idroid-anisetted") ||
           !proc::is_protected_daemon("/usr/libexec/idroid-nacd")) {
         printf("is_protected_daemon(idroid bridges): FAILED\n");
         failures++;

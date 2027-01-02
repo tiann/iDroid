@@ -331,6 +331,11 @@ void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
 void color_matrix(const float m[9]);
 void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
                 bool visible);
+// Publishes a new cursor bitmap together with its matching destination rectangle under one lock
+// so clients receive IDCB followed by its committing IDCP even when the geometry is unchanged.
+void cursor_update(uint32_t img_w, uint32_t img_h, const uint8_t* rgba, int32_t x, int32_t y,
+                   uint32_t dst_w, uint32_t dst_h, uint32_t panel_w, uint32_t panel_h,
+                   bool visible);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.

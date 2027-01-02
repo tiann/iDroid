@@ -835,8 +835,9 @@ int guest_env(const char* gpath, const char** out) {
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
   }
   // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
-  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
-  if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m). It is made
+  // for iOS 27's window, and the app takes nothing from an older iOS.
+  if (identity::phone() && !identity::older() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
@@ -2421,7 +2422,7 @@ bool is_protected_daemon(const char* path) {
       "/usr/libexec/idroid-dns",
       "/usr/libexec/idroid-location",
       "/usr/libexec/idroid-cellular",
-      "/usr/libexec/idroid-anisette",
+      "/usr/libexec/idroid-anisetted",
       "/usr/libexec/idroid-nacd",
       "/usr/libexec/cameracaptured",
   };
@@ -2452,7 +2453,7 @@ bool is_protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-daemon",
       "idroid-installd",      "idroid-dns",          "idroid-location",  "idroid-cellular",
-      "idroid-anisette",      "idroid-nacd",         "cameracaptured",
+      "idroid-anisetted",     "idroid-nacd",         "cameracaptured",
       // tvOS core shell, home screen, and system UI daemons.
       "PineBoard",            "HeadBoard",           "BreadBoard",       "TVSystemUIService",
       // macOS core session, input, display, directory, and sandbox daemons.
@@ -2961,6 +2962,15 @@ void ShedHistory::shed(const char* path, int64_t now_ns) {
 
 namespace {
 
+// RunningBoard can still hold an assertion for a widget when pressure first
+// reaches the on-demand extensions. Give an asserted extension the interactive
+// threshold, both when picking it and again just before the kill.
+int process_shed_tier(const Proc& p, long pct, const ShedLevels& levels, int64_t now) {
+  const int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
+  if (tier == 0 && pct >= levels.interactive_pct && p.memstat.has_assertion()) return -1;
+  return tier;
+}
+
 // Kills a process jetsam picked for `tier`, if it may still go there: since then it may have
 // taken a request, exited or become another program. A process needs g->lock to say that it is
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
@@ -2970,7 +2980,7 @@ bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& 
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
+  int still = process_shed_tier(*p, pct, levels, now);
   if (still < 0 && allow_idle_daemon &&
       is_early_shed_idle_daemon(p->path, p->dirty, now, p->memstat)) {
     still = 1;
@@ -3143,7 +3153,7 @@ void shed_under_pressure() {
         ++nsusp;
         continue;
       }
-      int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
+      int tier = process_shed_tier(p, pct, levels, now);
       bool from_swap_policy = false;
       if (tier < 0 && sp.shed_idle_daemons &&
           is_early_shed_idle_daemon(p.path, p.dirty, now, p.memstat)) {

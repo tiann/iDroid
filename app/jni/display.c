@@ -1620,7 +1620,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         g_parent = new_parent;
         g_window = new_window;
         g_parent_owned = new_owned;
-        attach_cursor_image();
+        if (g_cursor_visible) attach_cursor_image();
         if (new_owned) {
           ASurfaceTransaction* t = ASurfaceTransaction_create();
           ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
@@ -1794,66 +1794,77 @@ JNIEXPORT jfloatArray JNICALL Java_dev_idroid_panel_DisplayLink_bakedColorNative
   return out;
 }
 
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
-    JNIEnv* env, jclass cls, jint width, jint height, jbyteArray rgba) {
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursor(
+    JNIEnv* env, jclass cls, jint img_w, jint img_h, jbyteArray rgba, jint x, jint y, jint w,
+    jint h, jint panel_w, jint panel_h, jboolean visible) {
   (void)cls;
-  if (!rgba || width <= 0 || height <= 0 || width > 1024 || height > 1024) return;
-  const jsize need = width * height * 4;
-  if ((*env)->GetArrayLength(env, rgba) < need) return;
-  jbyte* bytes = (*env)->GetByteArrayElements(env, rgba, NULL);
-  if (!bytes) return;
-
-  // Allocate a fresh buffer for each bitmap change so rapid cursor changes never overwrite
-  // a buffer SurfaceFlinger has not yet finished presenting.
-  AHardwareBuffer* buf = NULL;
-  AHardwareBuffer_Desc desc = {
-      .width = (uint32_t)width,
-      .height = (uint32_t)height,
-      .layers = 1,
-      .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
-      .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-               AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
-  };
-  int copied = 0;
-  if (AHardwareBuffer_allocate(&desc, &buf) == 0 && buf) {
-    AHardwareBuffer_Desc info = {0};
-    AHardwareBuffer_describe(buf, &info);
-    void* mapped = NULL;
-    if (AHardwareBuffer_lock(buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &mapped) == 0 &&
-        mapped) {
-      const size_t row_bytes = (size_t)width * 4;
-      const size_t dst_stride = (size_t)info.stride * 4;
-      const uint8_t* src = (const uint8_t*)bytes;
-      uint8_t* dst = (uint8_t*)mapped;
-      for (jint y = 0; y < height; ++y) {
-        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * row_bytes, row_bytes);
+  AHardwareBuffer* new_buf = NULL;
+  int image_failed = 0;
+  if (rgba) {
+    if (img_w <= 0 || img_h <= 0 || img_w > 1024 || img_h > 1024 ||
+        (*env)->GetArrayLength(env, rgba) < img_w * img_h * 4) {
+      image_failed = 1;
+    } else {
+      jbyte* bytes = (*env)->GetByteArrayElements(env, rgba, NULL);
+      if (!bytes) {
+        image_failed = 1;
+      } else {
+        // Allocate a fresh buffer for each bitmap change so rapid cursor changes never overwrite
+        // a buffer SurfaceFlinger has not yet finished presenting.
+        AHardwareBuffer_Desc desc = {
+            .width = (uint32_t)img_w,
+            .height = (uint32_t)img_h,
+            .layers = 1,
+            .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+            .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                     AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
+        };
+        int copied = 0;
+        if (AHardwareBuffer_allocate(&desc, &new_buf) == 0 && new_buf) {
+          AHardwareBuffer_Desc info = {0};
+          AHardwareBuffer_describe(new_buf, &info);
+          void* mapped = NULL;
+          if (AHardwareBuffer_lock(new_buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL,
+                                   &mapped) == 0 &&
+              mapped) {
+            const size_t row_bytes = (size_t)img_w * 4;
+            const size_t dst_stride = (size_t)info.stride * 4;
+            const uint8_t* src = (const uint8_t*)bytes;
+            uint8_t* dst = (uint8_t*)mapped;
+            for (jint row = 0; row < img_h; ++row) {
+              memcpy(dst + (size_t)row * dst_stride, src + (size_t)row * row_bytes, row_bytes);
+            }
+            AHardwareBuffer_unlock(new_buf, NULL);
+            copied = 1;
+          }
+          if (!copied) {
+            AHardwareBuffer_release(new_buf);
+            new_buf = NULL;
+          }
+        }
+        (*env)->ReleaseByteArrayElements(env, rgba, bytes, JNI_ABORT);
+        if (!copied) image_failed = 1;
       }
-      AHardwareBuffer_unlock(buf, NULL);
-      copied = 1;
-    }
-    if (!copied) {
-      AHardwareBuffer_release(buf);
-      buf = NULL;
     }
   }
-  (*env)->ReleaseByteArrayElements(env, rgba, bytes, JNI_ABORT);
-  if (!copied) return;
 
   pthread_mutex_lock(&g_lock);
-  if (g_cursor_buffer) AHardwareBuffer_release(g_cursor_buffer);
-  g_cursor_buffer = buf;
-  g_cursor_img_w = (uint32_t)width;
-  g_cursor_img_h = (uint32_t)height;
-  attach_cursor_image();
-  pthread_mutex_unlock(&g_lock);
-}
-
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
-    JNIEnv* env, jclass cls, jint x, jint y, jint w, jint h, jint panel_w, jint panel_h,
-    jboolean visible) {
-  (void)env;
-  (void)cls;
-  pthread_mutex_lock(&g_lock);
+  const int buffer_changed = (new_buf != NULL);
+  if (new_buf) {
+    if (g_cursor_buffer) AHardwareBuffer_release(g_cursor_buffer);
+    g_cursor_buffer = new_buf;
+    g_cursor_img_w = (uint32_t)img_w;
+    g_cursor_img_h = (uint32_t)img_h;
+  } else if (image_failed) {
+    // Drop any previous bitmap so a failed upload never leaves a stale cursor visible or pairs
+    // the old bitmap with the replacement image's cropped destination rectangle.
+    if (g_cursor_buffer) {
+      AHardwareBuffer_release(g_cursor_buffer);
+      g_cursor_buffer = NULL;
+    }
+    g_cursor_img_w = g_cursor_img_h = 0;
+  }
   g_cursor_x = x;
   g_cursor_y = y;
   g_cursor_w = w;
@@ -1861,7 +1872,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
   g_cursor_panel_w = panel_w > 0 ? (uint32_t)panel_w : 0;
   g_cursor_panel_h = panel_h > 0 ? (uint32_t)panel_h : 0;
   g_cursor_visible = visible ? 1 : 0;
-  if (g_cursor_control) {
+  if (buffer_changed ? (g_cursor_control != NULL || visible)
+                     : (!g_cursor_control && g_cursor_buffer && visible)) {
+    attach_cursor_image();
+  } else if (g_cursor_control) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_cursor_state(t);
     ASurfaceTransaction_apply(t);

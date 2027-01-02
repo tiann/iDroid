@@ -40,6 +40,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys resolve6(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp);
@@ -151,7 +152,7 @@ const Entry* by_hw_optional_name(const char* n, size_t len) {
 
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
-    {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
+    {"kern.osrelease", {1, 2}, [] { return str(identity::os_release()); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
     {"kern.version", {1, 4}, [] { return str(loader::is_macos()
         ? "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
@@ -313,6 +314,8 @@ const Entry kEntries[] = {
     {"kern.idroid.tweaks", {0}, [] { return i32(proc::g_tweaks_enabled && !proc::safe_mode_active()); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
+    // getdomainname(3) reads KERN_NISDOMAINNAME. No NIS domain is configured.
+    {"kern.nisdomainname", {1, 22}, [] { return str(""); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
@@ -423,12 +426,20 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+Sys access_entry(const Entry& e, const uint64_t* a) {
+  if (!a[4]) return read_value(e, a[2], a[3]);
+  // The NIS domain is fixed. Never report that a change to it succeeded.
+  if (!strcmp(e.name, "kern.nisdomainname")) return Sys::fail(d::EPERM_);
+  return Sys::ok();  // Other static entries accept and ignore writes.
+}
+
 // Values the guest sets for names this table does not know (hw.mempath, ...): kept so
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kResolve6Oid = 0x1ff6;  // net.idroid.resolve6 (bypassing g_dyn)
 constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
@@ -438,6 +449,7 @@ constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followe
 constexpr char kCellularName[] = "net.idroid.cellular";
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kResolve6Name[] = "net.idroid.resolve6";
 constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
 constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
 
@@ -446,8 +458,9 @@ constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's s
 // run here; the higher, the better). libdyld asks it for each slice of /usr/lib/dyld to know the
 // architectures a process can be launched as, and installd from those which apps are
 // compatible: without an answer an arm64e_x1 firmware (an iPhone Duo's) has nothing runnable.
-// Answered there only: the other firmwares ran without it, as they are.
-bool grades_cputype() { return identity::get().cpu_subtype == 12; }
+// iOS 18's lsd and installd ask it for every app too, and take none without. Answered there
+// only: the other firmwares ran without it, as they are.
+bool grades_cputype() { return identity::get().cpu_subtype == 12 || identity::older(); }
 
 Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
   if (!newp || newlen < sizeof(int32_t) * 2) return Sys::fail(d::EINVAL_);
@@ -458,7 +471,7 @@ Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newle
   if (pair[0] == 0x0100000C) {  // CPU_TYPE_ARM64
     if (subtype == 0 || subtype == 1) grade = 1;      // arm64, arm64v8
     else if (subtype == 2) grade = 2;                 // arm64e
-    else if (subtype == 12) grade = 3;                // arm64e_x1
+    else if (subtype == 12 && identity::get().cpu_subtype == 12) grade = 3;  // arm64e_x1
   }
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   uint64_t cap = 0;
@@ -492,7 +505,7 @@ constexpr int kMotionOid = 0x1ffb;
 constexpr bool distinct_oids() {
   constexpr int oids[] = {kCellularOid, kLocationDemandOid, kLocationWaitOid, kLocationOid,
                           kResolve4Oid, kProcCpuType,       kGradeCpuType,    kDns4Oid,
-                          kMotionOid};
+                          kMotionOid,        kResolve6Oid};
   for (size_t i = 0; i < sizeof(oids) / sizeof(oids[0]); ++i)
     for (size_t j = i + 1; j < sizeof(oids) / sizeof(oids[0]); ++j)
       if (oids[i] == oids[j]) return false;
@@ -940,6 +953,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kResolve4Oid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kResolve6Name) - 1 && !memcmp(nm, kResolve6Name, nl))
+      return reply_oid(&kResolve6Oid, sizeof kResolve6Oid);
     if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
       int oid = kDns4Oid;
       return reply_oid(&oid, sizeof oid);
@@ -992,6 +1007,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n >= 3 && name[0] == 0 && (name[1] == 1 || name[1] == 4))
     return oid_meta(name[1], name + 2, n - 2, a[2], a[3]);
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kResolve6Oid) return resolve6(a);
   if (n == 1 && name[0] == kDns4Oid) return dns4(a);
   if (n == 1 && name[0] == kGradeCpuType && grades_cputype()) return grade_cputype(a[2], a[3], a[4], a[5]);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
@@ -1035,8 +1051,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();  // writes are accepted and ignored
-  return read_value(*e, a[2], a[3]);
+  return access_entry(*e, a);
 }
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -1049,6 +1064,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kResolve6Name) - 1 && !memcmp(nm, kResolve6Name, a[1])) return resolve6(a);
   if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
@@ -1090,8 +1106,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();
-  return read_value(*e, a[2], a[3]);
+  return access_entry(*e, a);
 }
 
 void init_boot_session() {
