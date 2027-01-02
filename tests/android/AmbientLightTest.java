@@ -149,6 +149,16 @@ public final class AmbientLightTest {
         float[] expAfterNeg = daylightXyz(100f);
         check(afterNeg != null && close(afterNeg[0], expAfterNeg[0]) && close(afterNeg[1], expAfterNeg[1])
                 && close(afterNeg[2], expAfterNeg[2]), "restart after negative rate must use reset daylight Kelvin");
+
+        // Continuous CCT stream rate-gating and deadband: first valid CCT emits immediately,
+        // subsequent unchanged or faster-than-interval CCT events are suppressed, significant changes emit.
+        al.rate(400_000);
+        check(al.acceptEvent(false, 1_000_000_000L, 100f) != null, "initial lux must emit");
+        check(al.acceptEvent(true, 1_100_000_000L, 4500f) != null, "first valid CCT must emit immediately");
+        check(al.acceptEvent(true, 1_200_000_000L, 5000f) == null, "CCT faster than interval must be rate-gated");
+        check(al.acceptEvent(true, 1_600_000_000L, 4510f) == null, "unchanged CCT within deadband must be suppressed");
+        check(al.acceptEvent(true, 1_600_000_000L, 5000f) != null, "significant CCT change past interval must emit");
+        check(al.acceptEvent(false, 1_650_000_000L, 120f) != null, "on-change lux must emit immediately");
         al.off();
     }
 

@@ -510,4 +510,91 @@ final class MotionAxes {
         outAccDeg[0] = rotationAccuracy >= 3 ? 15f : 25f;
         return rotationAccuracy >= 3 ? 4 : 2;
     }
+
+    /**
+     * Detects sustained stillness on idle-rate DeviceMotion (us >= IDLE_US) so MotionSensors can
+     * power down the hardware gyroscope and 6-axis sensor fusion DSP, waking immediately on any
+     * raw accelerometer movement.
+     */
+    static final class StillnessDetector {
+        static final long STILL_ENTER_NS = 5_000_000_000L;
+        static final float STILL_RATE_MAX = 0.03f;       // rad/s (~1.7 deg/s)
+        static final float STILL_ACCEL_MAX = 0.06f;      // g (~0.6 m/s^2)
+        static final float STILL_DOT_MIN = 0.99997f;     // ~0.89 deg cumulative attitude drift
+        static final float WAKE_ACCEL_DELTA = 0.25f;     // m/s^2 (~0.025 g)
+
+        private final float[] anchorQ = new float[4];
+        private final float[] wakeBaseline = new float[3];
+        private long stillSinceNs = -1L;
+        private boolean sleeping, hasWakeBaseline;
+
+        boolean isSleeping() {
+            return sleeping;
+        }
+
+        void reset() {
+            stillSinceNs = -1L;
+            sleeping = false;
+            hasWakeBaseline = false;
+        }
+
+        /**
+         * Feeds an emitted DeviceMotion sample m[0..9] (attitude xyzw, rate rad/s, userAccel g).
+         * Returns true once on transition into stationary sleep.
+         */
+        boolean onSample(long ns, float[] m) {
+            if (sleeping || ns < 0) return false;
+            float rx = m[4], ry = m[5], rz = m[6];
+            float ax = m[7], ay = m[8], az = m[9];
+            float rate2 = rx * rx + ry * ry + rz * rz;
+            float accel2 = ax * ax + ay * ay + az * az;
+            if (!Float.isFinite(rate2) || !Float.isFinite(accel2)
+                    || rate2 > STILL_RATE_MAX * STILL_RATE_MAX
+                    || accel2 > STILL_ACCEL_MAX * STILL_ACCEL_MAX) {
+                stillSinceNs = -1L;
+                return false;
+            }
+            if (stillSinceNs < 0 || ns < stillSinceNs) {
+                System.arraycopy(m, 0, anchorQ, 0, 4);
+                stillSinceNs = ns;
+                return false;
+            }
+            float dot = Math.abs(m[0] * anchorQ[0] + m[1] * anchorQ[1]
+                    + m[2] * anchorQ[2] + m[3] * anchorQ[3]);
+            if (!Float.isFinite(dot) || dot < STILL_DOT_MIN) {
+                System.arraycopy(m, 0, anchorQ, 0, 4);
+                stillSinceNs = ns;
+                return false;
+            }
+            if (ns - stillSinceNs >= STILL_ENTER_NS) {
+                sleeping = true;
+                hasWakeBaseline = false;
+                return true;
+            }
+            return false;
+        }
+
+        /**
+         * Feeds raw accelerometer values (m/s^2) while sleeping. Returns true on motion above
+         * WAKE_ACCEL_DELTA and resets back to active state.
+         */
+        boolean onWakeAccel(float[] accel) {
+            if (!sleeping || accel == null || accel.length < 3) return false;
+            if (!Float.isFinite(accel[0]) || !Float.isFinite(accel[1]) || !Float.isFinite(accel[2]))
+                return false;
+            if (!hasWakeBaseline) {
+                System.arraycopy(accel, 0, wakeBaseline, 0, 3);
+                hasWakeBaseline = true;
+                return false;
+            }
+            float dx = accel[0] - wakeBaseline[0];
+            float dy = accel[1] - wakeBaseline[1];
+            float dz = accel[2] - wakeBaseline[2];
+            if (dx * dx + dy * dy + dz * dz > WAKE_ACCEL_DELTA * WAKE_ACCEL_DELTA) {
+                reset();
+                return true;
+            }
+            return false;
+        }
+    }
 }

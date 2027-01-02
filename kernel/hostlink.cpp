@@ -296,7 +296,8 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
       in.kind = Input::kDeviceMotion;
-      memcpy(in.motion, pkt + 4, 40);  // 48-byte record: magic + 10 floats + padding
+      memcpy(in.motion, pkt + 4, 40);  // 48-byte record: magic + 10 floats + flags
+      memcpy(&in.b, pkt + 44, 4);
       in.time_ns = at;
     } else if (magic == kCompassMotionMagic) {
       in.kind = Input::kCompassMotion;

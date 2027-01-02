@@ -155,6 +155,9 @@ extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, 
 extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
+// Flags carried in Input::b for kDeviceMotion ('IDDM' trailing u32).
+inline constexpr uint32_t kDeviceMotionStationary = 1u << 0;
+
 // The host's sensors, by their number in 'IDSR' and 'IDSN'. The ambient light sensor's samples
 // are the light's CIE XYZ, Y in lux.
 enum Sensor : int {

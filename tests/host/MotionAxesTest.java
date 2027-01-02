@@ -757,6 +757,45 @@ public final class MotionAxesTest {
               "early rate change before first attitude preserves pending identity filter");
     }
 
+    private static void testStillnessDetector() {
+        MotionAxes.StillnessDetector d = new MotionAxes.StillnessDetector();
+        float[] still = {0f, 0f, 0f, 1f, 0.005f, -0.004f, 0.002f, 0.01f, -0.01f, 0.005f};
+        long t = 1_000_000_000L;
+
+        // First 4.8 s of stillness stay active.
+        for (int i = 0; i < 25; i++) {
+            boolean entered = d.onSample(t + i * 200_000_000L, still);
+            check(!entered && !d.isSleeping(), "stillness must wait full 5 s before sleep (i=" + i + ")");
+        }
+        // At exactly +5.0 s, transition into stationary sleep once.
+        check(d.onSample(t + 5_000_000_000L, still) && d.isSleeping(),
+                "5 s continuous stillness enters stationary sleep");
+        check(!d.onSample(t + 5_200_000_000L, still), "repeated onSample while sleeping returns false");
+
+        // Accelerometer noise below 0.25 m/s^2 keeps sleeping; pickup above 0.25 m/s^2 wakes immediately.
+        check(!d.onWakeAccel(new float[]{0f, 0f, 9.81f}) && d.isSleeping(), "first accel seeds wake baseline");
+        check(!d.onWakeAccel(new float[]{0.05f, -0.05f, 9.82f}) && d.isSleeping(), "tiny noise stays asleep");
+        check(d.onWakeAccel(new float[]{0.30f, 0f, 9.81f}) && !d.isSleeping(), "pickup delta wakes immediately");
+
+        // Rotation rate spike resets stillness timer.
+        t = 20_000_000_000L;
+        check(!d.onSample(t, still), "seed stillness");
+        check(!d.onSample(t + 4_000_000_000L, still), "4 s still");
+        float[] turning = {0f, 0f, 0f, 1f, 0.05f, 0f, 0f, 0f, 0f, 0f};
+        check(!d.onSample(t + 4_200_000_000L, turning), "gyro spike resets timer");
+        check(!d.onSample(t + 5_200_000_000L, still) && !d.isSleeping(), "stillness restarts after gyro spike");
+
+        // Slow cumulative attitude drift (> ~0.9 deg) resets stillness timer even with low instant gyro.
+        d.reset();
+        t = 30_000_000_000L;
+        check(!d.onSample(t, still), "seed drift anchor");
+        float[] drifted = {0f, 0f, 0.015f, (float) Math.sqrt(1.0 - 0.015 * 0.015), 0.005f, 0f, 0f, 0f, 0f, 0f};
+        check(!d.onSample(t + 5_000_000_000L, drifted) && !d.isSleeping(),
+                "cumulative attitude drift resets stillness anchor instead of sleeping");
+        check(d.onSample(t + 10_000_000_000L, drifted) && d.isSleeping(),
+                "5 s still at new attitude enters sleep");
+    }
+
     public static void main(String[] args) {
         testVectorRemap();
         testFlatFromGravity();
@@ -769,6 +808,7 @@ public final class MotionAxesTest {
         testEnuToNwuAndCompassHeading();
         testGnssCourseAndSpeedFilter();
         testColdStartIdentityAndHandoff();
+        testStillnessDetector();
         if (failures > 0) {
             System.err.println(failures + " failed");
             System.exit(1);

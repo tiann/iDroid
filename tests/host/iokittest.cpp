@@ -3824,7 +3824,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs, hid_node("als", 23, 0xFF00, 0x04)})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), hid_node("devicemotion", 24, 0xFF0C, 0x05), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs, hid_node("als", 23, 0xFF00, 0x04)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -6220,6 +6220,99 @@ auto test_compass_motion = []() {
   munmap(rate_buf, 4096);
 };
   test_compass_motion();
+
+  // Stationary DeviceMotion FastPath test: a stationary sample stays fresh past max_age_ns while
+  // ReportInterval > 0 and clears on ReportInterval=0 or matching panel disconnect.
+  auto test_device_motion_stationary = [&]() {
+    std::string dm_match;
+    putCStr(dm_match, "<dict><key>IONameMatch</key><string>devicemotion</string></dict>");
+    const uint64_t dm = ask_port(2873, mig::Kobj::kIoMain, 0, dm_match);
+    expect("devicemotion 0x05 found", dm != ~0ull, 1);
+    if (dm == ~0ull) return;
+    void* dm_buf = mmap(reinterpret_cast<void*>(0x313000000ull), 4096,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    expect("devicemotion map rate page", dm_buf != MAP_FAILED, 1);
+    if (dm_buf == MAP_FAILED) return;
+    uint64_t dm_page = reinterpret_cast<uint64_t>(dm_buf);
+    auto set_dm_rate = [&](uint32_t us) {
+      std::string xml = std::string("<dict><key>ReportInterval</key><integer>") +
+                        std::to_string(us) + "</integer></dict>";
+      memcpy(dm_buf, xml.c_str(), xml.size() + 1);
+      uint8_t body[20] = {};
+      const uint32_t count = 1, sz = static_cast<uint32_t>(xml.size() + 1);
+      memcpy(body, &count, 4);
+      memcpy(body + 4, &dm_page, 8);
+      body[4 + 11] = 1;
+      memcpy(body + 4 + 12, &sz, 4);
+      mig::Request rq{};
+      rq.id = 2828;
+      rq.kobj_data = dm;
+      rq.bits = 0x80000000u;
+      rq.size = 24 + 4 + 16;
+      rq.body = body;
+      mig::ReplySpec out;
+      return iokit::serve(mig::Kobj::kIoObject, rq, out) ? out.ret : 0x7fffffff;
+    };
+    expect("devicemotion set ReportInterval 200000", set_dm_rate(200000), 0);
+    auto fp_open = hid_request(2862, mig::Kobj::kIoObject, dm, 2);
+    expect("devicemotion fastpath open", fp_open.ret == 0 && fp_open.ports.size() == 1, 1);
+    if (fp_open.ret == 0 && fp_open.ports.size() == 1) {
+      uint64_t fp_conn = 0;
+      ipc::kobject_of(fp_open.ports[0], &fp_conn);
+      auto fp_map = hid_request(2863, mig::Kobj::kIoConnect, fp_conn);
+      if (fp_map.ret == 0 && fp_map.payload.size() >= 16) {
+        uint64_t fp_addr = 0;
+        memcpy(&fp_addr, fp_map.payload.data(), 8);
+        auto* fp = reinterpret_cast<uint32_t*>(fp_addr);
+        auto read_fp = [&](const char* label) {
+          auto r = call_method(fp_conn, 2, {}, nullptr, 0, 0);
+          expect(label, r.ret, 0);
+          return __atomic_load_n(fp, __ATOMIC_ACQUIRE);
+        };
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t mono_now = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+                                  static_cast<uint64_t>(ts.tv_nsec);
+        auto send_dm = [&](uint64_t t_ns, uint32_t flags, int src) {
+          hostlink::Input in{};
+          in.kind = hostlink::Input::kDeviceMotion;
+          in.source = src;
+          in.b = flags;
+          in.time_ns = t_ns;
+          in.motion[3] = 1.0f;
+          hostlink::deliver_input(in);
+        };
+        auto send_dc = [&](int src) {
+          hostlink::Input dc{};
+          dc.kind = hostlink::Input::kDisconnected;
+          dc.source = src;
+          hostlink::deliver_input(dc);
+        };
+        // Normal delayed sample expires to 0.
+        send_dm(mono_now - 5'000'000'000ULL, 0u, 77);
+        expect("devicemotion delayed normal sample expires to 0", read_fp("dm delayed normal"), 0);
+        // Stationary sample stays valid past max_age_ns while ReportInterval > 0.
+        send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
+        expect("devicemotion stationary sample stays valid past max_age_ns",
+               read_fp("dm stationary kept") > 0, 1);
+        // Disconnect of a different source leaves stationary intact; matching source clears it.
+        send_dc(88);
+        expect("devicemotion stationary survives unrelated disconnect",
+               read_fp("dm stationary unrelated dc") > 0, 1);
+        send_dc(77);
+        expect("devicemotion stationary clears on owning panel disconnect",
+               read_fp("dm stationary cleared on dc"), 0);
+        // ReportInterval = 0 also clears stationary.
+        send_dm(mono_now - 5'000'000'000ULL, hostlink::kDeviceMotionStationary, 77);
+        expect("devicemotion stationary re-armed", read_fp("dm stationary re-armed") > 0, 1);
+        expect("devicemotion set ReportInterval 0", set_dm_rate(0), 0);
+        expect("devicemotion stationary clears on ReportInterval=0",
+               read_fp("dm stationary cleared on rate 0"), 0);
+      }
+    }
+    munmap(dm_buf, 4096);
+  };
+  test_device_motion_stationary();
 
   test_scaler_host_fallbacks();
   test_package_exchange_eof();
