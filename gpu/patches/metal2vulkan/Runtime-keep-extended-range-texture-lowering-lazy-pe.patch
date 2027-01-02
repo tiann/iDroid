@@ -23,7 +23,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  7 files changed, 339 insertions(+), 87 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 949760692435229ddeebdd34c0658fe19c00f324..e0ea2d2d5aeceba9c3e38511b6bef1cf4a9cac94 100644
+index 8b3fa7ee4370d306ae8c836332899a6cdcbd6f4f..432ecf8ef6ff1ad189fd006907f6f219e48888e6 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -239,6 +239,11 @@ const TRIMMED: &[u8; 8] = b"m2vtrim2";
@@ -86,7 +86,7 @@ index 949760692435229ddeebdd34c0658fe19c00f324..e0ea2d2d5aeceba9c3e38511b6bef1cf
  /// Hands `bytes` to the cache thread, to write as `file` in the store ([`keep_translation`]).
  fn keep(core: &Core, file: String, bytes: Vec<u8>) {
      let Some(store) = &core.caches.store else {
-@@ -2989,6 +3028,23 @@ impl Caches {
+@@ -2992,6 +3031,23 @@ impl Caches {
              .unwrap_or(0)
      }
  

@@ -19,13 +19,13 @@ subsequent lookups report CacheHit::Memory with zero disk I/O.
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/cache.rs      | 400 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/cache.rs      | 443 +++++++++++++++++-
  .../metal2vulkan-runtime/src/cache_thread.rs  |   7 +
  crates/metal2vulkan-runtime/src/pipeline.rs   |   2 +-
- 3 files changed, 387 insertions(+), 22 deletions(-)
+ 3 files changed, 430 insertions(+), 22 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87ec2e555c3 100644
+index 2e63d676f4fa58567543a3fa63dd7042e90da854..7d77761822c6c8d92fe2fd19f0a6971a62e36414 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -91,7 +91,7 @@ use crate::times::host_time;
@@ -165,8 +165,8 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
 -            *slot = value;
 +            slot.value = value;
 +            slot.uncounted_store = false;
-+            return;
-+        }
+             return;
+         }
 +        self.evict_for_room();
 +        self.entries.insert(
 +            key,
@@ -180,8 +180,8 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
 +
 +    fn insert_preloaded(&mut self, key: K, value: V) {
 +        if self.entries.contains_key(&key) {
-             return;
-         }
++            return;
++        }
 +        self.evict_for_room();
 +        self.entries.insert(
 +            key,
@@ -228,7 +228,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
              dir: dir.map(Path::to_owned),
              header: OnceLock::new(),
              pipelines: Mutex::new(Pipelines {
-@@ -2586,18 +2715,164 @@ impl Caches {
+@@ -2586,18 +2715,167 @@ impl Caches {
      pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<CacheHit<Lowerings>> {
          let store = self.store.as_ref()?;
          let key = (*content, extended);
@@ -312,10 +312,13 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
 +        }
 +        let work = {
 +            let mut preload = lock(&self.preload);
-+            if let Some((content, extended)) = preload.records.pop_front() {
-+                Work::Record(content, extended)
-+            } else if let Some(key) = preload.translations.pop_front() {
++            // The manifest is in first-use order. A record alone cannot serve a draw:
++            // load the stages it names before reading a later record. Still yield to
++            // writes and active pipeline creation between individual files.
++            if let Some(key) = preload.translations.pop_front() {
 +                Work::Translation(key)
++            } else if let Some((content, extended)) = preload.records.pop_front() {
++                Work::Record(content, extended)
 +            } else {
 +                self.preload_pending.store(false, Relaxed);
 +                Work::Done
@@ -395,7 +398,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
          }
      }
  
-@@ -2605,11 +2880,11 @@ impl Caches {
+@@ -2605,11 +2883,11 @@ impl Caches {
          lock(&self.hot_records).remove(&(*content, extended));
      }
  
@@ -409,7 +412,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
      }
  
      pub(crate) fn remember_translation(&self, key: Hash256, compiled: CompiledFunction) {
-@@ -3010,6 +3285,7 @@ impl Caches {
+@@ -3010,6 +3288,7 @@ impl Caches {
          }
          // SAFETY: the caller's contract.
          unsafe { self.reap(device) };
@@ -417,7 +420,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
          // Counted once the look's effects are in place, so a test that waits for it sees them.
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          self.looks
-@@ -3293,6 +3569,9 @@ impl Caches {
+@@ -3293,6 +3572,9 @@ impl Caches {
              return;
          }
          let past = || until.is_some_and(|until| Instant::now() >= until);
@@ -427,7 +430,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
          let alone = loop {
              if past() {
                  counters.count(Metric::PipelineCacheWritesSkipped);
-@@ -3672,27 +3951,35 @@ fn hot_cache_bounds_entries_and_evicts_removed() {
+@@ -3672,27 +3954,35 @@ fn hot_cache_bounds_entries_and_evicts_removed() {
      let mut cache = HotCache::new(2);
      cache.insert(1u32, 10u32);
      cache.insert(2u32, 20u32);
@@ -472,7 +475,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
  }
  
  #[test]
-@@ -3707,7 +3994,7 @@ fn hot_record_memory_hit_is_distinguished_from_store_hit() {
+@@ -3707,7 +3997,7 @@ fn hot_record_memory_hit_is_distinguished_from_store_hit() {
          bare: None,
      };
  
@@ -481,7 +484,7 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
      // so directory-read counters are not inflated.
      caches.remember_record((content, false), lowerings);
      let mem_hit = caches
-@@ -3734,3 +4021,74 @@ fn hot_record_memory_hit_is_distinguished_from_store_hit() {
+@@ -3734,3 +4024,114 @@ fn hot_record_memory_hit_is_distinguished_from_store_hit() {
  
      drop(caches);
  }
@@ -555,6 +558,46 @@ index 2e63d676f4fa58567543a3fa63dd7042e90da854..52d14839fded36b34817efeb07cec87e
 +    assert_eq!(store2.file_opens.load(Relaxed), opens_before);
 +
 +    drop(caches2);
++}
++
++#[test]
++fn preload_decodes_a_shared_shader_before_reading_the_next_record() {
++    let scratch = crate::tests::Scratch::new("preload-order");
++    let counters = Counters::new();
++    let caches = Caches::new(Some(&scratch.0), DEFAULT_CAP, &counters);
++    let store = caches.store.as_ref().expect("store");
++    let vertex = [1; 32];
++    let lowerings = Lowerings {
++        vertex: Some(vertex),
++        fragment: None,
++        bare: None,
++    };
++    assert!(store.put(&Caches::translation_file(&vertex), b"first vertex"));
++    for byte in 0..=220 {
++        let content = [byte; 32];
++        assert!(store.put(
++            &Caches::record_file(&content, false),
++            &record_bytes(&content, &lowerings),
++        ));
++        caches.note_hot_record((content, false));
++    }
++    caches.flush_hot_manifest();
++    drop(caches);
++
++    let next = Caches::new(Some(&scratch.0), DEFAULT_CAP, &counters);
++    next.prepare_preload();
++    let mut steps = 0;
++    let mut decoded = Vec::new();
++    while next.has_preload() {
++        steps += 1;
++        next.preload_one_with(|bytes, _| {
++            assert_eq!(bytes, b"first vertex");
++            decoded.push(steps);
++            None
++        });
++    }
++    // One read per turn. A shared vertex is decoded just once, on the second turn.
++    assert_eq!(decoded, [2]);
 +}
 diff --git a/crates/metal2vulkan-runtime/src/cache_thread.rs b/crates/metal2vulkan-runtime/src/cache_thread.rs
 index a362acd01ee412456621448e1d74659d4837fb6f..77c4c267741871ab8bbc942fddf6735b9f30b0eb 100644

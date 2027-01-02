@@ -45,7 +45,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  7 files changed, 769 insertions(+), 68 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 2c72015b90ac46505c51871618f801215ec4bf1c..949760692435229ddeebdd34c0658fe19c00f324 100644
+index f610c2014f10fb3921324924190adeaab32c0a57..8b3fa7ee4370d306ae8c836332899a6cdcbd6f4f 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -231,6 +231,14 @@ pub(crate) const TOPOLOGY_LINES: u8 = 1 << 0;
@@ -125,7 +125,7 @@ index 2c72015b90ac46505c51871618f801215ec4bf1c..949760692435229ddeebdd34c0658fe1
  /// Hands `bytes` to the cache thread, to write as `file` in the store ([`keep_translation`]).
  fn keep(core: &Core, file: String, bytes: Vec<u8>) {
      let Some(store) = &core.caches.store else {
-@@ -2911,6 +2967,28 @@ impl Caches {
+@@ -2914,6 +2970,28 @@ impl Caches {
              .unwrap_or(0)
      }
  

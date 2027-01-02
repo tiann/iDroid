@@ -22,7 +22,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  1 file changed, 39 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 52d14839fded36b34817efeb07cec87ec2e555c3..2c72015b90ac46505c51871618f801215ec4bf1c 100644
+index 7d77761822c6c8d92fe2fd19f0a6971a62e36414..f610c2014f10fb3921324924190adeaab32c0a57 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -24,7 +24,8 @@
@@ -35,7 +35,7 @@ index 52d14839fded36b34817efeb07cec87ec2e555c3..2c72015b90ac46505c51871618f80121
  //!
  //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
  //! before it takes a cache until it ends, and the cache thread's look holds it exclusive around its
-@@ -3394,7 +3395,8 @@ impl Caches {
+@@ -3397,7 +3398,8 @@ impl Caches {
              }
              return true;
          }
@@ -45,7 +45,7 @@ index 52d14839fded36b34817efeb07cec87ec2e555c3..2c72015b90ac46505c51871618f80121
              return false;
          }
          if !idle {
-@@ -3798,6 +3800,41 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+@@ -3801,6 +3803,41 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
      assert!(!pipelines.idle_used);
  }
  
