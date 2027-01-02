@@ -1993,7 +1993,7 @@ public class MainActivity extends Activity {
             if (cur.ios() || cur == Device.MAC)
                 LocationLink.start(this);
             if (cur == Device.MAC)
-                WifiLink.refresh();
+                WifiLink.locationPermissionChanged();
         } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)

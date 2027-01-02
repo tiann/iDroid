@@ -618,6 +618,25 @@ public class WifiReplay {
         app.cm.active = wifi;
         app.wm.level = -60;
         try {
+            if (args.length == 1 && args[0].equals("permission")) {
+                app.fine = false;
+                WifiLink.start(app);
+                LocalSocket s = take(LocalSocket.opened);
+                report(s, true);
+                scanPacket(s, 0);
+                checkCounts(0, 0, "no location grant");
+                app.fine = true;
+                WifiLink.locationPermissionChanged();
+                report(s, true);
+                scanPacket(s, 1);
+                checkCounts(0, 1, "grant reads the cache without starting a scan");
+                app.fine = false;
+                WifiLink.locationPermissionChanged();
+                report(s, true);
+                scanPacket(s, 0);
+                checkCounts(0, 1, "denial clears the table without querying Wi-Fi");
+                return;
+            }
             if (args.length == 1 && args[0].equals("scan-gate")) {
                 scanGate();
                 return;
@@ -748,6 +767,9 @@ class WifiLinkTest(unittest.TestCase):
 
     def test_session_callbacks(self):
         subprocess.run(self.replay, check=True, timeout=20)
+
+    def test_location_permission_result(self):
+        subprocess.run([*self.replay, "permission"], check=True, timeout=20)
 
     def test_scan_gate(self):
         subprocess.run([*self.replay, "scan-gate"], check=True, timeout=20)

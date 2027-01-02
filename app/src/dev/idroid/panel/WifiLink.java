@@ -161,6 +161,17 @@ final class WifiLink {
         if (cur != null) cur.publish();
     }
 
+    // macOS can start the link while Android is still asking for location permission.
+    // Refresh both packets without waiting for another scan broadcast or starting a scan.
+    static void locationPermissionChanged() {
+        WifiLink cur = instance;
+        if (cur == null) return;  // begin() will publish both
+        new Thread(() -> {
+            cur.publish();
+            cur.publishScans(false);
+        }, "wifi-permission").start();
+    }
+
     private void begin() {
         boolean cancelled;
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
