@@ -50,18 +50,20 @@ final class AndroidFolder {
 
     static void choose(Activity a, Device device) {
         String saved = prefs(a).getString(device.name(), null);
-        Dialogs.Builder dialog = Dialogs.builder(a)
-                .setTitle(R.string.folder_title)
-                .setMessage(saved == null ? R.string.folder_detail : R.string.folder_title)
-                .setPositiveButton(R.string.folder_choose, (d, i) -> {
-                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                            .addFlags(READ | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-                    try {
-                        a.startActivityForResult(pick, PICK);
-                    } catch (android.content.ActivityNotFoundException e) {
-                        Toast.makeText(a, R.string.ipa_no_picker, Toast.LENGTH_LONG).show();
-                    }
-                }).setNegativeButton(android.R.string.cancel, null);
+        Dialogs.Builder dialog = Dialogs.builder(a).setTitle(R.string.folder_title);
+        // While sharing, the message is the folder's name, which is read on a thread: nothing is
+        // written until it comes, so the title is not shown a second time as the message.
+        if (saved == null) dialog.setMessage(R.string.folder_detail);
+        dialog.setPositiveButton(R.string.folder_choose, (d, i) -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .addFlags(READ | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try {
+                a.startActivityForResult(pick, PICK);
+            } catch (android.content.ActivityNotFoundException e) {
+                Toast.makeText(a, R.string.ipa_no_picker, Toast.LENGTH_LONG).show();
+            }
+        });
+        dialog.setNegativeButton(android.R.string.cancel, null);
         if (saved != null) dialog.setNeutralButton(R.string.folder_stop, (d, i) -> set(a, device, null));
         Dialogs.Modal shown = dialog.show();
         if (saved != null) new Thread(() -> {

@@ -263,16 +263,19 @@ STUBS = {
     """,
     "dev.idroid.panel.Dialogs": """
         public interface OnClickListener { void onClick(Object d, int which); }
-        public static class Modal { public void setMessage(String s) {} }
+        /** What choose() asked the dialog for, before anything was read off a thread. */
+        public static Builder last;
+        public static class Modal { public String posted; public void setMessage(String s) { posted = s; } }
         public static class Builder {
-            public Builder setTitle(int id) { return this; }
-            public Builder setMessage(int id) { return this; }
+            public int title = -1, message = -1;
+            public Builder setTitle(int id) { title = id; return this; }
+            public Builder setMessage(int id) { message = id; return this; }
             public Builder setPositiveButton(int id, OnClickListener l) { return this; }
             public Builder setNegativeButton(int id, OnClickListener l) { return this; }
             public Builder setNeutralButton(int id, OnClickListener l) { return this; }
             public Modal show() { return new Modal(); }
         }
-        public static Builder builder(android.app.Activity a) { return new Builder(); }
+        public static Builder builder(android.app.Activity a) { last = new Builder(); return last; }
     """,
     "dev.idroid.panel.InstallJobs": 'static final String HELPER = "helper/";',
     "dev.idroid.panel.GuestFiles": """
@@ -291,6 +294,7 @@ STUBS = {
 
 DRIVER = """package dev.idroid.panel;
 
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -322,6 +326,18 @@ public class AndroidFolderLifecycleTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // A failing check ends the run with its message: the listener's threads would otherwise
+        // keep the JVM alive until the caller's timeout, and the message would be lost.
+        try {
+            run(args);
+        } catch (AssertionError e) {
+            System.out.println(e.getMessage());
+            System.exit(1);
+        }
+        System.exit(0);
+    }
+
+    private static void run(String[] args) throws Exception {
         Device.homeDir = new File(args[0]);
         Context ctx = new Context();
         String tree = "content://example/tree/root";
@@ -364,7 +380,22 @@ public class AndroidFolderLifecycleTest {
         check(bound.closedLatch.await(2, TimeUnit.SECONDS), "LocalSocket closed on stop()");
         check(srv.closeCount == 1 && bound.closeCount == 1,
                 "both server and socket closed once: srv=" + srv.closeCount + " sock=" + bound.closeCount);
-        System.exit(0);
+
+        // 4. Nothing shared yet: the dialog is titled with the folder's name and says what the
+        //    folder is for.
+        SharedPreferences.values.remove(Device.PHONE.name());
+        AndroidFolder.choose(new Activity(), Device.PHONE);
+        check(Dialogs.last.title == R.string.folder_title, "titled with the folder's name");
+        check(Dialogs.last.message == R.string.folder_detail,
+                "nothing shared: the message says what the folder is for, got: " + Dialogs.last.message);
+
+        // 5. Already shared: the title is not written again as the message. The folder's name takes
+        //    the message's place when the query returns it, not before.
+        SharedPreferences.values.put(Device.PHONE.name(), tree);
+        AndroidFolder.choose(new Activity(), Device.PHONE);
+        check(Dialogs.last.title == R.string.folder_title, "titled with the folder's name");
+        check(Dialogs.last.message == -1,
+                "the title is not written again as the message, got: " + Dialogs.last.message);
     }
 }
 """
