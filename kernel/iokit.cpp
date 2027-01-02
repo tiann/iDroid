@@ -2571,6 +2571,16 @@ struct AcmState {
   acm::SharedContexts contexts;
 };
 AcmState* g_acm;
+struct AksConfigState {
+  shm::Lock lock;
+  aks::Configuration config;
+};
+AksConfigState* g_aks_config;
+AksConfigState& aks_config_state() {
+  if (g_aks_config) return *g_aks_config;
+  static AksConfigState fallback{};
+  return fallback;
+}
 struct NotificationHeader {
   uint32_t size, type;
   uint64_t refs[8];
@@ -7923,7 +7933,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // a password's length.
       const bool credential = cls == "AppleCredentialManager";
       const bool redact_body = (cls == "AppleKeyStore" &&
-                                (selector == 10 || selector == 11 || selector == 43)) ||
+                                (selector == 10 || selector == 11 || selector == 30 || selector == 43)) ||
                                credential;
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
@@ -8577,6 +8587,86 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "AppleKeyStore" && selector == 30) {
+        // aks_set_configuration(handle, der_ptr, der_len): 3 scalar inputs carrying the
+        // keybag handle and guest pointer/length of a DER-encoded configuration dictionary
+        // (may include passcode/ACM credentials, so the host copy is zeroed before returning).
+        if (async) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        if (scalars.size() != 3 || !inband.empty() ||
+            scalar_out != 0 || inband_out != 0 || ool_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        const uint64_t der_addr = scalars[1];
+        const uint64_t der_len = scalars[2];
+        if (!der_addr || der_len == 0 || der_len > aks::kMaxConfigDerSize ||
+            !vm::range_in_guest(der_addr, static_cast<size_t>(der_len))) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        std::vector<uint8_t> raw(static_cast<size_t>(der_len));
+        if (!trap::copy_in(raw.data(), der_addr, raw.size())) {
+          aks::crypto::secure_zero(raw.data(), raw.size());
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        AksConfigState& state = aks_config_state();
+        int32_t r;
+        {
+          shm::Hold hold(state.lock);
+          r = aks::apply_configuration(raw.data(), raw.size(), state.config);
+        }
+        aks::crypto::secure_zero(raw.data(), raw.size());
+        if (r) {
+          out.ret = r;
+          return true;
+        }
+      } else if (cls == "AppleKeyStore" && selector == 31) {
+        // aks_get_configuration(handle) -> DER dictionary ("gp", "bd", "mua", "cf").
+        // MobileKeyBag's MKBDeviceGetGracePeriod() passes a 32 KiB OOL buffer and reads "gp";
+        // returning zeros leaves MKBDeviceGetGracePeriod() empty and crashes macOS LockScreen.appex.
+        if (async) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        aks::Configuration cfg{};
+        {
+          AksConfigState& state = aks_config_state();
+          shm::Hold hold(state.lock);
+          cfg = state.config;
+        }
+        std::vector<uint8_t> resp;
+        aks::encode_configuration(cfg, resp);
+        if (ool_out) {
+          if (!ool_addr) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          if (resp.size() > ool_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (!resp.empty() && !trap::copy_out(ool_addr, resp.data(), resp.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          ool_written = resp.size();
+          inband_out = 0;
+        } else {
+          if (resp.size() > inband_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          obytes.assign(resp.begin(), resp.end());
+          inband_out = static_cast<uint32_t>(resp.size());
+        }
       } else if (cls == "AppleKeyStore" && selector == 43) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
@@ -9025,6 +9115,7 @@ void set_serial(const char* serial) {
 
 void init() {
   g_acm = shm::make<AcmState>();
+  g_aks_config = shm::make<AksConfigState>();
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
   // On visionOS backboardd serves input while wakeboardd swaps the display.

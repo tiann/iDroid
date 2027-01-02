@@ -2668,6 +2668,183 @@ static void test_aks_ref_key_dispatch() {
   const auto ec_create = der_d({{"o", der_s("oc")}, {"bc", der_i(13)}, {"kt", der_i(4)}});
   expect("AKS selector 43 non-symmetric key type returns kIOReturnUnsupported",
          call_method(aks_conn, 43, {0}, ec_create.data(), ec_create.size(), 256).ret, kUnsupported);
+
+  // Selectors 31 (aks_get_configuration) and 30 (aks_set_configuration):
+  // MKBDeviceGetGracePeriod() passes handle=-3 and a 32 KiB OOL buffer to selector 31,
+  // and expects a DER dict containing "gp" (GracePeriod).
+  {
+    constexpr int32_t kDecodeErr = aks::kReturnDecodeError;
+    const uint64_t dev_handle = static_cast<uint64_t>(static_cast<int64_t>(-3));
+    void* ool = alloc_guest_ool(0x8000);
+    expect("guest OOL buffer mapped inside guest range for AKS config", ool != nullptr, 1);
+
+    if (ool) {
+      // 1. Default configuration via 32 KiB OOL buffer (exact MKBDeviceGetGracePeriod path).
+      memset(ool, 0xaa, 0x8000);
+      auto r31 = call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 0, 0,
+                             reinterpret_cast<uint64_t>(ool), 0x8000);
+      uint64_t ool_len = 0;
+      if (r31.payload.size() >= 16) memcpy(&ool_len, r31.payload.data() + r31.payload.size() - 8, 8);
+      DerView gp_v, bd_v, mua_v, cf_v;
+      int64_t gp = -99, bd = -99, mua = -99, cf = -99;
+      expect("AKS selector 31 OOL default config returns gp=0, bd=0, mua=0, cf=0",
+             r31.ret == 0 && ool_len > 0 && ool_len <= 0x8000 &&
+                 dict_find({static_cast<uint8_t*>(ool), static_cast<size_t>(ool_len)}, "gp", gp_v) &&
+                 read_int(gp_v, gp) && gp == 0 &&
+                 dict_find({static_cast<uint8_t*>(ool), static_cast<size_t>(ool_len)}, "bd", bd_v) &&
+                 read_int(bd_v, bd) && bd == 0 &&
+                 dict_find({static_cast<uint8_t*>(ool), static_cast<size_t>(ool_len)}, "mua", mua_v) &&
+                 read_int(mua_v, mua) && mua == 0 &&
+                 dict_find({static_cast<uint8_t*>(ool), static_cast<size_t>(ool_len)}, "cf", cf_v) &&
+                 read_int(cf_v, cf) && cf == 0,
+             1);
+
+      // 2. In-band selector 31 matches OOL output.
+      auto r31_in = call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 128, 0);
+      uint32_t in_len = 0;
+      if (r31_in.payload.size() >= 4) memcpy(&in_len, r31_in.payload.data(), 4);
+      expect("AKS selector 31 inband matches OOL bytes",
+             r31_in.ret == 0 && in_len == ool_len && 4 + in_len <= r31_in.payload.size() &&
+                 memcmp(r31_in.payload.data() + 4, ool, in_len) == 0,
+             1);
+
+      // 3. Selector 31 argument & buffer validation.
+      expect("AKS selector 31 rejects async",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 128, 0, 0, 0, true).ret, kUnsupported);
+      expect("AKS selector 31 rejects missing handle scalar",
+             call_method(aks_conn, 31, {}, nullptr, 0, 128, 0).ret, kBadArg);
+      expect("AKS selector 31 rejects extra scalar",
+             call_method(aks_conn, 31, {dev_handle, 0}, nullptr, 0, 128, 0).ret, kBadArg);
+      expect("AKS selector 31 rejects scalar_out != 0",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 128, 1).ret, kBadArg);
+      expect("AKS selector 31 rejects null ool_addr with ool_out > 0",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 0, 0, 0, 0x8000).ret, kBadArg);
+      expect("AKS selector 31 rejects non-guest ool_addr",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 0, 0, 0x1000ull, 0x8000).ret, kBadArg);
+      expect("AKS selector 31 rejects too-small OOL buffer",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 0, 0,
+                         reinterpret_cast<uint64_t>(ool), 4)
+                 .ret,
+             kNoSpace);
+      expect("AKS selector 31 rejects too-small inband buffer",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 4, 0).ret, kNoSpace);
+      expect("protect OOL buffer PROT_READ for selector 31", mprotect(ool, 0x8000, PROT_READ), 0);
+      expect("AKS selector 31 rejects read-only OOL buffer",
+             call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 0, 0,
+                         reinterpret_cast<uint64_t>(ool), 0x8000)
+                 .ret,
+             kBadArg);
+      expect("restore OOL buffer PROT_READ|PROT_WRITE", mprotect(ool, 0x8000, PROT_READ | PROT_WRITE), 0);
+
+      // 4. Selector 30 (aks_set_configuration) updates shared-arena state visible across
+      //    already-forked processes: fork while config is still zeroed, let the child run
+      //    selector 30, and verify the parent reads all four updated fields via selector 31.
+      const auto set_der = der_d({
+          {"gp", der_i(300)},
+          {"bd", der_i(15)},
+          {"mua", der_i(5)},
+          {"ire", {kTagBool, 1, 0x01}},
+      });
+      memcpy(ool, set_der.data(), set_der.size());
+      int pfd[2];
+      expect("pipe for AKS config cross-process check", pipe(pfd), 0);
+      pid_t child = fork();
+      if (child == 0) {
+        close(pfd[0]);
+        shm::reset_after_fork();
+        auto cr30 = call_method(aks_conn, 30,
+                                {dev_handle, reinterpret_cast<uint64_t>(ool), set_der.size()},
+                                nullptr, 0, 0, 0);
+        ssize_t nw = write(pfd[1], &cr30.ret, sizeof cr30.ret);
+        (void)nw;
+        close(pfd[1]);
+        _exit(0);
+      }
+      close(pfd[1]);
+      int32_t child_ret = -1;
+      ssize_t nr = read(pfd[0], &child_ret, sizeof child_ret);
+      close(pfd[0]);
+      int st = 0;
+      if (child > 0) waitpid(child, &st, 0);
+      expect("AKS selector 30 in child updates shared configuration",
+             child > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+                 nr == static_cast<ssize_t>(sizeof child_ret) && child_ret == 0,
+             1);
+
+      auto r31_updated = call_method(aks_conn, 31, {dev_handle}, nullptr, 0, 128, 0);
+      uint32_t ulen = 0;
+      if (r31_updated.payload.size() >= 4) memcpy(&ulen, r31_updated.payload.data(), 4);
+      int64_t ugp = -1, ubd = -1, umua = -1, ucf = -1;
+      DerView v1, v2, v3, v4;
+      expect("AKS selector 31 in parent observes post-fork child selector 30 update",
+             r31_updated.ret == 0 && 4 + ulen <= r31_updated.payload.size() &&
+                 dict_find({reinterpret_cast<const uint8_t*>(r31_updated.payload.data() + 4), ulen}, "gp", v1) &&
+                 read_int(v1, ugp) && ugp == 300 &&
+                 dict_find({reinterpret_cast<const uint8_t*>(r31_updated.payload.data() + 4), ulen}, "bd", v2) &&
+                 read_int(v2, ubd) && ubd == 15 &&
+                 dict_find({reinterpret_cast<const uint8_t*>(r31_updated.payload.data() + 4), ulen}, "mua", v3) &&
+                 read_int(v3, umua) && umua == 5 &&
+                 dict_find({reinterpret_cast<const uint8_t*>(r31_updated.payload.data() + 4), ulen}, "cf", v4) &&
+                 read_int(v4, ucf) && ucf == static_cast<int64_t>(aks::kConfigFlagInactivityReboot),
+             1);
+
+      // 5. Selector 30 validation and error cases.
+      expect("AKS selector 30 rejects async",
+             call_method(aks_conn, 30,
+                         {dev_handle, reinterpret_cast<uint64_t>(ool), set_der.size()},
+                         nullptr, 0, 0, 0, 0, 0, true)
+                 .ret,
+             kUnsupported);
+      expect("AKS selector 30 rejects wrong scalar count",
+             call_method(aks_conn, 30, {dev_handle, reinterpret_cast<uint64_t>(ool)},
+                         nullptr, 0, 0, 0)
+                 .ret,
+             kBadArg);
+      expect("AKS selector 30 rejects null, non-guest, zero, or oversized buffer",
+             call_method(aks_conn, 30, {dev_handle, 0, 16}, nullptr, 0, 0, 0).ret == kBadArg &&
+                 call_method(aks_conn, 30, {dev_handle, 0x1000ull, 16}, nullptr, 0, 0, 0).ret == kBadArg &&
+                 call_method(aks_conn, 30, {dev_handle, reinterpret_cast<uint64_t>(ool), 0},
+                             nullptr, 0, 0, 0)
+                         .ret == kBadArg &&
+                 call_method(aks_conn, 30,
+                             {dev_handle, reinterpret_cast<uint64_t>(ool), aks::kMaxConfigDerSize + 1},
+                             nullptr, 0, 0, 0)
+                         .ret == kBadArg,
+             1);
+      expect("protect OOL buffer PROT_NONE for selector 30", mprotect(ool, 0x8000, PROT_NONE), 0);
+      expect("AKS selector 30 rejects inaccessible guest buffer",
+             call_method(aks_conn, 30,
+                         {dev_handle, reinterpret_cast<uint64_t>(ool), set_der.size()},
+                         nullptr, 0, 0, 0)
+                 .ret,
+             kBadArg);
+      expect("restore OOL buffer PROT_READ|PROT_WRITE", mprotect(ool, 0x8000, PROT_READ | PROT_WRITE), 0);
+      const uint8_t bad_der[] = {0x31, 0x05, 0x30, 0x03};
+      memcpy(ool, bad_der, sizeof bad_der);
+      expect("AKS selector 30 rejects malformed DER with kReturnDecodeError",
+             call_method(aks_conn, 30,
+                         {dev_handle, reinterpret_cast<uint64_t>(ool), sizeof bad_der},
+                         nullptr, 0, 0, 0)
+                 .ret,
+             kDecodeErr);
+
+      // Restore defaults so subsequent tests see zeroed configuration.
+      const auto reset_der = der_d({
+          {"gp", der_i(0)},
+          {"bd", der_i(0)},
+          {"mua", der_i(0)},
+          {"cf", der_i(0)},
+      });
+      memcpy(ool, reset_der.data(), reset_der.size());
+      expect("AKS selector 30 resets configuration to defaults",
+             call_method(aks_conn, 30,
+                         {dev_handle, reinterpret_cast<uint64_t>(ool), reset_der.size()},
+                         nullptr, 0, 0, 0)
+                 .ret,
+             0);
+      munmap(ool, 0x8000);
+    }
+  }
 }
 
 // The directory main() made for this run: tmpfile() would look for Android's, which the

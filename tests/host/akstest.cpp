@@ -1106,6 +1106,85 @@ int main() {
     std::filesystem::remove_all(scratch_dir, ec);
   }
 
+  // Device configuration (selectors 30 / 31: aks_set_configuration / aks_get_configuration).
+  {
+    Configuration cfg{};
+    std::vector<uint8_t> der;
+    encode_configuration(cfg, der);
+    DerView gp_v, bd_v, mua_v, cf_v;
+    int64_t gp = -99, bd = -99, mua = -99, cf = -99;
+    check(dict_validate({der.data(), der.size()}) &&
+              dict_find({der.data(), der.size()}, "gp", gp_v) && read_int(gp_v, gp) && gp == 0 &&
+              dict_find({der.data(), der.size()}, "bd", bd_v) && read_int(bd_v, bd) && bd == 0 &&
+              dict_find({der.data(), der.size()}, "mua", mua_v) && read_int(mua_v, mua) && mua == 0 &&
+              dict_find({der.data(), der.size()}, "cf", cf_v) && read_int(cf_v, cf) && cf == 0,
+          "default configuration encodes gp=0, bd=0, mua=0, cf=0");
+
+    // Apply grace period + unrecognized credential/policy keys (as MKBDeviceSetGracePeriod sends).
+    const std::vector<uint8_t> dummy_pw = {'d', 'a', 'r', 'w', 'i', 'n'};
+    const auto set1 = make_dict({
+        {"gp", der_num(300)},
+        {"bd", der_num(60)},
+        {"mua", der_num(10)},
+        {"p", der_data(dummy_pw)},
+        {"ire", {kTagBool, 1, 0x01}},  // Security's 0x01 true encoding
+        {"oam", der_bool(true)},       // canonical 0xff true encoding
+    });
+    check(apply_configuration(set1.data(), set1.size(), cfg) == kReturnSuccess &&
+              cfg.grace_period == 300 && cfg.backoff_delay == 60 &&
+              cfg.max_unlock_attempts == 10 &&
+              cfg.config_flags == static_cast<int64_t>(kConfigFlagInactivityReboot | kConfigFlagOnenessAuto),
+          "apply_configuration updates gp/bd/mua/ire/oam and ignores unknown keys");
+
+    encode_configuration(cfg, der);
+    check(dict_find({der.data(), der.size()}, "gp", gp_v) && read_int(gp_v, gp) && gp == 300 &&
+              dict_find({der.data(), der.size()}, "cf", cf_v) && read_int(cf_v, cf) && cf == 0x0a,
+          "encode_configuration reflects updated gp=300 and cf=0x0a");
+
+    // Negative grace period (-1 = Never) and clearing boolean flags.
+    const auto set2 = make_dict({
+        {"gp", der_num(-1)},
+        {"ire", der_bool(false)},
+    });
+    check(apply_configuration(set2.data(), set2.size(), cfg) == kReturnSuccess &&
+              cfg.grace_period == -1 && cfg.backoff_delay == 60 &&
+              cfg.config_flags == static_cast<int64_t>(kConfigFlagOnenessAuto),
+          "apply_configuration supports gp=-1 (Never) and preserves untouched fields");
+
+    // Deterministic interaction when cf and ire/oam appear in the same dict.
+    const auto set3 = make_dict({
+        {"cf", der_num(0x02)},
+        {"ire", der_bool(false)},
+        {"oam", der_bool(true)},
+    });
+    check(apply_configuration(set3.data(), set3.size(), cfg) == kReturnSuccess &&
+              cfg.config_flags == static_cast<int64_t>(kConfigFlagOnenessAuto),
+          "apply_configuration applies ire/oam overrides on top of cf");
+
+    // Error cases must leave cfg completely untouched (atomic).
+    const Configuration saved = cfg;
+    check(apply_configuration(nullptr, 0, cfg) == kReturnBadArgument &&
+              apply_configuration(set1.data(), 0, cfg) == kReturnBadArgument &&
+              apply_configuration(set1.data(), kMaxConfigDerSize + 1, cfg) == kReturnBadArgument,
+          "apply_configuration rejects null, empty, and oversized input");
+
+    const uint8_t bad_der[] = {0x31, 0x05, 0x30, 0x03};
+    check(apply_configuration(bad_der, sizeof bad_der, cfg) == kReturnDecodeError,
+          "apply_configuration rejects truncated DER");
+
+    const auto bad_type = make_dict({{"gp", der_num(5)}, {"ire", der_num(1)}});
+    check(apply_configuration(bad_type.data(), bad_type.size(), cfg) == kReturnDecodeError &&
+              cfg.grace_period == saved.grace_period && cfg.backoff_delay == saved.backoff_delay &&
+              cfg.max_unlock_attempts == saved.max_unlock_attempts &&
+              cfg.config_flags == saved.config_flags,
+          "apply_configuration rejects wrong value type without partial mutation");
+
+    const auto bad_gp = make_dict({{"gp", der_str("300")}});
+    check(apply_configuration(bad_gp.data(), bad_gp.size(), cfg) == kReturnDecodeError &&
+              cfg.grace_period == saved.grace_period,
+          "apply_configuration rejects non-integer gp without mutation");
+  }
+
   if (failures) {
     fprintf(stderr, "akstest: %d failed\n", failures);
     return 1;

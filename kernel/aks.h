@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// AppleKeyStore reference-key (selector 43 / 0x2b) stand-in for a device with no passcode
-// set. Handles DER-encoded ref-key operations (create, encrypt, decrypt, wrap, unwrap,
-// create-and-encrypt, create-and-wrap, delete) while refusing passcode/biometry/user-presence
-// ACL constraints and passcode-only protection classes.
+// AppleKeyStore reference-key (selector 43 / 0x2b) and device configuration (selectors 30/31)
+// stand-in for a device with no passcode set. Handles DER-encoded ref-key operations (create,
+// encrypt, decrypt, wrap, unwrap, create-and-encrypt, create-and-wrap, delete) while refusing
+// passcode/biometry/user-presence ACL constraints and passcode-only protection classes, and
+// stores device configuration fields (grace period, back-off delay, max unlock attempts,
+// config flags) for MobileKeyBag / Lock Screen settings.
 //
 // Interface provenance: selector 43 ("o"/"bc"/"kt"/"kv"/"id"/"rk"/"ed"/"d" DER layout and
 // 32 KiB OOL replies) follows observed iOS 27.2.1 (24B156) libaks / securityd IOKit calls;
-// AKS error codes, key classes, ACL operation keys, and 0x01 boolean encoding follow Apple's
-// open-source Security (SecKeybagSupport.c, SecDbKeychainItemV7.m, SecAccessControl.m,
-// der_boolean.c).
+// selectors 30/31 ("gp"/"bd"/"mua"/"cf"/"ire"/"oam" DER configuration layout) follow observed
+// macOS 27.2.1 MobileKeyBag / libaks IOKit calls; AKS error codes, key classes, ACL operation
+// keys, and 0x01 boolean encoding follow Apple's open-source Security (SecKeybagSupport.c,
+// SecDbKeychainItemV7.m, SecAccessControl.m, der_boolean.c).
 //
 // Separated from kernel/iokit.cpp so the DER codec and policy rules can be unit-tested
 // standalone (tests/host/akstest.cpp).
@@ -990,6 +993,96 @@ inline int32_t ref_key_method(int32_t keybag_handle, const uint8_t* in, size_t i
   if (unsupported_op)
     unsupported_op->assign(reinterpret_cast<const char*>(op_str.data), op_str.len);
   return kReturnUnsupported;
+}
+
+// ---- selectors 30 & 31 (aks_set_configuration / aks_get_configuration) ---------------------
+
+constexpr size_t kMaxConfigDerSize = 32768;
+constexpr uint64_t kConfigFlagInactivityReboot = 0x2;  // "ire" -> InactivityRebootEnabled
+constexpr uint64_t kConfigFlagOnenessAuto = 0x8;       // "oam" -> OnenessAutomaticMode
+
+// Device keybag configuration read by MobileKeyBag (MKBDeviceGetGracePeriod,
+// MKBGetDeviceConfigurations) via selector 31 and updated via selector 30.
+// Zero-initialized for shm::make<>: grace_period=0 (Immediately), backoff_delay=0,
+// max_unlock_attempts=0, config_flags=0.
+struct Configuration {
+  int64_t grace_period = 0;         // "gp"  (seconds; 0 = immediately, -1 = never)
+  int64_t backoff_delay = 0;        // "bd"  (seconds)
+  int64_t max_unlock_attempts = 0;  // "mua" (0 = unlimited)
+  int64_t config_flags = 0;         // "cf"  (bitmask: 0x2 ire, 0x8 oam)
+};
+
+inline void encode_configuration(const Configuration& cfg, std::vector<uint8_t>& out) {
+  out.clear();
+  auto int_entry = [](const char* key, int64_t val) {
+    std::vector<uint8_t> v;
+    write_int(v, val);
+    return make_dict_entry(key, v.data(), v.size());
+  };
+  write_dict(out, {
+                      int_entry("gp", cfg.grace_period),
+                      int_entry("bd", cfg.backoff_delay),
+                      int_entry("mua", cfg.max_unlock_attempts),
+                      int_entry("cf", cfg.config_flags),
+                  });
+}
+
+// Parses a selector-30 DER configuration dictionary and updates `cfg` atomically.
+// Unrecognized keys (such as "acmh", "p", "bk", "epp", "etp", "uuuid") are accepted
+// as valid DER entries; malformed DER or wrong value types leave `cfg` unchanged.
+inline int32_t apply_configuration(const uint8_t* der, size_t der_len, Configuration& cfg) {
+  if (!der || der_len == 0 || der_len > kMaxConfigDerSize) return kReturnBadArgument;
+  Configuration next = cfg;
+  bool has_ire = false, ire_val = false;
+  bool has_oam = false, oam_val = false;
+  bool bad_value = false;
+  const bool valid = dict_walk({der, der_len}, [&](DerView k, DerView v) {
+    if (str_eq(k, "gp")) {
+      if (!read_int(v, next.grace_period)) {
+        bad_value = true;
+        return false;
+      }
+    } else if (str_eq(k, "bd")) {
+      if (!read_int(v, next.backoff_delay)) {
+        bad_value = true;
+        return false;
+      }
+    } else if (str_eq(k, "mua")) {
+      if (!read_int(v, next.max_unlock_attempts)) {
+        bad_value = true;
+        return false;
+      }
+    } else if (str_eq(k, "cf")) {
+      if (!read_int(v, next.config_flags)) {
+        bad_value = true;
+        return false;
+      }
+    } else if (str_eq(k, "ire")) {
+      if (!read_bool(v, ire_val)) {
+        bad_value = true;
+        return false;
+      }
+      has_ire = true;
+    } else if (str_eq(k, "oam")) {
+      if (!read_bool(v, oam_val)) {
+        bad_value = true;
+        return false;
+      }
+      has_oam = true;
+    }
+    return true;
+  });
+  if (!valid || bad_value) return kReturnDecodeError;
+  uint64_t flags = static_cast<uint64_t>(next.config_flags);
+  if (has_ire) {
+    flags = ire_val ? (flags | kConfigFlagInactivityReboot) : (flags & ~kConfigFlagInactivityReboot);
+  }
+  if (has_oam) {
+    flags = oam_val ? (flags | kConfigFlagOnenessAuto) : (flags & ~kConfigFlagOnenessAuto);
+  }
+  next.config_flags = static_cast<int64_t>(flags);
+  cfg = next;
+  return kReturnSuccess;
 }
 
 }  // namespace idroid::aks
