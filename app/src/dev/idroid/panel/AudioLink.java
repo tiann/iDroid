@@ -446,7 +446,42 @@ final class AudioLink {
         }
     }
 
+    /**
+     * Headphones went, and Android is about to play on from the phone's own speaker. iOS sees
+     * one output all along, so it does not pause by itself as an iPhone would: press its key.
+     */
+    private final android.content.BroadcastReceiver noisy = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, android.content.Intent intent) {
+            // Also while a call only mutes iOS: it would play on aloud after the call.
+            if (!playing()) return;
+            File panel = PanelLink.socketPath(app);
+            new Thread(() -> {
+                try {
+                    PanelLink.tap(panel, PanelLink.USAGE_PAUSE);
+                } catch (IOException e) {
+                    Log.w(TAG, "iOS was not paused", e);
+                }
+            }, "audio-noisy").start();
+        }
+    };
+
     private void run() {
+        boolean pauses = app != null && Device.current(app).ios();
+        if (pauses) {
+            android.content.IntentFilter filter = new android.content.IntentFilter(
+                    android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
+            else app.registerReceiver(noisy, filter);
+        }
+        try {
+            relay();
+        } finally {
+            if (pauses) app.unregisterReceiver(noisy);
+        }
+    }
+
+    private void relay() {
         raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
