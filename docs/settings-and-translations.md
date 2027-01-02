@@ -25,6 +25,10 @@ A setting that iOS takes only as it boots also goes into `BootedSettings.now`.
 | Feedback and diagnostics (`support`) | Feedback, share logs, network check, rebuild app icons, repair permissions, developer diagnostics | All devices. Network check, rebuild app icons, repair permissions and app crash reports only on iPhone and iPad |
 | About and updates (`about`) | Version, updates, beta builds, project links, licenses, related projects | All devices |
 
+**Disable Android full-screen gestures** and its volume shortcut belong to **Navigation
+and input**, on iPhone with Android 10 or later. The feature defaults to off and needs root;
+see [its implementation and recovery](android-gesture-blocking.md).
+
 **Desktop on a computer** (Mac) and **Shut down all instances** stay on the first page.
 A page with nothing to show for the running device says so in `available`. It is then left
 out, also where the app was on it as the device changed.

@@ -314,7 +314,9 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   once, so iOS's own rotation is the one animation), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
-  starts at an edge.
+  starts at an edge. The optional [root gesture capture](android-gesture-blocking.md) uses a
+  privileged Android input monitor to hand all edge touches to this view, with per-session
+  status-bar restrictions and a configurable volume-key shortcut to restore Android navigation.
   Android's back is iOS's where iOS has a use for it: a back gesture from the left edge is
   iOS's own back swipe (followed as the finger moves from Android 14, which tells the app of
   the gesture; before that only the middle of the edge, kept from Android, is iOS's), and one

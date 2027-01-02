@@ -147,7 +147,7 @@ internal class GuestQuickActions(private val activity: MainActivity, private val
             }
         }
 
-        private fun actions() = listOf(
+        private fun actions() = listOfNotNull(
             button(R.drawable.nav_home, R.string.tv_home).to(panel::home),
             button(R.drawable.ic_tray_back, R.string.nav_back).to {
                 if (panel.backStart(0f, panel.height / 2f)) panel.backEnd(true)
@@ -160,7 +160,7 @@ internal class GuestQuickActions(private val activity: MainActivity, private val
                     true
                 }
             },
-            activity.isScreenPinned.let { on ->
+            if (GestureBlocker.enabled(activity)) null else activity.isScreenPinned.let { on ->
                 button(R.drawable.nav_pin, if (on) R.string.nav_unpin else R.string.nav_pin, on).to(activity::toggleScreenPin)
             },
         )

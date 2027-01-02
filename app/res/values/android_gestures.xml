@@ -1,0 +1,21 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="android_gestures_title">Disable Android full-screen gestures</string>
+    <string name="android_gestures_detail">Requires root; send edge swipes to iOS.</string>
+    <string name="android_gestures_conflict">Turn off gesture capture to change these.</string>
+    <string name="android_gestures_shortcut">Volume shortcut</string>
+    <string name="android_gestures_up">Volume up</string>
+    <string name="android_gestures_down">Volume down</string>
+    <string name="android_gestures_count">Number of short presses</string>
+    <string name="android_gestures_count_value">%1$d</string>
+    <string name="android_gestures_count_hint">Enter %1$d–%2$d presses.</string>
+    <string name="android_gestures_shortcut_detail">Tap quickly to toggle; hold to adjust volume.</string>
+    <string name="android_gestures_screenshot">Screenshots: Power + Volume down; ROMs may differ.</string>
+    <string name="android_gestures_root_required">Root access required.</string>
+    <string name="android_gestures_failed">Capture failed; Android navigation restored.</string>
+    <string name="android_gestures_restore_progress">Press %1$d more times to restore Android gesture navigation.</string>
+    <string name="android_gestures_block_progress">Press %1$d more times to disable Android gesture navigation.</string>
+    <string name="android_gestures_restored">Android gesture navigation restored.</string>
+    <string name="android_gestures_blocking">Disabling Android gesture navigation…</string>
+    <string name="android_gestures_blocked">Android gesture navigation disabled.</string>
+</resources>

@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -95,6 +96,10 @@ public class MainActivity extends Activity {
     private volatile boolean linkDecided;  // this link's answer to whose volume is newer is in
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
+    private GestureBlocker gestureBlocker;
+    private GestureSystemBars gestureSystemBars;
+    private GestureTouchDispatcher capturedInput;
+    private GestureTouchStream capturedStream;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
@@ -623,6 +628,19 @@ public class MainActivity extends Activity {
             root.addView(performance, overlayParams);
         }
         setContentView(root);
+        if (phone && Build.VERSION.SDK_INT >= 29) {
+            gestureSystemBars = new GestureSystemBars(getWindow());
+            capturedInput = new GestureTouchDispatcher(findViewById(android.R.id.content), panel);
+            capturedStream = new GestureTouchStream(this::capturedTouch);
+            gestureBlocker = new GestureBlocker(this, () -> {
+                capturedStream.cancel();
+                capturedInput.cancel();
+                panel.cancelTouches();
+                gestureSystemBars.setBlocked(androidGesturesBlocked());
+                applyImmersiveMode();
+                panel.refreshGestureExclusion();
+            }, capturedStream::monitor, capturedStream::monitorUnavailable);
+        }
         if (device.iphone() && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -844,6 +862,7 @@ public class MainActivity extends Activity {
                     private boolean fromEdge;     // a gesture from an edge owned by iOS (taken or not)
                     private boolean swiped;       // by a finger from an edge: no key's Back
                     private boolean homeGesture;  // right-edge swipe mapped to iOS's bottom-edge Home swipe
+                    private boolean capturedGesture;
 
                     @Override
                     public void onBackStarted(BackEvent e) {
@@ -852,6 +871,11 @@ public class MainActivity extends Activity {
                         boolean right = swipeEdge == BackEvent.EDGE_RIGHT;
                         // A key's Back names an edge too, but no finger (0 or NaN).
                         swiped = (left || right) && (e.getTouchX() > 0f || e.getTouchY() > 0f);
+                        capturedGesture = swiped && androidGesturesBlocked();
+                        if (androidGesturesBlocked()) {
+                            following = fromEdge = homeGesture = false;
+                            return;
+                        }
                         boolean rightForIos = right && rightEdgeForwardsToIos(MainActivity.this);
                         boolean rightForHome = right && !rightForIos && Device.current(MainActivity.this).ios();
                         fromEdge = !mac && !vision && (left || rightForIos || rightForHome);
@@ -867,7 +891,7 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (!following) return;
+                        if (!following || androidGesturesBlocked()) return;
                         float[] at = inPanel(e);
                         if (homeGesture) {
                             boolean hasTouch = e.getTouchX() != 0f || e.getTouchY() != 0f;
@@ -879,14 +903,18 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onBackCancelled() {
-                        if (following) panel.backEnd(false);
+                        if (following && !androidGesturesBlocked()) panel.backEnd(false);
+                        capturedGesture = false;
                         following = fromEdge = homeGesture = swiped = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
                         boolean wasFollowing = following, wasFromEdge = fromEdge, wasSwiped = swiped;
+                        boolean wasCaptured = capturedGesture || (wasSwiped && androidGesturesBlocked());
+                        capturedGesture = false;
                         following = fromEdge = homeGesture = swiped = false;
+                        if (wasCaptured) return;
                         if (wasFollowing) panel.backEnd(true);
                         // An edge swipe meant for iOS that iOS did not take is no Home either.
                         else if (!wasSwiped && macControls != null && macControls.commandDelete()) return;
@@ -981,6 +1009,7 @@ public class MainActivity extends Activity {
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);
+                if (gestureBlocker != null) gestureBlocker.volumeKey(e);
                 return true;
             // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
             case KeyEvent.KEYCODE_HEADSETHOOK:
@@ -1005,7 +1034,21 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        // Either channel can be canceled when Android or a ROM redirects the gesture. Merge
+        // their surviving copies once, bypassing DecorView's own system-gesture interception.
+        if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(e.getSource())) {
+            boolean monitorExpected = gestureBlocker.windowDown(e);
+            if (androidGesturesBlocked()) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) onUserInteraction();
+                capturedStream.window(e, monitorExpected);
+                return true;
+            }
+        }
+        return dispatchGuestTouch(e);
+    }
+
+    private boolean dispatchGuestTouch(MotionEvent e) {
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
         else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
@@ -1053,6 +1096,8 @@ public class MainActivity extends Activity {
     }
 
     private void inputFocus(boolean focused) {
+        if (gestureBlocker != null) gestureBlocker.focus(focused && resumed && hasWindowFocus()
+                && !isInMultiWindowMode() && !isInPictureInPictureMode());
         syncKeyCapture();
         if (watch || mac || link == null) return;
         if (tv && panel != null) panel.tvInputFocus(focused);
@@ -1087,11 +1132,13 @@ public class MainActivity extends Activity {
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
         return Device.current(c).iphone()
-                && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
+                && (GestureBlocker.blocking()
+                    || !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true));
     }
 
     private boolean wantsScreenPin() {
         return Device.current(this).iphone()
+                && !GestureBlocker.enabled(this)
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
     }
 
@@ -1133,6 +1180,11 @@ public class MainActivity extends Activity {
             unpinIfPinned();
             return;
         }
+        if (GestureBlocker.enabled(this)) {
+            android.widget.Toast.makeText(this, R.string.android_gestures_conflict,
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
         try {
             startLockTask();
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
@@ -1150,7 +1202,7 @@ public class MainActivity extends Activity {
      * at most, plus 4: a touch on the picture's own edge is iOS's, one in the strip Android's.
      */
     private boolean leavesRoomAtTop() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
+        return !androidGesturesBlocked() && Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STATUS_ROOM, false);
     }
 
@@ -1159,7 +1211,7 @@ public class MainActivity extends Activity {
      * while keeping Android's navigation bar hidden (API 30+, phone, off by default).
      */
     private boolean leavesRoomAtBottom() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
+        return !androidGesturesBlocked() && Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
                 && !keepsNavigationBar()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BOTTOM_ROOM, false);
     }
@@ -1170,8 +1222,20 @@ public class MainActivity extends Activity {
      * reveal Android's bar instead (three-button navigation, or gestures on some devices).
      */
     private boolean keepsNavigationBar() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
+        return !androidGesturesBlocked() && Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
+    }
+
+    private boolean androidGesturesBlocked() {
+        return gestureBlocker != null && gestureBlocker.isBlocked();
+    }
+
+    private void capturedTouch(MotionEvent event) {
+        if (gestureSystemBars != null && (event.getActionMasked() == MotionEvent.ACTION_DOWN
+                || event.getActionMasked() == MotionEvent.ACTION_UP)) gestureSystemBars.keepHidden();
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) touchTaken = false;
+        else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) touchTaken = true;
+        capturedInput.dispatch(event);
     }
 
     /** The panel in a container padded by the navigation bar or gesture room strips. */
@@ -1214,7 +1278,10 @@ public class MainActivity extends Activity {
     private void installImmersiveInsetsListener() {
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((v, insets) -> {
-            if (hasWindowFocus() && !isInMultiWindowMode()
+            if (androidGesturesBlocked()) {
+                v.removeCallbacks(reapplyImmersive);
+                gestureSystemBars.keepHidden();
+            } else if (hasWindowFocus() && !isInMultiWindowMode()
                     && (insets.isVisible(WindowInsets.Type.statusBars())
                         || (!keepsNavigationBar() && insets.isVisible(WindowInsets.Type.navigationBars())))
                     && !insets.isVisible(WindowInsets.Type.ime())) {
@@ -1251,10 +1318,14 @@ public class MainActivity extends Activity {
     private void applyImmersiveApi30() {
         WindowInsetsController c = getWindow().getInsetsController();
         if (c == null) return;
-        c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         int hide = hiddenBars();
-        c.hide(hide);
-        if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
+        if (androidGesturesBlocked()) {
+            gestureSystemBars.keepHidden();
+        } else {
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(hide);
+            if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
+        }
         boolean room = leavesRoomAtTop();
         boolean bottomRoom = leavesRoomAtBottom();
         if (hide != shownBarsApplied || room != topRoomApplied || bottomRoom != bottomRoomApplied) {  // a setting changed: the padding follows
@@ -1507,6 +1578,8 @@ public class MainActivity extends Activity {
     @Override
     public void onMultiWindowModeChanged(boolean multi, Configuration config) {
         super.onMultiWindowModeChanged(multi, config);
+        if (gestureBlocker != null)
+            gestureBlocker.focus(resumed && hasWindowFocus() && !multi && !isInPictureInPictureMode());
         desktopArrived();
         if (panel != null) panel.windowModeChanged();
     }
@@ -2239,6 +2312,10 @@ public class MainActivity extends Activity {
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
+        if (gestureBlocker != null) { gestureBlocker.stop(); gestureBlocker = null; }
+        if (capturedStream != null) { capturedStream.cancel(); capturedStream = null; }
+        if (capturedInput != null) { capturedInput.cancel(); capturedInput = null; }
+        if (gestureSystemBars != null) { gestureSystemBars.setBlocked(false); gestureSystemBars = null; }
         if (panel != null) panel.cancelGuestLock();
         if (linkRetiring) stopLink();
         if (phone) getSharedPreferences("panel", MODE_PRIVATE)

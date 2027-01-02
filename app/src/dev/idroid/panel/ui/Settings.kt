@@ -60,7 +60,8 @@ class Tile(val sign: Signs, val color: Color)
 
 /** On or off. */
 class SwitchItem(
-    override val title: String, val on: Boolean, override val keywords: String = "", val onChange: (Boolean) -> Unit,
+    override val title: String, val on: Boolean, override val keywords: String = "",
+    val enabled: Boolean = true, val onChange: (Boolean) -> Unit,
 ) : Item
 
 /**
@@ -179,7 +180,8 @@ private fun Pointed(wanted: Boolean, row: @Composable () -> Unit) {
 @Composable
 private fun SwitchRow(item: SwitchItem) = Row(
     Modifier.fillMaxWidth().heightIn(min = 52.dp)
-        .toggleable(item.on, role = Role.Switch, onValueChange = item.onChange)
+        .toggleable(item.on, enabled = item.enabled, role = Role.Switch, onValueChange = item.onChange)
+        .alpha(if (item.enabled) 1f else .5f)
         .padding(horizontal = 16.dp, vertical = 10.dp),
     horizontalArrangement = Arrangement.spacedBy(12.dp),
     verticalAlignment = Alignment.CenterVertically,

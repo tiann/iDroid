@@ -150,6 +150,7 @@ jobs:
               app/src/dev/idroid/panel/Gpu.java|app/src/dev/idroid/panel/NetworkLink.java|app/src/dev/idroid/panel/PanelView.java|\
               app/src/dev/idroid/panel/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
               app/src/dev/idroid/panel/MainActivity.java|\
+              app/src/dev/idroid/panel/Gesture*.java|\
               app/src/dev/idroid/panel/SendToAndroid.java|\
               tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
                 host_py=true ;;
@@ -258,6 +259,8 @@ jobs:
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
             app/src/dev/idroid/panel/PanelOutput.java tests/host/PanelOutputTest.java \
             app/src/dev/idroid/panel/VolumeKeys.java tests/android/VolumeKeysTest.java \
+            app/src/dev/idroid/panel/GestureToggleKeys.java tests/android/GestureToggleKeysTest.java \
+            app/src/dev/idroid/panel/GestureBlockProtocol.java tests/android/GestureBlockProtocolTest.java \
             app/src/dev/idroid/panel/VolumeSync.java tests/android/VolumeSyncTest.java \
             app/src/dev/idroid/panel/RimTouch.java tests/android/RimTouchTest.java \
             app/src/dev/idroid/panel/TouchSlots.java tests/android/TouchSlotsTest.java \
@@ -298,7 +301,7 @@ jobs:
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      GamepadRumbleTest GamepadTouchTest \
                      InstallJobsTest IpaPathContainmentTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
-                     VolumeKeysTest VolumeSyncTest RimTouchTest TouchSlotsTest VisionPointerTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
+                     VolumeKeysTest GestureToggleKeysTest GestureBlockProtocolTest VolumeSyncTest RimTouchTest TouchSlotsTest VisionPointerTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \
                      CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \

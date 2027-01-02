@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run MainActivity's screen pinning methods against an Android that refuses to pin."""
+"""Exercise pinning refusals and conflicts with root gesture capture."""
 
 from pathlib import Path
 import re
@@ -24,18 +24,22 @@ def method(signature: str) -> str:
 HARNESS = """
 public class Pin {
     static final int LOCK_TASK_MODE_NONE = 0;
-    boolean resumed = true, pinAttemptedThisVisit;
-    int asked, toasts;
+    boolean resumed = true, pinAttemptedThisVisit, gestureCapture, pinned;
+    int asked, unpinned;
+    final java.util.List<String> toasts = new java.util.ArrayList<>();
     RuntimeException refusal;
+    static class GestureBlocker {
+        static boolean enabled(Pin activity) { return activity.gestureCapture; }
+    }
     boolean hasWindowFocus() { return true; }
     boolean isFinishing() { return false; }
     boolean isInPictureInPictureMode() { return false; }
     boolean wantsScreenPin() { return true; }
-    boolean isScreenPinned() { return false; }
-    void unpinIfPinned() {}
+    boolean isScreenPinned() { return pinned; }
+    void unpinIfPinned() { ++unpinned; pinned = false; }
     void startLockTask() { ++asked; if (refusal != null) throw refusal; }
     static void log(String text, Throwable e) {}
-    void toast() { ++toasts; }
+    void toast(String message) { toasts.add(message); }
     METHODS
     static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
     public static void main(String[] args) {
@@ -53,8 +57,23 @@ public class Pin {
             p.maybePinScreen();
             check(p.asked == 1, "asked once a visit");
             p.toggleScreenPin();
-            check(p.asked == 2 && p.toasts == 1, "the button says it cannot");
+            check(p.asked == 2 && p.toasts.size() == 1, "the button says it cannot");
+            check(p.toasts.get(0).equals("nav_pin_unavailable"), "pin refusal message");
         }
+        Pin p = new Pin();
+        p.gestureCapture = true;
+        p.toggleScreenPin();
+        check(p.asked == 0 && p.toasts.size() == 1, "capture prevents a pin request");
+        check(p.toasts.get(0).equals("android_gestures_conflict"), "capture conflict message");
+
+        p.pinned = true;
+        p.toggleScreenPin();
+        check(!p.pinned && p.unpinned == 1, "capture still allows unpinning");
+        check(p.asked == 0 && p.toasts.size() == 1, "unpinning does not request or warn");
+
+        p.gestureCapture = false;
+        p.toggleScreenPin();
+        check(p.asked == 1 && p.toasts.size() == 1, "pinning resumes without capture");
     }
 }
 """
@@ -64,9 +83,11 @@ class ScreenPin(unittest.TestCase):
     def test_refusal_does_not_end_the_app(self) -> None:
         body = method("private void maybePinScreen()") + "\n" + method("void toggleScreenPin()")
         body = body.replace("android.util.Log.w(\"iDroid\", ", "log(")
-        body, shown = re.subn(r"android\.widget\.Toast\.makeText\(.*?\)\.show\(\);", "toast();", body,
-                              flags=re.S)
-        self.assertEqual(shown, 1)
+        body = re.sub(
+            r"android\.widget\.Toast\.makeText\(this, R\.string\.(\w+),\s*"
+            r"android\.widget\.Toast\.LENGTH_(?:SHORT|LONG)\)\.show\(\);",
+            r'toast("\1");', body)
+        self.assertNotIn("android.widget.Toast", body)
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "Pin.java"
             source.write_text(HARNESS.replace("METHODS", body))

@@ -1,0 +1,21 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="android_gestures_title">禁止Android全面屏手势</string>
+    <string name="android_gestures_detail">需 root，手势交给 iOS</string>
+    <string name="android_gestures_conflict">请先关闭手势接管</string>
+    <string name="android_gestures_shortcut">音量键快捷方式</string>
+    <string name="android_gestures_up">单独短按音量＋</string>
+    <string name="android_gestures_down">单独短按音量－</string>
+    <string name="android_gestures_count">连续短按次数</string>
+    <string name="android_gestures_count_value">%1$d 次</string>
+    <string name="android_gestures_count_hint">请输入 %1$d–%2$d 次</string>
+    <string name="android_gestures_shortcut_detail">快按切换，长按仍调音量</string>
+    <string name="android_gestures_screenshot">截图电源＋音量－，ROM或不同</string>
+    <string name="android_gestures_root_required">需要 root 权限</string>
+    <string name="android_gestures_failed">接管失败，已恢复安卓导航</string>
+    <string name="android_gestures_restore_progress">再按 %1$d 次恢复安卓手势</string>
+    <string name="android_gestures_block_progress">再按 %1$d 次禁用安卓手势</string>
+    <string name="android_gestures_restored">已恢复安卓手势导航</string>
+    <string name="android_gestures_blocking">正在禁用安卓手势导航…</string>
+    <string name="android_gestures_blocked">已禁用安卓手势导航</string>
+</resources>
