@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Wed, 30 Dec 2026 03:37:38 +0000
+Subject: [PATCH] Runtime: retry a pool buffer after freeing idle memory
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A copied Shared heap can require another pool allocation. Vulkan may
+report ERROR_OUT_OF_DEVICE_MEMORY at vkCreateBuffer before reaching
+vkAllocateMemory. That first error previously escaped the pool’s
+normal recovery and left the region without its heap.
+
+Use the same recovery pass at the buffer creation step. Retry once
+only if a pool free actually completed, preserving the original
+allocation size, flags, reserve and replay rules. Count this call
+separately from a retry of the later allocation.
+
+Exercise a 2 MiB Shared request with a full reserve and an injected
+vkCreateBuffer failure. Check the original error when nothing can
+be freed and a successful retry when an idle allocation is freed.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |  7 +--
+ crates/metal2vulkan-runtime/src/memory.rs     | 26 ++++++++---
+ .../src/tests/allocation_retries.rs           | 45 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/stands.rs  |  2 +
+ 4 files changed, 72 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 7a06cc49f5f1d792732ba4e3be5d2fc442ec561b..387ca39decb49e129bdee9b41441eacae9a656d8 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -3900,10 +3900,11 @@ counted! {
+     /// maps, out of host memory too) or reached the device's `maxMemoryAllocationCount`
+     /// ([`Limit::MemoryAllocations`](crate::Limit::MemoryAllocations)), and that were made in that
+     /// type once more after a free of the pool's idle allocations whose work had completed gave
+-    /// memory back: one each, whether the second call went or failed too. Metal counts none.
++    /// memory back. A pool buffer creation retried before memory allocation counts separately.
++    /// One per retried call, whether the retry went or failed too. Metal counts none.
+     allocation_retries: u64 = AllocationRetries,
+-    /// Of [`allocation_retries`](Self::allocation_retries), those whose second call made the
+-    /// allocation: no spill and no error. Metal counts none.
++    /// Of [`allocation_retries`](Self::allocation_retries), those whose second call succeeded.
++    /// Metal counts none.
+     allocation_retries_made: u64 = AllocationRetriesMade,
+     /// The parameter ring's blocks, those of long `set_bytes` data and the zero source that were
+     /// made in the Shared memory type, because the ring's own type was out of device memory: the
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index b52e0803d7281602b81f6d8ae3fc73820917935c..df18ba404f375c10f6ac415e88e1b367d320ad1e 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -5077,7 +5077,7 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
+         })
+ }
+ 
+-/// `call`, one `vkAllocateMemory` of memory that `class` says is the device's or the host's, made
++/// `call`, one `vkAllocateMemory` or a pool allocation's `vkCreateBuffer` for `class`, made
+ /// once more where it fails for want of memory (out of device memory, a Shared allocation's out of
+ /// host memory too, the device's count of allocations reached, or the consumer's host-memory limit
+ /// refused it) and a free of the pool's gives some back. The pool's idle
+@@ -5330,10 +5330,26 @@ fn make_allocation(
+     if export_dmabuf {
+         info = info.push_next(&mut external_buf);
+     }
+-    // SAFETY: the device is live, and the create info valid: `len` is at most its
+-    // `maxBufferSize`.
+-    let buffer =
+-        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
++    let create_buffer = || {
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        if class == MemoryClass::Shared
++            && core
++                .stands
++                .fail_shared_buffer
++                .swap(false, Ordering::Relaxed)
++        {
++            return Err(Error::Vulkan {
++                call: "vkCreateBuffer",
++                result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
++            });
++        }
++        // SAFETY: the device is live, and the create info valid: `len` is at most its
++        // `maxBufferSize`.
++        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))
++    };
++    // A driver can run out of memory before vkAllocateMemory. Use the same
++    // recovery pass here, while the pool is unlocked and no buffer is live.
++    let buffer = allocate_retried(core, class, create_buffer)?;
+     // SAFETY: the buffer is the device's.
+     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+     let mut flags = payload_flags();
+diff --git a/crates/metal2vulkan-runtime/src/tests/allocation_retries.rs b/crates/metal2vulkan-runtime/src/tests/allocation_retries.rs
+index 3260737fedbac3495c55d7b07dd381bddbf3b9e9..5ceef8e1f986abe515bb3d363601bee24b669b0f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/allocation_retries.rs
++++ b/crates/metal2vulkan-runtime/src/tests/allocation_retries.rs
+@@ -313,6 +313,51 @@ fn a_shared_allocation_out_of_memory_frees_an_idle_one_and_goes_on_its_retry() {
+     });
+ }
+ 
++/// A Shared pool buffer can run out of device memory at vkCreateBuffer, before
++/// vkAllocateMemory. A retry needs an actual free, as for the allocation itself.
++#[test]
++fn shared_pool_buffer_creation_retries_only_after_a_free() {
++    each_device(|name, _, device| {
++        let core = device.core();
++        let _stocked = stocked(core);
++        let class = MemoryClass::Shared;
++        let unit = class.block_len();
++        let occupied = device
++            .take_block(class, unit)
++            .expect("fill the Shared reserve");
++        let before = device.counters().metrics();
++        core.stands.fail_shared_buffer.store(true, Relaxed);
++        assert!(matches!(
++            device.take_block(class, 2 << 20),
++            Err(Error::Vulkan {
++                call: "vkCreateBuffer",
++                result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
++            })
++        ));
++        assert_eq!(counted(&device, &before), (0, 0, 0), "{name}: nothing idle");
++
++        // An idle long allocation cannot serve this smaller request, but can be freed.
++        let allocation = idle(name, &device, class, 2 * unit);
++        let before = device.counters().metrics();
++        core.stands.fail_shared_buffer.store(true, Relaxed);
++        let block = device
++            .take_block(class, 2 << 20)
++            .expect("a Shared heap after the free");
++        assert!(block.contents.is_some(), "{name}: the block is mapped");
++        assert!(
++            !holds(&device, class, allocation),
++            "{name}: the idle allocation freed"
++        );
++        assert_eq!(
++            counted(&device, &before),
++            (1, 1, 1),
++            "{name}: a single retry"
++        );
++        release(name, &device, block);
++        release(name, &device, occupied);
++    });
++}
++
+ /// (d) A fill of Shared takes of two units while every call of the Shared type fails: the first
+ /// lands in an idle allocation of its length, and the next, which no free range fits, ends the
+ /// fill with the allocation's error, retried at most once and never made, though an idle
+diff --git a/crates/metal2vulkan-runtime/src/tests/stands.rs b/crates/metal2vulkan-runtime/src/tests/stands.rs
+index c81c7f3e51980496efc450d487d8a1d785908e4d..5e5c6694971b17763e2127fbd621dd7ac7eff68d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/stands.rs
++++ b/crates/metal2vulkan-runtime/src/tests/stands.rs
+@@ -20,6 +20,8 @@ pub(crate) struct Stands {
+     /// How many more Shared allocations of the Shared type fail as out of host memory, before the
+     /// driver is called.
+     pub(crate) fail_shared: AtomicU32,
++    /// Whether the next vkCreateBuffer for a Shared pool allocation runs out of device memory.
++    pub(crate) fail_shared_buffer: AtomicBool,
+     /// How many more makes of a buffer on memory of its own (`crate::own_buffer::OwnBuffer::make`)
+     /// fail out of device memory, before the driver is called, by what it is for
+     /// (`OwnKind::place`).

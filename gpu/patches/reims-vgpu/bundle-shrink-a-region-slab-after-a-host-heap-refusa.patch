@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Wed, 30 Dec 2026 03:30:38 +0000
+Subject: [PATCH] bundle: shrink a region slab after a host heap refusal
+
+When a Shared buffer needs a new slab, its region block can fit
+but the host can run out of memory making the GPU heap over it.
+A 0xd5374-byte index buffer takes a 2 MiB slab for growth, even
+though it only needs a 0xd8000-byte heap. Returning nil immediately
+leaves Rive without the buffer it writes during renderer setup.
+
+Distinguish an explicit host refusal from a failed submit. Release
+the refused heap and region block, then try the smallest fitting
+heap once. Keep the original behavior for failures to submit,
+dedicated buffers, and the pool. Exercise the real serializer and
+check that both successful and unsuccessful retries release their
+blocks.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ guest/bundle/src/RgfxSlabs.cpp    | 33 ++++++++++--------
+ guest/bundle/src/RgfxSlabs.hpp    | 13 +++----
+ guest/bundle/tests/slab_tests.cpp | 58 +++++++++++++++++++++++++++++--
+ 3 files changed, 81 insertions(+), 23 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxSlabs.cpp b/guest/bundle/src/RgfxSlabs.cpp
+index 2f8bcaf061364a0cee84ac394647435c84b84951..00b1af3c06f7098932f1c236261682bfad31aa69 100644
+--- a/guest/bundle/src/RgfxSlabs.cpp
++++ b/guest/bundle/src/RgfxSlabs.cpp
+@@ -127,8 +127,11 @@ bool RgfxRegionSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap
+ 		created = m_serializer.createHeapOverHostMemoryAtHostAddress(memory.size, options,
+ 		                                                             kHeapTypePlacement,
+ 		                                                             memory.regionOffset);
+-	if (created.obj_id == 0 && created.status != RGFX_STATUS_REFUSED &&
+-	    !m_serializer.pagesLater())
++	if (created.status == RGFX_STATUS_REFUSED) {
++		out->hostRefused = true;
++		return false;
++	}
++	if (created.obj_id == 0 && !m_serializer.pagesLater())
+ 		created = m_serializer.createHeapOverHostMemory(memory.size, options, kHeapTypePlacement,
+ 		                                                memory.regionOffset);
+ 	if (created.obj_id == 0 || m_serializer.refused(created))
+@@ -398,16 +401,18 @@ RgfxSlabs::Class &RgfxSlabs::classOf(uint32_t options)
+ }
+ 
+ RgfxSlabs::Slab *RgfxSlabs::makeSlab(uint64_t size, uint32_t options, bool dedicated,
+-                                     bool *refused)
++                                     Retry *retry)
+ {
+ 	RgfxSlabSource::Memory memory;
+-	if (!m_source.takeFor(options, size, &memory))
++	if (!m_source.takeFor(options, size, &memory)) {
++		*retry = Retry::Reclaim;
+ 		return nullptr;
++	}
+ 	RgfxSlabSource::Heap heap;
+ 	if (m_source.heaped(options) &&
+ 	    !m_source.makeHeap(memory, options & ~RgfxSlabSource::kWriteOnly, &heap)) {
+ 		m_source.give(memory);
+-		*refused = true; // the device never got the heap: no smaller slab gets one either
++		*retry = heap.hostRefused ? Retry::Minimum : Retry::None;
+ 		return nullptr;
+ 	}
+ 	Slab *slab = new Slab;
+@@ -520,28 +525,28 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
+ 		// with no heap or a buffer past its longest block), there is none (THE SOURCE).
+ 		const uint64_t least = roundUp(size, unit);
+ 		uint64_t ask = dedicated ? least : want;
+-		bool refused = false;
++		Retry retry = Retry::None;
+ 		auto ofSource = [&]() -> Slab * {
+ 			if (!m_source.serves(options, ask, dedicated)) {
+-				refused = true; // no smaller slab is served either
++				retry = Retry::None; // no smaller slab is served either
+ 				return nullptr;
+ 			}
+-			return makeSlab(ask, options, dedicated, &refused);
++			return makeSlab(ask, options, dedicated, &retry);
+ 		};
+ 		Slab *made = ofSource();
+ 		// The process's own room given back (reclaim) and the slab asked again, and again after each
+ 		// later round that gave some back: a round waits only for the slabs on their way back as
+ 		// it began, and those let go while it waited, which a background thread behind on its
+ 		// drops leaves doomed with their memory out of the source, go in the next.
+-		for (bool again = false; made == nullptr && !refused; again = true) {
++		for (bool again = false; made == nullptr && retry == Retry::Reclaim; again = true) {
+ 			if (!reclaim() && again)
+ 				break;
+ 			made = ofSource();
+ 		}
+-		bool halved = false;
+-		while (made == nullptr && !refused && !dedicated && ask > least) {
+-			ask = std::max(roundUp(ask / 2, unit), least);
+-			halved = true;
++		// A region block can fit even when its GPU heap does not. On an explicit host
++		// refusal, give up all growth headroom in one step. Never retry a lost submit.
++		while (made == nullptr && retry != Retry::None && ask > least) {
++			ask = retry == Retry::Minimum ? least : std::max(roundUp(ask / 2, unit), least);
+ 			made = ofSource();
+ 		}
+ 		if (made == nullptr)
+@@ -566,7 +571,7 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
+ 			cls.slabs.push_back(made);
+ 			if (made->free.bytes != 0)
+ 				cls.open.insert(made);
+-			if (!halved)
++			if (ask == want)
+ 				cls.nextSize = std::min(want * 2, slabMax);
+ 		}
+ 		in = made;
+diff --git a/guest/bundle/src/RgfxSlabs.hpp b/guest/bundle/src/RgfxSlabs.hpp
+index aed9fabc5342eb3395dc06a2ee90f636c8e60801..168d3285dc6c35ae5ef2500f824ac98a2d98a29c 100644
+--- a/guest/bundle/src/RgfxSlabs.hpp
++++ b/guest/bundle/src/RgfxSlabs.hpp
+@@ -102,8 +102,9 @@
+  * takes refused in 1 of 1,000 runs under Rosetta beside 16 busy loops on the M3 Max's 16 CPUs, and
+  * in 6 of 3,828 beside 48 busy loops and 8 dd copies, the source refusing with 240 to 253 MiB of
+  * its 256 MiB taken while 26 to 52 slabs let go were not yet back in it. (Where the kext's block
+- * source places blocks, WindowServer's asks may take its reserve.) A slab whose heap the device
+- * never got (the kext's submit refused it) is nil at once.
++ * source places blocks, WindowServer's asks may take its reserve.) Where the host refused a region
++ * slab's heap, try only the buffer's rounded size if smaller. Where the device never got the
++ * heap (the kext's submit refused it), the buffer is nil at once.
+  *
+  * Thread-safe: Metal creates and frees buffers on the app's threads. Our own C++, free of
+  * Metal's headers, so the serialiser tests build it as the bundle does.
+@@ -146,6 +147,7 @@ public:
+ 		uint64_t objId = 0;
+ 		uint64_t gpuAddress = 0;
+ 		bool ownsAddress = true; // the process picked its address, which goes back at its drop
++		bool hostRefused = false; // on failure only: a reply explicitly refused this heap
+ 	};
+ 
+ 	/// A buffer made in a slab: its object id, GPU address, and whether its create picked that
+@@ -534,10 +536,9 @@ private:
+ 		unsigned empty = 0;
+ 	};
+ 
+-	/// A new slab of `size` bytes for buffers of `options`; null where the source gave none, with
+-	/// `*refused` set where it gave the memory but the device never got its heap. Called without
+-	/// the lock.
+-	Slab *makeSlab(uint64_t size, uint32_t options, bool dedicated, bool *refused);
++	/// On failure, reclaim source memory, try just the rounded buffer size, or stop.
++	enum class Retry { Reclaim, Minimum, None };
++	Slab *makeSlab(uint64_t size, uint32_t options, bool dedicated, Retry *retry);
+ 	/// Takes `size` bytes of `slab` at its first fit, zeroing past `keep` what was dirty: the
+ 	/// pieces to zero go in `*zero`. Caller holds the lock.
+ 	bool takeIn(Slab *slab, uint64_t size, uint64_t keep,
+diff --git a/guest/bundle/tests/slab_tests.cpp b/guest/bundle/tests/slab_tests.cpp
+index d1ab4c46728f2ab4f394514dc300f5880d75f837..c85d9f79577d4bbca82af36138c092ea082bb08b 100644
+--- a/guest/bundle/tests/slab_tests.cpp
++++ b/guest/bundle/tests/slab_tests.cpp
+@@ -953,6 +953,7 @@ struct HostAddresses {
+ 	uint64_t step = 64ull << 20;
+ 	bool answers = true;
+ 	bool refuses = false;
++	size_t refuseAt = 0; // one-based request number to refuse, or zero for none
+ 	std::vector<uint64_t> asked;
+ 	static bool ask(void *context, const void *message, uint32_t size, void *reply,
+ 	                uint32_t capacity, uint32_t *reply_size)
+@@ -965,7 +966,7 @@ struct HostAddresses {
+ 		self->asked.push_back(m.obj_id);
+ 		if (!self->answers)
+ 			return false;
+-		if (self->refuses) {
++		if (self->refuses || self->asked.size() == self->refuseAt) {
+ 			RgfxPagesAnswer refused = {};
+ 			refused.header = {RGFX_EVT_COMPLETE, sizeof(refused), 0};
+ 			refused.status = RGFX_STATUS_REFUSED;
+@@ -1018,7 +1019,7 @@ void test_region_slab_source_at_the_host_s_address_later()
+ 	host.answers = false;
+ 	RgfxSlabs::Range none;
+ 	CHECK(!slabs.take(0x1000, kShared, 0, &none));
+-	CHECK(!host.asked.empty());
++	CHECK(host.asked.size() == 1);
+ 	while (ring.next(&h, &bytes)) {
+ 	}
+ 	host.answers = true;
+@@ -1140,7 +1141,7 @@ void test_region_slab_source_at_the_host_s_address()
+ 		}
+ 		refusedDestroys += h.type == RGFX_CMD_OBJECT_DESTROY;
+ 	}
+-	CHECK(refusedHeaps != 0 && refusedDestroys == refusedHeaps);
++	CHECK(refusedHeaps == 1 && refusedDestroys == refusedHeaps);
+ 	CHECK(host.asked.size() == 3 + static_cast<size_t>(refusedHeaps));
+ 	host.refuses = false;
+ 
+@@ -1223,6 +1224,56 @@ struct Kext {
+ 	}
+ };
+ 
++// Rive's first two Shared buffers in #5734. The vertex buffer gets a small slab.
++// The index buffer fits in less than half the next slab. A host that refuses that
++// slab can still give the buffer its own rounded size at a real GPU address.
++void test_region_slab_host_refusal()
++{
++	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 4 * kMiB, 0xee);
++	TestRing ring(0x10000);
++	ring.setConsumerIdle(1);
++	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
++	                      nullptr);
++	RgfxIdSpace ids;
++	RgfxSerializer ser(writer, ids);
++	HostAddresses host;
++	ser.setAsker(&HostAddresses::ask, &host);
++	Kext kext(4 * kMiB);
++	RgfxRegion region(mem.data(), mem.size());
++	region.setBlockSource(&Kext::alloc, &Kext::release, &kext);
++	RgfxRegionSlabSource source(region, ser);
++	RgfxSlabs slabs(source);
++	RgfxSlabs::Range vertices, indices;
++	CHECK(slabs.take(0x21a0, kShared, 0, &vertices));
++	expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
++	vertices.contents[0] = 42;
++
++	host.refuseAt = 2;
++	constexpr uint64_t length = 0xd5374;
++	CHECK(slabs.take(length, kShared, 0, &indices));
++	auto failed = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
++	CHECK(failed.size_bytes == 2 * kMiB && failed.gpu_address == 0);
++	CHECK(expectMessage<RgfxObjectDestroy>(ring, RGFX_CMD_OBJECT_DESTROY).obj_id == failed.obj_id);
++	auto heap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
++	CHECK(heap.size_bytes == 0xd8000 && heap.gpu_address == 0 && heap.obj_id != failed.obj_id);
++	CHECK(heap.region_offset == failed.region_offset && host.asked.size() == 3);
++	RgfxSlabSource::Made made;
++	CHECK(slabs.makeBuffer(indices, length, 0, &made));
++	auto buffer = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
++	CHECK(buffer.heap_obj_id == heap.obj_id && buffer.length == length && buffer.offset == 0);
++	CHECK(made.gpuAddress == host.at.at(heap.obj_id) && !made.ownsAddress);
++	CHECK(allBytes(indices.contents, length, 0) && vertices.contents[0] == 42);
++
++	// If the minimum also fails, stop there. Neither failed slab survives.
++	host.refuses = true;
++	RgfxSlabs::Range none;
++	CHECK(!slabs.take(length, kShared, 0, &none));
++	CHECK(host.asked.size() == 5 && slabs.stats().slabs == 2);
++	slabs.give(indices);
++	slabs.give(vertices);
++	CHECK(slabs.reclaim() && kext.sizes.empty());
++}
++
+ // Where the kext has no room for a block, the region lets the slabs the process keeps go (the
+ // cached and the empty ones) and asks once more: a block is refused only where nothing the
+ // process holds could make room.
+@@ -2109,6 +2160,7 @@ void rgfxSlabTests()
+ 	test_slab_take_waits_for_slabs_given_back();
+ 	test_slab_take_gives_back_slabs_let_go_while_it_waited();
+ 	test_region_slab_source();
++	test_region_slab_host_refusal();
+ 	test_region_slab_source_at_the_host_s_address_later();
+ 	test_region_slab_source_at_the_host_s_address();
+ 	test_region_slab_source_zeroed_blocks();
