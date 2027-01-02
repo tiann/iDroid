@@ -700,14 +700,16 @@ static bool cf_truthy(CFDictionaryRef dict, CFStringRef key) {
 
 static bool proxy_enabled(CFDictionaryRef proxies) {
   if (!proxies || CFGetTypeID(proxies) != CFDictionaryGetTypeID()) return false;
+  // SystemConfiguration's kSCResvInactive disables a protocol by its
+  // presence, even when that protocol still has its old enable flags.
+  if (CFDictionaryContainsKey(proxies, CFSTR("__INACTIVE__"))) return false;
   return cf_truthy(proxies, CFSTR("HTTPEnable")) || cf_truthy(proxies, CFSTR("HTTPSEnable")) ||
          cf_truthy(proxies, CFSTR("SOCKSEnable")) || cf_truthy(proxies, CFSTR("ProxyAutoConfigEnable")) ||
          cf_truthy(proxies, CFSTR("ProxyAutoDiscoveryEnable"));
 }
 
-// The real en0 service in ServiceOrder. Settings writes proxy changes there;
-// dev.idroid.en0 is only the synthetic service idroid-dns publishes. Skip missing
-// or non-en0 services so a cellular/other service ahead of Wi-Fi cannot be chosen.
+// Settings writes to the first active real en0 service in ServiceOrder. Skip
+// inactive, missing and non-en0 services and the synthetic dev.idroid.en0.
 // An invalid service order is a read error. Only a valid search can disable the proxy.
 static enum ProxyReadStatus preferences_proxies(CFDictionaryRef doc, CFDictionaryRef* out) {
   CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
@@ -739,6 +741,7 @@ static enum ProxyReadStatus preferences_proxies(CFDictionaryRef doc, CFDictionar
     CFDictionaryRef service = CFDictionaryGetValue(services, id);
     if (!service) continue;
     if (CFGetTypeID(service) != CFDictionaryGetTypeID()) return kProxyReadError;
+    if (CFDictionaryContainsKey(service, CFSTR("__INACTIVE__"))) continue;
     CFDictionaryRef iface = CFDictionaryGetValue(service, CFSTR("Interface"));
     if (!iface) continue;
     if (CFGetTypeID(iface) != CFDictionaryGetTypeID()) return kProxyReadError;
