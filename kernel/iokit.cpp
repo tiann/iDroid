@@ -1476,10 +1476,15 @@ void restore_backlight() {
 // is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
 void size_disk() {
   char hp[path::kMax];
-  path::resolve("/private/var", true, hp);
   struct statfs hs{};
-  statfs(hp, &hs);
-  const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
+  // Zero where the storage cannot be measured, which leaves the sizes the registry came with
+  // standing: a disk of 0 bytes is worse than a stale one (spaceattributiond walks up to disk0
+  // for its size, and the installer asks the same numbers before it writes).
+  uint64_t size = 0;
+  if (path::resolve("/private/var", true, hp) == 0 && statfs(hp, &hs) == 0)
+    size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
+  else
+    ILOG(kLoad, "IOKit: no storage to size the disk from; the registry's sizes stand");
   constexpr uint64_t kIscSize = 512ull << 20;  // a Mac's iSC partition, its disk and volumes: their own
   int whole_disk = -1;
   uint64_t top = 0, partitions_end = 0;
@@ -1490,9 +1495,11 @@ void size_disk() {
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
     const Value* base = n.props.get("Base");
-    if (base) partitions_end = std::max(partitions_end, base->num + size);
-    for (auto& kv : n.props.dict)
-      if (kv.first == "Size" && kv.second.num != kIscSize) kv.second.num = size;
+    if (size) {
+      if (base) partitions_end = std::max(partitions_end, base->num + size);
+      for (auto& kv : n.props.dict)
+        if (kv.first == "Size" && kv.second.num != kIscSize) kv.second.num = size;
+    }
     if (whole_disk < 0 && n.cls == "IOMedia") {
       const Value* bsd = n.props.get("BSD Name");
       const Value* whole = n.props.get("Whole");

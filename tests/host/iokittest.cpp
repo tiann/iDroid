@@ -3598,6 +3598,42 @@ static int run_apple_tv_subtest(const char* tv_root_dir, bool is_homeview) {
   return cf ? 1 : 0;
 }
 
+// A root whose storage is not there: /private/var is missing, so size_disk() has no
+// filesystem to measure. The sizes fwprep wrote must stand, because a disk of 0 bytes is
+// worse than a stale size: spaceattributiond walks up to disk0 for its size, and the
+// installer asks the same numbers before it writes. Its own process, because the registry is
+// loaded once, from the root that was set before the first load.
+static int run_no_storage_subtest(const char* root) {
+  path::set_root(root);
+  auto match = [](const char* key, const char* value) -> uint64_t {
+    std::string m;
+    putCStr(m, (std::string("<dict><key>") + key + "</key><string>" + value + "</string></dict>").c_str());
+    return ask_port(2873, mig::Kobj::kIoObject, 0, m);
+  };
+  auto number = [](uint64_t node, const char* key) -> uint64_t {
+    std::string req, reply;
+    putCStr(req, key);
+    put32(req, 16);
+    uint64_t v = 0;
+    if (node == ~0ull || ask(2812, static_cast<uint32_t>(node), req, &reply) != 0 || reply.size() < 12) return 0;
+    memcpy(&v, reply.data() + 4, 8);
+    return v;
+  };
+  // The registry this process loaded has to be this root's: one loaded from the other root
+  // would answer the sizes from that root's storage and prove nothing.
+  if (match("IOClass", "NoStorageProbe") == ~0ull) {
+    printf("FAIL the no-storage root is not the registry that was loaded\n");
+    return 1;
+  }
+  expect("disk0 keeps the registry's size where there is no storage to measure",
+         number(match("BSD Name", "disk0"), "Size") == uint64_t{128} << 30, 1);
+  expect("an APFS volume keeps the registry's size too",
+         number(match("BSD Name", "disk1s1"), "Size") == uint64_t{64} << 30, 1);
+  printf(failures ? "FAILED\n" : "done\n");
+  fflush(stdout);
+  return failures != 0;
+}
+
 int main() {
   if (const char* tv_root = getenv("IOKIT_TV_TEST_ROOT")) {
     const char* mode = getenv("IOKIT_TV_TEST_MODE");
@@ -3864,6 +3900,60 @@ int main() {
   iokit::init_input();
   iokit::init_panel_power();
   path::set_root(root);
+
+  // A root with no /private/var: size_disk() has nothing to measure, and the sizes the
+  // registry came with have to stay.
+  {
+    char ns_root[path::kMax], ns_dir[path::kMax], ns_file[path::kMax], mk_ns[path::kMax];
+    snprintf(ns_root, sizeof ns_root, "%s/nostorage", root);
+    snprintf(ns_dir, sizeof ns_dir, "%s/System/Library/Caches/idroid", ns_root);
+    snprintf(mk_ns, sizeof mk_ns, "mkdir -p %s", ns_dir);
+    expect("mkdir no-storage cache dir", system(mk_ns), 0);
+    Val ns_probe = Val::dictOf({
+        {"name", Val("nostorage")}, {"class", Val("NoStorageProbe")},
+        {"chain", Val::arrOf({Val("NoStorageProbe"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+        {"id", Val(30)}, {"planes", Val(1)}, {"props", Val::dictOf({})}, {"children", Val::arrOf({})},
+    });
+    Val ns_disk = Val::dictOf({
+        {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
+        {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+        {"id", Val(31)}, {"planes", Val(1)},
+        {"props", Val::dictOf({{"BSD Name", Val("disk0")}, {"Whole", Val(true)}, {"Size", Val(uint64_t{128} << 30)}})},
+        {"children", Val::arrOf({})},
+    });
+    Val ns_volume = Val::dictOf({
+        {"name", Val("Macintosh HD")}, {"class", Val("AppleAPFSVolume")},
+        {"chain", Val::arrOf({Val("AppleAPFSVolume"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+        {"id", Val(32)}, {"planes", Val(1)},
+        {"props", Val::dictOf({{"BSD Name", Val("disk1s1")}, {"Size", Val(uint64_t{64} << 30)}})},
+        {"children", Val::arrOf({})},
+    });
+    Val ns_root_val = Val::dictOf({
+        {"name", Val("Root")}, {"class", Val("IORegistryEntry")},
+        {"chain", Val::arrOf({Val("IORegistryEntry"), Val("OSObject")})},
+        {"id", Val(1)}, {"planes", Val(3)}, {"props", Val::dictOf({})},
+        {"children", Val::arrOf({ns_probe, ns_disk, ns_volume})},
+    });
+    std::string ns_bytes = std::string("\xd3\x00\x00\x00", 4);
+    encode(ns_root_val, true, ns_bytes);
+    snprintf(ns_file, sizeof ns_file, "%s/registry.bin", ns_dir);
+    FILE* nf = fopen(ns_file, "wb");
+    expect("open the no-storage registry", nf != nullptr, 1);
+    if (nf) {
+      fwrite(ns_bytes.data(), 1, ns_bytes.size(), nf);
+      fclose(nf);
+    }
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      const int rc = run_no_storage_subtest(ns_root);
+      fflush(stdout);
+      _exit(rc);
+    }
+    int status = 0;
+    expect("sizes stand where there is no storage to measure",
+           child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
 
   {
     fflush(stdout);
