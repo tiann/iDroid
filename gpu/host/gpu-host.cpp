@@ -113,6 +113,7 @@
 #include "peer_watch.hpp"
 #include "surface_writes.hpp"
 #include "queue_waiters.hpp"
+#include "ring_service.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -400,6 +401,14 @@ struct SurfaceBlock {
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
 
+// A connection whose wait for completions (WaitCompletions) is not answered yet, its thread back at
+// the connection's next request: the thread that services the rings answers it. The connection stays
+// open while `lock` is held, which is taken after Host::lock_ or alone.
+struct ParkedWait {
+  std::mutex lock;
+  int fd = -1;  // the connection, or -1: nothing to answer
+};
+
 // A guest process's client: its context, its blocks and its queues.
 struct Client {
   uint64_t id = 0;
@@ -421,6 +430,7 @@ struct Client {
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
+  std::vector<std::shared_ptr<ParkedWait>> parked;  // guarded by Host::lock_: what waits for wakes
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0;
   // The delivery of completions, as the record's own times say: from the GPU ending a command
@@ -621,6 +631,7 @@ class Host {
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
+    serves_.store(true);  // what was raised until now is the service thread's
     if (surfaces_in_place_) {
       block_worker_ = std::thread([this] { release_loop(); });
       surface_worker_ = std::thread([this] { surface_release_loop(); });
@@ -692,6 +703,7 @@ class Host {
     bool display = false;
     SwapTimes swaps;
     Client* client = nullptr;
+    std::shared_ptr<ParkedWait> wait;  // the connection's, from its first
     auto peer = peers_.add(fd);
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
@@ -1011,6 +1023,9 @@ class Host {
             rp.result = kIOReturnNotOpen;
             break;
           }
+          if (rq.op == gpulink::kMethod && rq.selector == kRgfxAccelMethodWaitCompletions &&
+              park(*client, fd, rq, wait))
+            continue;
           rp.scalars_out = rq.scalars_out;
           rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out,
                            &pass_fd, &close_pass_fd);
@@ -1078,6 +1093,14 @@ class Host {
       if (!sent) break;
     }
   serve_done:
+    if (wait) {
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        if (client) drop_parked(*client, wait);
+      }
+      std::lock_guard<std::mutex> own(wait->lock);
+      wait->fd = -1;
+    }
     if (peer) {
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -1139,11 +1162,7 @@ class Host {
 
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
   void dump() {
-    uint64_t raised = 0;
-    {
-      std::lock_guard<std::mutex> irq(irq_lock_);
-      raised = raised_;
-    }
+    const uint64_t raised = rings_.raises();
     // Keep each lock scoped independently: post_present() and surface_block() take
     // present_lock_ / surface_lock_ before post_lock_ and lock_.
     {
@@ -1291,7 +1310,11 @@ class Host {
 
   uint32_t read_reg(uint32_t offset) { return rvg_graphics_device_mmio_read(device_, offset); }
   void write_reg(uint32_t offset, uint32_t value) {
+    // What it raises inside this call goes to the service thread: the caller may hold lock_.
+    const bool outer = writing_reg_;
+    writing_reg_ = true;
     rvg_graphics_device_mmio_write_taking(device_, offset, value);
+    writing_reg_ = outer;
   }
   volatile uint8_t* ring0_submit() const { return region_ + RGFX_CONTROL_SUBMIT_OFFSET; }
   volatile uint8_t* ring0_complete() const { return region_ + RGFX_CONTROL_COMPLETE_OFFSET; }
@@ -1355,11 +1378,57 @@ class Host {
   static void raise(void* ctx, uint32_t vector) {
     Host* h = static_cast<Host*>(ctx);
     if (vector != RGFX_CONTROL_VECTOR) return;
-    // Its own lock, held around no call into the device: the library raises inside a
-    // register write too.
+    h->rings_.raised();
+    // The library raises on the thread that posted the event. That thread services the rings
+    // itself, some microseconds' work, rather than wake the service thread for it. It does not
+    // where this is a thread of this process's inside a register write, which may hold the locks
+    // the service takes, nor where the service asks for the service thread (service()).
+    if (!writing_reg_ && h->serves_.load() && h->service(kServeTurns, false)) return;
     std::lock_guard<std::mutex> hold(h->irq_lock_);
-    h->raised_++;
-    h->irq_changed_.notify_all();
+    h->kicked_ = true;
+    h->irq_changed_.notify_one();
+  }
+
+  // Services the rings (ring_service.hpp), `turns` looks at most. False where the service thread is
+  // to go on: raises kept coming, or an answer is held back (late_answers_).
+  //
+  // `waits`: the service thread's, which may wait for present_lock_. A library thread must not: a
+  // present is posted under that lock, which waits for room on the control ring, which the
+  // device's control thread makes, and that thread may be this one or wait for a lock this one
+  // holds. lock_ is never held over a post, so any thread may wait for it.
+  bool service(int turns, bool waits) {
+    return rings_.service(turns, [&] {
+      service_rings(waits);
+      return late_answers_.empty();
+    });
+  }
+
+  // An answer taken from the control ring that may be a present's, held back for the service thread.
+  struct LateAnswer {
+    RgfxMsgHeader header;
+    uint32_t status;
+    std::vector<uint8_t> bytes;  // a COMPLETE's record, a waiter's where it is no present's
+  };
+  enum class Lookup { kTaken, kNoPresent, kLater };
+
+  // A look of rings_'s: gives the presents the answer `h` (a picture's notice, or a COMPLETE with
+  // `status`), setting `drawn` where a present waits for that notice. kNoPresent: a COMPLETE of
+  // something else. kLater: present_lock_ is not free and the caller may not wait for it, or an
+  // answer before this one is held back.
+  Lookup answer_present(const RgfxMsgHeader& h, uint32_t status, bool waits, bool* drawn) {
+    std::unique_lock<std::mutex> hold(present_lock_, std::defer_lock);
+    if (waits)
+      hold.lock();
+    else if (!late_answers_.empty() || !hold.try_lock())
+      return Lookup::kLater;
+    if (h.type == RGFX_EVT_COMPLETE)
+      return present_answered(h.seqno, status) ? Lookup::kTaken : Lookup::kNoPresent;
+    auto pending = copies_.find(h.seqno);
+    if (pending != copies_.end()) {
+      pending->second = CopyState::kDrawn;
+      *drawn = true;
+    }
+    return Lookup::kTaken;
   }
 
   // The framebuffer driver's interrupt service: the control ring's answers taken and handed to
@@ -1370,14 +1439,21 @@ class Host {
     pthread_setname_np(pthread_self(), "gpu-service");
     perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "gpu-service");
     apply_placement();
-    const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
-    uint64_t serviced = 0;
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
-        irq_changed_.wait(hold, [&] { return raised_ != serviced; });
-        serviced = raised_;
+        irq_changed_.wait(hold, [&] { return kicked_; });
+        kicked_ = false;
       }
+      while (!service(kServeTurns, true)) {
+      }
+    }
+  }
+
+  // One look at the rings (service(), for `waits`).
+  void service_rings(bool waits) {
+    const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
+    {
       struct PendingReply {
         uint64_t seqno;
         uint32_t type;
@@ -1424,6 +1500,13 @@ class Host {
           if (deferred_answered) deferred_changed_.notify_all();
         }
       };
+      for (; waits && !late_answers_.empty(); late_answers_.pop_front()) {
+        LateAnswer& late = late_answers_.front();
+        const Lookup found = answer_present(late.header, late.status, true, &copied);
+        if (copied) flush_control();
+        if (found == Lookup::kNoPresent)
+          pending_replies.push_back({late.header.seqno, late.header.type, std::move(late.bytes)});
+      }
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -1453,23 +1536,18 @@ class Host {
           consumed_ += h.size;
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
-          if (h.type == kPresentCopied) {
-            {
-              std::lock_guard<std::mutex> hold(present_lock_);
-              auto pending = copies_.find(h.seqno);
-              if (pending != copies_.end()) {
-                pending->second = CopyState::kDrawn;
-                copied = true;
-              }
-            }
+          if (h.type == kPresentCopied || h.type == RGFX_EVT_COMPLETE) {
+            const uint32_t status = plain ? complete.status : status_of(bytes);
+            const Lookup found = answer_present(h, status, waits, &copied);
             if (copied) flush_control();
-            continue;
-          }
-          if (h.type == RGFX_EVT_COMPLETE) {
-            if (present_answered(h.seqno, plain ? complete.status : status_of(bytes))) continue;
+            if (found == Lookup::kTaken) continue;
             if (plain) {
               bytes.resize(sizeof complete);
               memcpy(bytes.data(), &complete, sizeof complete);
+            }
+            if (found == Lookup::kLater) {
+              late_answers_.push_back({h, status, std::move(bytes)});
+              continue;
             }
           }
           pending_replies.push_back({h.seqno, h.type, std::move(bytes)});
@@ -1498,14 +1576,18 @@ class Host {
               client_woke = true;
             }
           }
-          if (client_woke) c->wakes_changed.notify_all();
+          if (client_woke) {
+            c->wakes_changed.notify_all();
+            take_parked(*c, &answers_);
+          }
         }
       }
+      answer_parked(&answers_, kIOReturnSuccess);
       for (const std::string& line : deferred_logs) say("%s", line.c_str());
     }
   }
 
-  // The display's listen queue's completion ring (the service thread's): each value another
+  // The display's listen queue's completion ring (a look of rings_'s): each value another
   // holder gave one of the display's events, taken as the control ring's answers are.
   void take_display_ring() {
     const uint64_t at = display_complete_.load();
@@ -1813,6 +1895,51 @@ class Host {
     return raw;
   }
 
+  // Keeps a wait for completions of `c`'s for the thread that services the rings to answer
+  // (take_parked), so that thread wakes the process itself and not this connection's thread, which
+  // only passed the count on. False where the wait ends at once, or for the log's calls (-v).
+  bool park(Client& c, int fd, const gpulink::Request& rq, std::shared_ptr<ParkedWait>& wait) {
+    if (g_verbose || (rq.scalars_in != 1 && rq.scalars_in != 2) || rq.scalars_out != 1) return false;
+    if (!wait) wait = std::make_shared<ParkedWait>();
+    std::lock_guard<std::mutex> hold(lock_);
+    if (c.closed || c.wakes != rq.in[0]) return false;
+    {
+      std::lock_guard<std::mutex> own(wait->lock);
+      wait->fd = fd;
+    }
+    c.parked.push_back(wait);
+    return true;
+  }
+
+  // lock_ held: the connection of `wait` ends.
+  static void drop_parked(Client& c, const std::shared_ptr<ParkedWait>& wait) {
+    c.parked.erase(std::remove(c.parked.begin(), c.parked.end(), wait), c.parked.end());
+  }
+
+  using Answers = std::vector<std::pair<std::shared_ptr<ParkedWait>, uint64_t>>;
+
+  // lock_ held: takes `c`'s parked waits, each with the count it is answered with.
+  static void take_parked(Client& c, Answers* answers) {
+    for (auto& wait : c.parked) answers->emplace_back(std::move(wait), c.wakes);
+    c.parked.clear();
+  }
+
+  // Answers the waits taken. One whose process does not take it loses its connection, as any does.
+  static void answer_parked(Answers* answers, int32_t result) {
+    static const std::vector<uint8_t> kNone;
+    for (auto& [wait, wakes] : *answers) {
+      gpulink::Reply rp = {};
+      rp.result = result;
+      rp.scalars_out = 1;
+      rp.out[0] = wakes;
+      std::lock_guard<std::mutex> own(wait->lock);
+      if (wait->fd < 0) continue;
+      if (!send_packet(wait->fd, rp, kNone, -1, MSG_DONTWAIT)) shutdown(wait->fd, SHUT_RDWR);
+      wait->fd = -1;
+    }
+    answers->clear();
+  }
+
   Client* attach(uint64_t id, uint64_t key) {
     std::lock_guard<std::mutex> hold(lock_);
     auto it = clients_.find(id);
@@ -1832,6 +1959,9 @@ class Host {
         queue_waiters_.cancel(c->id);
         closer = true;
         c->wakes_changed.notify_all();
+        Answers answers;
+        take_parked(*c, &answers);
+        answer_parked(&answers, kIOReturnNotOpen);
         deferred_changed_.notify_all();
         for (auto& [seqno, waiter] : waiters_) waiter.changed.notify_one();
         // Its calls in flight leave first: each sees the close at its next look.
@@ -5253,9 +5383,8 @@ class Host {
     return seqno;
   }
 
-  // The control ring's answer `seqno`, where it is a present's (the service thread).
-  bool present_answered(uint64_t seqno, uint32_t status) {
-    std::lock_guard<std::mutex> hold(present_lock_);
+  // The control ring's answer `seqno`, where it is a present's.
+  bool present_answered(uint64_t seqno, uint32_t status) {  // present_lock_ held
     auto it = presents_.find(seqno);
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
@@ -5286,7 +5415,8 @@ class Host {
     return end < chunk.chunk_offset || end >= chunk.total_length;
   }
 
-  static bool send_packet(int fd, const gpulink::Reply& rp, const std::vector<uint8_t>& struct_out, int pass_fd) {
+  static bool send_packet(int fd, const gpulink::Reply& rp, const std::vector<uint8_t>& struct_out, int pass_fd,
+                          int flags = 0) {
     iovec iov[2] = {{const_cast<gpulink::Reply*>(&rp), sizeof rp},
                     {const_cast<uint8_t*>(struct_out.data()), struct_out.size()}};
     msghdr msg = {};
@@ -5303,7 +5433,7 @@ class Host {
       memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
     }
     ssize_t n;
-    do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    do n = sendmsg(fd, &msg, MSG_NOSIGNAL | flags);
     while (n < 0 && errno == EINTR);
     return n == static_cast<ssize_t>(sizeof rp + struct_out.size());
   }
@@ -5315,12 +5445,18 @@ class Host {
   uint64_t features_ = 0, taken_ = 0;
   uint32_t features_ext_ = 0, taken_ext_ = 0;
 
-  std::mutex irq_lock_;  // raised_
+  std::mutex irq_lock_;  // kicked_
   std::condition_variable irq_changed_;
-  uint64_t raised_ = 0;
-  std::vector<uint8_t> posted_scratch_;  // reused by service_loop's note_posted()
+  bool kicked_ = false;                // the service thread is to service the rings
+  std::atomic<bool> serves_{false};    // the library's threads may service the rings (raise())
+  RingService rings_;                  // its looks alone touch what follows
+  uint64_t consumed_ = 0;              // the control completion ring's count
+  std::deque<LateAnswer> late_answers_;
+  std::vector<uint8_t> posted_scratch_;  // note_posted()'s
+  Answers answers_;                      // the waits for completions this look ends
+  static constexpr int kServeTurns = 4;  // the looks in a row before the service thread goes on
+  static inline thread_local bool writing_reg_ = false;  // this thread is inside write_reg()
   std::thread service_;
-  uint64_t consumed_ = 0;  // the control completion ring's count (the service thread's)
 
   std::mutex post_lock_;  // the control ring's producer side
   std::mutex trace_lock_;  // --trace: the three below

@@ -141,6 +141,7 @@ HOST_TESTS="
   frametracetest
   framepacetest
   swapimagestest
+  ringservicetest
   peerwatchtest
   objectlisttest
   keventidletest
@@ -380,6 +381,7 @@ if [ -x "$CXX" ]; then
   link_test frametracetest tests/host/frametracetest.cpp
   link_test framepacetest  tests/host/framepacetest.cpp
   link_test swapimagestest tests/host/swapimagestest.cpp
+  link_test ringservicetest tests/host/ringservicetest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test objectlisttest tests/host/objectlisttest.cpp
   link_test tsdtest        tests/host/tsdtest.cpp
@@ -663,6 +665,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/swapimagestest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/swapimagestest.cpp -o build/host/swapimagestest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/ringservicetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/ringservicetest.cpp -o build/host/ringservicetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/peerwatchtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

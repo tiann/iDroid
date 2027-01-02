@@ -78,9 +78,9 @@ static void say(const char*, ...) {}
 
 struct Host {
   struct PoolPiece { uint64_t length = 4096; };
-  TrackedMutex irq_lock_{"irq_lock_"}, lock_{"lock_"}, present_lock_{"present_lock_"},
+  TrackedMutex lock_{"lock_"}, present_lock_{"present_lock_"},
       surface_lock_{"surface_lock_"}, pool_lock_{"pool_lock_"};
-  uint64_t raised_ = 7;
+  struct { uint64_t raises() const { return 7; } } rings_;
   uint32_t display_context_ = 1;
   uint64_t display_queue_ = 2;
   std::map<uint64_t, EventPort> events_{{1, {}}};
