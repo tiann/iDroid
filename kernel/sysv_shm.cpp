@@ -194,7 +194,7 @@ void release(int32_t pid) {
 }
 
 Sys get(int32_t key, uint64_t size, int flags) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = proc::snapshot_cred();
   const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
@@ -261,7 +261,7 @@ Sys get(int32_t key, uint64_t size, int flags) {
 }
 
 Sys attach(int id, uint64_t shmaddr, int flags) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = proc::snapshot_cred();
   const int32_t pid = proc::self_pid();
   const bool rdonly = (flags & kShmRdonly) != 0;
   const bool rnd = (flags & kShmRnd) != 0;
@@ -373,7 +373,7 @@ Sys detach(uint64_t addr) {
 }
 
 Sys control(int id, int command, uint64_t arg) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = proc::snapshot_cred();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
   Seg* s = lookup_active(id);

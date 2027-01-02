@@ -6,11 +6,13 @@
 //   scripts/test-host.sh
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "../../kernel/darwin.h"
@@ -20,6 +22,12 @@
 
 namespace idroid {
 static proc::Cred g_cred{1000, 1000, 1000, 1000, 1000, 1000};
+static thread_local proc::Cred* t_cred = nullptr;
+static thread_local bool t_pause_snapshot = false;
+static std::mutex g_snap_mu;
+static std::condition_variable g_snap_cv;
+static bool g_snap_entered = false;
+static bool g_snap_release = false;
 static int32_t g_pid = 100;
 static bool g_proc_ending = false;
 static bool g_thread_ending = false;
@@ -32,7 +40,18 @@ ThreadHost* current_thread() { return nullptr; }
 bool guest_signal_has_pending(ThreadHost*) { return g_sig_pending.load(std::memory_order_relaxed); }
 
 namespace proc {
-Cred& cred() { return g_cred; }
+Cred& cred() { return t_cred ? *t_cred : g_cred; }
+Cred snapshot_cred() {
+  if (t_pause_snapshot) {
+    std::unique_lock<std::mutex> hold(g_snap_mu);
+    g_snap_entered = true;
+    g_snap_cv.notify_all();
+    g_snap_cv.wait_for(hold, std::chrono::seconds(2), [] { return g_snap_release; });
+  }
+  Cred snap = cred();
+  snap.groups_seq = 0;
+  return snap;
+}
 int32_t self_pid() { return g_pid; }
 bool ending() { return g_proc_ending; }
 }  // namespace proc
@@ -425,12 +444,99 @@ void test_blocking_preserves_entry_cred() {
   check(!sv::control(id, 0, Remove, 0).err, "remove blocking credential test set");
 }
 
+void test_get_and_control_snapshot_before_lock() {
+  reset_identity(1000, 3000, 521);
+  auto r = sv::get(0x2007, 1, kCreate | 0660);
+  check(!r.err, "create 0660 set for pre-lock snapshot test");
+  int id = static_cast<int>(r.v0);
+
+  auto verify_no_lock_stall = [&](const char* label, auto call_fn) {
+    proc::Cred spinner{2000, 2000, 2000, 2000, 2000, 2000, false, 1, {3000}, 1};
+    {
+      std::lock_guard<std::mutex> hold(g_snap_mu);
+      g_snap_entered = false;
+      g_snap_release = false;
+    }
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool reader_done = false;
+    int call_err = -1;
+    std::thread reader([&] {
+      t_cred = &spinner;
+      t_pause_snapshot = true;
+      int err = call_fn();
+      t_pause_snapshot = false;
+      t_cred = nullptr;
+      std::lock_guard<std::mutex> hold(done_mu);
+      call_err = err;
+      reader_done = true;
+      done_cv.notify_all();
+    });
+    bool entered = false;
+    {
+      std::unique_lock<std::mutex> hold(g_snap_mu);
+      entered = g_snap_cv.wait_for(hold, std::chrono::seconds(2), [] { return g_snap_entered; });
+    }
+    check(entered, "reader paused inside proc::snapshot_cred");
+
+    // Owner call must complete while reader is deterministically paused inside snapshot_cred.
+    proc::Cred owner{1000, 1000, 1000, 3000, 3000, 3000};
+    std::mutex owner_mu;
+    std::condition_variable owner_cv;
+    bool owner_done = false;
+    int owner_err = -1;
+    std::thread other([&] {
+      t_cred = &owner;
+      Info st{};
+      int err = sv::control(id, 0, Stat, reinterpret_cast<uint64_t>(&st)).err;
+      t_cred = nullptr;
+      std::lock_guard<std::mutex> hold(owner_mu);
+      owner_err = err;
+      owner_done = true;
+      owner_cv.notify_all();
+    });
+    bool unblocked = false;
+    {
+      std::unique_lock<std::mutex> hold(owner_mu);
+      unblocked = owner_cv.wait_for(hold, std::chrono::milliseconds(500),
+                                    [&] { return owner_done; });
+    }
+    check(unblocked && owner_err == 0, label);
+
+    {
+      std::lock_guard<std::mutex> hold(g_snap_mu);
+      g_snap_release = true;
+      g_snap_cv.notify_all();
+    }
+    bool finished = false;
+    {
+      std::unique_lock<std::mutex> hold(done_mu);
+      finished = done_cv.wait_for(hold, std::chrono::milliseconds(500),
+                                  [&] { return reader_done; });
+    }
+    __atomic_store_n(&spinner.groups_seq, 2, __ATOMIC_RELEASE);
+    other.join();
+    reader.join();
+    check(finished && call_err == 0,
+          "reader completes without touching live groups_seq after snapshot_cred");
+  };
+
+  verify_no_lock_stall("sysv_sem::get calls proc::snapshot_cred before locking table",
+                       [&] { return sv::get(0x2007, 1, 0400).err; });
+  verify_no_lock_stall("sysv_sem::control calls proc::snapshot_cred before locking table",
+                       [&] { return sv::control(id, 0, GetVal, 0).err; });
+
+  reset_identity(1000, 3000, 521);
+  check(!sv::control(id, 0, Remove, 0).err, "remove pre-lock snapshot test set");
+}
+
 int main() {
   shm::init();
   sv::init();
   test_get_and_permissions();
   test_supplementary_group_permissions();
   test_blocking_preserves_entry_cred();
+  test_get_and_control_snapshot_before_lock();
   test_control_and_faults();
   test_operate_atomicity_and_undo();
   test_blocking_waiters();
