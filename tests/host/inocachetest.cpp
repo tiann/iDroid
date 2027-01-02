@@ -10,7 +10,9 @@
 #include <sys/ioctl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -323,6 +325,44 @@ static void save_checks(const std::string& dir) {
   close(dst);
   unlink(a.c_str());
   unlink(b.c_str());
+}
+
+static void socket_owner_checks(const std::string& root) {
+  const std::string a = root + "/a.sock", b = root + "/b.sock";
+  auto make = [](const std::string& name, uint32_t uid) {
+    sockaddr_un un{};
+    un.sun_family = AF_UNIX;
+    if (name.size() >= sizeof un.sun_path) return false;
+    strcpy(un.sun_path, name.c_str());
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int r = darwin::g_bind_socket_node(name.c_str(), uid, [&] {
+      return bind(fd, reinterpret_cast<sockaddr*>(&un), sizeof un);
+    });
+    close(fd);
+    return r == 0;
+  };
+  auto owner = [](const std::string& name) -> uid_t {
+    struct stat st;
+    if (lstat(name.c_str(), &st)) return -1;
+    darwin::apply_guest_mode(st, name.c_str(), -1, false);
+    return st.st_uid;
+  };
+  pid_t child = fork();
+  if (!child) _exit(make(a, 501) && !chmod(a.c_str(), 0600) ? 0 : 1);
+  int status = 0;
+  check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+        "child bound and closed a user's socket under a root directory");
+  check(owner(a) == 501, "parent sees the binder's uid after chmod and child exit");
+  check(!make(a, 0) && owner(a) == 501, "failed bind leaves the first owner's uid intact");
+  struct stat old{}, current{};
+  uint32_t uid;
+  check(make(b, 502) && !lstat(b.c_str(), &old) && !trap::rename_files(a.c_str(), b.c_str(), 0).err &&
+            owner(b) == 501 && !darwin::g_socket_uid(old, &uid), "rename retires only the replaced socket");
+  check(!lstat(b.c_str(), &current) && !trap::unlink_file(b.c_str()).err &&
+            !darwin::g_socket_uid(current, &uid), "last unlink retires the socket uid");
+  check(make(b, 0) && owner(b) == 0, "rebinding as root records the new owner");
+  trap::unlink_file(b.c_str());
 }
 
 int main() {
@@ -768,6 +808,7 @@ int main() {
     };
     check(!recover(kSystem, download), "Mac home is not an iOS search root");
     darwin::g_macos_ssv = true;
+    socket_owner_checks(root3_s);
     save_checks(root3_s + "/Users/darwin/Downloads");
     check(recover(kSystem, download), "cold Mac Downloads bookmark on the device of /");
     // Its physical identity, the Data volume's own fsid (statfs, ATTR_CMNEXT_REALFSID), names
