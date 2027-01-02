@@ -226,6 +226,7 @@ jobs:
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/idroid/panel/IconCache.java tests/android/IconCacheTest.java \
             app/src/dev/idroid/panel/ByteSize.java tests/android/ByteSizeTest.java \
+            app/src/dev/idroid/panel/EdgeRoom.java tests/android/EdgeRoomTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
             app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
             app/src/dev/idroid/panel/TouchpadScroll.java tests/android/TouchpadScrollTest.java \
@@ -304,6 +305,7 @@ jobs:
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
                      UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest ColorTransformStateTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest PinTest AndroidFolderStreamTest \
+                     EdgeRoomTest \
                      LogTailTest FileWritesTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done

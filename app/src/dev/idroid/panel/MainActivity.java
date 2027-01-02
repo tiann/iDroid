@@ -1146,8 +1146,8 @@ public class MainActivity extends Activity {
      * Whether the picture leaves a strip at the top to Android (a phone's setting, off by default).
      * With the picture to the very edge, Android's status bar swipe and its top-edge touch zone can
      * take a swipe or a tap meant for iOS's top edge (Control Center, Notification Center, the
-     * buttons at the top of the wallpaper editor). The strip is the status bar's height, 28 dp
-     * at most, plus 4: a touch on the picture's own edge is iOS's, one in the strip Android's.
+     * buttons at the top of the wallpaper editor). The strip is the status bar's own height, plus
+     * 4 (EdgeRoom): a touch on the picture's own edge is iOS's, one in the strip Android's.
      */
     private boolean leavesRoomAtTop() {
         return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
@@ -1155,8 +1155,11 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Whether the picture leaves a thin black strip at the bottom for Android's Home gesture zone
-     * while keeping Android's navigation bar hidden (API 30+, phone, off by default).
+     * Whether the picture leaves a strip at the bottom for Android's Home gesture zone while
+     * keeping Android's navigation bar hidden (API 30+, phone, off by default). The strip is as
+     * tall as the gesture zone Android reports (EdgeRoom): shorter, and the top of the zone stays
+     * over the picture, where a swipe up is Android's and iDroid goes to its launcher instead of
+     * iOS's Home (#87).
      */
     private boolean leavesRoomAtBottom() {
         return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
@@ -1186,15 +1189,15 @@ public class MainActivity extends Activity {
                     ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
             int top = 0;
             if (leavesRoomAtTop()) {
-                top = Math.min(insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top,
-                        Math.round(28 * density));
-                if (top > 0) top += Math.round(4 * density);
+                top = EdgeRoom.top(insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top,
+                        Math.round(4 * density));
             }
             int bottom = nav.bottom;
             if (bottom == 0 && leavesRoomAtBottom()) {
-                int mandatory = insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures()).bottom;
-                int cap = Math.round(24 * density);
-                bottom = mandatory > 0 ? Math.min(mandatory, cap) : Math.round(16 * density);
+                bottom = EdgeRoom.bottom(
+                        insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures()).bottom,
+                        insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures()).bottom,
+                        Math.round(16 * density));
             }
             panel.setAboveNavigationBar(nav.bottom > 0);
             v.setPadding(nav.left, top, nav.right, bottom);
