@@ -216,6 +216,35 @@ public final class AirDropProviderTest {
                         && mixedStreams != null && mixedStreams.size() == 2
                         && (mixedIntent.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0);
 
+        // Receivers that only transfer stream URIs (e.g. Android Bluetooth shares)
+        // must also receive short text when there are attachments.
+        byte[] caption = "  Việt\ncaption  ".getBytes(StandardCharsets.UTF_8);
+        for (int attachmentCount : new int[] {1, 2}) {
+            File combo = makeShare(AirDropProvider.dir(new Context(tmp.resolve("cache").toFile())),
+                    "send-short-mixed-" + attachmentCount);
+            Path existing = new File(combo, "Text.txt").toPath();
+            byte[] original = new byte[] {7, 9};
+            Files.write(existing, original);
+            if (attachmentCount == 2) Files.write(new File(combo, "pic.jpg").toPath(), new byte[] {2});
+            Files.write(new File(combo, ".text").toPath(), caption);
+            Intent comboIntent = GuestAirDrop.intent(combo);
+            ArrayList<Uri> comboStreams = comboIntent.getStreams();
+            Uri generated = comboStreams == null ? null : comboStreams.stream()
+                    .filter(uri -> "Text 2.txt".equals(uri.getLastPathSegment())).findFirst().orElse(null);
+            boolean contents = false;
+            if (generated != null) try (ParcelFileDescriptor fd = provider.openFile(generated, "r")) {
+                contents = Arrays.equals(caption, Files.readAllBytes(fd.getFile().toPath()));
+            }
+            check("mixed short text is a transferable text file, attachments=" + attachmentCount,
+                    Intent.ACTION_SEND_MULTIPLE.equals(comboIntent.getAction())
+                            && comboIntent.getStringExtra(Intent.EXTRA_TEXT) == null
+                            && (attachmentCount == 1 ? "text/plain" : "*/*").equals(comboIntent.getType())
+                            && contents && comboStreams.size() == attachmentCount + 1
+                            && comboIntent.getClipData().getItemCount() == attachmentCount + 1
+                            && (comboIntent.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0
+                            && Arrays.equals(original, Files.readAllBytes(existing)));
+        }
+
         // Invalid / incomplete shares must be rejected.
         File empty = makeShare(store, "empty");
         check("empty share rejected", intentRejected(empty));

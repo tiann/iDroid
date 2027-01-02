@@ -207,11 +207,6 @@ final class GuestAirDrop {
         File text = new File(share, ".text");
         if (Files.isSymbolicLink(share.toPath()) || Files.isSymbolicLink(text.toPath()))
             throw new IOException("a symbolic link");
-        if (text.length() > MAX_TEXT) {
-            File file = new File(share, "Text.txt");
-            for (int i = 2; file.exists(); i++) file = new File(share, "Text " + i + ".txt");
-            if (!text.renameTo(file)) throw new IOException("cannot make a file of the text");
-        }
         ArrayList<Uri> uris = new ArrayList<>();
         String type = null;
         File[] files = share.listFiles();
@@ -221,6 +216,15 @@ final class GuestAirDrop {
                 throw new IOException("not a file: " + f.getName());
             uris.add(AirDropProvider.uri(f));
             type = common(type, AirDropProvider.mime(f.getName()));
+        }
+        // File receivers may consume only stream URIs, even when EXTRA_TEXT is set.
+        // Keep a mixed share together by sending its text as another file.
+        if (text.isFile() && (!uris.isEmpty() || text.length() > MAX_TEXT)) {
+            File file = new File(share, "Text.txt");
+            for (int i = 2; file.exists(); i++) file = new File(share, "Text " + i + ".txt");
+            if (!text.renameTo(file)) throw new IOException("cannot make a file of the text");
+            uris.add(AirDropProvider.uri(file));
+            type = common(type, AirDropProvider.mime(file.getName()));
         }
         Intent intent = new Intent(uris.size() > 1 ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
         if (text.isFile())
