@@ -217,6 +217,7 @@ jobs:
             app/src/dev/idroid/panel/DesktopShape.java tests/android/DesktopShapeTest.java \
             app/src/dev/idroid/panel/AudioIdlePolicy.java app/tests/AudioIdlePolicyTest.java \
             app/src/dev/idroid/panel/AudioReconnectPolicy.java tests/android/AudioReconnectPolicyTest.java \
+            app/src/dev/idroid/panel/AudioTrackSizing.java tests/android/AudioTrackSizingTest.java \
             app/src/dev/idroid/panel/AlarmPair.java app/tests/AlarmPairTest.java \
             app/src/dev/idroid/panel/CountdownPair.java app/tests/CountdownPairTest.java \
             app/src/dev/idroid/panel/StopwatchPair.java app/tests/StopwatchPairTest.java \
@@ -291,7 +292,7 @@ jobs:
             app/src/dev/idroid/panel/ColorTransformState.java tests/android/ColorTransformStateTest.java \
             app/src/dev/idroid/panel/CellularMapping.java tests/android/CellularMappingTest.java
           for cls in PackageBootstrapTest PackageDownloadTest PhoneDisplayTest DeviceTierTest AudioCatchUpTest DesktopShapeTest PosterCacheTest IconCacheTest ByteSizeTest MacDesktopTest ScrollPacingTest TouchpadScrollTest MacKeyMapTest \
-                     AudioIdlePolicyTest AudioReconnectPolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
+                     AudioIdlePolicyTest AudioReconnectPolicyTest AudioTrackSizingTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest ExternalTouchTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \

@@ -54,4 +54,9 @@ final class AudioCatchUp {
             }
         }
     }
+
+    /** Smooth a recovery from silence into live PCM when no backlog was dropped. */
+    void fadeIn(int bytes) {
+        blend(Math.min(bytes, start.capacity()), true);
+    }
 }

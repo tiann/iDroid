@@ -44,6 +44,46 @@ public final class AudioCatchUpTest {
             n = join.readJoin(in, available, Long.MAX_VALUE);
             check(n == available / frame / 2 * frame && in.available() == available % frame);
         }
+
+        // fadeIn ramps up to 2 ms from silence and leaves subsequent frames untouched.
+        int totalFrames = fade + 5;
+        ByteBuffer full = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < totalFrames; i++) {
+            for (int ch = 0; ch < channels; ch++) {
+                int sign = ch == 0 ? 1 : -1;
+                if (bits == 32) full.putFloat(i * frame + ch * (bits / 8), sign);
+                else full.putShort(i * frame + ch * (bits / 8), (short) (sign * 32000));
+            }
+        }
+        join.fadeIn(totalFrames * frame);
+        for (int i = 0; i < totalFrames; i++) {
+            double expectedScale = i < fade ? (i + 1.0) / (fade + 1) : 1.0;
+            for (int ch = 0; ch < channels; ch++) {
+                int off = i * frame + ch * (bits / 8);
+                double value = bits == 32 ? full.getFloat(off) : full.getShort(off) / 32000.0;
+                double expected = (ch == 0 ? 1.0 : -1.0) * expectedScale;
+                check(Math.abs(value - expected) < .00005);
+            }
+        }
+        // Short chunk (< 2 ms) fades over the chunk's own length without out-of-bounds writes.
+        int shortFrames = Math.max(1, fade / 4);
+        for (int i = 0; i < shortFrames + 1; i++) {
+            for (int ch = 0; ch < channels; ch++) {
+                int off = i * frame + ch * (bits / 8);
+                if (bits == 32) full.putFloat(off, 1f);
+                else full.putShort(off, (short) 32000);
+            }
+        }
+        join.fadeIn(shortFrames * frame);
+        for (int i = 0; i < shortFrames; i++) {
+            double expectedScale = (i + 1.0) / (shortFrames + 1);
+            int off = i * frame;
+            double value = bits == 32 ? full.getFloat(off) : full.getShort(off) / 32000.0;
+            check(Math.abs(value - expectedScale) < .00005);
+        }
+        int sentinelOff = shortFrames * frame;
+        double sentinel = bits == 32 ? full.getFloat(sentinelOff) : full.getShort(sentinelOff) / 32000.0;
+        check(Math.abs(sentinel - 1.0) < .00005);
     }
 
     public static void main(String[] args) throws Exception {
