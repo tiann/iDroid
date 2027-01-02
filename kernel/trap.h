@@ -346,6 +346,14 @@ Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t 
 const char* bsd_name(int num);
 const char* mach_name(int num);
 bool is_internal_exec_fd(int fd);
+
+// Whether `fd` is one of the kernel's own descriptors and so not the guest's to use by number.
+// One list, shared by the syscall guard in bsd() and by exec-pipe bookkeeping
+// (is_internal_exec_fd). A new family is added here once.
+bool is_kernel_fd(int fd);
+// The kernel's own descriptors whose families take a lock or scan a table (kevent, net, wifi,
+// torch, hostlink). Added to is_kernel_fd by the callers that can afford them.
+bool is_kernel_fd_slow(int fd);
 void reset_darwin_proc_prio();
 
 }  // namespace idroid::trap

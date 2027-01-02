@@ -29,6 +29,8 @@
 #include "open_guard.h"
 #include "path.h"
 #include "proc_stat_parse.h"
+#include "hostlink.h"
+#include "torch.h"
 #include "trap.h"
 #include "tcp_endpoints.h"
 #include "proc.h"
@@ -256,6 +258,30 @@ uint32_t visible_fd_count(int32_t target, int32_t caller) {
 }
 
 }  // namespace
+
+bool is_kernel_fd(int fd) {
+  // A negative descriptor is not one of the kernel's: it is the syscall handler's to refuse,
+  // and sendfile has to write its byte count when it does.
+  if (fd < 0) return false;
+  // This is asked on every call that carries a descriptor, so it takes no lock and scans no
+  // table. No range gate over the whole: the kernel log sits at kLogFd, below
+  // fileport::kPrivate, and gating on kPrivate is what let it through the syscall guard. The
+  // rest of the families sit at or above kPrivate, so the range is asked once, after them.
+  if (fd == kLogFd || gpu::is_host_pidfd(fd) || is_open_receiver(fd)) return true;
+  // Each of these answers a low descriptor without a lock: fileport's starts with the range,
+  // and the GPU's memory entry is always at or above it, so it is asked only there.
+  return proc::is_image_fd(fd) || fileport::is_internal_fd(fd) ||
+         (fd >= fileport::kPrivate && gpu::is_internal_fd(fd));
+}
+
+// The families that take a lock or scan a table: kevent's edge descriptors, the net control
+// channel, wifi, the torch handle and hostlink. Asked only where the answer decides what the
+// kernel keeps (exec-pipe bookkeeping, the /proc view), never on a guest's ordinary I/O.
+bool is_kernel_fd_slow(int fd) {
+  if (fd < 0) return false;
+  return kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd) ||
+         torch::is_internal_fd(fd) || hostlink::is_internal_fd(fd);
+}
 
 // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize): the
 // same queries, answered only if the pid still names the process the caller means

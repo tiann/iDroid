@@ -21,6 +21,7 @@
 #include "../../kernel/fileport.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/hostlink.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/loader.h"
 #include "../../kernel/log.h"
@@ -28,6 +29,7 @@
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/torch.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/wifi.h"
 
@@ -82,7 +84,16 @@ void stat_from_linux(const struct stat& in, stat64_* out) {
 
 namespace gpu {
 bool is_host_pidfd(int) { return false; }
+bool is_internal_fd(int fd) { return is_host_pidfd(fd); }
 }  // namespace gpu
+
+namespace torch {
+bool is_internal_fd(int) { return false; }
+}  // namespace torch
+
+namespace hostlink {
+bool is_internal_fd(int) { return false; }
+}  // namespace hostlink
 
 static int g_internal_fd = -1;
 

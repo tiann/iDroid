@@ -82,7 +82,10 @@ pid_t g_host_pid = -1;
 void adopt_peer(pid_t pid) { ucred peer{}; peer.pid = g_host_pid = pid;
 ''' + setup + r'''
 }
+bool is_internal_fd(int fd) { return is_host_pidfd(fd); }
 }
+namespace torch { bool is_internal_fd(int) { return false; } }
+namespace hostlink { bool is_internal_fd(int) { return false; } }
 namespace fileport { bool is_endpoint(int) { return false; } bool is_internal_fd(int) { return false; } }
 namespace kevent { bool is_internal_fd(int) { return false; } void fd_gone(int) {} void fd_duplicated(int, int) {} }
 namespace mig { enum class Kobj { kFileport }; }
@@ -141,7 +144,7 @@ struct EndedCalls {  // the calls that wait on a descriptor (waiting_call.h): no
   void replaced() {}
 };
 template<class F>
-''' + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
+''' + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + function(bsd, "static bool moves_bytes(") + "\nbool is_kernel_fd(int fd);\n" + front + "\n" + function(info, "bool is_kernel_fd(") + "\n" + function(info, "bool is_kernel_fd_slow(") + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {
 ''' + helpers + r'''

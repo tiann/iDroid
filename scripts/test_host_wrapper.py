@@ -34,6 +34,8 @@ EXPECTED_HOST_ORDER = [
     "bsdifmibtest",
     "stattest",
     "specialporttest",
+    "internalftest",
+    "sendfiletest",
     "bsdproctest",
     "procstatparsetest",
     "backlighttest",

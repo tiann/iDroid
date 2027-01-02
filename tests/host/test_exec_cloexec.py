@@ -34,6 +34,7 @@ class ExecCloexecTest(unittest.TestCase):
         if not compiler:
             self.skipTest("requires a host C++ compiler")
         bsd = (ROOT / "kernel/bsd.cpp").read_text()
+        info = (ROOT / "kernel/bsd_proc.cpp").read_text()
 
         # Extract the real ExecCloseFd table + helper bodies from kernel/bsd.cpp.
         exec_block_start = bsd.index("struct ExecCloseFd {")
@@ -44,6 +45,8 @@ class ExecCloexecTest(unittest.TestCase):
             function(bsd, "int replace_matching_slot("),
             function(bsd, "void record_exec_cloexec("),
             function(bsd, "void forget_exec_fd("),
+            function(info, "bool is_kernel_fd("),
+            function(info, "bool is_kernel_fd_slow("),
             function(bsd, "bool is_internal_exec_fd("),
             function(bsd, "void reconcile_exec_fd("),
             function(bsd, "void reconcile_exec_fds_fallback("),
@@ -72,6 +75,7 @@ class ExecCloexecTest(unittest.TestCase):
 #include <unordered_map>
 #include <vector>
 #include "kernel/lock.h"
+#include "kernel/log.h"
 
 static int g_inject_eintr_once = 0;
 static int g_inject_eio_once = 0;
@@ -107,6 +111,7 @@ void logf(const char*, ...) {}
 static int g_mock_internal_fd = -1;
 namespace fileport {
 inline constexpr rlim_t kOpenFiles = 32768;
+inline constexpr int kPrivate = 2000;
 bool is_internal_fd(int fd) { return fd >= 0 && fd == g_mock_internal_fd; }
 }
 namespace proc { bool is_image_fd(int) { return false; } }

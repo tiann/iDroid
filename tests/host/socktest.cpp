@@ -370,6 +370,9 @@ bool entitlement(const char*, const char*, char*, size_t) { return false; }
 static AuditIdentity audit_identity_stub{100000, -1};
 AuditIdentity audit_identity_of_pid(int32_t) { return audit_identity_stub; }
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
+// The kernel's own descriptors, which a control message may not carry: this test has none, and
+// the one family it does name is the receiver above.
+bool is_kernel_fd(int fd) { return is_open_receiver(fd); }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);

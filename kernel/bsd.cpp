@@ -3778,12 +3778,11 @@ void forget_exec_fd(int fd, uint64_t gen) {
   }
 }
 
-bool is_internal_exec_fd(int fd) {
-  return fd == kLogFd || proc::is_image_fd(fd) || fileport::is_internal_fd(fd) ||
-         kevent::is_internal_fd(fd) || wifi::is_internal_fd(fd) || gpu::is_internal_fd(fd) ||
-         torch::is_internal_fd(fd) || hostlink::is_internal_fd(fd) ||
-         is_open_receiver(fd) || net_is_internal_fd(fd);
-}
+// One list for the whole kernel: a family added to is_kernel_fd is covered by the syscall guard,
+// by exec-pipe bookkeeping and by the /proc/<pid>/fd view at once. The families that take a lock
+// or scan a table join it here, where the answer decides what the kernel keeps and the cost is
+// paid once per exec rather than on every read and write.
+bool is_internal_exec_fd(int fd) { return is_kernel_fd(fd) || is_kernel_fd_slow(fd); }
 
 void reconcile_exec_fd(int fd) {
   if (fd < 0) return;
@@ -4448,8 +4447,9 @@ static Sys send_file(Ctx& c, const uint64_t* a, off_t& sent) {
     return Sys::fail(d::ENOTSUP_);
   if ((fcntl(in.fd, F_GETFL) & O_ACCMODE) == O_WRONLY) return Sys::fail(d::EBADF_);
   if (!S_ISREG(st.st_mode) || fd_is_disk(in.fd, &st)) return Sys::fail(d::ENOTSUP_);
-  if (out.fd >= fileport::kPrivate && (is_open_receiver(out.fd) || gpu::is_host_pidfd(out.fd)))
-    return Sys::fail(d::EBADF_);
+  // The guard at the top of bsd() reads a[0]; this is the other descriptor sendfile takes. A
+  // destination that is a stream socket of the kernel's own is not the guest's to write into.
+  if (is_kernel_fd(out.fd)) return Sys::fail(d::EBADF_);
   int type = 0;
   socklen_t type_len = sizeof type;
   if (getsockopt(out.fd, SOL_SOCKET, SO_TYPE, &type, &type_len)) return Sys::fail(d::err(errno));
@@ -4657,10 +4657,36 @@ __attribute__((noinline)) static Sys readv_watcher(uint64_t watcher, int fd, con
   });
 }
 
+// The calls whose descriptor carries bytes out of, or into, the kernel: read, write, their
+// vectors, the message calls and sendfile. A call that only asks about a number (fcntl, fstat,
+// flock, the socket options) and a call that replaces one (dup, dup2, dup3) keep the answer they
+// gave before, so a guest that probes a slot with fcntl(F_GETFD) still learns what the kernel
+// says instead of a refusal.
+static bool moves_bytes(int n) {
+  switch (n) {
+    case B_read: case B_read_nocancel: case B_readv: case B_readv_nocancel:
+    case B_write: case B_write_nocancel: case B_writev: case B_writev_nocancel:
+    case B_recvmsg: case B_recvmsg_nocancel: case B_recvmsg_x:
+    case B_recvfrom: case B_recvfrom_nocancel:
+    case B_sendmsg: case B_sendmsg_nocancel: case B_sendmsg_x:
+    case B_sendto: case B_sendto_nocancel: case B_sendfile: case B_ioctl:
+    // Not a byte moved, but a side of the socketpair ended: shutdown on a queue the kernel
+    // inherits gives the relay EPIPE or EOF, which takes the kernel's own channel down.
+    case B_shutdown:
+      return true;
+    default: return false;
+  }
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
-  if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
-      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
-    return Sys::fail(d::EBADF_);
+  // Only a call that takes a descriptor asks the question: is_kernel_fd consults several
+  // families, and a call whose first argument is an address or a size has no descriptor to ask
+  // about.
+  if (takes_fd(n)) {
+    const int fd0 = static_cast<int>(a[0]);
+    const bool pending = fd0 >= fileport::kPrivate && (is_open_receiver(fd0) || gpu::is_host_pidfd(fd0));
+    if (pending || (moves_bytes(n) && is_kernel_fd(fd0))) return Sys::fail(d::EBADF_);
+  }
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
@@ -5000,7 +5026,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (is_kernel_fd(to)) return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -5016,7 +5042,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (is_kernel_fd(to)) return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
