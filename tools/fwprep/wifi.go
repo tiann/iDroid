@@ -228,18 +228,29 @@ func primaryServiceProxies(services map[string]any, order []any) (map[string]any
 		if id == wifiServiceID {
 			continue
 		}
-		svc, _ := services[id].(map[string]any)
-		if svc == nil {
+		raw, present := services[id]
+		if !present {
 			continue
 		}
-		iface, _ := svc["Interface"].(map[string]any)
-		if iface == nil || iface["DeviceName"] != "en0" {
+		svc, ok := raw.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		iface, validInterface := svc["Interface"].(map[string]any)
+		device, validName := iface["DeviceName"].(string)
+		if _, inactive := svc["__INACTIVE__"]; inactive {
+			sawEn0 = sawEn0 || device == "en0"
+			continue
+		}
+		// Match idroid-dns: skip missing fields, but do not guess which
+		// service is active when a field has the wrong type.
+		if (!validInterface && svc["Interface"] != nil) || (!validName && iface["DeviceName"] != nil) {
+			return nil, false
+		}
+		if device != "en0" {
 			continue
 		}
 		sawEn0 = true
-		if _, inactive := svc["__INACTIVE__"]; inactive {
-			continue
-		}
 		if raw, present := svc["Proxies"]; present {
 			proxies, ok := raw.(map[string]any)
 			return proxies, ok

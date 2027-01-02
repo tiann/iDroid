@@ -372,6 +372,22 @@ func TestPrimaryServiceProxiesMalformedOrder(t *testing.T) {
 		}
 	}
 
+	// A broken record must not select a later proxy or disable the mirror
+	// after an inactive service. A missing record, in contrast, is skipped.
+	for _, bad := range []any{"invalid", map[string]any{"Interface": 42},
+		map[string]any{"Interface": map[string]any{"DeviceName": 42}}} {
+		services["broken"] = bad
+		for _, order := range [][]any{{"broken", "other"}, {"off", "broken"}} {
+			if got, update := primaryServiceProxies(services, order); update {
+				t.Errorf("order %v with broken service %v would replace the saved proxy with %#v", order, bad, got)
+			}
+		}
+	}
+	services["broken"] = map[string]any{"__INACTIVE__": true, "Interface": 42}
+	if got, update := primaryServiceProxies(services, []any{"missing", "broken", "other"}); !update || !reflect.DeepEqual(got, fresh) {
+		t.Errorf("skipping missing and inactive services: got %#v, update = %t", got, update)
+	}
+
 	// Once the active service is selected, later entries cannot change the result.
 	if got, update := primaryServiceProxies(services, []any{"other", 42}); !update || !reflect.DeepEqual(got, fresh) {
 		t.Errorf("selected proxy = %#v, update = %t", got, update)
