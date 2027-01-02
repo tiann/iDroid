@@ -735,12 +735,34 @@ static void test_dyn_table_full_and_null_deref() {
   idroid::vm::g_guest_hi = old_hi;
 }
 
+// Who is shown the host's chip, and the names a Mac's About shows (kernel/mac_about.h).
+static void test_mac_about() {
+  using idroid::mac_about::shows_chip;
+  static_assert(shows_chip("/System/Library/ExtensionKit/Extensions/AboutExtension.appex/Contents/MacOS/AboutExtension"));
+  static_assert(shows_chip("/System/Applications/Utilities/System Information.app/Contents/MacOS/System Information"));
+  static_assert(!shows_chip("/Users/darwin/AboutExtension.appex/Contents/MacOS/AboutExtension"));
+  static_assert(!shows_chip("/usr/sbin/sysctl"));
+  static_assert(!shows_chip(""));
+  check(idroid::mac_about::product_name().empty(), "mac about: names");
+  idroid::mac_about::keep(idroid::mac_about::g_name, "Xiaomi Pad 9 Pro Max");
+  check(idroid::mac_about::product_name() == "Xiaomi Pad 9 Pro Max", "mac about: names");
+  idroid::mac_about::keep(idroid::mac_about::g_chip, "XRing O3");
+  check(idroid::mac_about::product_name() == "Xiaomi Pad 9 Pro Max (XRing O3)", "mac about: names");
+  char small[6];
+  idroid::mac_about::keep(small, "ab\u5c0f\u7c73");  // the second character would be cut in two
+  check(!strcmp(small, "ab\u5c0f"), "mac about: names");
+  idroid::mac_about::keep(small, "abcde");
+  check(!strcmp(small, "abcde"), "mac about: names");
+  idroid::mac_about::g_name[0] = idroid::mac_about::g_chip[0] = 0;
+}
+
 int main() {
   struct sigaction sa{};
   sa.sa_sigaction = fault_handler;
   sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
+  test_mac_about();
   test_boot_time();
   test_hw_optional_features();
   test_read_only_system_volume();
