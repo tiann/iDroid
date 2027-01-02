@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zzdwymk <zzdwymk@gmail.com>
+Date: Sat, 2 Jan 2027 16:10:02 +0800
+Subject: [PATCH] bundle: read thin AIR64 binary archives as foreign slices
+
+iOS 18's camera gives newBinaryArchiveWithDescriptor:error: a thin AIR64
+Mach-O executable. The archive reader recognized fat archives and MTLB
+libraries only, returned an invalid-format error, and CameraUI then raised
+while placing the missing archive in an array.
+
+Recognize the AIR64 executable container and check its load commands,
+segments, sections, relocations and note payloads without reading any shader
+code. As for foreign slices in fat archives, return an archive with no keys
+for this device. Truncated containers and ordinary ARM or x86 executables
+remain invalid.
+
+Add synthetic container tests for valid archives, every truncated prefix,
+overflowing ranges, inconsistent commands, zero-fill sections and foreign
+subtypes. The archive tests pass with AddressSanitizer and UBSan, including
+30,000 malformed buffers. No firmware bytes or shader fixtures are added.
+
+Upstream-Status: Pending
+Signed-off-by: zzdwymk <zzdwymk@gmail.com>
+---
+ guest/bundle/src/RgfxBinaryArchiveFile.cpp |  91 ++++++++++-
+ guest/bundle/src/RgfxBinaryArchiveFile.hpp |   2 +-
+ guest/bundle/tests/serializer_tests.cpp    | 168 ++++++++++++++++++++-
+ 3 files changed, 257 insertions(+), 4 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxBinaryArchiveFile.cpp b/guest/bundle/src/RgfxBinaryArchiveFile.cpp
+index 63001abbb466acab86435f4d7fa31fde99894905..a4bfd0c8859380664d4ac4691a3b780f62e70a9f 100644
+--- a/guest/bundle/src/RgfxBinaryArchiveFile.cpp
++++ b/guest/bundle/src/RgfxBinaryArchiveFile.cpp
+@@ -27,6 +27,92 @@ uint32_t be32(const uint8_t *p)
+ 	return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+ }
+ 
++uint32_t le32(const uint8_t *p)
++{
++	return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
++	       (uint32_t(p[3]) << 24);
++}
++
++uint64_t le64(const uint8_t *p)
++{
++	return uint64_t(le32(p)) | (uint64_t(le32(p + 4)) << 32);
++}
++
++bool inside(uint64_t offset, uint64_t size, uint64_t length)
++{
++	return offset <= length && size <= length - offset;
++}
++
++// Some Metal archives are a single AIR64 Mach-O executable, rather than a fat file. Its
++// header and load-command fields follow the public Mach-O ABI; the AIR64 CPU type (0x01000013)
++// and the use of this container were observed at the archive API on iOS 18.6.2. As with a
++// foreign fat slice, none of its compiled code is for this device. Check the container's
++// bounds, without interpreting or importing its shader code, and answer an archive of no keys.
++bool thinMetalArchive(const uint8_t *bytes, size_t length)
++{
++	constexpr size_t header = 32, segment = 72, section = 80;
++	constexpr uint32_t magic64 = 0xfeedfacf, air64 = 0x01000013, execute = 2;
++	constexpr uint32_t symtab = 0x2, segment64 = 0x19, note = 0x31;
++	if (length < header || le32(bytes) != magic64 || le32(bytes + 4) != air64 ||
++	    le32(bytes + 12) != execute)
++		return false;
++	const uint32_t commands = le32(bytes + 16), commandBytes = le32(bytes + 20);
++	if (commands == 0 || !inside(header, commandBytes, length) || commands > commandBytes / 8)
++		return false;
++	const size_t end = header + commandBytes;
++	size_t at = header;
++	bool hasData = false;
++	for (uint32_t i = 0; i < commands; i++) {
++		if (!inside(at, 8, end))
++			return false;
++		const uint8_t *command = bytes + at;
++		const uint32_t kind = le32(command), size = le32(command + 4);
++		if (size < 8 || size % 8 != 0 || !inside(at, size, end))
++			return false;
++		if (kind == segment64) {
++			if (size < segment)
++				return false;
++			const uint32_t sections = le32(command + 64);
++			if (sections > (size - segment) / section || size != segment + sections * section)
++				return false;
++			const uint64_t address = le64(command + 24), vmSize = le64(command + 32);
++			const uint64_t offset = le64(command + 40), fileSize = le64(command + 48);
++			if (!inside(offset, fileSize, length) || fileSize > vmSize ||
++			    !inside(address, vmSize, UINT64_MAX))
++				return false;
++			hasData |= fileSize != 0;
++			for (uint32_t s = 0; s < sections; s++) {
++				const uint8_t *item = command + segment + s * section;
++				const uint64_t start = le64(item + 32), count = le64(item + 40);
++				const uint64_t file = le32(item + 48), relocations = le32(item + 56);
++				const uint64_t relocationCount = le32(item + 60);
++				const uint32_t type = le32(item + 64) & 0xff;
++				if (start < address || !inside(start - address, count, vmSize))
++					return false;
++				// S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL have no file bytes.
++				if (type != 1 && type != 0x0c && type != 0x12 &&
++				    (file < offset || !inside(file - offset, count, fileSize)))
++					return false;
++				if (relocationCount != 0 && !inside(relocations, relocationCount * 8, length))
++					return false;
++			}
++		} else if (kind == symtab) {
++			// LC_SYMTAB names nlist_64 records (16 bytes each) and a byte string table.
++			if (size < 24)
++				return false;
++			const uint64_t symbols = le32(command + 8), count = le32(command + 12);
++			if (!inside(symbols, count * 16, length) ||
++			    !inside(le32(command + 16), le32(command + 20), length))
++				return false;
++		} else if (kind == note) {
++			if (size != 40 || !inside(le64(command + 24), le64(command + 32), length))
++				return false;
++		}
++		at += size;
++	}
++	return at == end && hasData;
++}
++
+ // Reads little-endian fields from a byte range, failing once one would pass its end.
+ struct Reader {
+ 	const uint8_t *p;
+@@ -114,8 +200,9 @@ RgfxArchiveFileKind rgfxReadArchiveFile(const uint8_t *bytes, size_t length,
+ 		sections = std::move(read);
+ 		return RgfxArchiveFileKind::Ours;
+ 	}
+-	return metalArchive(bytes, length) || wholeMetallib(bytes, length) ? RgfxArchiveFileKind::Metal
+-	                                                                   : RgfxArchiveFileKind::Invalid;
++	if (metalArchive(bytes, length) || thinMetalArchive(bytes, length) || wholeMetallib(bytes, length))
++		return RgfxArchiveFileKind::Metal;
++	return RgfxArchiveFileKind::Invalid;
+ }
+ 
+ std::vector<uint8_t> rgfxWriteArchiveFile(const std::vector<RgfxArchiveSection> &sections)
+diff --git a/guest/bundle/src/RgfxBinaryArchiveFile.hpp b/guest/bundle/src/RgfxBinaryArchiveFile.hpp
+index 2232944826b6fdaac1b16c93c10dd5c9c06f6eaa..1e3dc438fafc72f940b44a9e3e9a0101398ecbe8 100644
+--- a/guest/bundle/src/RgfxBinaryArchiveFile.hpp
++++ b/guest/bundle/src/RgfxBinaryArchiveFile.hpp
+@@ -75,7 +75,7 @@ enum class RgfxArchiveFileKind {
+ 	/// This device's format: its sections were read.
+ 	Ours,
+ 	/// A Metal archive (a fat file of GPU slices, magic 0xcbfebabe or 0xcafebabe, at least one
+-	/// slice and each inside the file), or a whole .metallib, which Metal makes an archive of:
++	/// slice and each inside the file), a thin AIR64 Mach-O archive, or a whole .metallib:
+ 	/// none of its slices is this device's.
+ 	Metal,
+ 	/// Neither, or one cut short: Metal's "has an invalid format".
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index 9a8dae3692070863c78a7c154eff2c70093ee6c0..6a91073815b60b4cacc3175bd5360a514080683a 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -6459,10 +6459,176 @@ void test_dynamic_library_messages()
+ 	CHECK(log.messages[3].size() < bytes.size());
+ }
+ 
++// A thin AIR64 archive, made from scratch from the Mach-O container's public field layouts.
++// Its foreign code is opaque: as for a foreign fat slice, reading it adds no keys.
++void test_archive_thin_file()
++{
++	std::vector<uint8_t> thin(256, 0);
++	auto u32 = [](std::vector<uint8_t> &v, size_t at, uint32_t value) {
++		for (unsigned i = 0; i < 4; i++)
++			v[at + i] = static_cast<uint8_t>(value >> (8 * i));
++	};
++	auto u64 = [&](std::vector<uint8_t> &v, size_t at, uint64_t value) {
++		u32(v, at, static_cast<uint32_t>(value));
++		u32(v, at + 4, static_cast<uint32_t>(value >> 32));
++	};
++	u32(thin, 0, 0xfeedfacf); // MH_MAGIC_64
++	u32(thin, 4, 0x01000013); // AIR64, not this device's architecture
++	u32(thin, 8, 1); // an arbitrary foreign subtype
++	u32(thin, 12, 2); // MH_EXECUTE
++	u32(thin, 16, 2);
++	u32(thin, 20, 192);
++	u32(thin, 32, 0x19); // LC_SEGMENT_64, with one section
++	u32(thin, 36, 152);
++	u64(thin, 32 + 24, 0x1000);
++	u64(thin, 32 + 32, 32);
++	u64(thin, 32 + 40, 224);
++	u64(thin, 32 + 48, 32);
++	u32(thin, 32 + 64, 1);
++	u64(thin, 104 + 32, 0x1000);
++	u64(thin, 104 + 40, 16);
++	u32(thin, 104 + 48, 224);
++	u32(thin, 184, 0x31); // LC_NOTE, with a separate payload
++	u32(thin, 188, 40);
++	u64(thin, 184 + 24, 240);
++	u64(thin, 184 + 32, 16);
++	std::fill(thin.begin() + 224, thin.end(), 0x5a);
++	std::vector<RgfxArchiveSection> out(1);
++	CHECK(rgfxReadArchiveFile(thin.data(), thin.size(), out) == RgfxArchiveFileKind::Metal);
++	CHECK(out.empty());
++	for (size_t cut = 0; cut < thin.size(); cut++)
++		CHECK(rgfxReadArchiveFile(thin.data(), cut, out) == RgfxArchiveFileKind::Invalid);
++	auto reject32 = [&](size_t at, uint32_t value) {
++		auto bad = thin;
++		u32(bad, at, value);
++		CHECK(rgfxReadArchiveFile(bad.data(), bad.size(), out) == RgfxArchiveFileKind::Invalid);
++		CHECK(out.empty());
++	};
++	auto reject64 = [&](size_t at, uint64_t value) {
++		auto bad = thin;
++		u64(bad, at, value);
++		CHECK(rgfxReadArchiveFile(bad.data(), bad.size(), out) == RgfxArchiveFileKind::Invalid);
++		CHECK(out.empty());
++	};
++	reject32(0, 0xcffaedfe); // swapped-endian magic
++	reject32(4, 0x0100000c); // arm64 executable, not a Metal archive
++	reject32(4, 0x01000007); // x86_64 executable
++	reject32(4, 0x13); // AIR32 is not the 64-bit container
++	reject32(12, 1); // MH_OBJECT
++	reject32(16, 0);
++	reject32(16, UINT32_MAX);
++	reject32(16, 1); // unused bytes in the load-command area
++	reject32(16, 3); // an extra command would start outside that area
++	reject32(20, UINT32_MAX);
++	reject32(20, 191); // last command crosses the declared end
++	reject32(36, 0);
++	reject32(36, 4);
++	reject32(36, 64); // a segment command shorter than segment_command_64
++	reject32(36, 151); // load commands of a 64-bit file are 8-byte aligned
++	reject32(36, UINT32_MAX);
++	reject32(32 + 64, 2); // section count exceeds the command
++	reject32(32 + 64, UINT32_MAX);
++	reject64(32 + 24, UINT64_MAX); // virtual-address overflow
++	reject64(32 + 32, 31); // file data exceeds virtual size
++	reject64(32 + 40, UINT64_MAX); // segment range overflow
++	reject64(32 + 48, UINT64_MAX);
++	reject64(104 + 32, 0xfff); // section precedes the segment
++	reject64(104 + 32, 0x1020); // section extends beyond virtual segment
++	reject64(104 + 40, UINT64_MAX);
++	reject32(104 + 48, 223); // file-backed section precedes segment data
++	reject32(104 + 48, 248); // file-backed section ends beyond segment data
++	{
++		auto bad = thin;
++		u32(bad, 104 + 56, 252);
++		u32(bad, 104 + 60, 1); // incomplete relocation entry
++		CHECK(rgfxReadArchiveFile(bad.data(), bad.size(), out) == RgfxArchiveFileKind::Invalid);
++		u32(bad, 104 + 56, 0);
++		u32(bad, 104 + 60, UINT32_MAX);
++		CHECK(rgfxReadArchiveFile(bad.data(), bad.size(), out) == RgfxArchiveFileKind::Invalid);
++	}
++	reject32(188, 32); // short LC_NOTE
++	reject64(184 + 24, UINT64_MAX); // note range overflow
++	reject64(184 + 32, UINT64_MAX);
++	// A known symbol-table command needs its full structure and both tables in range.
++	{
++		auto symbols = thin;
++		std::fill(symbols.begin() + 184, symbols.begin() + 224, 0);
++		u32(symbols, 20, 176); // one 152-byte segment and one 24-byte LC_SYMTAB
++		u32(symbols, 184, 0x2);
++		u32(symbols, 188, 24);
++		u32(symbols, 192, 224); // one nlist_64 record
++		u32(symbols, 196, 1);
++		u32(symbols, 200, 240); // string table ends at the file boundary
++		u32(symbols, 204, 16);
++		CHECK(rgfxReadArchiveFile(symbols.data(), symbols.size(), out) == RgfxArchiveFileKind::Metal);
++		CHECK(out.empty());
++		auto rejectSymbol32 = [&](size_t at, uint32_t value) {
++			auto bad = symbols;
++			u32(bad, at, value);
++			CHECK(rgfxReadArchiveFile(bad.data(), bad.size(), out) == RgfxArchiveFileKind::Invalid);
++			CHECK(out.empty());
++		};
++		for (uint32_t size : {8u, 16u}) {
++			auto shortCommand = symbols;
++			u32(shortCommand, 20, 152 + size);
++			u32(shortCommand, 188, size);
++			CHECK(rgfxReadArchiveFile(shortCommand.data(), shortCommand.size(), out) == RgfxArchiveFileKind::Invalid);
++			CHECK(out.empty());
++		}
++		rejectSymbol32(192, 248); // incomplete symbol record
++		rejectSymbol32(192, UINT32_MAX);
++		rejectSymbol32(196, UINT32_MAX);
++		rejectSymbol32(196, 0x10000000); // record-byte multiplication must not wrap at 32 bits
++		rejectSymbol32(200, 252); // incomplete string table
++		rejectSymbol32(200, UINT32_MAX);
++		rejectSymbol32(204, UINT32_MAX);
++		// Both tables can be absent, including zero offsets, but their declared
++		// ranges still have to fit when their lengths are zero.
++		u32(symbols, 192, 0);
++		u32(symbols, 196, 0);
++		u32(symbols, 200, 0);
++		u32(symbols, 204, 0);
++		CHECK(rgfxReadArchiveFile(symbols.data(), symbols.size(), out) == RgfxArchiveFileKind::Metal);
++		CHECK(out.empty());
++		rejectSymbol32(192, UINT32_MAX);
++		rejectSymbol32(200, UINT32_MAX);
++	}
++	// Zero-fill sections occupy virtual memory without any file-backed range.
++	for (uint32_t type : {1u, 0x0cu, 0x12u}) {
++		auto zero = thin;
++		u32(zero, 104 + 48, UINT32_MAX);
++		u32(zero, 104 + 64, type);
++		CHECK(rgfxReadArchiveFile(zero.data(), zero.size(), out) == RgfxArchiveFileKind::Metal);
++	}
++	// A header with no file-backed segment is not an executable archive.
++	{
++		auto empty = thin;
++		u64(empty, 32 + 48, 0);
++		u32(empty, 104 + 64, 1); // the section is zero-filled
++		CHECK(rgfxReadArchiveFile(empty.data(), empty.size(), out) == RgfxArchiveFileKind::Invalid);
++		CHECK(out.empty());
++	}
++	// A foreign command needs a complete command range, not an interpretation of its payload.
++	{
++		auto unknown = thin;
++		u32(unknown, 184, 0x77777777);
++		CHECK(rgfxReadArchiveFile(unknown.data(), unknown.size(), out) == RgfxArchiveFileKind::Metal);
++		CHECK(out.empty());
++		u32(unknown, 20, 160); // even a header-only unknown command is opaque
++		u32(unknown, 188, 8);
++		CHECK(rgfxReadArchiveFile(unknown.data(), unknown.size(), out) == RgfxArchiveFileKind::Metal);
++		CHECK(out.empty());
++	}
++	// A foreign subtype is not selected or interpreted, including one not measured here.
++	u32(thin, 8, UINT32_MAX);
++	CHECK(rgfxReadArchiveFile(thin.data(), thin.size(), out) == RgfxArchiveFileKind::Metal);
++}
++
+ // The archive file: its sections round-trip, whatever does not parse whole is no archive, and a
+-// Metal archive is told by its fat header, every slice inside the file.
++// Metal archive is told by its fat or thin container, every range inside the file.
+ void test_archive_file()
+ {
++	test_archive_thin_file();
+ 	RgfxArchiveKey k1(kRgfxArchiveCompute), k2(kRgfxArchiveCompute), k3(kRgfxArchiveVertex);
+ 	k1.text("a");
+ 	k2.text("b");

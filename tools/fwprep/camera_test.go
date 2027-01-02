@@ -75,8 +75,44 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	rear := `{"Back Camera":{"width":4096,"height":3072}}`
 	both := `{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`
 	run("first", rear)
+	if got := string(read(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture"))); got != "first" {
+		t.Fatalf("initial provider = %q", got)
+	}
 	registry := filepath.Join(root, registryDir, registryFile)
 	first := read(registry)
+	// An installed root can retain the former AppleCamera-only bridge. Adding
+	// the older firmware's class/name matches must preserve the service ID and
+	// produce the same registry as a fresh camera installation.
+	legacy, err := readRegistry(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, children, _ := registryNodes(legacy)
+	downgraded := false
+	for _, child := range children {
+		_, services, _ := registryNodes(child)
+		for _, entry := range services {
+			node, _, _ := registryNodes(entry)
+			if class, _ := node.get("class"); class == vStr("AppleCamera") {
+				node.set("chain", strs("AppleCamera", "IOService", "IORegistryEntry", "OSObject"))
+				props, _ := node.get("props")
+				oldProps := props.(vDict)
+				oldProps.del("name")
+				node.set("props", oldProps)
+				downgraded = true
+			}
+		}
+	}
+	if !downgraded {
+		t.Fatal("camera installation did not publish its bridge")
+	}
+	if err := os.WriteFile(registry, serializeRegistry(legacy), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("first", rear)
+	if !bytes.Equal(first, read(registry)) {
+		t.Fatal("camera matching upgrade changed service IDs or duplicated services")
+	}
 	run("first", rear)
 	if !bytes.Equal(first, read(registry)) {
 		t.Fatal("second boot changed service IDs or duplicated services")

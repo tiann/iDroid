@@ -1260,6 +1260,124 @@ func TestFullScreenApps(t *testing.T) {
 	}
 }
 
+func TestPhone18AlwaysOverlay(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	write := func(name string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(name, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := make([]byte, 0x100)
+	write(main, header)
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{cpuFile, cpuAppsFile, alwaysFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s was created for an unknown UUID", name)
+		}
+	}
+
+	uuid, _ := hex.DecodeString(phone18CacheUUID)
+	copy(header[0x58:], uuid)
+	write(main, header)
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	sum := sha256.Sum256(b[0x1040:0x1044])
+	old, oldPhone18 := codePatches, phone18CodePatches
+	defer func() { codePatches, phone18CodePatches = old, oldPhone18 }()
+	// The other phone generation's overlay must never be read for this UUID.
+	codePatches = []codePatch{{cpuSubcache: ".missing", always: true, addr: 0x30040}}
+	phone18CodePatches = []codePatch{
+		{cpuSubcache: ".13", always: true, addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0xABCDEF01}},
+		{cpuSubcache: ".missing", addr: 0x30040},
+		{cpuSubcache: ".missing", cpuApp: true, addr: 0x40040},
+	}
+	write(main+".13", b)
+	path := filepath.Join(dir, alwaysFile)
+	for range 2 {
+		if err := saveCPUOverlay(dir); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != "uuid "+phone18CacheUUID+"\n10040 abcdef01\nend\n" {
+			t.Fatalf("bad iOS 18 always overlay %q, %v", got, err)
+		}
+	}
+	for _, name := range []string{cpuFile, cpuAppsFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s was created for iOS 18", name)
+		}
+	}
+	if got, err := os.ReadFile(main + ".13"); err != nil || !bytes.Equal(got, b) {
+		t.Fatal("private overlay changed the shared cache file")
+	}
+	// An updated or mismatched subcache must not retain a formerly valid overlay.
+	b[0x1040]++
+	write(main+".13", b)
+	if saveCPUOverlay(dir) == nil {
+		t.Fatal("accepted different iOS 18 target bytes")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("stale iOS 18 always overlay remains")
+	}
+}
+
+func TestPhone18OverlayUpgrade(t *testing.T) {
+	old, oldPhone18, oldByCache := activePatches, phone18CodePatches, patchesByCache[phone18CacheUUID]
+	defer func() {
+		activePatches, phone18CodePatches, patchesByCache[phone18CacheUUID] = old, oldPhone18, oldByCache
+		replaced.Lock()
+		replaced.uuid, replaced.words = "", map[uint64]uint32{}
+		replaced.Unlock()
+	}()
+	subcache := patchCacheFile(0x48)
+	le.PutUint32(subcache[0x40+28:], 5)
+	sum := sha256.Sum256(subcache[0x1040:0x1044])
+	phone18CodePatches = []codePatch{{
+		cpuSubcache: ".13", always: true, addr: 0x10040,
+		sum: hex.EncodeToString(sum[:]), words: []uint32{0xABCDEF01},
+	}}
+	patchesByCache[phone18CacheUUID] = phone18CodePatches
+	for _, previous := range []string{phoneCachePatchVersion, "ios18-1\n"} {
+		t.Run(strings.TrimSpace(previous), func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+			header := make([]byte, 0x200)
+			copy(header, "dyld_v1  arm64e")
+			uuid, _ := hex.DecodeString(phone18CacheUUID)
+			copy(header[0x58:], uuid)
+			for path, data := range map[string][]byte{
+				main: header, main + ".13": subcache, stamp: []byte(previous),
+			} {
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := refreshCachePatches(root); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(stamp); err != nil || string(got) != phone18PatchVersion || string(got) == previous {
+					t.Fatalf("upgrade stamp = %q, %v", got, err)
+				}
+				if got, err := os.ReadFile(filepath.Join(dir, alwaysFile)); err != nil || string(got) != "uuid "+phone18CacheUUID+"\n10040 abcdef01\nend\n" {
+					t.Fatalf("upgrade overlay = %q, %v", got, err)
+				}
+				if got, err := os.ReadFile(main + ".13"); err != nil || !bytes.Equal(got, subcache) {
+					t.Fatal("upgrade changed the private overlay's shared cache file")
+				}
+			}
+		})
+	}
+}
+
 func TestCPUOverlay(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
