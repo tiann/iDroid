@@ -204,6 +204,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
+    private SurfaceView externalView;      // guarded by lock; active external SurfaceView (for its Display)
     private int externalWidth, externalHeight;  // guarded by lock
     private float externalDensity;  // main thread: external SurfaceView display density
     private float externalTouchSlop = -1f;  // main thread: external SurfaceView scaled touch slop
@@ -987,6 +988,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 targetChanged = holder != externalHolder;
                 routingChanged = (holder != null) != (externalHolder != null);
                 externalHolder = holder;
+                externalView = holder != null ? view : null;
                 externalWidth = width;
                 externalHeight = height;
                 surfaceCleared = false;
@@ -2159,18 +2161,43 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * Whether the display can switch seamlessly to `hz` via per-layer frame-rate voting without
-     * pinning WindowManager's preferredDisplayModeId/preferredRefreshRate (which stamps an Exact
-     * vote on the window and blocks LTPO/ARR idle refresh drops).
+     * Pure capability check for seamless per-layer refresh-rate voting (unit-tested on host):
+     * requires API 31+ with DisplayLink loaded plus affirmative evidence of ARR (API 36+) or
+     * seamless alternative refresh rates within the current mode group. A matching mode with an
+     * empty alternative-rate list is treated as non-seamless so Android can never drop to another
+     * mode group and trap ONLY_IF_SEAMLESS below targetHz.
      */
-    private static boolean supportsSeamlessRefresh(Display display, Display.Mode now, Display.Mode best, int hz) {
-        if (Build.VERSION.SDK_INT < 31 || !DisplayLink.LOADED) return false;
-        if (Build.VERSION.SDK_INT >= 36 && display.hasArrSupport()) return true;
-        if (best.getModeId() == now.getModeId()) return true;
-        for (float alt : now.getAlternativeRefreshRates()) {
-            if (alt > hz - 1) return true;
+    static boolean supportsSeamlessRefresh(int sdkInt, boolean loaded, boolean hasArr,
+                                           int nowModeId, float[] nowAlts, int bestModeId, int targetHz) {
+        if (sdkInt < 31 || !loaded) return false;
+        if (sdkInt >= 36 && hasArr) return true;
+        if (nowAlts == null || nowAlts.length == 0) return false;
+        if (bestModeId == nowModeId) return true;
+        for (float alt : nowAlts) {
+            if (alt > targetHz - 1) return true;
         }
         return false;
+    }
+
+    private static boolean supportsSeamlessRefresh(Display display, Display.Mode now, Display.Mode best, int hz) {
+        if (Build.VERSION.SDK_INT < 31 || !DisplayLink.LOADED) return false;
+        boolean hasArr = Build.VERSION.SDK_INT >= 36 && display.hasArrSupport();
+        return supportsSeamlessRefresh(Build.VERSION.SDK_INT, true, hasArr,
+                now.getModeId(), now.getAlternativeRefreshRates(), best.getModeId(), hz);
+    }
+
+    private static Display.Mode bestModeForRate(Display display, int target) {
+        Display.Mode now = display.getMode(), best = null;
+        for (Display.Mode m : display.getSupportedModes()) {
+            if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
+                continue;
+            boolean enough = m.getRefreshRate() > target - 1, bestEnough = best != null && best.getRefreshRate() > target - 1;
+            if (best == null || (enough && !bestEnough)
+                    || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
+                                                        : m.getRefreshRate() > best.getRefreshRate())))
+                best = m;
+        }
+        return best;
     }
 
     /** Asks for `hz`: seamless per-layer dynamic voting on LTPO/ARR displays, legacy mode pin otherwise. */
@@ -2179,32 +2206,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         post(() -> {
             int target = effectiveHz(saverOn);
             if (target <= 0) target = hz;
-            Display display = getDisplay();
-            if (display == null) {
-                DisplayLink.frameRate(this, target, false);
-                return;
+            SurfaceView extView;
+            synchronized (lock) { extView = externalView; }
+            Display layerDisplay = extView != null ? extView.getDisplay() : getDisplay();
+            boolean layerSeamless = false;
+            Display.Mode layerBest = null;
+            if (layerDisplay != null) {
+                layerBest = bestModeForRate(layerDisplay, target);
+                if (layerBest != null) {
+                    layerSeamless = supportsSeamlessRefresh(layerDisplay, layerDisplay.getMode(), layerBest, target);
+                }
             }
-            Display.Mode now = display.getMode(), best = null;
-            for (Display.Mode m : display.getSupportedModes()) {
-                if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
-                    continue;
-                boolean enough = m.getRefreshRate() > target - 1, bestEnough = best != null && best.getRefreshRate() > target - 1;
-                if (best == null || (enough && !bestEnough)
-                        || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
-                                                            : m.getRefreshRate() > best.getRefreshRate())))
-                    best = m;
-            }
-            if (best == null) {
-                DisplayLink.frameRate(this, target, false);
-                return;
-            }
-            boolean seamless = supportsSeamlessRefresh(display, now, best, target);
-            DisplayLink.frameRate(this, target, seamless);
+            DisplayLink.frameRate(this, target, layerSeamless);
             if (!(getContext() instanceof Activity)) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            int wantMode = seamless ? 0 : best.getModeId();
-            float wantRate = seamless ? 0f : best.getRefreshRate();
+            int wantMode = 0;
+            float wantRate = 0f;
+            if (extView == null && !layerSeamless && layerBest != null) {
+                wantMode = layerBest.getModeId();
+                wantRate = layerBest.getRefreshRate();
+            }
             if (attrs.preferredDisplayModeId == wantMode && attrs.preferredRefreshRate == wantRate) return;
             attrs.preferredDisplayModeId = wantMode;
             attrs.preferredRefreshRate = wantRate;
@@ -2546,6 +2568,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     boolean backStart(float touchX, float touchY, boolean fromRight) {
         if (!showsIos()) return false;
+        DisplayLink.activity(this);
         endFling();
         long now = SystemClock.uptimeMillis() * 1000000L;
         reconcileStaleStylus(now, false);
@@ -2567,6 +2590,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
     void backMove(float touchX, float touchY) {
+        DisplayLink.activity(this);
         slots.backMove(panelX(touchX), panelY(touchY));
     }
 
@@ -3176,6 +3200,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (vision != null) return visionEvent(e);
         if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
         if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
+        DisplayLink.activity(this);
         android.graphics.Matrix back = null;
         if (hasPoseSource && canPose()) {
             synchronized (lock) {
@@ -3569,8 +3594,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override public boolean onCapturedPointerEvent(MotionEvent e) {
         if (watch || mac || vision != null) return false;
-        if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) return true;
-        return Mouse.motion(e) && mouseEvent(e, true);
+        if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) {
+            DisplayLink.activity(this);
+            return true;
+        }
+        if (Mouse.motion(e) && mouseEvent(e, true)) {
+            DisplayLink.activity(this);
+            return true;
+        }
+        return false;
     }
 
     private boolean mouseEvent(MotionEvent e, boolean captured) {

@@ -277,63 +277,80 @@ static void wake_listener(void) {
   while (n < 0 && errno == EINTR);
 }
 
+static void (*g_rate_fn_clear)(ASurfaceTransaction*, ASurfaceControl*);
+static void (*g_rate_fn_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
+static void (*g_rate_fn_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
+static int g_rate_api_looked;
+
+static void rate_api_init_locked(void) {
+  if (g_rate_api_looked) return;
+  g_rate_api_looked = 1;
+  g_rate_fn_clear = (void (*)(ASurfaceTransaction*, ASurfaceControl*))
+      dlsym(RTLD_DEFAULT, "ASurfaceTransaction_clearFrameRate");
+  g_rate_fn_strategy = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t))
+      dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
+  g_rate_fn_compat = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))
+      dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
+}
+
+// Caller holds g_lock. Returns 1 and writes *out_want/*out_strategy if the layer needs a new
+// frame-rate call, accounting for Android API availability (API 29 has no setter; API 30 ignores
+// change strategy).
+static int rate_needs_update_locked(int64_t now_ns, float* out_want, int8_t* out_strategy) {
+  if (!g_layer) return 0;
+  rate_api_init_locked();
+  int8_t strategy = 0;
+  const float want = display_rate_desired_hz(&g_rate_vote, now_ns, &strategy);
+  if (want <= 0.0f) {
+    if (!g_rate_fn_clear && !g_rate_fn_strategy && !g_rate_fn_compat) return 0;
+    if (g_rate_set <= 0.0f) return 0;
+    if (out_want) *out_want = 0.0f;
+    if (out_strategy) *out_strategy = 0;
+    return 1;
+  }
+  if (!g_rate_fn_strategy && !g_rate_fn_compat) return 0;
+  const int8_t eff_strategy = g_rate_fn_strategy ? strategy : 0;
+  if (want == g_rate_set && eff_strategy == g_rate_strategy_set) return 0;
+  if (out_want) *out_want = want;
+  if (out_strategy) *out_strategy = eff_strategy;
+  return 1;
+}
+
 // This revision uses the Android 13+ work-duration session API and omits the
 // Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 static void set_rate(ASurfaceTransaction* t, int64_t now_ns) {
-  static void (*clear_rate)(ASurfaceTransaction*, ASurfaceControl*);
-  static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
-  static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
-  static int looked;
-  if (!looked) {
-    looked = 1;
-    clear_rate = (void (*)(ASurfaceTransaction*, ASurfaceControl*))
-        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_clearFrameRate");
-    set_strategy = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t))
-        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
-    set_compat = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))
-        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
-  }
-  if (!g_layer) return;
+  float want = 0.0f;
   int8_t strategy = 0;
-  const float want = display_rate_desired_hz(&g_rate_vote, now_ns, &strategy);
-  if (want == g_rate_set && (want <= 0.0f || strategy == g_rate_strategy_set)) return;
+  if (!rate_needs_update_locked(now_ns, &want, &strategy)) return;
   if (want <= 0.0f) {
-    if (clear_rate) {
-      clear_rate(t, g_layer->control);
-    } else if (set_strategy) {
-      set_strategy(t, g_layer->control, 0.0f, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
-                   0 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS */);
-    } else if (set_compat) {
-      set_compat(t, g_layer->control, 0.0f, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    if (g_rate_fn_clear) {
+      g_rate_fn_clear(t, g_layer->control);
+    } else if (g_rate_fn_strategy) {
+      g_rate_fn_strategy(t, g_layer->control, 0.0f, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+                         0 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS */);
     } else {
-      return;
+      g_rate_fn_compat(t, g_layer->control, 0.0f, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
     }
     g_rate_set = 0.0f;
     g_rate_strategy_set = 0;
     atomic_store_explicit(&g_rate_boosted_atomic, 0, memory_order_release);
     return;
   }
-  if (set_strategy) {
-    set_strategy(t, g_layer->control, want, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
-                 strategy);
-    g_rate_set = want;
-    g_rate_strategy_set = strategy;
-    atomic_store_explicit(&g_rate_boosted_atomic, 1, memory_order_release);
-  } else if (set_compat) {
-    set_compat(t, g_layer->control, want, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
-    g_rate_set = want;
-    g_rate_strategy_set = 0;
-    atomic_store_explicit(&g_rate_boosted_atomic, 1, memory_order_release);
+  if (g_rate_fn_strategy) {
+    g_rate_fn_strategy(t, g_layer->control, want, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+                       strategy);
+  } else {
+    g_rate_fn_compat(t, g_layer->control, want, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
   }
+  g_rate_set = want;
+  g_rate_strategy_set = strategy;
+  atomic_store_explicit(&g_rate_boosted_atomic, 1, memory_order_release);
 }
 
 // Caller holds g_lock. Applies a standalone frame-rate transaction only if the desired vote changed.
 static void rate_apply_now_locked(int64_t now_ns) {
-  if (!g_layer) return;
-  int8_t strategy = 0;
-  const float want = display_rate_desired_hz(&g_rate_vote, now_ns, &strategy);
-  if (want == g_rate_set && (want <= 0.0f || strategy == g_rate_strategy_set)) return;
+  if (!rate_needs_update_locked(now_ns, NULL, NULL)) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   set_rate(t, now_ns);
   ASurfaceTransaction_apply(t);
@@ -1327,9 +1344,12 @@ static void serve(int fd) {
   for (;;) {
     for (;;) {
       pthread_mutex_lock(&g_lock);
-      const int64_t now_poll = mono_ns();
-      if (g_layer) rate_apply_now_locked(now_poll);
-      const int wait_ms = g_layer ? display_rate_idle_wait_ms(&g_rate_vote, now_poll) : -1;
+      int wait_ms = -1;
+      if (g_layer && g_rate_vote.seamless) {
+        const int64_t now_poll = mono_ns();
+        rate_apply_now_locked(now_poll);
+        wait_ms = display_rate_idle_wait_ms(&g_rate_vote, now_poll);
+      }
       pthread_mutex_unlock(&g_lock);
       const int wfd = atomic_load_explicit(&g_wake_fd, memory_order_acquire);
       struct pollfd pfds[2] = {
