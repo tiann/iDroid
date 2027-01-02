@@ -330,6 +330,12 @@ jobs:
             app/src/dev/idroid/panel/AlarmPair.java \
             tests/host/NativeClockProtocolTest.java
           java -cp build/host/clock-classes dev.idroid.panel.NativeClockProtocolTest
+          mkdir -p build/host/download-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/download-classes \
+            $(find tests/host/service-stubs -name '*.java') \
+            app/src/dev/idroid/panel/DownloadService.java \
+            tests/host/DownloadServiceTest.java
+          java -cp build/host/download-classes dev.idroid.panel.DownloadServiceTest
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \

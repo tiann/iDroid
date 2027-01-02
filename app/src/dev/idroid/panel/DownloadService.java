@@ -152,21 +152,24 @@ public final class DownloadService extends Service {
                         }
                     }
                 } finally {
-                    main.post(this::finishRun);
+                    main.post(() -> finishRun(d));
                 }
             }, "firmware download").start();
         } catch (RuntimeException | Error e) {
-            finishRun();
+            finishRun(d);
             throw e;
         }
         if (!cleanup) main.postDelayed(update, 1000);
         return START_NOT_STICKY;
     }
 
-    private void finishRun() {
+    private void finishRun(FirmwareDownload d) {
         main.removeCallbacks(update);
-        running = null;
-        installing = null;
+        // A run started since (after onTimeout gave the slots back) owns these now.
+        if (running == d) {
+            running = null;
+            installing = null;
+        }
         localRun = false;
         cleaning = false;
         if (wake != null && wake.isHeld()) wake.release();
@@ -187,6 +190,12 @@ public final class DownloadService extends Service {
         cancelled = true;
         FirmwareDownload download = running;
         FirmwareInstall install = installing;
+        // Give the slots back now, on the main thread. The worker's finally may be seconds away
+        // (it is blocked in a read), and a start that arrives meanwhile must not be swallowed by
+        // the value this run is about to clear: it would show its notification and download
+        // nothing, then have it cancelled under it by the old run's finally.
+        running = null;
+        installing = null;
         main.removeCallbacks(update);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
