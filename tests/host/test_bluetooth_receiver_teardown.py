@@ -328,6 +328,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 final class BluetoothLink {
     static BluetoothAdapter adapter;
+    static boolean guest(Device d) { return d == Device.PHONE; }
     static BluetoothAdapter adapter(Context c) { return adapter; }
     static boolean permitted(Context c) { return true; }
 }
@@ -398,6 +399,7 @@ final class BluetoothDiscovery {
     }
     boolean tryStart(long now, BooleanSupplier start) { return start.getAsBoolean(); }
     String startFailure(long now, BooleanSupplier start) { return start.getAsBoolean() ? null : "startDiscovery"; }
+    String startFailure(long now, BooleanSupplier start, boolean continuedPad) { return startFailure(now, start); }
     static int accessoryWait(long req, long now) { return 0; }
     static byte[] accessory(byte[] mac, int cod, int rssi, String name) { return new byte[1]; }
     static byte[] bond(byte[] mac, int cod, String name) { return new byte[1]; }

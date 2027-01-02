@@ -159,22 +159,40 @@ final class BluetoothDiscovery {
     }
 }
 """,
+    "android/view/MotionEvent.java": """
+package android.view;
+public final class MotionEvent {
+    public static final int ACTION_DOWN = 0;
+    public static final int ACTION_UP = 1;
+    public static final int ACTION_MOVE = 2;
+    public static final int ACTION_CANCEL = 3;
+    public static final int ACTION_HOVER_MOVE = 7;
+    public static final int ACTION_SCROLL = 8;
+    public static final int ACTION_HOVER_ENTER = 9;
+    public static final int ACTION_HOVER_EXIT = 10;
+    public static final int ACTION_BUTTON_PRESS = 11;
+    public static final int ACTION_BUTTON_RELEASE = 12;
+}
+""",
     "dev/idroid/panel/BluetoothLink.java": """
 package dev.idroid.panel;
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 final class BluetoothLink {
     static BluetoothLink lastOpened;
+    static boolean available = true;
     int closeCalls;
+    int inputCalls;
+    static boolean guest(Device d) { return d == Device.PHONE || d == Device.PAD; }
     static BluetoothLink open(Activity a, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
         lastOpened = new BluetoothLink();
         return lastOpened;
     }
-    static Object scanner(Activity a) { return new Object(); }
+    static Object scanner(Activity a) { return available ? new Object() : null; }
     static boolean permitted(Activity a) { return true; }
     static BluetoothAdapter adapter(Activity a) { return new BluetoothAdapter(); }
     void close() { closeCalls++; }
-    void input() {}
+    void input() { inputCalls++; }
     void accessResult(boolean ok) {}
 }
 """,
@@ -193,9 +211,10 @@ final class BluetoothPairing {
 package dev.idroid.panel;
 import android.content.Context;
 enum Device {
-    PHONE;
-    static Device current(Context c) { return PHONE; }
-    boolean iphone() { return this == PHONE; }
+    PHONE, PAD, MAC, PHONE_18;
+    static Device selected = PHONE;
+    static Device current(Context c) { return selected; }
+    boolean iphone() { return this == PHONE || this == PHONE_18; }
 }
 """,
     "dev/idroid/panel/Dialogs.java": """
@@ -216,14 +235,19 @@ final class Dialogs {
 package dev.idroid.panel;
 import android.content.Context;
 final class HomeReady {
-    static boolean isSince(Context c, long ms) { return false; }
+    static boolean ready;
+    static boolean isSince(Context c, long ms) { return ready; }
 }
 """,
     "dev/idroid/panel/Installer.java": """
 package dev.idroid.panel;
 import android.content.Context;
 final class Installer {
-    static void quickAction(Context c, byte action) {}
+    static int offs;
+    static void quickAction(Context c, byte action) {
+        if (action != 'B') throw new AssertionError("unexpected action");
+        offs++;
+    }
 }
 """,
     "dev/idroid/panel/Kernel.java": """
@@ -282,6 +306,53 @@ public class BluetoothPowerReceiverHarness {
         // Calling stop() again is a no-op and does not double-close.
         power.stop();
         if (second.closeCalls != 1) throw new AssertionError("unexpected double close");
+
+        // 4. iPad reconciles missing radio access once SpringBoard is ready.
+        activity.throwOnUnregister = false;
+        Device.selected = Device.PAD;
+        BluetoothLink.available = false;
+        power.focus(true);
+        if (Installer.offs != 0) throw new AssertionError("iPad not ready");
+        HomeReady.ready = true;
+        power.reconcile();
+        if (Installer.offs != 1) throw new AssertionError("iPad should reconcile missing radio");
+        BluetoothLink.available = true;
+        power.reconcile();
+        if (Installer.offs != 1) throw new AssertionError("available radio should stay on");
+        BluetoothLink.available = false;
+        Device.selected = Device.MAC;
+        power.reconcile();
+        Device.selected = Device.PHONE_18;
+        power.reconcile();
+        if (Installer.offs != 1) throw new AssertionError("no mobile power command for unsupported guests");
+
+        // 5. Deliberate iPad touch/button activation records input once per gesture;
+        //    hover, pointer motion, scroll, and release events must never renew a visit.
+        Device.selected = Device.PAD;
+        BluetoothLink.available = true;
+        BluetoothLink padLink = BluetoothLink.lastOpened;
+        int[] ignoredActions = {
+            android.view.MotionEvent.ACTION_HOVER_MOVE,
+            android.view.MotionEvent.ACTION_HOVER_ENTER,
+            android.view.MotionEvent.ACTION_HOVER_EXIT,
+            android.view.MotionEvent.ACTION_MOVE,
+            android.view.MotionEvent.ACTION_SCROLL,
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_BUTTON_RELEASE,
+            android.view.MotionEvent.ACTION_CANCEL,
+        };
+        for (int action : ignoredActions) {
+            if (power.padMotionInput(action, 500L))
+                throw new AssertionError("non-activation motion renewed input: " + action);
+        }
+        if (padLink.inputCalls != 0) throw new AssertionError("hover/motion must not call link.input()");
+        if (!power.padMotionInput(android.view.MotionEvent.ACTION_DOWN, 500L) || padLink.inputCalls != 1)
+            throw new AssertionError("touch ACTION_DOWN must record input once");
+        if (power.padMotionInput(android.view.MotionEvent.ACTION_BUTTON_PRESS, 500L) || padLink.inputCalls != 1)
+            throw new AssertionError("same-gesture ACTION_BUTTON_PRESS must not double-record input");
+        if (!power.padMotionInput(android.view.MotionEvent.ACTION_BUTTON_PRESS, 700L) || padLink.inputCalls != 2)
+            throw new AssertionError("distinct ACTION_BUTTON_PRESS must record input once");
+        power.stop();
     }
 }
 """

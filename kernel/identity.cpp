@@ -37,6 +37,9 @@ void apply(const char* k, const char* v) {
   else if (!strcmp(k, "hostname")) set(g_id.hostname, sizeof g_id.hostname, v);
   else if (!strcmp(k, "os_build")) set(g_id.os_build, sizeof g_id.os_build, v);
   else if (!strcmp(k, "os_version")) set(g_id.os_version, sizeof g_id.os_version, v);
+  else if (!strcmp(k, "bt_product")) set(g_id.bt_product, sizeof g_id.bt_product, v);
+  else if (!strcmp(k, "bt_step")) set(g_id.bt_step, sizeof g_id.bt_step, v);
+  else if (!strcmp(k, "bt_vendor")) set(g_id.bt_vendor, sizeof g_id.bt_vendor, v);
   else if (!strcmp(k, "kern_version")) set(g_id.kern_version, sizeof g_id.kern_version, v);
   else if (!strcmp(k, "panel_width")) g_id.panel_width = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_height")) g_id.panel_height = static_cast<uint32_t>(atoi(v));

@@ -9,7 +9,64 @@ public final class BluetoothDiscoveryTest {
         if (!ok) throw new AssertionError();
     }
 
+    private static void testPadInquiryVisit() {
+        BluetoothDiscovery.PadInquiryVisit visit = new BluetoothDiscovery.PadInquiryVisit();
+        long page = 37, otherPage = 38;
+        check(!visit.accept(page, true, false, true, 100)); // page scan at boot
+        check(!visit.accept(page, true, true, false, 200)); // background tap
+        check(!visit.accept(0, true, true, true, 300)); // no guest visit
+        check(visit.accept(page, false, true, true, 400)); // Inquiry may precede page scan
+        check(visit.accept(page, true, false, true, 5_520)); // next 24B156 inquiry, no new input
+        check(!visit.accept(page, false, false, true, 5_530));
+        check(visit.accept(page, true, true, true, 6_000));
+        check(!visit.accept(otherPage, true, false, true, 6_100));
+        check(!visit.accept(page, true, false, true, 6_200)); // old visit cannot return
+        check(visit.accept(otherPage, true, true, true, 6_300));
+        check(!visit.accept(otherPage, true, false, false, 6_400)); // loss of focus
+        check(!visit.accept(otherPage, true, false, true, 6_500));
+        check(visit.accept(otherPage, true, true, true, 6_600));
+        visit.clear(); // close or power/permission change
+        check(!visit.accept(otherPage, true, false, true, 6_700));
+
+        long firstTap = 10_000;
+        check(visit.accept(page, true, true, true, firstTap));
+        check(visit.accept(page, true, false, true, firstTap + 20_000));
+        check(!visit.accept(page, true, false, true, firstTap + 40_001)); // long gap
+
+        firstTap = 100_000;
+        check(visit.accept(page, true, true, true, firstTap));
+        for (long elapsed = 10_000; elapsed <= 120_000; elapsed += 10_000)
+            check(visit.accept(page, true, false, true, firstTap + elapsed));
+        check(!visit.accept(page, true, false, true, firstTap + 120_001)); // polls cannot renew
+        check(visit.accept(page, true, true, true, firstTap + 120_002));
+        check(visit.accept(page, true, false, true, firstTap + 130_000));
+    }
+
+    private static void testPadInquirySpacing() {
+        BluetoothDiscovery classic = new BluetoothDiscovery();
+        check(classic.startFailure(0, () -> true) == null);
+        check("waiting for iPad scan interval".equals(classic.startFailure(5_120, () -> {
+            throw new AssertionError("radio started too soon after the tap");
+        }, true)));
+        check("startDiscovery refused".equals(classic.startFailure(10_000, () -> false, true)));
+        check(classic.startFailure(10_001, () -> true, true) == null);
+        check(classic.startFailure(20_001, () -> true, true) == null);
+        check("rate limited".equals(classic.startFailure(29_999, () -> {
+            throw new AssertionError("pacing must preserve the global quota");
+        })));
+        check("waiting for iPad scan interval".equals(classic.startFailure(30_000, () -> true, true)));
+        check(classic.startFailure(30_001, () -> true, true) == null);
+        check(classic.startFailure(40_001, () -> true, true) == null);
+        check(classic.startFailure(50_001, () -> true, true) == null);
+
+        BluetoothDiscovery tapped = new BluetoothDiscovery();
+        check(tapped.startFailure(100, () -> true, true) == null);
+        check(tapped.startFailure(200, () -> true) == null); // an explicit tap keeps its usual path
+    }
+
     public static void main(String[] args) {
+        testPadInquiryVisit();
+        testPadInquirySpacing();
         BluetoothDiscovery taps = new BluetoothDiscovery();
         taps.input(100);
         BluetoothDiscovery.Request first = taps.request(120);

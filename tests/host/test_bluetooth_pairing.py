@@ -252,6 +252,7 @@ STUBS = {
     """,
     "dev.idroid.panel.Device": """
         static final Device PHONE = new Device();
+        static final Device PAD = new Device();
         static final Device WATCH = new Device();
         static Device active = PHONE;
         static Device current(android.content.Context c) { return active; }
@@ -260,6 +261,7 @@ STUBS = {
     "dev.idroid.panel.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter = new android.bluetooth.BluetoothAdapter();
         static boolean permitted = true;
+        static boolean guest(Device d) { return d == Device.PHONE || d == Device.PAD; }
         static boolean permitted(android.content.Context c) { return permitted; }
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return adapter; }
     """,
@@ -490,6 +492,27 @@ public final class PairingReplay {
         live.close();
         pairing.stopCarInquiry();
         check(again.closed && srv7.closed, "closing the session and the inquiry releases both sockets");
+
+        // 8. iPad guest keeps Classic visibility pairing active while Watch is rejected.
+        act.pip = false;
+        act.windowFocus = true;
+        Device.active = Device.PAD;
+        Kernel.carPlay = false;
+        BluetoothPairing pad = new BluetoothPairing(act);
+        pad.focus(true);
+        int beforeDisc = act.discoverableRequests;
+        LocalSocket padVis = new LocalSocket();
+        pad.request(padVis);
+        check(!padVis.closed && act.discoverableRequests == beforeDisc + 1, "iPad visibility request should succeed");
+        pad.stop();
+        Device.active = Device.WATCH;
+        BluetoothPairing watchPairing = new BluetoothPairing(act);
+        watchPairing.focus(true);
+        LocalSocket watchVis = new LocalSocket();
+        watchPairing.request(watchVis);
+        check(watchVis.closed && act.discoverableRequests == beforeDisc + 1, "Watch visibility request must be refused");
+        Device.active = Device.PHONE;
+        Kernel.carPlay = true;
 
         System.out.println("PairingReplay: ok");
     }

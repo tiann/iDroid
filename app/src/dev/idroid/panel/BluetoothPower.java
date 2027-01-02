@@ -26,6 +26,7 @@ final class BluetoothPower {
     private int pending;
     private int boot;
     private boolean focused;
+    private long lastPadGestureDown = Long.MIN_VALUE;
 
     BluetoothPower(Activity activity) {
         this.activity = activity;
@@ -74,6 +75,7 @@ final class BluetoothPower {
     }
 
     private void closeLink() {
+        lastPadGestureDown = Long.MIN_VALUE;
         BluetoothLink open = link;
         if (open == null) return;
         link = null;
@@ -95,6 +97,21 @@ final class BluetoothPower {
         }
     }
 
+    /**
+     * Records a deliberate iPad touch or pointer-button activation at most once per gesture.
+     * Ignores hover, pointer motion, scrolling, and release events so cursor movement cannot
+     * renew an unattended iPad inquiry visit.
+     */
+    boolean padMotionInput(int actionMasked, long downTime) {
+        if (actionMasked != android.view.MotionEvent.ACTION_DOWN
+                && actionMasked != android.view.MotionEvent.ACTION_BUTTON_PRESS)
+            return false;
+        if (downTime > 0 && downTime == lastPadGestureDown) return false;
+        lastPadGestureDown = downTime;
+        input();
+        return true;
+    }
+
     // When the guest boots or regains focus, the radio may no longer be
     // available. Never enable iOS Bluetooth just because Android did.
     void reconcile() {
@@ -104,7 +121,7 @@ final class BluetoothPower {
 
     private void off() {
         if (link != null) link.accessResult(false);
-        if (Device.current(activity).iphone())
+        if (BluetoothLink.guest(Device.current(activity)))
             Installer.quickAction(activity, (byte)'B');  // guest BluetoothManager only
     }
 
@@ -148,7 +165,7 @@ final class BluetoothPower {
     private boolean finish(int request) {
         if (pending != request) return false;
         pending = 0;
-        if (Kernel.generation() == boot && Device.current(activity).iphone()
+        if (Kernel.generation() == boot && BluetoothLink.guest(Device.current(activity))
                 && !activity.isFinishing() && !activity.isDestroyed()) return true;
         if (link != null) link.accessResult(false);
         return false;

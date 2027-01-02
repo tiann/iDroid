@@ -42,6 +42,7 @@ final class BluetoothLink {
     // Settings asks for both transports on one tap. Limit them independently.
     private static final BluetoothDiscovery inquiry = new BluetoothDiscovery();
     private final BluetoothDiscovery offers = new BluetoothDiscovery();
+    private final BluetoothDiscovery.PadInquiryVisit padVisit = new BluetoothDiscovery.PadInquiryVisit();
 
     static File path(Context c) {
         return new File(Device.current(c).home(c), "discovery.sock");
@@ -55,7 +56,9 @@ final class BluetoothLink {
 
     /** Whether the device's firmware takes the transport: ikernel has it for 27.2.1's bluetoothd (bluetooth::supported). */
     static boolean guest(Device device) {
-        return device.iphone() && device.latest();
+        // The two 24B156 roots share the mobile H4 transport. ikernel also
+        // checks the actual machine/build before it publishes a controller.
+        return device == Device.PAD || (device.iphone() && device.latest());
     }
 
     static boolean permitted(Context c) {
@@ -139,6 +142,7 @@ final class BluetoothLink {
 
     synchronized void close() {
         closed = true;
+        padVisit.clear();
         discovery.pause();
         inquiry.pause();
         offers.pause();
@@ -162,6 +166,7 @@ final class BluetoothLink {
     // Let the controller queue its scan while Android asks for access.
     // The socket worker remains idle until the panel has focus again.
     synchronized void accessResult(boolean allowed) {
+        if (!allowed) padVisit.clear();
         if (!awaitingAccess || closed) return;
         if (allowed) input();
         else {
@@ -231,8 +236,11 @@ final class BluetoothLink {
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
         // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT.
+        // On iPad 'I' also carries page scan and a little-endian 32-bit visit ID.
         // A silent connection is LE. Ignore transient filter changes.
         boolean explicit = Os.poll(fds, 350) != 0;
+        long padVisitId = 0;
+        boolean padPageScan = false;
         if (explicit) {
             byte[] msg = new byte[9];
             if (closed || (p.revents & OsConstants.POLLIN) == 0) return false;
@@ -257,7 +265,12 @@ final class BluetoothLink {
                     return true;
                 }
             }
-            if (length != 1) return false;
+            if (length == 6 && msg[0] == 'I' && Device.current(activity) == Device.PAD) {
+                if (msg[1] != 0 && msg[1] != 1) return false;
+                padPageScan = msg[1] == 1;
+                for (int i = 5; i >= 2; --i) padVisitId = (padVisitId << 8) | (msg[i] & 255L);
+                if (padVisitId == 0) return false;
+            } else if (length != 1) return false;
             if (msg[0] == 'J') {
                 // Only an accepted, foreground Inquiry can start an iAP
                 // listener. This second socket survives Inquiry Complete.
@@ -285,7 +298,7 @@ final class BluetoothLink {
                 return true;
             }
             if (msg[0] == 'P') {
-                synchronized (this) { peers.clear(); }
+                synchronized (this) { peers.clear(); padVisit.clear(); }
                 activity.runOnUiThread(() -> {
                     if (!closed) {
                         pairing.stopCarInquiry();
@@ -301,21 +314,31 @@ final class BluetoothLink {
                     activity.runOnUiThread(() -> { if (!closed) reconcile.run(); });
                 }
             }
-            if (msg[0] != 'I' || !search.hasInput() || Os.poll(fds, 350) != 0) return false;
+            if (msg[0] != 'I' || (padVisitId == 0 && !search.hasInput()) || Os.poll(fds, 350) != 0) return false;
         }
+        final boolean continuedPadInquiry;
         synchronized (this) {
             if (closed) return false;
             if (explicit) {
                 // A skipped inquiry consumes the tap but no radio-start slot.
-                if (!inquiry.consume(search) || classic != null) return false;
+                boolean tapped = inquiry.consume(search);
+                if (classic != null) return false;
+                if (padVisitId != 0) {
+                    boolean focused = activity.hasWindowFocus() && permitted(activity);
+                    if (!padVisit.accept(padVisitId, padPageScan, tapped, focused, now)) return false;
+                    if (!tapped) Log.i(TAG, "Continuing foreground iPad Classic inquiry");
+                } else if (!tapped) return false;
+                continuedPadInquiry = padVisitId != 0 && !tapped;
                 classic = peer;
             } else {
                 if (le != null || !discovery.reserve(request)) return false;
                 peers.begin(SystemClock.elapsedRealtime());
+                continuedPadInquiry = false;
                 le = peer;
             }
         }
-        new Thread(() -> scan(peer, fds, explicit, now), explicit ? "bt-inquiry" : "ble-scan").start();
+        new Thread(() -> scan(peer, fds, explicit, now, continuedPadInquiry),
+                explicit ? "bt-inquiry" : "ble-scan").start();
         return true;
     }
 
@@ -352,11 +375,14 @@ final class BluetoothLink {
         else try { peer.close(); } catch (IOException ignored) { }
     }
 
-    private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest, long requested) {
+    private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest, long requested,
+                      boolean continuedPadInquiry) {
         try (LocalSocket owned = peer) {
             if (closed || Os.poll(fds, 0) != 0) return;
-            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing, requested);
-            else scanLe(owned.getFileDescriptor(), fds);
+            if (classicRequest) {
+                BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing, requested,
+                        continuedPadInquiry);
+            } else scanLe(owned.getFileDescriptor(), fds);
         } catch (ErrnoException | IOException | RuntimeException e) {
             if (!closed) Log.w(TAG, "Bluetooth scan unavailable");
         } finally {

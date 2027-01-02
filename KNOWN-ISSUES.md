@@ -179,8 +179,10 @@ off **Right-edge back gesture goes Home** to give those swipes to the iPhone.
 iDroid does not start its Bluetooth bridge for macOS. Granting Nearby devices access on
 Android won't turn on Bluetooth in macOS ([#1453](https://github.com/tiann/iDroid/issues/1453#issuecomment-7873171247)).
 
-The Bluetooth bridge is available to iPhone guests outside Safe Mode on Android 12
-or later with Bluetooth LE. To pair headphones, put them in pairing mode. In iOS,
+The Bluetooth bridge is available to iPhone and iPad mini 6 Wi-Fi guests (24B156;
+the iPad path is experimental) outside Safe Mode on Android 12 or later with
+Bluetooth LE for discovery (outgoing Classic headset pairing and audio require
+Android 17 or later). To pair headphones, put them in pairing mode. In iOS,
 open **Settings → Bluetooth** and turn Bluetooth on. Allow Nearby devices access
 when Android asks.
 

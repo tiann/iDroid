@@ -118,6 +118,12 @@ final class BluetoothInquiry extends BroadcastReceiver {
     // A null result means Android accepted this inquiry, even when it found no peers.
     static String scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry,
                        BluetoothPairing pairing, long requested) throws ErrnoException {
+        return scan(context, fds, inquiry, pairing, requested, false);
+    }
+
+    static String scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry,
+                       BluetoothPairing pairing, long requested, boolean continuedPadInquiry)
+            throws ErrnoException {
         BluetoothAdapter adapter = BluetoothLink.adapter(context);
         if (adapter == null) return skipped("adapter unavailable");
         BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = pairing.audio;
@@ -143,7 +149,8 @@ final class BluetoothInquiry extends BroadcastReceiver {
             if (reason == null) {
                 if (receiver.stopped || Os.poll(fds, 0) != 0) reason = "cancelled";
                 else {
-                    reason = inquiry.startFailure(SystemClock.elapsedRealtime(), adapter::startDiscovery);
+                    reason = inquiry.startFailure(SystemClock.elapsedRealtime(), adapter::startDiscovery,
+                            continuedPadInquiry);
                     accepted = reason == null;
                     receiver.started = accepted;
                 }
