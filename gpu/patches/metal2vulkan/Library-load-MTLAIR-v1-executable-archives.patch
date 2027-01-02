@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zmnsQ <19320212+zmnsQ@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 12:20:13 +0000
+Subject: [PATCH] Library: load MTLAIR v1 executable archives
+
+Handle the legacy section and function tables described in tiann/iDroid#5302 and tiann/iDroid#2653. Decode the original AIR wrappers directly, bound their ranges and check names and stages against the decoded entry points.
+
+Exercise synthetic multi-function archives, every truncated prefix, malformed tables and SPIR-V equivalence with the MTLB path.
+
+Conformance: none, container parsing only. This changes no shader lowering.
+
+Upstream-Status: Pending
+Signed-off-by: zmnsQ <19320212+zmnsQ@users.noreply.github.com>
+---
+ README.md                                     |   2 +-
+ crates/metal2vulkan/src/library/function.rs   |  58 +++++---
+ .../src/library/function/mtlair.rs            | 120 ++++++++++++++++
+ crates/metal2vulkan/src/library/mod.rs        |   2 +-
+ .../metal2vulkan/src/tests/library_modules.rs | 129 ++++++++++++++++++
+ docs/API.md                                   |   6 +-
+ 6 files changed, 291 insertions(+), 26 deletions(-)
+ create mode 100644 crates/metal2vulkan/src/library/function/mtlair.rs
+
+diff --git a/README.md b/README.md
+index e745a4dd0162289a862bb600c551a45c38d5dcb3..6b41f56ba784ebe1875a4e48bffbf18a16162b16 100644
+--- a/README.md
++++ b/README.md
+@@ -3,7 +3,7 @@
+ [![License: GPL-2.0-or-later OR LGPL-3.0-or-later](https://img.shields.io/badge/License-GPL%202.0%20or%20later%20OR%20LGPL%203.0%20or%20later-blue.svg)](LICENSE)
+ 
+ metal2vulkan runs Metal shaders and Metal programs on Vulkan. It reads **Metal AIR** (a metallib,
+-or AIR bitcode) and compiles it into Vulkan pipelines, and it offers the Metal API itself on top
++an MTLAIR v1 archive or AIR bitcode) and compiles it into Vulkan pipelines, and it offers the Metal API itself on top
+ of a Vulkan device.
+ 
+ > **Beta.** The API, the command line, the pipeline JSON and the emitted SPIR-V may change during
+diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
+index 4eadbdb668918f13b05e1cf43e8d76a85c894c9b..85d6e9e780d14e395c99a9ff38453119feea613a 100644
+--- a/crates/metal2vulkan/src/library/function.rs
++++ b/crates/metal2vulkan/src/library/function.rs
+@@ -5,11 +5,13 @@
+ //! allocation and its index, so it keeps no other module of its library. Neither retains decoded
+ //! AIR: each compile decodes, lowers, and drops it.
+ //!
+-//! - [`Library::parse`] accepts a metallib, a bitcode wrapper, or a raw bitcode module. A
++//! - [`Library::parse`] accepts a metallib, MTLAIR archive, wrapper or raw module. A
+ //!   metallib's table comes from its container tags (every function `HASH` is verified, linear in
+ //!   the input, but a Core Image kernel library's, which Apple's toolchain does not write as its
+ //!   module's SHA-256: that digest is computed instead); its bitcode and AIR metadata are decoded
+ //!   only when a function is compiled.
++//! - An MTLAIR v1 archive names individual wrapped modules. Match the table entries
++//!   against their AIR metadata at load, under one shared budget.
+ //! - A wrapper or raw module ([`Library::from_air`]) is one bitcode module that may hold several
+ //!   entry points. Enumerating them needs the module's AIR metadata, so construction decodes the
+ //!   module once under the standard budget and records **every** entry.
+@@ -17,6 +19,8 @@
+ //! Selecting a function by name is Metal's `newFunctionWithName:` contract, not a name-keyed
+ //! heuristic.
+ 
++mod mtlair;
++
+ use std::collections::BTreeMap;
+ use std::ops::Range;
+ use std::sync::{Arc, Weak};
+@@ -34,7 +38,7 @@ use crate::reflection::{
+     FunctionConstant as ReflectedConstant, FunctionProperties, FunctionReflection,
+ };
+ 
+-/// A metallib, bitcode wrapper, or raw bitcode module, as owned bytes with its function table.
++/// A metallib, MTLAIR archive, wrapper or raw module, as owned bytes with its function table.
+ /// Cheap to clone; `Send + Sync`.
+ #[non_exhaustive]
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -164,20 +168,13 @@ struct MetallibTags {
+ }
+ 
+ impl Library {
+-    /// Parse a metallib, a bitcode wrapper (`0x0b17c0de`), or a raw bitcode module. A metallib is
+-    /// parsed from its container tags alone (no bitcode is decoded); a wrapper or raw module is
+-    /// decoded once to enumerate its entry points, as [`Library::from_air`]. A universal file
+-    /// (Metal's own, or a Mach-O universal file) is the metallib its AIR slice holds: the library
+-    /// keeps and hashes that slice alone ([`Library::bytes`]), and its slices of GPU code are not
+-    /// read.
++    /// Parse a metallib, an MTLAIR v1 archive, a bitcode wrapper or a raw module.
++    /// A metallib's tags give its table without a decode. For MTLAIR the module metadata
++    /// confirms each table entry. A wrapper or raw module is decoded once to enumerate its
++    /// entry points, as [`Library::from_air`]. A universal file contributes its AIR slice alone
++    /// ([`Library::bytes`]), without reading the slices of GPU code.
+     pub fn parse(bytes: &[u8]) -> Result<Library, Error> {
+-        crate::pipeline::compile::guarded(|| {
+-            let (parsed, whole) = parse_hashed(bytes);
+-            match parsed? {
+-                Container::Metallib(ml) => from_metallib(&ml, whole),
+-                Container::Module(module) => from_module(bytes, module.hash),
+-            }
+-        })
++        Self::load(bytes, true)
+     }
+ 
+     /// Bare AIR bitcode (wrapper or raw) as a library of every entry point it declares, in the
+@@ -201,15 +198,23 @@ impl Library {
+         })
+     }
+ 
+-    /// A metallib as a library, parsed from its container tags alone, as [`Library::parse`]
+-    /// parses one. Bare AIR bitcode (wrapper or raw) is refused (`Container(BadMagic)`), as
+-    /// Metal's `newLibraryWithData:error:` refuses it, alike with any other bytes that are no
+-    /// metallib; [`Library::parse`] and [`Library::from_air`] take it.
++    /// Load a metallib from its container tags or an MTLAIR v1 archive from its table and
++    /// the referenced modules' AIR metadata. Bare AIR bitcode is refused (`Container(BadMagic)`),
++    /// as Metal's `newLibraryWithData:error:` refuses it. [`Library::parse`] and
++    /// [`Library::from_air`] take it.
+     pub fn from_metallib(bytes: &[u8]) -> Result<Library, Error> {
++        Self::load(bytes, false)
++    }
++
++    fn load(bytes: &[u8], allow_bare: bool) -> Result<Library, Error> {
+         crate::pipeline::compile::guarded(|| {
++            if bytes.starts_with(&1u32.to_le_bytes()) {
++                return mtlair::parse(bytes);
++            }
+             let (parsed, whole) = parse_hashed(bytes);
+             match parsed? {
+                 Container::Metallib(ml) => from_metallib(&ml, whole),
++                Container::Module(module) if allow_bare => from_module(bytes, module.hash),
+                 Container::Module(_) => Err(InputError::new(
+                     InputErrorKind::Container(ContainerError::BadMagic),
+                     Location::container(0),
+@@ -552,8 +557,17 @@ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result
+ }
+ 
+ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
+-    let mut m = Meter::new(&Budget::standard());
+-    let decoded = crate::air::decode(bytes, &mut m)?;
++    let functions = module_entries(bytes, hash, &mut Meter::new(&Budget::standard()))?;
++    Library::split(bytes, hash, functions, (Dynamic::none(), None))
++}
++
++/// The functions declared by a bare module or a member of an MTLAIR archive.
++fn module_entries(
++    bytes: &[u8],
++    hash: Hash256,
++    meter: &mut Meter,
++) -> Result<Vec<(FunctionEntry, Range<usize>)>, Error> {
++    let decoded = crate::air::decode(bytes, meter)?;
+     let abi = &decoded.abi;
+     // The metadata lists function constants per module, so every entry carries all of them. It
+     // spells a constant's type only as an MSL name, so `ty` stays unknown.
+@@ -618,7 +632,7 @@ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
+         };
+         functions.push((entry, 0..bytes.len()));
+     }
+-    Library::split(bytes, hash, functions, (Dynamic::none(), None))
++    Ok(functions)
+ }
+ 
+ impl FunctionEntry {
+diff --git a/crates/metal2vulkan/src/library/function/mtlair.rs b/crates/metal2vulkan/src/library/function/mtlair.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..13c08d23b2b59a5a4f7334c93257a566fba9a34c
+--- /dev/null
++++ b/crates/metal2vulkan/src/library/function/mtlair.rs
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! MTLAIR v1 executable archives. The layout observed in tiann/iDroid#2653 and #5302
++//! has a version word, a function table and a section of length-prefixed AIR wrappers.
++//! There are no MTLB tags to supply the AIR version or the function constants. Read
++//! those from the module itself, retaining the archive's original bytes and offsets.
++
++use std::collections::BTreeMap;
++
++use super::{
++    container, module_entries, range_in, Budget, ContainerError, Dynamic, Error, FunctionStage,
++    InputError, InputErrorKind, Library, Location, Meter,
++};
++
++fn invalid(kind: ContainerError, at: usize) -> Error {
++    InputError::new(
++        InputErrorKind::Container(kind),
++        Location::container(at as u64),
++    )
++    .into()
++}
++
++/// A little-endian field in its enclosing section.
++fn field<const N: usize>(section: &[u8], at: usize) -> Result<[u8; N], Error> {
++    section
++        .get(at..)
++        .and_then(<[_]>::first_chunk)
++        .copied()
++        .ok_or_else(|| invalid(ContainerError::BadOffset, at))
++}
++
++fn word(section: &[u8], at: usize) -> Result<usize, Error> {
++    Ok(u32::from_le_bytes(field(section, at)?) as usize)
++}
++
++/// Offsets in the header are absolute. Keep the header and both sections disjoint.
++fn section(bytes: &[u8], at: usize) -> Result<&[u8], Error> {
++    let start = word(bytes, at)?;
++    let len = word(bytes, at + 4)?;
++    bytes
++        .get(start..)
++        .filter(|_| start >= 0x30)
++        .and_then(|rest| rest.get(..len))
++        .ok_or_else(|| invalid(ContainerError::BadOffset, at))
++}
++
++pub(super) fn parse(bytes: &[u8]) -> Result<Library, Error> {
++    let table = section(bytes, 0x10)?;
++    let data = section(bytes, 0x28)?;
++    let list = range_in(bytes, table)?;
++    let code = range_in(bytes, data)?;
++    if list.start < code.end && code.start < list.end {
++        return Err(invalid(ContainerError::BadOffset, 0x28));
++    }
++
++    // Eight header bytes, a count and variable records. Each record needs
++    // three u64 fields, a u32 marker, a nonempty name and its terminator.
++    // Read in archive coordinates, stopping at the declared end of the table.
++    let through_table = &bytes[..list.end];
++    let count = word(through_table, list.start + 8)?;
++    let mut tail = &table[12..];
++    if count == 0 || count > tail.len() / 30 {
++        return Err(invalid(ContainerError::BadTag, list.start + 8));
++    }
++    let mut ranges = BTreeMap::new();
++    let mut functions = Vec::new();
++    let mut meter = Meter::new(&Budget::standard());
++    for _ in 0..count {
++        let at = list.end - tail.len();
++        let bad_record = || invalid(ContainerError::BadTag, at);
++        let stage = u8::try_from(u64::from_le_bytes(field(through_table, at)?))
++            .map_err(|_| bad_record())?;
++        let stage = FunctionStage::from_type_tag(stage);
++        let bad_offset = || invalid(ContainerError::BadOffset, at + 16);
++        let offset = usize::try_from(u64::from_le_bytes(field(through_table, at + 16)?))
++            .map_err(|_| bad_offset())?;
++        if word(through_table, at + 24)? != 0xfc {
++            return Err(bad_record());
++        }
++        let names = &tail[28..];
++        let nul = names.iter().position(|&b| b == 0).ok_or_else(bad_record)?;
++        let name = std::str::from_utf8(&names[..nul]).map_err(|_| bad_record())?;
++        if name.is_empty() {
++            return Err(bad_record());
++        }
++        tail = &names[nul + 1..];
++
++        // The offset is relative to the data section. Include the length word in the
++        // overlap check before hashing or decoding any part of a module again.
++        let size = word(data, offset).map_err(|_| bad_offset())?;
++        let wrapper = data[offset + 4..].get(..size).ok_or_else(bad_offset)?;
++        let end = offset + 4 + size;
++        if ranges
++            .range(..end)
++            .next_back()
++            .is_some_and(|(_, &prior)| prior > offset)
++        {
++            return Err(bad_offset());
++        }
++        ranges.insert(offset, end);
++        if !wrapper.starts_with(&container::WRAPPER_MAGIC) {
++            return Err(invalid(ContainerError::BadMagic, code.start + offset + 4));
++        }
++
++        let entries = module_entries(wrapper, container::sha256(wrapper), &mut meter)?;
++        let mut matches = entries
++            .into_iter()
++            .filter(|(e, _)| e.name == name && e.stage == stage);
++        let (entry, _) = matches.next().ok_or_else(bad_record)?;
++        if matches.next().is_some() {
++            return Err(bad_record());
++        }
++        functions.push((entry, range_in(bytes, wrapper)?));
++    }
++    Library::split(
++        bytes,
++        container::sha256(bytes),
++        functions,
++        (Dynamic::none(), None),
++    )
++}
+diff --git a/crates/metal2vulkan/src/library/mod.rs b/crates/metal2vulkan/src/library/mod.rs
+index 82d92a48824316082279f9413af91524a576ffb5..72f80ae3177617c8f6442bd351c8525754ca9e46 100644
+--- a/crates/metal2vulkan/src/library/mod.rs
++++ b/crates/metal2vulkan/src/library/mod.rs
+@@ -1,6 +1,6 @@
+ //! Metal libraries and their functions: the AIR input.
+ //!
+-//! [`Library::parse`] takes a metallib, a bitcode wrapper, or a raw AIR bitcode module as owned
++//! [`Library::parse`] takes a metallib, an MTLAIR v1 archive, a wrapper, or a raw AIR module as owned
+ //! bytes ([`Library::from_air`] takes the latter two only) and reads its function table. LLVM text
+ //! is not an input: assemble `.ll` with `llvm-as` first. A library is cheap to clone and keeps no
+ //! decoded IR. [`Library::functions`] lists its functions ([`FunctionInfo`]: name, stage, content
+diff --git a/crates/metal2vulkan/src/tests/library_modules.rs b/crates/metal2vulkan/src/tests/library_modules.rs
+index 42fe6b533d33e00b96a5f4af3281afe3dc9fccee..8679c4063cd07c7a7afacb4cb14538da4e206f7f 100644
+--- a/crates/metal2vulkan/src/tests/library_modules.rs
++++ b/crates/metal2vulkan/src/tests/library_modules.rs
+@@ -139,6 +139,10 @@ fn a_function_holds_its_own_module_and_not_its_library() {
+         (key, *stage.key(), stage.artifact().module.words.clone())
+     };
+     let before = compile(&kernel);
++    let legacy = Library::from_metallib(&mtlair(&[("pool_reach", 2, &reach)])).expect("MTLAIR");
++    let same = legacy.function("pool_reach").expect("the same kernel");
++    assert!(compile(&same).2 == before.2, "the same module words");
++
+     let hash = *library.content_hash();
+     drop((library, twice, other));
+     assert_eq!(kernel.library(), None, "a function keeps no library");
+@@ -146,3 +150,128 @@ fn a_function_holds_its_own_module_and_not_its_library() {
+     assert_eq!(kernel.library_content_hash(), &hash);
+     assert!(compile(&kernel) == before, "it compiles as it did");
+ }
++
++/// An MTLAIR v1 table and a separate section of length-prefixed AIR wrappers.
++fn mtlair(entries: &[(&str, u64, &[u8])]) -> Vec<u8> {
++    let mut archive = vec![0; 0x40];
++    archive[..4].copy_from_slice(&1u32.to_le_bytes());
++    let mut data = Vec::new();
++    let start = archive.len();
++    archive.extend_from_slice(&[0; 8]);
++    archive.extend_from_slice(&(entries.len() as u32).to_le_bytes());
++    for &(name, stage, wrapper) in entries {
++        archive.extend_from_slice(&stage.to_le_bytes());
++        archive.extend_from_slice(&[0; 8]);
++        archive.extend_from_slice(&(data.len() as u64).to_le_bytes());
++        archive.extend_from_slice(&0xfcu32.to_le_bytes());
++        archive.extend_from_slice(name.as_bytes());
++        archive.push(0);
++        data.extend_from_slice(&(wrapper.len() as u32).to_le_bytes());
++        data.extend_from_slice(wrapper);
++    }
++    let end = archive.len();
++    for (at, value) in [(16, start), (20, end - start), (40, end), (44, data.len())] {
++        archive[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
++    }
++    archive.extend(data);
++    archive
++}
++
++#[test]
++fn mtlair_preserves_the_archive_and_selects_each_wrapped_module() {
++    let (reach, sample) = modules();
++    let bytes = mtlair(&[("pool_reach", 2, &reach), ("hs_sample", 2, &sample)]);
++    for load in [Library::from_metallib, Library::parse] {
++        let lib = load(&bytes).expect("MTLAIR v1");
++        assert_eq!(lib.len(), 2);
++        assert_eq!(lib.bytes(), bytes);
++        assert_eq!(lib.content_hash(), &container::sha256(&bytes));
++        for (i, (name, wrapped)) in [("pool_reach", &reach), ("hs_sample", &sample)]
++            .into_iter()
++            .enumerate()
++        {
++            let function = lib.function(name).expect("table entry");
++            assert_eq!(function.index(), i as u32);
++            assert_eq!(function.info().stage, container::FunctionStage::Kernel);
++            assert_eq!(function.info().air_hash, container::sha256(wrapped));
++            assert_eq!(function.bitcode(), wrapped);
++        }
++    }
++    assert!(Library::from_air(&bytes).is_err());
++}
++
++#[test]
++fn mtlair_checks_the_table_and_the_declared_sections() {
++    let reach = wrap(&module("pool_reach"));
++    let bytes = mtlair(&[("pool_reach", 2, &reach)]);
++    let end = bytes.len() - reach.len() - 4;
++    for len in 0..bytes.len() {
++        assert!(
++            Library::from_metallib(&bytes[..len]).is_err(),
++            "length {len}"
++        );
++    }
++    for (at, val) in [
++        (0, 2),
++        (16, 0),
++        (20, u32::MAX),
++        (40, 64),
++        (44, reach.len() as u32),
++        (64 + 8, u32::MAX),
++        (64 + 12 + 16, u32::MAX),
++        (64 + 12 + 24, 0),
++        (end, u32::MAX),
++        (end + 4, 0),
++    ] {
++        let mut bad = bytes.clone();
++        bad[at..at + 4].copy_from_slice(&val.to_le_bytes());
++        assert!(Library::parse(&bad).is_err(), "bad field at {at}");
++    }
++    let mut bad = bytes;
++    bad[end - 1] = b'x';
++    assert!(Library::parse(&bad).is_err(), "unterminated name");
++    for (name, stage) in [("unknown", 2), ("pool_reach", 1), ("pool_reach", 258)] {
++        assert!(Library::parse(&mtlair(&[(name, stage, &reach)])).is_err());
++    }
++    let mut overlap = mtlair(&[("pool_reach", 2, &reach), ("pool_reach", 2, &reach)]);
++    let second = 64 + 12 + 28 + "pool_reach".len() + 1;
++    overlap[second + 16..second + 24].fill(0);
++    assert!(Library::parse(&overlap).is_err());
++}
++
++fn expect_bad_offset(bytes: &[u8], at: usize) {
++    use crate::air::error::{ContainerError, InputError, InputErrorKind, Location};
++    use crate::error::Error;
++
++    let expected = Error::InvalidInput(InputError::new(
++        InputErrorKind::Container(ContainerError::BadOffset),
++        Location::container(at as u64),
++    ));
++    for load in [Library::from_metallib, Library::parse] {
++        assert_eq!(load(bytes).unwrap_err(), expected);
++    }
++}
++
++#[test]
++fn mtlair_reports_the_invalid_module_offset_at_its_field() {
++    let reach = wrap(&module("pool_reach"));
++    let mut bytes = mtlair(&[("pool_reach", 2, &reach)]);
++    // The u64 offset at byte 92 points to a length word in the data section.
++    for offset in [u64::from(u32::MAX), u64::MAX, reach.len() as u64 + 1] {
++        bytes[92..100].copy_from_slice(&offset.to_le_bytes());
++        expect_bad_offset(&bytes, 92);
++    }
++}
++
++#[test]
++fn mtlair_reports_truncated_table_fields_in_archive_coordinates() {
++    let reach = wrap(&module("pool_reach"));
++    let mut bytes = mtlair(&[("pool_reach", 2, reach.as_slice()); 4]);
++    // Three long names leave enough bytes to pass the minimum record count
++    // check even when only three bytes of the final stage remain.
++    let last = 12 + 3 * (28 + "pool_reach".len() + 1);
++    for (start, remaining) in [(8, 2), (last, 3), (last + 16, 7), (last + 24, 3)] {
++        bytes[20..24].copy_from_slice(&((start + remaining) as u32).to_le_bytes());
++        expect_bad_offset(&bytes, 64 + start);
++    }
++}
+diff --git a/docs/API.md b/docs/API.md
+index 3647c7dff9b93bef2d61cab8fb2737fd78e171a6..a0f9e9951f5da7f095c90b7bea4c98a1bc7b3bed 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -669,8 +669,10 @@ recorded as a precision note.
+ ## 2. A library
+ 
+ `Library::parse` takes a metallib, a bitcode wrapper or a raw AIR module; `Library::from_air`
+-takes the last two. LLVM text is not an input: assemble `.ll` with `llvm-as` first. Listing
+-functions decodes nothing. A module's intersection functions are listed
++takes the last two. LLVM text is not an input: assemble `.ll` with `llvm-as` first. Both `Library::parse` and
++`Library::from_metallib` also accept MTLAIR v1 executable archives. Loading one checks each
++name and stage against the wrapped module's AIR metadata. `Library::bytes` returns the original
++archive and each function keeps its wrapper. Listing functions decodes nothing. A module's intersection functions are listed
+ (`FunctionStage::Intersection`), and a pipeline of one is `Unsupported(Stage(6))`; so is loading a
+ module where one takes a buffer, a function table, a ray payload or an argument a function constant
+ gates, which are not read.
