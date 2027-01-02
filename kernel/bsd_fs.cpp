@@ -2206,6 +2206,7 @@ void init_ino_cache() {
   if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
   d::g_read_only_folders = read_only_folders;
   d::g_on_attached_volume = on_attached_volume;
+  d::g_ignores_owners = ignores_owners;
   d::g_set_symlink_mode = set_symlink_mode;
   d::g_get_symlink_mode = get_symlink_mode;
   d::g_forget_symlink_mode = forget_symlink_mode;
@@ -2630,6 +2631,37 @@ bool on_attached_volume(const char* host_path) {
       settle(v);
       if (!v.used) continue;
     }
+    return true;
+  }
+  return false;
+}
+
+bool ignores_owners(const char* host_path, int fd, d::Owner* owner) {
+  if (!volumes_attached()) return false;  // every stat asks
+  const proc::Cred& cr = proc::cred();
+  if (cr.euid == 0) return false;
+  // A descriptor, or a file named through one (/proc/self/fd/N): where it is says which volume.
+  char buf[path::kMax];
+  const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
+  if (!host_path || through_fd) {
+    char link[64];
+    if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
+    const ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    host_path = buf;
+  }
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
+  const char* guest = host_path + rl;
+  constexpr uint32_t kIgnoreOwnership = 0x200000;  // MNT_IGNORE_OWNERSHIP
+  shm::Hold h(g_volumes->lock);
+  for (const Volume& v : g_volumes->v) {
+    if (!v.used || !(v.flags & kIgnoreOwnership)) continue;
+    const size_t len = strlen(v.on);
+    if (len == 0 || strncmp(guest, v.on, len) != 0 || (guest[len] != 0 && guest[len] != '/')) continue;
+    *owner = {cr.euid, cr.egid};
     return true;
   }
   return false;

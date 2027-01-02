@@ -522,6 +522,7 @@ void sealed_volume_times(const char* host_path, struct ::stat& st) {
 
 bool (*g_read_only_folders)() = nullptr;
 bool (*g_on_attached_volume)(const char* host_path) = nullptr;
+bool (*g_ignores_owners)(const char* host_path, int fd, Owner* owner) = nullptr;
 void (*g_set_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t mode) = nullptr;
 bool (*g_get_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t* mode) = nullptr;
 void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino) = nullptr;
@@ -865,7 +866,10 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     }
     return;
   }
-  if (need_owner) {
+  if (Owner caller; need_owner && g_ignores_owners && g_ignores_owners(host_path, fd, &caller)) {
+    st.st_uid = caller.uid;
+    st.st_gid = caller.gid;
+  } else if (need_owner) {
     uint32_t own[2];
     ssize_t on = fd >= 0 ? open_file_xattr(fd, kOwnerAttr, own, 8)
                          : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));

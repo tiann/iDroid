@@ -22,7 +22,9 @@
 //   ejects are read-only even when no volume is attached (one killed in the middle left them);
 // - a reservation whose attach is gone (exited, or a zombie) is freed, by a read-only check or
 //   add_volume, and never mistaken for a new attach's at the same place; one whose process
-//   cannot be told about (/proc unreadable) is kept.
+//   cannot be told about (/proc unreadable) is kept;
+// - a volume's files are the caller's, whoever that is (MNT_IGNORE_OWNERSHIP), so a folder only
+//   its owner may enter is open to the user, as on a Mac.
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
@@ -1405,6 +1407,53 @@ static void test_unpack_long_output(const std::string& top) {
   diskimage::g_fwprep = nullptr;
 }
 
+// A disk image's volume whose root folder only its owner may enter (Telegram.dmg's is 0700).
+static void test_owners_ignored(const std::string& top) {
+  const std::string vol = top + "/root/Volumes/Owned", file = vol + "/App", other = top + "/root/Volumes/Plain";
+  mkdir(vol.c_str(), 0700);
+  put_file(file, 16);
+  mkdir(other.c_str(), 0700);
+  constexpr uint32_t kIgnoreOwnership = 0x200000;
+  if (trap::add_volume("/Volumes/Owned", "idroid-dmg:Owned", "Owned", 0x1 | kIgnoreOwnership, "/Users/u/O.dmg", 1, 31,
+                       1 << 20, 0) < 0 ||
+      trap::add_volume("/Volumes/Plain", "idroid-dmg:Plain", "Plain", 0x1, "/Users/u/Q.dmg", 1, 32, 1 << 20, 0) < 0)
+    fatal("add_volume Owned");
+  const proc::Cred was = proc::cred();
+  auto owner = [](const std::string& path, int fd) {
+    struct stat st {};
+    if ((fd >= 0 ? fstat(fd, &st) : lstat(path.c_str(), &st)) != 0) fatal("stat %s", path.c_str());
+    darwin::apply_guest_mode(st, fd >= 0 ? nullptr : path.c_str(), fd);
+    return st;
+  };
+  auto granted = [&](const std::string& path) {
+    const proc::Cred& cr = proc::cred();
+    return proc::granted_access(cr, cr.euid, cr.egid, owner(path, -1));
+  };
+  for (uint32_t uid : {501u, 502u}) {
+    proc::cred().euid = uid;
+    proc::cred().egid = 20;
+    const struct stat st = owner(vol, -1);
+    check(st.st_uid == uid && st.st_gid == 20 && (st.st_mode & 07777) == 0700, "a volume's folder is the caller's");
+    check((granted(vol) & (R_OK | X_OK)) == (R_OK | X_OK), "who may enter a folder only its owner may");
+    check(owner(file, -1).st_uid == uid, "and so are its files");
+    const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    check(fd >= 0 && owner(file, fd).st_uid == uid, "also by descriptor");
+    if (fd >= 0) close(fd);
+    check(owner(other, -1).st_uid == 0 && !(granted(other) & R_OK), "a volume with its owners kept is not");
+    check(owner(top + "/root/Volumes", -1).st_uid == 0, "nor is what is beside it");
+  }
+  proc::cred().euid = 0;
+  check(owner(vol, -1).st_uid == 0, "root sees the owner it otherwise would");
+  proc::cred().euid = 501;
+  trap::remove_volume("/Volumes/Owned");
+  check(owner(vol, -1).st_uid == 0, "and so does everyone once the volume is gone");
+  proc::cred() = was;
+  trap::remove_volume("/Volumes/Plain");
+  unlink(file.c_str());
+  rmdir(vol.c_str());
+  rmdir(other.c_str());
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1435,6 +1484,7 @@ int main() {
   test_eject_open_directory(top);
   test_unpack_long_output(top);
   test_quarantine_container(top);
+  test_owners_ignored(top);
   test_fsopt_return_realdev_and_data_flags(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
