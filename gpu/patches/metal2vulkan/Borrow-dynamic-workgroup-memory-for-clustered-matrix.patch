@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 01:58:03 +0800
+Subject: [PATCH] Borrow dynamic workgroup memory for clustered matrix products
+
+A Vision compute batch took about 2.2 s on Turnip on Adreno 810
+and sometimes hit a KGSL GPU timeout. Individual 8x8-product
+convolution dispatches took up to 461 ms. With workgroup exchanges
+the same batch took 0.50 to 0.57 s on the same device.
+
+For a fixed 64-lane profile with 32 KiB of workgroup memory, use
+the existing exchange lowering on clustered 8x8 products with a
+dynamic arena. A 256-thread dispatch can already request all 32 KiB.
+Save and restore the borrowed words and size the backing array for
+the larger of the arena and the exchange. Keep the original bounds,
+and retain the original subgroup tier if the plan cannot fit.
+
+Advance the translation cache epoch. Test the selection against
+other profiles and the array with empty, small and full regions.
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/lower/access/local.rs |  7 +++-
+ crates/metal2vulkan/src/lower/select.rs       | 19 ++++-----
+ crates/metal2vulkan/src/lower/simd/mod.rs     | 33 +++++++++++++--
+ .../metal2vulkan/src/lower/simd/workgroup.rs  | 21 +++++++++-
+ crates/metal2vulkan/src/memory/arena.rs       | 11 ++++-
+ crates/metal2vulkan/src/spirv/interp/tests.rs | 31 +++++++++++++-
+ .../src/tests/engine_widest_pin.rs            | 42 +++++++++++++++++++
+ 8 files changed, 145 insertions(+), 21 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..e9df141c5ebfc058f280a7c76c7f260432b75196 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2730;
++pub const SEMANTICS_VERSION: u32 = 2731;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index b21dd438e05a0167093730001949ae1c414d80a5..c9910749aa11bfd58418c91eb807defa378be510 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -1513,7 +1513,12 @@ pub fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<LocalDecl> {
+     }
+     Ok(LocalDecl {
+         tg: match &p.tg {
+-            Some(shape) => Some(arena::declare_threadgroup(mb, shape, null)?),
++            Some(shape) => {
++                let simd = &plan.families.simd;
++                let borrow = (simd.borrow_arena && !shape.regions.is_empty())
++                    .then_some((plan.stage, simd.exchange_words));
++                Some(arena::declare_threadgroup(mb, shape, null, borrow)?)
++            }
+             None => None,
+         },
+         private: match p.private {
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index c4543ddea31430cb8d9d5dabaa08a95099c7f024..9870df7ab6f2836a6f4e1961115d8c9c05194366 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1611,8 +1611,8 @@ fn finish(
+ 
+     // A kernel compiled for dispatches with a partial simdgroup emulates its simdgroups whatever
+     // tier the profile's subgroups give them, and depends on that variant. A large kernel whose
+-    // `Direct` tier pins the device's widest mode (`simd::widest_pin`) emulates them on every
+-    // dispatch, which no variant selects, unless the emulated tier refuses it below or the kernel
++    // subgroup tier pins the widest mode (`simd::widest_pin`, `simd::clustered_products`)
++    // emulates them on every dispatch unless the emulated tier refuses it or the kernel
+     // keeps the pin (`widest_pin`, a plan made again past its driver's stage bound).
+     let model = &cx.subgroups();
+     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
+@@ -1621,10 +1621,9 @@ fn finish(
+     // pin, so no widest mode to weigh.
+     let quad_free =
+         !variant && simd::quad_only(&sel.strategy) && subgroup::quad_free(&cx.simd, stage, model);
+-    let widest = !variant
+-        && !quad_free
+-        && widest_pin == simd::WidestPin::Weighed
+-        && simd::widest_pin(&cx, &sel.strategy, m)?;
++    let weigh = !variant && !quad_free && widest_pin == simd::WidestPin::Weighed;
++    let clustered = weigh && simd::clustered_products(&cx, &sel.strategy);
++    let widest = clustered || (weigh && simd::widest_pin(&cx, &sel.strategy, m)?);
+     let mut tier = if variant || widest {
+         subgroup::emulated_tier(&cx.simd, stage, model)?
+     } else if quad_free {
+@@ -1634,12 +1633,12 @@ fn finish(
+     };
+     cx.families.simd.quad_free = quad_free;
+     if tier == Tier::Emulated {
+-        match simd::workgroup::check(&mut cx, &sel.strategy, &mut sel.cross, m) {
++        match simd::workgroup::check(&mut cx, &sel.strategy, &mut sel.cross, clustered, m) {
+             // The emulated tier's exchange carries its own active flags.
+             Ok(()) => cx.families.simd.partly_live.clear(),
+-            // A kernel the emulated tier refuses, which changed nothing, keeps its `Direct` tier
+-            // where only the widest mode chose emulation.
+-            Err(Error::Unsupported(_)) if widest => tier = Tier::Direct,
++            // Optional emulation can be refused without changing the plan. Keep the device's
++            // original tier, including Cluster32 on a 64-lane subgroup.
++            Err(Error::Unsupported(_)) if widest => tier = subgroup::tier(&cx.simd, stage, model)?,
+             Err(e) => return Err(e),
+         }
+         cx.families.simd.widest_pin = widest && tier == Tier::Emulated;
+diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
+index 50ca6bb21d204c18001e40ed0fbf63e5364026c9..2049ee5724441553d12eb1fcb31e1116d8f82e12 100644
+--- a/crates/metal2vulkan/src/lower/simd/mod.rs
++++ b/crates/metal2vulkan/src/lower/simd/mod.rs
+@@ -407,14 +407,14 @@ pub struct SimdPlan {
+     /// In the `Emulated` tier, the words each lane publishes to the scratch in the widest
+     /// exchange of the function; 0 when no operation exchanges values.
+     pub exchange_words: u32,
+-    /// Each exchange borrows words of the static threadgroup arena in place of a scratch of its
++    /// Each exchange borrows words of the threadgroup arena in place of a scratch of its
+     /// own ([`workgroup`], **Memory**).
+     pub borrow_arena: bool,
+     /// The predicated walk of a kernel with a synchronization outside workgroup-uniform control
+     /// flow: an emulated site or threadgroup barrier in the `Emulated` tier, a workgroup barrier in
+     /// every other tier.
+     pub predication: Option<divergent::Predication>,
+-    /// The kernel took the `Emulated` tier in place of the `Direct` tier's pin to the device's
++    /// The kernel took the `Emulated` tier in place of the subgroup tier's pin to the device's
+     /// widest mode ([`widest_pin`]), which the census counts as [`WIDEST_PIN`].
+     pub widest_pin: bool,
+     /// The operations that read another lane where some lane of the group may not take part:
+@@ -504,8 +504,8 @@ pub enum WidestPin {
+     Kept,
+ }
+ 
+-/// The census name of a kernel that took the `Emulated` tier in place of the `Direct` tier's pin
+-/// to the device's widest mode ([`widest_pin`]): one use, no words.
++/// The census name of a kernel that took the `Emulated` tier in place of the widest subgroup
++/// mode ([`widest_pin`] or [`clustered_products`]): one use, no words.
+ pub const WIDEST_PIN: &str = "simd.emulated.widest-pin";
+ 
+ /// The instructions of a kernel's inlined entry at or below which [`widest_pin`] keeps the
+@@ -558,6 +558,31 @@ pub fn widest_pin(
+         && pressure::peak_words(cx.entry, cx.body, m)? > WIDEST_PIN_WORDS)
+ }
+ 
++/// A fixed 64-lane subgroup runs two 32-lane simdgroups. On Turnip (Adreno 810) a
++/// Winograd convolution spends hundreds of milliseconds in a single dispatch with the
++/// clustered shuffles. Exchange the 8x8 products through workgroup memory instead.
++/// Only try this for kernels with a dynamic arena on the measured 32 KiB profile.
++/// The encoder can ask for all of it, so the exchanges must borrow the arena.
++pub fn clustered_products(cx: &SelectCx<'_>, strategy: &[Option<Strategy>]) -> bool {
++    let fields = cx.profile.fields();
++    let model = &fields.subgroup;
++    let sizes = &model.kernel.sizes;
++    cx.stage == Stage::Kernel
++        && sizes.min == 64
++        && sizes.max == 64
++        && fields.limits.max_compute_shared_memory_size == apple_gpu::MAX_THREADGROUP_MEMORY_LENGTH
++        && !crate::lower::access::tile::is_tile(cx)
++        && cx
++            .families
++            .access
++            .local
++            .tg
++            .as_ref()
++            .is_some_and(|tg| !tg.regions.is_empty() && tg.imageblock.is_none())
++        && subgroup::tier(&cx.simd, Stage::Kernel, model) == Ok(Tier::Cluster32)
++        && strategy.iter().flatten().any(is_product)
++}
++
+ /// Whether strategy `s` is an 8x8 multiply-add, of matrices or of the AGX tile: one exchange in the
+ /// `Emulated` tier, against the shuffles of its eight steps on a subgroup.
+ fn is_product(s: &Strategy) -> bool {
+diff --git a/crates/metal2vulkan/src/lower/simd/workgroup.rs b/crates/metal2vulkan/src/lower/simd/workgroup.rs
+index f3ab3793b54a04b079ce1ca179c8c7ae227c0521..0e9ab67b8b7220015ebb1f0498465fdd7eb4a151 100644
+--- a/crates/metal2vulkan/src/lower/simd/workgroup.rs
++++ b/crates/metal2vulkan/src/lower/simd/workgroup.rs
+@@ -64,7 +64,9 @@
+ //! threadgroup memory, the arena the module declares ([`arena_bytes`]: whole words and at least
+ //! `MIN_ARENA_BYTES`). Where the static arena leaves no room for even one simdgroup's scratch
+ //! and holds the exchange of the most threads the device runs, the exchange borrows the arena's
+-//! own words and no scratch is declared ([`can_borrow_arena`]): invocation `lin` saves words
++//! own words ([`can_borrow_arena`]). A kernel selected by [`super::clustered_products`] borrows
++//! the dynamic arena, whose array holds at least the specialized scratch size. In either case
++//! no separate scratch is declared. Invocation `lin` saves words
+ //! `lin + i · N` of the arena, exchanges through them and restores them, each step between
+ //! workgroup barriers ([`with_borrowed_arena`]). `N` there is the workgroup's threads, also in a
+ //! partial threadgroup's walk, so no two invocations share a word. It is the form of a kernel no
+@@ -222,6 +224,7 @@ pub fn check(
+     cx: &mut SelectCx<'_>,
+     strategy: &[Option<Strategy>],
+     cross: &mut Vec<(ValueId, DemoteTy)>,
++    borrow_regions: bool,
+     m: &mut Meter,
+ ) -> Result<(), Error> {
+     // Metal moves no 64-bit value between lanes, and AIR has no `double` group operation, so no
+@@ -288,7 +291,21 @@ pub fn check(
+         let arena = crate::lower::access::local::static_workgroup_bytes(cx);
+         let used = arena_bytes(arena, 0);
+         let limit = crate::lower::mesh::workgroup_limit(cx);
+-        if can_borrow_arena(cx, per_simdgroup, limit.available.saturating_sub(used)) {
++        // A dynamic arena can be empty or take all the available memory. Its allocation
++        // doubles as the scratch, so both must fit independently, even at the largest
++        // local size. A refusal here leaves the subgroup implementation available.
++        if borrow_regions {
++            let threads = cx
++                .profile
++                .fields()
++                .limits
++                .max_compute_work_group_invocations;
++            let scratch = u64::from(threads.div_ceil(SIMD_WIDTH)) * per_simdgroup;
++            limit.check(scratch.saturating_add(cx.memory.typed_shared_bytes()))?;
++        }
++        if borrow_regions
++            || can_borrow_arena(cx, per_simdgroup, limit.available.saturating_sub(used))
++        {
+             cx.families.simd.borrow_arena = true;
+             None
+         } else {
+diff --git a/crates/metal2vulkan/src/memory/arena.rs b/crates/metal2vulkan/src/memory/arena.rs
+index a0e849f2f103faacac9194c2dcec356737a6e352..8a665c10ebd49d5cff683c119a00dd8361b135db 100644
+--- a/crates/metal2vulkan/src/memory/arena.rs
++++ b/crates/metal2vulkan/src/memory/arena.rs
+@@ -552,6 +552,7 @@ pub fn declare_threadgroup(
+     mb: &mut ModuleBuilder,
+     shape: &TgShape,
+     zeroed: bool,
++    borrow: Option<(Stage, u32)>,
+ ) -> BResult<TgDecl> {
+     let u32_ = mb.uint_ty(32)?;
+     let mut regions = Vec::with_capacity(shape.regions.len());
+@@ -592,7 +593,15 @@ pub fn declare_threadgroup(
+     };
+     let sink_bytes = if floats { FLOAT_SINK_BYTES } else { SINK_BYTES };
+     let (end, array_bytes) = sink_at(mb, size, room, sink_bytes)?;
+-    let len = match array_bytes {
++    // A borrowed exchange saves and restores these words. Enlarge only the physical
++    // array, keeping the guest bounds and sink unchanged even for an empty region.
++    let storage = if let Some((stage, words)) = borrow {
++        let scratch = crate::lower::simd::workgroup::scratch_bytes(mb, stage, words)?;
++        array_bytes.max(mb, Word::Spec(scratch))?
++    } else {
++        array_bytes
++    };
++    let len = match storage {
+         Word::Plain(b) => Word::Plain(b / 4),
+         Word::Spec(b) => {
+             let two = konst(mb, 2)?;
+diff --git a/crates/metal2vulkan/src/spirv/interp/tests.rs b/crates/metal2vulkan/src/spirv/interp/tests.rs
+index ffa8daed5abf6fbc52b62f49fbddd6a26eb601d9..2ef667e270c6079388223f54db7171d01ecfe876 100644
+--- a/crates/metal2vulkan/src/spirv/interp/tests.rs
++++ b/crates/metal2vulkan/src/spirv/interp/tests.rs
+@@ -872,7 +872,7 @@ fn a_small_specialized_threadgroup_arena_is_floored_at_eight_words() {
+                 room: u64::from(u32::MAX),
+                 scratch: None,
+             };
+-            Ok(declare_threadgroup(mb, &shape, false)?
++            Ok(declare_threadgroup(mb, &shape, false, None)?
+                 .decl
+                 .global
+                 .expect("a threadgroup arena's array"))
+@@ -901,7 +901,7 @@ fn a_small_specialized_threadgroup_arena_is_floored_at_eight_words() {
+             room: u64::from(u32::MAX),
+             scratch: None,
+         };
+-        Ok(declare_threadgroup(mb, &shape, false)?
++        Ok(declare_threadgroup(mb, &shape, false, None)?
+             .decl
+             .global
+             .expect("a threadgroup arena's array"))
+@@ -1567,3 +1567,30 @@ fn a_volatile_texel_read_never_returns_a_discarded_store() {
+         assert_eq!(le_words(&o.buffers[0]), [want], "volatile {volatile}");
+     }
+ }
++
++/// A borrowed scratch fits even if the encoder supplies no dynamic bytes. Check the
++/// actual specialized workgroup array by reading back a word from each invocation.
++#[test]
++fn borrowed_exchanges_fit_an_empty_or_full_threadgroup_region() {
++    use crate::memory::arena::{declare_threadgroup, TgShape};
++    use crate::pipeline::sym::Stage;
++    let module = workgroup_words_kernel(64, |mb| {
++        let shape = TgShape {
++            regions: vec![(0, 0)],
++            room: 32768,
++            ..TgShape::default()
++        };
++        Ok(
++            declare_threadgroup(mb, &shape, false, Some((Stage::Kernel, 4)))?
++                .decl
++                .global
++                .expect("workgroup array"),
++        )
++    });
++    for bytes in [0, 16, 32768] {
++        let mut res = buffers(&[64]);
++        res.spec.insert(SpecKey::TgLength(0), bytes);
++        let out = run(&module, &cfg(1, SubgroupSize::W64, Order::Forward), res).expect("exchange");
++        assert_eq!(le_words(&out.buffers[0]), (0..64u32).collect::<Vec<_>>());
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_widest_pin.rs b/crates/metal2vulkan/src/tests/engine_widest_pin.rs
+index 0e6b3c0a9f532e4e8a0e4dd716b3f7053c0a99d4..2cbe87256dfaf6879dcd97ea52c819622e238dd9 100644
+--- a/crates/metal2vulkan/src/tests/engine_widest_pin.rs
++++ b/crates/metal2vulkan/src/tests/engine_widest_pin.rs
+@@ -291,3 +291,45 @@ fn a_small_kernel_of_matrix_products_keeps_the_pin_where_its_scratch_would_not_f
+         assert_eq!(fired, emulated, "{bytes} bytes of shared memory");
+     }
+ }
++
++/// A product reading a dynamically sized workgroup region can use the whole 32 KiB
++/// even when the compiler chooses the exchange implementation. Keep native 32-lane
++/// shuffles and the ordinary clustered tier on profiles outside this case.
++#[test]
++fn a_clustered_product_uses_its_dynamic_region_for_exchanges() {
++    let name = "region_product";
++    // Give the threadgroup factors to the kernel in a region instead of a static array.
++    let source = product_kernel(name, "float", 3, "", "")
++        .replace("ptr addrspace(2) noundef %c", "ptr addrspace(3) noundef %c")
++        .replace("ptr addrspace(3) @tg", "ptr addrspace(3) %c")
++        .replace(
++            r#"!8 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2"#,
++            r#"!8 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3"#,
++        );
++    let bc = llvm_assemble_text(&source);
++    let library = Library::from_air(&bc).expect("library");
++    for (width, bytes, pin) in [
++        (64, 32768, None),
++        (32, 32768, Some(32)),
++        (64, 65536, Some(64)),
++    ] {
++        let mut desc = description("amd-780m-radv").expect("description");
++        desc.subgroup.size = width;
++        desc.subgroup.min_size = width;
++        desc.subgroup.max_size = width;
++        desc.limits.max_compute_shared_memory_size = bytes;
++        let compiled = Device::from_queries(desc)
++            .expect("profile")
++            .compile_function(
++                &FunctionDescriptor::new(library.function(name).expect("entry")),
++                &LoweringInputs::default(),
++                &Budget::standard(),
++            )
++            .expect("compile");
++        assert_eq!(compiled.required_subgroup_size(), pin);
++        assert_eq!(
++            compiled.strategies().entries.contains_key(WIDEST_PIN),
++            pin.is_none()
++        );
++    }
++}
