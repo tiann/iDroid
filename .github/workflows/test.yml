@@ -228,6 +228,7 @@ jobs:
             app/src/dev/idroid/panel/ByteSize.java tests/android/ByteSizeTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
             app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
+            app/src/dev/idroid/panel/ThreadWait.java tests/android/ThreadWaitTest.java \
             app/src/dev/idroid/panel/TouchpadScroll.java tests/android/TouchpadScrollTest.java \
             app/src/dev/idroid/panel/PointerTouchpad.java tests/android/PointerTouchpadTest.java \
             app/src/dev/idroid/panel/PenState.java tests/android/PenStateTest.java \

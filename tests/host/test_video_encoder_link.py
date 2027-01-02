@@ -35,6 +35,7 @@ ENCODER = {
         }
         public void setSoTimeout(int ms) {}
         public void shutdownInput() throws java.io.IOException {}
+        public void shutdownOutput() throws java.io.IOException {}
     """,
     "android.media.Image": """
         public static class Plane {
@@ -205,7 +206,7 @@ class VideoEncoderLinkTest(unittest.TestCase):
             (root / "Range.java").write_text("package android.util; public class Range<T> {"
                                              "public T getLower(){return null;} public T getUpper(){return null;}}")
             (root / "Probe.java").write_text(DRIVER, encoding="utf-8")
-            sources = [PANEL / name for name in ("AvcProtocol.java", "LocalSocketInput.java", "VideoEncoderLink.java")]
+            sources = [PANEL / name for name in ("AvcProtocol.java", "LocalSocketInput.java", "VideoEncoderLink.java", "ThreadWait.java")]
             subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", tmp,
                             *root.rglob("*.java"), *sources], check=True, timeout=30)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.Probe"], check=True, timeout=15)
@@ -264,7 +265,7 @@ public class OutputBoundsProbe {
             (root / "Range.java").write_text("package android.util; public class Range<T> {"
                                              "public T getLower(){return null;} public T getUpper(){return null;}}")
             (root / "OutputBoundsProbe.java").write_text(driver, encoding="utf-8")
-            sources = [PANEL / name for name in ("AvcProtocol.java", "LocalSocketInput.java", "VideoEncoderLink.java")]
+            sources = [PANEL / name for name in ("AvcProtocol.java", "LocalSocketInput.java", "VideoEncoderLink.java", "ThreadWait.java")]
             subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", tmp,
                             *root.rglob("*.java"), *sources], check=True, timeout=30)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.OutputBoundsProbe"], check=True, timeout=15)
