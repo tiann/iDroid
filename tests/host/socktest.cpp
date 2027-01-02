@@ -301,6 +301,8 @@ void* shared_slot(const char* name, size_t size) {
   // NECP clients handed to another process (none here).
   static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
+  static void* proxy = mmap(nullptr, 4 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (!strcmp(name, "necp-proxy") && proxy != MAP_FAILED && size <= 4 * 1024) return proxy;
   if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
   return slot;
 }
@@ -374,6 +376,7 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 Sys resolve6(const uint64_t* a);
+Sys proxy_settings(const uint64_t* a);
 bool local_dgram(int fd);
 Sys net_dgram_write(int fd, iovec* iov, int count);
 bool net_tcp_unconnected(int fd);
@@ -1835,6 +1838,38 @@ static void necp_monitor() {
     trap::necp_route_tick();
     check("NECP clearing network-dns drains update",
           consume(first, true) && consume(first, true) && consume(second, true));
+  }
+  {
+    // The proxy settings guest/dns hands over reach every client as a second agent, after the
+    // DNS one (consume() gives the last it sees).
+    auto set_proxy = [](const char* data) {
+      const size_t n = strlen(data);
+      memcpy(gmem + kData + 64, data, n);
+      const uint64_t a[6] = {0, 0, 0, 0, G(kData + 64), n};
+      const bool ok = !trap::proxy_settings(a).err;
+      trap::necp_route_tick();
+      return ok;
+    };
+    uint32_t with = 0, changed = 0, without = 0, aflags = 0;
+    uint8_t uuid[16] = {}, last[16] = {};
+    std::string data;
+    check("NECP proxy settings wake every client", set_proxy("first") && readable(first) && readable(second) &&
+          consume(first, true, &with, uuid) && consume(first, true) && consume(second, true) &&
+          memcmp(uuid, dns_uuid, 16));
+    check("NECP COPY_AGENT returns the ProxyAgent's settings as given",
+          !copy_agent(first, uuid, 2048, &aflags, &data).err && data == "first" && aflags == 3 &&
+          !strcmp(reinterpret_cast<char*>(gmem + 2048 + 16), "SystemConfig") &&
+          !strcmp(reinterpret_cast<char*>(gmem + 2048 + 48), "ProxyAgent"));
+    check("NECP the same proxy settings stay quiet", set_proxy("first") && !readable(first) && !readable(second));
+    check("NECP other proxy settings advance the generation", set_proxy("other") &&
+          consume(first, true, &changed) && consume(first, true) && consume(second, true) && changed > with &&
+          !copy_agent(first, uuid, 2048, nullptr, &data).err && data == "other");
+    const uint64_t large[6] = {0, 0, 0, 0, G(0), 4096};
+    check("NECP proxy settings too large for an agent are refused",
+          trap::proxy_settings(large).err == darwin::E2BIG_ && !readable(first));
+    check("NECP no proxy takes the agent away", set_proxy("") && consume(first, true, &without, last) &&
+          consume(first, true) && consume(second, true) && without > changed && !memcmp(last, dns_uuid, 16) &&
+          copy_agent(first, uuid, 2048, nullptr, nullptr).err == darwin::ENOENT_);
   }
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
   check("NECP a new source on the same route wakes clients",

@@ -12,7 +12,8 @@ import unittest
 class DnsProxyTest(unittest.TestCase):
     def test_service_selection(self):
         source = (Path(__file__).resolve().parents[2] / "guest/dns/idroid-dns.c").read_text()
-        reader = source[source.index("enum ProxyReadStatus {"):source.index("static CFDictionaryRef global_proxy_dictionary")]
+        reader = (source[source.index("static bool cf_truthy("):source.index("// Gives the kernel the proxy settings")] +
+                  source[source.index("enum ProxyReadStatus {"):source.index("static CFDictionaryRef global_proxy_dictionary")])
         path = "/private/var/preferences/SystemConfiguration/preferences.plist"
         self.assertEqual(reader.count(path), 1)
         with tempfile.TemporaryDirectory() as folder:
@@ -57,6 +58,41 @@ int main(void) {
             check(0)
             del wifi["Proxies"]
             check(0)
+
+    def test_settings_for_the_kernel(self):
+        source = (Path(__file__).resolve().parents[2] / "guest/dns/idroid-dns.c").read_text()
+        maker = source[source.index("static bool cf_truthy("):source.index("static void hand_over_proxy(")]
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "dns-proxy-agent"
+            program = "#include <CoreFoundation/CoreFoundation.h>\n" + maker + r"""
+int main(void) {
+    static UInt8 in[65536];
+    CFDataRef raw = CFDataCreate(NULL, in, (CFIndex)fread(in, 1, sizeof in, stdin));
+    CFPropertyListRef proxies = CFDataGetLength(raw)
+        ? CFPropertyListCreateWithData(NULL, raw, kCFPropertyListImmutable, NULL, NULL) : NULL;
+    CFDataRef data = proxy_agent_data(proxies);
+    if (!data) return 1;
+    fwrite(CFDataGetBytePtr(data), 1, (size_t)CFDataGetLength(data), stdout);
+    return 0;
+}
+"""
+            subprocess.run(["cc", "-x", "c", "-", "-framework", "CoreFoundation", "-o", exe],
+                           input=program, text=True, check=True)
+
+            def made(proxies):
+                given = b"" if proxies is None else plistlib.dumps(proxies)
+                return subprocess.run([exe], input=given, capture_output=True, check=True, timeout=5).stdout
+
+            general = {"HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 10901,
+                       "ExceptionsList": ["*.local"]}
+            scoped = {"__SCOPED__": {"en0": general}, "__SERVICES__": {}, "__SUPPLEMENTAL__": []}
+            data = made({**general, **scoped})
+            self.assertTrue(data.startswith(b"bplist00"))
+            self.assertEqual(plistlib.loads(data), [general])
+            self.assertEqual(made({**general, "HTTPSEnable": 0, **scoped}), b"")
+            self.assertEqual(made({}), b"")
+            self.assertEqual(made(["invalid"]), b"")
+            self.assertEqual(made(None), b"")
 
     def test_mac_service_id_selection(self):
         source = (Path(__file__).resolve().parents[2] / "guest/dns/idroid-dns.c").read_text()

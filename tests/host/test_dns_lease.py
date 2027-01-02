@@ -350,7 +350,7 @@ int main(void) {
     def test_publish_sets_router_and_primary_dns_for_direct_links(self):
         source = DNS_SOURCE.read_text()
         structs = source[source.index("struct Lease {"):source.index("static void read_host_dns4(")]
-        chunk = source[source.index("static CFArrayRef one_address("):source.index("#if !defined(IDROID_DNS_MAC)")]
+        chunk = source[source.index("static CFArrayRef one_address("):source.index("static bool cf_truthy(")]
         code = r"""
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>

@@ -333,7 +333,10 @@ static int serve_queries(void) {
 // Darwin's routing sysctl writes it (struct rt_msghdr and RTF_*/RTAX_* in XNU's
 // bsd/net/route.h), and the NECP action, TLV, and flag values from XNU's bsd/net/necp.h.
 typedef const struct __SCDynamicStore* SCDynamicStoreRef;
-extern SCDynamicStoreRef store_create(CFAllocatorRef, CFStringRef, void*, void*) __asm__("_SCDynamicStoreCreate");
+typedef void (*StoreChanged)(SCDynamicStoreRef, CFArrayRef, void*);
+extern SCDynamicStoreRef store_create(CFAllocatorRef, CFStringRef, StoreChanged, void*) __asm__("_SCDynamicStoreCreate");
+extern Boolean store_watch(SCDynamicStoreRef, CFArrayRef, CFArrayRef) __asm__("_SCDynamicStoreSetNotificationKeys");
+extern Boolean store_set_queue(SCDynamicStoreRef, dispatch_queue_t) __asm__("_SCDynamicStoreSetDispatchQueue");
 extern Boolean store_set(SCDynamicStoreRef, CFDictionaryRef, CFArrayRef, CFArrayRef)
     __asm__("_SCDynamicStoreSetMultiple");
 extern CFPropertyListRef store_copy(SCDynamicStoreRef, CFStringRef) __asm__("_SCDynamicStoreCopyValue");
@@ -346,6 +349,8 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
 
 #define DEFAULT_SERVICE_ID "dev.idroid.en0"
 #define PROXY_KEY "State:/Network/Global/Proxies"
+
+enum { kScStatusNoKey = 1004 };  // kSCStatusNoKey
 
 enum {
   kNetRtDump = 1,
@@ -767,14 +772,6 @@ static int publish(SCDynamicStoreRef store, CFStringRef service_id, CFStringRef 
   return done;
 }
 
-#if !defined(IDROID_DNS_MAC)
-
-enum ProxyReadStatus {
-  kProxyReadError = -1,
-  kProxyReadDisabled = 0,
-  kProxyReadEnabled = 1,
-};
-
 static bool cf_truthy(CFDictionaryRef dict, CFStringRef key) {
   CFTypeRef value = CFDictionaryGetValue(dict, key);
   if (!value) return false;
@@ -792,6 +789,55 @@ static bool proxy_enabled(CFDictionaryRef proxies) {
          cf_truthy(proxies, CFSTR("SOCKSEnable")) || cf_truthy(proxies, CFSTR("ProxyAutoConfigEnable")) ||
          cf_truthy(proxies, CFSTR("ProxyAutoDiscoveryEnable"));
 }
+
+// Gives the kernel the proxy settings in configd's store, for every connection's network path
+// (net.idroid.proxy, kernel/bsd_net.cpp): Network.framework, and CFNetwork on it, take them from
+// there. In the form of configd's own ProxyAgent, an array of the settings that are not for one
+// interface, service or domain as a binary property list, and nothing when no proxy is on.
+static CFDataRef proxy_agent_data(CFPropertyListRef proxies) {
+  if (!proxies || !proxy_enabled(proxies)) return CFDataCreate(NULL, NULL, 0);
+  CFMutableDictionaryRef general = CFDictionaryCreateMutableCopy(NULL, 0, proxies);
+  if (!general) return NULL;
+  CFDictionaryRemoveValue(general, CFSTR("__SCOPED__"));
+  CFDictionaryRemoveValue(general, CFSTR("__SERVICES__"));
+  CFDictionaryRemoveValue(general, CFSTR("__SUPPLEMENTAL__"));
+  const void* one[] = {general};
+  CFArrayRef list = CFArrayCreate(NULL, one, 1, &kCFTypeArrayCallBacks);
+  CFRelease(general);
+  if (!list) return NULL;
+  CFDataRef data = CFPropertyListCreateData(NULL, list, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+  CFRelease(list);
+  return data;
+}
+
+static void hand_over_proxy(SCDynamicStoreRef store) {
+  static CFDataRef given;  // what the kernel was last given
+  CFPropertyListRef proxies = store_copy(store, CFSTR(PROXY_KEY));
+  if (!proxies && sc_error() != kScStatusNoKey) return;  // configd is away: the next look tells
+  CFDataRef data = proxy_agent_data(proxies);
+  if (proxies) CFRelease(proxies);
+  if (!data) return;
+  if (given && CFEqual(given, data)) {
+    CFRelease(data);
+    return;
+  }
+  const size_t size = (size_t)CFDataGetLength(data);
+  if (sysctlbyname("net.idroid.proxy", NULL, NULL, size ? (void*)CFDataGetBytePtr(data) : "", size) != 0) {
+    fprintf(stderr, "idroid-dns: cannot hand over the proxy settings (%zu bytes): %s\n", size, strerror(errno));
+    // Better none than the ones before them.
+    if (size) (void)sysctlbyname("net.idroid.proxy", NULL, NULL, "", 0);
+  }
+  if (given) CFRelease(given);
+  given = data;
+}
+
+#if !defined(IDROID_DNS_MAC)
+
+enum ProxyReadStatus {
+  kProxyReadError = -1,
+  kProxyReadDisabled = 0,
+  kProxyReadEnabled = 1,
+};
 
 // The real en0 service in ServiceOrder. Settings writes proxy changes there;
 // dev.idroid.en0 is only the synthetic service idroid-dns publishes. Skip missing
@@ -937,6 +983,12 @@ static int publish_proxy(SCDynamicStoreRef store) {
 
 #endif  // !defined(IDROID_DNS_MAC)
 
+static dispatch_source_t g_proxies_changed;
+static void proxies_changed(SCDynamicStoreRef store, CFArrayRef keys, void* unused) {
+  (void)store, (void)keys, (void)unused;
+  dispatch_source_merge_data(g_proxies_changed, 1);
+}
+
 static void publish_service(void) {
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
   // Subscribe to NECP route/DNS notifications before the first sync so network
@@ -954,6 +1006,7 @@ static void publish_service(void) {
       necp_fd = -1;
     }
   }
+  g_proxies_changed = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_OR, 0, 0, queue);
   // The session is the queue's: one that failed (configd gone, or back without it) is let go,
   // and the next look opens another and publishes again.
   __block SCDynamicStoreRef store = NULL;
@@ -969,15 +1022,24 @@ static void publish_service(void) {
         necp_routed_ifindex = necp_result_routed_ifindex(buf, (size_t)n);
       }
     }
-    if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
-      fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
-      return;
+    if (!store) {
+      if (!(store = store_create(NULL, CFSTR("dev.idroid.dns"), proxies_changed, NULL))) {
+        fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
+        return;
+      }
+      // A proxy app turned on or off shows at once; without this, at the next look.
+      const void* keys[] = {CFSTR(PROXY_KEY)};
+      CFArrayRef watched = CFArrayCreate(NULL, keys, 1, &kCFTypeArrayCallBacks);
+      if (!store_watch(store, watched, NULL) || !store_set_queue(store, queue))
+        fprintf(stderr, "idroid-dns: cannot watch the proxy settings: %s\n", sc_error_string(sc_error()));
+      CFRelease(watched);
     }
 #if !defined(IDROID_DNS_MAC)
     // Proxy publication is independent of IP/DNS publication. A rejected proxy write
     // must not prevent the resolver from being registered; the next tick retries it.
     (void)publish_proxy(store);
 #endif
+    hand_over_proxy(store);
     struct Lease now;
     int up = read_lease(&now, necp_routed_ifindex);
     if (up < 0 || (!up && withdrawn)) return;
@@ -990,6 +1052,7 @@ static void publish_service(void) {
 #endif
     if (!publish(store, service_id, last_service_id, up ? &now : NULL, &dns)) {
       CFRelease(service_id);
+      store_set_queue(store, NULL);  // which holds the session too
       CFRelease(store);
       store = NULL;
       withdrawn = false;
@@ -1006,6 +1069,9 @@ static void publish_service(void) {
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), kRecheckSeconds * NSEC_PER_SEC,
                             NSEC_PER_SEC);
   dispatch_resume(timer);
+
+  dispatch_source_set_event_handler(g_proxies_changed, sync_now);
+  dispatch_resume(g_proxies_changed);
 
   if (necp_src) {
     dispatch_source_set_event_handler(necp_src, sync_now);

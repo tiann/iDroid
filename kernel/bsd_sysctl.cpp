@@ -42,6 +42,7 @@ namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys resolve6(const uint64_t* a);
 Sys dns4(const uint64_t* a);
+Sys proxy_settings(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp);
 namespace {
@@ -439,6 +440,7 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kProxyOid = 0x1ff5;  // net.idroid.proxy (bypassing g_dyn)
 constexpr int kResolve6Oid = 0x1ff6;  // net.idroid.resolve6 (bypassing g_dyn)
 constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
@@ -496,6 +498,8 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
 
 constexpr int kDns4Oid = 0x1ffa;  // net.idroid.dns4 (bypassing g_dyn)
 constexpr char kDns4Name[] = "net.idroid.dns4";
+constexpr char kProxyName[] = "net.idroid.proxy";
+constexpr char kProxyEntitlement[] = "dev.idroid.proxy.write";
 constexpr char kMotionName[] = "net.idroid.motion";
 constexpr int kMotionOid = 0x1ffb;
 
@@ -505,13 +509,22 @@ constexpr int kMotionOid = 0x1ffb;
 constexpr bool distinct_oids() {
   constexpr int oids[] = {kCellularOid, kLocationDemandOid, kLocationWaitOid, kLocationOid,
                           kResolve4Oid, kProcCpuType,       kGradeCpuType,    kDns4Oid,
-                          kMotionOid,        kResolve6Oid};
+                          kMotionOid,        kResolve6Oid,      kProxyOid};
   for (size_t i = 0; i < sizeof(oids) / sizeof(oids[0]); ++i)
     for (size_t j = i + 1; j < sizeof(oids) / sizeof(oids[0]); ++j)
       if (oids[i] == oids[j]) return false;
   return true;
 }
 static_assert(distinct_oids(), "two of iDroid's sysctl OIDs are the same");
+
+// net.idroid.proxy: the system's proxy settings, from guest/dns to every process's network
+// paths (bsd_net.cpp). Write only, and only for a program entitled to it: whoever sets them
+// sees the other apps' connections.
+Sys proxy_value(const uint64_t* a) {
+  char value[8];
+  if (!trap::entitlement(g_exe_path, kProxyEntitlement, value, sizeof value)) return Sys::fail(d::EPERM_);
+  return proxy_settings(a);
+}
 
 // One foreground sample, shared by the motion and heading callbacks in the app.
 Sys motion_value(const uint64_t* a) {
@@ -959,6 +972,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kDns4Oid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kProxyName) - 1 && !memcmp(nm, kProxyName, nl))
+      return reply_oid(&kProxyOid, sizeof kProxyOid);
     if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
       return reply_oid(&kMotionOid, sizeof kMotionOid);
     if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
@@ -1009,6 +1024,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if (n == 1 && name[0] == kResolve6Oid) return resolve6(a);
   if (n == 1 && name[0] == kDns4Oid) return dns4(a);
+  if (n == 1 && name[0] == kProxyOid) return proxy_value(a);
   if (n == 1 && name[0] == kGradeCpuType && grades_cputype()) return grade_cputype(a[2], a[3], a[4], a[5]);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
@@ -1066,6 +1082,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   if (a[1] == sizeof(kResolve6Name) - 1 && !memcmp(nm, kResolve6Name, a[1])) return resolve6(a);
   if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
+  if (a[1] == sizeof(kProxyName) - 1 && !memcmp(nm, kProxyName, a[1])) return proxy_value(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);

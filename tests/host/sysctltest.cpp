@@ -112,6 +112,7 @@ namespace trap {
 Sys resolve6(const uint64_t*) { return Sys::ok(6); }
 Sys resolve4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys dns4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
+Sys proxy_settings(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }
 Sys vfs_mib(const int*, unsigned, uint64_t, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }

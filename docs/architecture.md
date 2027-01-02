@@ -947,6 +947,12 @@ the app's network access:
   and so publishes `en0` under the ID its service has in macOS's own `preferences.plist`
   (`dev.idroid.en0` until there is one): configd then finds the proxies that System
   Settings or a proxy app set for the primary service.
+- Network.framework, and CFNetwork on it, take a connection's proxies from its network path,
+  where XNU puts the `SystemConfig`/`ProxyAgent` netagent that configd registers. Here the
+  daemon hands the settings in `State:/Network/Global/Proxies` to the kernel when they change
+  (`net.idroid.proxy`, only for a program with the `dev.idroid.proxy.write` entitlement), and
+  the kernel names that agent in the NECP result of every path through `en0`. A running app
+  sees a change within about three seconds, when its process next samples the route.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network. On macOS, `--lan-listen-ports` optionally allowlists specific

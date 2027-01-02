@@ -2,7 +2,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- configd lets a process that is not root write the store keys its entitlement names
      (com.apple.SystemConfiguration.SCDynamicStore-write-access, a dictionary of "keys" or
-     "patterns"): here en0's service, which idroid-dns publishes (guest/dns/idroid-dns.c). -->
+     "patterns"): here en0's service, which idroid-dns publishes (guest/dns/idroid-dns.c).
+     dev.idroid.proxy.write is iDroid's own: the kernel takes the system's proxy settings
+     (net.idroid.proxy, kernel/bsd_sysctl.cpp) only from a program that has it. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -16,5 +18,7 @@
 			<string>State:/Network/Global/Proxies</string>
 		</array>
 	</dict>
+	<key>dev.idroid.proxy.write</key>
+	<true/>
 </dict>
 </plist>
