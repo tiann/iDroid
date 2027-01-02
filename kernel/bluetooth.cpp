@@ -1028,10 +1028,15 @@ void* serve(void* opaque) {
     bool page_was_on = state.page_scan & 2;
     unsigned size = state.command(op, packet + 4, packet[3], event);
     bool reset = op == 0x0c03 && !event[6];
+    bool page_off = page_was_on && !(state.page_scan & 2);
     // A cancel between natural completions may return Command Disallowed.
     // It still ends the visit. A natural completion alone keeps its ID.
-    if (reset || (op == 0x0402 && packet[3] == 0) || (page_was_on && !(state.page_scan & 2)))
+    if (reset || (op == 0x0402 && packet[3] == 0) || page_off) {
       end_pad_visit();
+      // Ending page scan ends the iPad Settings visit immediately even while
+      // an inquiry timer is still running. Keep the guest's HCI completion.
+      if (pad_visit && page_off && inquiry >= 0) close(std::exchange(inquiry, -1));
+    }
     if (reset) {
       central.reset();
       if (accessory >= 0) close(std::exchange(accessory, -1));

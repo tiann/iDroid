@@ -181,7 +181,8 @@ Android won't turn on Bluetooth in macOS ([#1453](https://github.com/tiann/iDroi
 
 The Bluetooth bridge is available to iPhone and iPad mini 6 Wi-Fi guests (24B156;
 the iPad path is experimental) outside Safe Mode on Android 12 or later with
-Bluetooth LE. To pair headphones, put them in pairing mode. In iOS,
+Bluetooth LE for discovery (outgoing Classic headset pairing and audio require
+Android 17 or later). To pair headphones, put them in pairing mode. In iOS,
 open **Settings → Bluetooth** and turn Bluetooth on. Allow Nearby devices access
 when Android asks.
 

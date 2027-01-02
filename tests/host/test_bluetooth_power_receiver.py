@@ -159,6 +159,21 @@ final class BluetoothDiscovery {
     }
 }
 """,
+    "android/view/MotionEvent.java": """
+package android.view;
+public final class MotionEvent {
+    public static final int ACTION_DOWN = 0;
+    public static final int ACTION_UP = 1;
+    public static final int ACTION_MOVE = 2;
+    public static final int ACTION_CANCEL = 3;
+    public static final int ACTION_HOVER_MOVE = 7;
+    public static final int ACTION_SCROLL = 8;
+    public static final int ACTION_HOVER_ENTER = 9;
+    public static final int ACTION_HOVER_EXIT = 10;
+    public static final int ACTION_BUTTON_PRESS = 11;
+    public static final int ACTION_BUTTON_RELEASE = 12;
+}
+""",
     "dev/idroid/panel/BluetoothLink.java": """
 package dev.idroid.panel;
 import android.app.Activity;
@@ -167,6 +182,7 @@ final class BluetoothLink {
     static BluetoothLink lastOpened;
     static boolean available = true;
     int closeCalls;
+    int inputCalls;
     static boolean guest(Device d) { return d == Device.PHONE || d == Device.PAD; }
     static BluetoothLink open(Activity a, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
         lastOpened = new BluetoothLink();
@@ -176,7 +192,7 @@ final class BluetoothLink {
     static boolean permitted(Activity a) { return true; }
     static BluetoothAdapter adapter(Activity a) { return new BluetoothAdapter(); }
     void close() { closeCalls++; }
-    void input() {}
+    void input() { inputCalls++; }
     void accessResult(boolean ok) {}
 }
 """,
@@ -309,6 +325,33 @@ public class BluetoothPowerReceiverHarness {
         Device.selected = Device.PHONE_18;
         power.reconcile();
         if (Installer.offs != 1) throw new AssertionError("no mobile power command for unsupported guests");
+
+        // 5. Deliberate iPad touch/button activation records input once per gesture;
+        //    hover, pointer motion, scroll, and release events must never renew a visit.
+        Device.selected = Device.PAD;
+        BluetoothLink.available = true;
+        BluetoothLink padLink = BluetoothLink.lastOpened;
+        int[] ignoredActions = {
+            android.view.MotionEvent.ACTION_HOVER_MOVE,
+            android.view.MotionEvent.ACTION_HOVER_ENTER,
+            android.view.MotionEvent.ACTION_HOVER_EXIT,
+            android.view.MotionEvent.ACTION_MOVE,
+            android.view.MotionEvent.ACTION_SCROLL,
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_BUTTON_RELEASE,
+            android.view.MotionEvent.ACTION_CANCEL,
+        };
+        for (int action : ignoredActions) {
+            if (power.padMotionInput(action, 500L))
+                throw new AssertionError("non-activation motion renewed input: " + action);
+        }
+        if (padLink.inputCalls != 0) throw new AssertionError("hover/motion must not call link.input()");
+        if (!power.padMotionInput(android.view.MotionEvent.ACTION_DOWN, 500L) || padLink.inputCalls != 1)
+            throw new AssertionError("touch ACTION_DOWN must record input once");
+        if (power.padMotionInput(android.view.MotionEvent.ACTION_BUTTON_PRESS, 500L) || padLink.inputCalls != 1)
+            throw new AssertionError("same-gesture ACTION_BUTTON_PRESS must not double-record input");
+        if (!power.padMotionInput(android.view.MotionEvent.ACTION_BUTTON_PRESS, 700L) || padLink.inputCalls != 2)
+            throw new AssertionError("distinct ACTION_BUTTON_PRESS must record input once");
         power.stop();
     }
 }

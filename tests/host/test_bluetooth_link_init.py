@@ -122,23 +122,47 @@ public class PackageManager {
     "android/net/Credentials.java": """
 package android.net;
 public class Credentials {
-    public int getUid() { return 0; }
+    public int getUid() { return android.os.Process.myUid(); }
 }
 """,
     "android/net/LocalServerSocket.java": """
 package android.net;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 public class LocalServerSocket {
     public static boolean throwOnCreate;
     public static int created;
     public static int closed;
+    public static volatile BlockingQueue<LocalSocket> incoming;
+    private static final LocalSocket SENTINEL = new LocalSocket(-1);
+    private volatile boolean isClosed;
     public LocalServerSocket(FileDescriptor fd) throws IOException {
         if (throwOnCreate) throw new IOException("server socket failed");
         created++;
     }
-    public LocalSocket accept() throws IOException { throw new IOException("closed"); }
-    public void close() throws IOException { closed++; }
+    public LocalSocket accept() throws IOException {
+        BlockingQueue<LocalSocket> q = incoming;
+        if (q == null || isClosed) throw new IOException("closed");
+        try {
+            LocalSocket next = q.take();
+            if (isClosed || next == SENTINEL) throw new IOException("closed");
+            return next;
+        } catch (InterruptedException e) {
+            throw new IOException(e);
+        }
+    }
+    public void close() throws IOException {
+        isClosed = true;
+        closed++;
+        BlockingQueue<LocalSocket> q = incoming;
+        if (q != null) q.offer(SENTINEL);
+    }
+    public static void wake() {
+        BlockingQueue<LocalSocket> q = incoming;
+        if (q != null) q.offer(SENTINEL);
+    }
 }
 """,
     "android/net/LocalSocket.java": """
@@ -146,20 +170,27 @@ package android.net;
 import java.io.Closeable;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
 public class LocalSocket implements Closeable {
     public static final int SOCKET_SEQPACKET = 3;
     public static boolean throwOnBind;
     public static int created;
     public static int closed;
     private final FileDescriptor fd = new FileDescriptor();
-    public LocalSocket(int type) { created++; }
+    public final CountDownLatch closedLatch = new CountDownLatch(1);
+    public byte[] payload;
+    public LocalSocket(int type) { if (type >= 0) created++; }
+    public LocalSocket(byte[] payload) { this.payload = payload; }
     public void bind(LocalSocketAddress addr) throws IOException {
         if (throwOnBind) throw new IOException("bind failed");
     }
     public FileDescriptor getFileDescriptor() { return fd; }
     public Credentials getPeerCredentials() throws IOException { return new Credentials(); }
     public FileDescriptor[] getAncillaryFileDescriptors() throws IOException { return null; }
-    @Override public void close() throws IOException { closed++; }
+    @Override public void close() throws IOException {
+        if (payload == null) closed++;
+        closedLatch.countDown();
+    }
 }
 """,
     "android/net/LocalSocketAddress.java": """
@@ -214,18 +245,35 @@ public class ErrnoException extends Exception {
 package android.system;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 public class Os {
     public static int lstatErrno = OsConstants.ENOENT;
     public static int lstatMode = 0;
     public static int lstatUid = 1000;
+    public static final Map<FileDescriptor, byte[]> pendingReads = new ConcurrentHashMap<>();
     public static StructStat lstat(String path) throws ErrnoException {
         if (lstatErrno != 0) throw new ErrnoException("lstat", lstatErrno);
         return new StructStat(lstatMode, lstatUid);
     }
-    public static void shutdown(FileDescriptor fd, int how) throws ErrnoException {}
-    public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException { return 0; }
+    public static void shutdown(FileDescriptor fd, int how) throws ErrnoException {
+        android.net.LocalServerSocket.wake();
+    }
+    public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException {
+        if (fds.length > 0 && pendingReads.containsKey(fds[0].fd)) {
+            fds[0].revents = (short) OsConstants.POLLIN;
+            return 1;
+        }
+        return 0;
+    }
     public static int fcntlInt(FileDescriptor fd, int cmd, int arg) throws ErrnoException { return 0; }
-    public static int read(FileDescriptor fd, byte[] buf, int off, int len) throws ErrnoException, IOException { return 0; }
+    public static int read(FileDescriptor fd, byte[] buf, int off, int len) throws ErrnoException, IOException {
+        byte[] data = pendingReads.remove(fd);
+        if (data == null) return 0;
+        int n = Math.min(len, data.length);
+        System.arraycopy(data, 0, buf, off, n);
+        return n;
+    }
     public static int write(FileDescriptor fd, byte[] buf, int off, int len) throws ErrnoException, IOException { return len; }
 }
 """,
@@ -289,9 +337,22 @@ package dev.idroid.panel;
 import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 import android.system.StructPollfd;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 final class BluetoothInquiry {
+    static final AtomicInteger scanCalls = new AtomicInteger();
+    static volatile CountDownLatch scanEntered;
+    static volatile CountDownLatch releaseScan;
     static boolean idle(Context c, BluetoothAdapter a) { return true; }
-    static void scan(Context c, StructPollfd[] fds, BluetoothDiscovery d, BluetoothPairing p, long t, boolean repeat) {}
+    static void scan(Context c, StructPollfd[] fds, BluetoothDiscovery d, BluetoothPairing p, long t, boolean repeat) {
+        scanCalls.incrementAndGet();
+        CountDownLatch entered = scanEntered;
+        if (entered != null) entered.countDown();
+        CountDownLatch release = releaseScan;
+        if (release != null) {
+            try { release.await(); } catch (InterruptedException ignored) {}
+        }
+    }
 }
 """,
     "dev/idroid/panel/BluetoothPairing.java": """
@@ -309,7 +370,8 @@ final class BluetoothPairing {
 package dev.idroid.panel;
 import android.content.Context;
 final class HomeReady {
-    static boolean isSince(Context c, long ms) { return false; }
+    static boolean ready;
+    static boolean isSince(Context c, long ms) { return ready; }
 }
 """,
     "dev/idroid/panel/Kernel.java": """
@@ -395,6 +457,69 @@ public class BluetoothLinkInitHarness {
         if (LocalSocket.created != 2 || LocalSocket.closed != 2) {
             throw new AssertionError("LocalSocket not closed on server socket failure: created="
                     + LocalSocket.created + " closed=" + LocalSocket.closed);
+        }
+
+        // 5. A busy Classic worker consumes the skipped iPhone inquiry's tap so a
+        //    subsequent inquiry without fresh input cannot reuse that tap.
+        LocalServerSocket.throwOnCreate = false;
+        LocalServerSocket.incoming = new java.util.concurrent.LinkedBlockingQueue<>();
+        HomeReady.ready = true;
+        BluetoothInquiry.scanCalls.set(0);
+        BluetoothInquiry.scanEntered = new java.util.concurrent.CountDownLatch(1);
+        BluetoothInquiry.releaseScan = new java.util.concurrent.CountDownLatch(1);
+        link = BluetoothLink.open(activity, () -> {}, () -> {}, pairing);
+        if (link == null) throw new AssertionError("expected live BluetoothLink");
+        try {
+            link.input();
+            LocalSocket first = new LocalSocket(new byte[]{'I'});
+            Os.pendingReads.put(first.getFileDescriptor(), first.payload);
+            LocalServerSocket.incoming.offer(first);
+            if (!BluetoothInquiry.scanEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("first Classic inquiry did not start");
+
+            // Second tap arrives while the first Classic worker is still running.
+            link.input();
+            LocalSocket skipped = new LocalSocket(new byte[]{'I'});
+            Os.pendingReads.put(skipped.getFileDescriptor(), skipped.payload);
+            LocalServerSocket.incoming.offer(skipped);
+            if (!skipped.closedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("busy Classic inquiry should be rejected");
+
+            // Let the first Classic worker finish so classic becomes null again.
+            BluetoothInquiry.releaseScan.countDown();
+            if (!first.closedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("first Classic inquiry did not close");
+            // Allow scan()'s finally block to clear classic after try-with-resources close().
+            Thread.sleep(50);
+
+            // A third inquiry without fresh input must not reuse the skipped tap.
+            LocalSocket reused = new LocalSocket(new byte[]{'I'});
+            Os.pendingReads.put(reused.getFileDescriptor(), reused.payload);
+            LocalServerSocket.incoming.offer(reused);
+            if (!reused.closedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("follow-up inquiry without fresh input should be rejected");
+            if (BluetoothInquiry.scanCalls.get() != 1)
+                throw new AssertionError("skipped tap was reused: scanCalls=" + BluetoothInquiry.scanCalls.get());
+
+            // A fourth inquiry with fresh input must succeed, proving classic was idle.
+            BluetoothInquiry.scanEntered = new java.util.concurrent.CountDownLatch(1);
+            BluetoothInquiry.releaseScan = new java.util.concurrent.CountDownLatch(0);
+            link.input();
+            LocalSocket fresh = new LocalSocket(new byte[]{'I'});
+            Os.pendingReads.put(fresh.getFileDescriptor(), fresh.payload);
+            LocalServerSocket.incoming.offer(fresh);
+            if (!BluetoothInquiry.scanEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    || !fresh.closedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("fresh inquiry after idle worker did not run");
+            if (BluetoothInquiry.scanCalls.get() != 2)
+                throw new AssertionError("expected second scan with fresh input: scanCalls="
+                        + BluetoothInquiry.scanCalls.get());
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        } finally {
+            BluetoothInquiry.releaseScan.countDown();
+            link.close();
+            LocalServerSocket.incoming = null;
         }
     }
 }

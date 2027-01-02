@@ -1008,9 +1008,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
-        if (pad && (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
-                || e.getActionMasked() == android.view.MotionEvent.ACTION_UP))
-            bluetooth.input();
+        if (pad) bluetooth.padMotionInput(e.getActionMasked(), e.getDownTime());
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
         else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
@@ -1022,9 +1020,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
-        if (pad && (e.getActionMasked() == android.view.MotionEvent.ACTION_BUTTON_PRESS
-                || e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN))
-            bluetooth.input();
+        if (pad) bluetooth.padMotionInput(e.getActionMasked(), e.getDownTime());
         if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
                 || gamepad.motion(e))) return true;
         return super.dispatchGenericMotionEvent(e);
@@ -1597,7 +1593,7 @@ public class MainActivity extends Activity {
     @Override
     public void onUserInteraction() {
         super.onUserInteraction();
-        bluetooth.input();
+        if (!pad) bluetooth.input();
     }
 
     /**

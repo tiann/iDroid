@@ -26,6 +26,7 @@ final class BluetoothPower {
     private int pending;
     private int boot;
     private boolean focused;
+    private long lastPadGestureDown = Long.MIN_VALUE;
 
     BluetoothPower(Activity activity) {
         this.activity = activity;
@@ -74,6 +75,7 @@ final class BluetoothPower {
     }
 
     private void closeLink() {
+        lastPadGestureDown = Long.MIN_VALUE;
         BluetoothLink open = link;
         if (open == null) return;
         link = null;
@@ -93,6 +95,21 @@ final class BluetoothPower {
             link.input();
             pairing.audio.input(SystemClock.elapsedRealtime());
         }
+    }
+
+    /**
+     * Records a deliberate iPad touch or pointer-button activation at most once per gesture.
+     * Ignores hover, pointer motion, scrolling, and release events so cursor movement cannot
+     * renew an unattended iPad inquiry visit.
+     */
+    boolean padMotionInput(int actionMasked, long downTime) {
+        if (actionMasked != android.view.MotionEvent.ACTION_DOWN
+                && actionMasked != android.view.MotionEvent.ACTION_BUTTON_PRESS)
+            return false;
+        if (downTime > 0 && downTime == lastPadGestureDown) return false;
+        lastPadGestureDown = downTime;
+        input();
+        return true;
     }
 
     // When the guest boots or regains focus, the radio may no longer be

@@ -321,8 +321,8 @@ final class BluetoothLink {
             if (closed) return false;
             if (explicit) {
                 // A skipped inquiry consumes the tap but no radio-start slot.
-                if (classic != null) return false;
                 boolean tapped = inquiry.consume(search);
+                if (classic != null) return false;
                 if (padVisitId != 0) {
                     boolean focused = activity.hasWindowFocus() && permitted(activity);
                     if (!padVisit.accept(padVisitId, padPageScan, tapped, focused, now)) return false;

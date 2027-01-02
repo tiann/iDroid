@@ -385,6 +385,27 @@ int main() {
   assert(event(rx) == expected);
   assert(event(rx) == Bytes({4,1,1,0}));
   ended(br);
+  // Disabling page scan during an active follow-up inquiry must close the iPad
+  // inquiry socket immediately while preserving the guest's HCI completion.
+  if (pad) {
+    command(0x0c1a, {2});
+    inquiry(1);
+    offer = accept_offer();
+    br = accept_inquiry();
+    uint32_t before_active_page_off = visit;
+    assert(page_scan);
+    command(0x0c1a, {0});
+    ended(br);
+    ended(offer);
+    assert(event(rx) == Bytes({4,1,1,0}));
+    inquiry(1, 1);
+    br = accept_inquiry();
+    assert(!page_scan && visit != before_active_page_off);
+    send_bytes(br, audio);
+    assert(event(rx) == expected);
+    assert(event(rx) == Bytes({4,1,1,0}));
+    ended(br);
+  }
   // A visibility offer can report only one newly bonded peer. No link key
   // or sighting crosses this socket. Even a guest confirmation must be
   // followed by a fresh positive reply from the Android side.
