@@ -480,19 +480,33 @@ static void haptic_retry(void) {
 // plug-in.
 static void* volume_reader(void* arg) {
   (void)arg;
+  bool volume_active = gVolumeDev >= 0;
   while (true) {
     haptic_retry();
     mic_sync(true);
-    if (gVolumeDev >= 0) {
+    if (volume_active) {
       struct pollfd p = {gVolumeDev, POLLIN, 0};
       int ready = poll(&p, 1, 500);  // half a second's pace for the preference too
       if (ready < 0) {
         if (errno == EINTR) continue;
-        break;
+        // Stop polling locally without closing gVolumeDev so concurrent volume_report()
+        // calls cannot write to a retired or reused descriptor.
+        volume_active = false;
+        continue;
+      }
+      if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        volume_active = false;
+        continue;
       }
       if (ready > 0 && (p.revents & POLLIN)) {
         uint8_t r[8];
-        ssize_t n = read(gVolumeDev, r, sizeof r);
+        ssize_t n;
+        do n = read(gVolumeDev, r, sizeof r);
+        while (n < 0 && errno == EINTR);
+        if (n == 0) {
+          volume_active = false;
+          continue;
+        }
         if (n == (ssize_t)sizeof r) {
           uint32_t magic;
           float v;
