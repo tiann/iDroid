@@ -1,0 +1,891 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jackie099 <jackie099@me.com>
+Date: Thu, 31 Dec 2026 06:59:18 +0800
+Subject: [PATCH] Read a multisampled fragment's centre varyings as they are on
+ Qualcomm
+
+In a pipeline of more than one sample the translator reads every centre
+varying through InterpolateAtOffset at offset 0, as Vulkan lets a device
+evaluate an undecorated input anywhere in the pixel. On Qualcomm's driver
+that instruction is slow: on an Adreno 830 (0x80320040) a draw over a
+2487x2241 target of 4 samples took 3.6 million GPU cycles with it and 0.1
+million without. The driver reads the undecorated input at the pixel's
+centre: over 100,000 small triangles both forms gave the same bits in 7.7
+million fragments, and in 15.4 million that ran once a sample.
+
+A device description now states that a device's inputs are read at the
+centre (inputs_read_at_center). The translator then plans the plain read,
+needs no interpolation function for it and says, as before, that the
+varying is read at the pixel. The statement is part of the profile's
+fingerprint, so the keys of the devices that state it move and no other's
+do. The runtime states it by a driver-bug row,
+DriverBug::OffsetInterpolationCost, for Qualcomm's driver 0x80320040. It
+is the table's one row for a cost and not a fault. The place was not
+measured on another version, so the row holds that one alone. A device
+test prints where any driver reads the varying as it is, which is what the
+range can grow by.
+
+In iDroid on that phone the pass in which Apple's Maps draws its map takes
+5.4 million GPU cycles where it took 14.
+
+RUNTIME_VERSION goes up and SEMANTICS_VERSION does not: no output changes
+under an unchanged key. The API table, API.md, the hash of the runtime's
+sources and validation's rule for the new member follow.
+
+Upstream-Status: Pending
+Signed-off-by: jackie099 <jackie099@me.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   9 +
+ crates/metal2vulkan-runtime/src/device.rs     |   5 +-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  30 ++-
+ crates/metal2vulkan-runtime/src/floor.rs      |   8 +
+ .../src/tests/center_reads.rs                 | 222 ++++++++++++++++++
+ .../src/tests/driver_bugs.rs                  |  24 +-
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../runtime-sources.sha256                    |   2 +-
+ .../src/candidate/platform/profiles.rs        |   3 +
+ .../src/candidate/platform/profiles/tests.rs  |   2 +
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/device/derive.rs      |  11 +-
+ crates/metal2vulkan/src/device/description.rs |  12 +
+ crates/metal2vulkan/src/device/profile.rs     |  49 ++--
+ .../metal2vulkan/src/lower/stage_io/plan.rs   |  25 +-
+ .../src/tests/engine_multisample.rs           |  77 ++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |   2 +
+ docs/API.md                                   |  10 +-
+ 18 files changed, 462 insertions(+), 32 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/center_reads.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index e3e0cfd0cb63f4111960b389cf832416780eb310..86ad0410cabf514110d724fc14a1e5871e478ffa 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -12390,6 +12390,15 @@ Max-Q at 581.29 made a guest desktop's pipelines with it. No version between was
+ 528.24, and the row holds them all. Its cards with `shaderFloat16` hold the instruction in no
+ module.
+ 
++A fragment function of a pipeline of more than one sample reads its centre varyings through
++`InterpolateAtOffset` at offset 0, as Vulkan lets a device read an undecorated input anywhere in
++the pixel. Qualcomm's driver 0x80320040 is the driver-bug row
++`floor::DriverBug::OffsetInterpolationCost`: there they are read as they are. On an Adreno 830 a
++draw over a whole target of 4 samples took 3.6 million GPU cycles through the instruction and 0.1
++million without, and both read the pixel's centre, in 7.7 million fragments of small triangles and
++in 15.4 million that ran once a sample. No other version is measured, and the row holds none: the
++device tests of `src/tests/center_reads.rs` print where a driver reads the varying as it is.
++
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+ where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
+ blocks), and only the imports of dma-bufs make a sparse buffer. Elsewhere that call refuses.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b14acdbf225315b31dc0291f999a2784af7a5698..6000848cc58c586204ac99be9b8787afb38479d8 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2382,7 +2382,8 @@ fn join(core: &Arc<Core>, threads: Threads) {
+ 
+ /// The description of `raw` the translator is made of, with what device creation enables of
+ /// `capabilities`: its Vulkan queries, and of the driver-bug rows the ones the translator works
+-/// around ([`DriverBug::QuantizeToF16`], [`DriverBug::MultiTargetDualSrc`]); no other driver or
++/// around ([`DriverBug::QuantizeToF16`], [`DriverBug::MultiTargetDualSrc`],
++/// [`DriverBug::OffsetInterpolationCost`]); no other driver or
+ /// GPU identity, and no fact measured on one, applies. `Device::from_queries` makes the translator of it: a buffer argument is the
+ /// guest's address of the buffer, a push field, and a texture or a sampler its resource ID.
+ ///
+@@ -2403,6 +2404,8 @@ unsafe fn description(
+             description.unordered_raster_order_groups = floor::small();
+             description.quantize_to_f16_unusable =
+                 (capabilities.driver_bugs).contains(&DriverBug::QuantizeToF16);
++            description.inputs_read_at_center =
++                (capabilities.driver_bugs).contains(&DriverBug::OffsetInterpolationCost);
+             if capabilities
+                 .driver_bugs
+                 .contains(&DriverBug::MultiTargetDualSrc)
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..0857cb51fb6fd417c8b7607d8a1291890de4e05d 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -1,7 +1,8 @@
+ //! The driver-bug table (AGENTS.md, "Driver-bug rows"): the one place the runtime keys on a
+ //! driver's identity. Each row works around a driver bug, a wrong result, a crash, a hang or a lost
+-//! device and never slowness, on the drivers that have it: it names the bug
+-//! ([`DriverBug`]), the driver's ID, the range of driver versions with the bug, and the bug's
++//! device and never slowness, on the drivers that have it, but for one: the offset interpolation
++//! row covers an instruction that costs up to thirty times the read it stands for. A row names the
++//! bug ([`DriverBug`]), the driver's ID, the range of driver versions with the bug, and the bug's
+ //! minimal repro, and where the repro was filed upstream, its report. `tests::one_path` holds each
+ //! row's form and allows the identity nowhere else; a row whose range is closed names the test
+ //! that holds it dies at the fixed version.
+@@ -598,6 +599,31 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "crates/metal2vulkan-runtime/src/driver_bugs.rs",
+     },
++    // Repro on an Adreno 830, driver 0x80320040, Android 16, with a small Vulkan program and with
++    // the app. A draw over a whole 2487x2241 target of 4 samples, its fragment function a grid of
++    // one vec4 input: 0.1 million GPU cycles where it reads the input as it is, 3.6 where it reads
++    // it by interpolateAtOffset(v, vec2(0)), and 3.5 by interpolateAtCentroid(v). Of one sample 0.2
++    // and 3.6. Where it reads the picture too, and so runs once a sample, 0.9 and 3.8.
++    // Both read the same place. Over 100,000 triangles of a few pixels, each covering part of its
++    // pixels, 7.7 million invocations at 4 samples read a varying of the place in the target: the
++    // two forms gave the same bits in every one, that of the pixel's centre, and so did 15.4
++    // million that ran once a sample, by gl_SampleID or by a read of the picture. The input read
++    // as it is, alone in its shader, is at the same place, and so it is at 2 samples. In
++    // perspective 0.3 % of them differed, by at most two units in the last place.
++    // In the app Maps draws at 4 samples, and its background grid alone took 3.8 of the 13.3
++    // million cycles of a picture. An Adreno 840 was reported slow with the instruction too
++    // (https://github.com/tiann/iDroid/pull/1465); the place was not measured there.
++    // The range holds the measured version alone. It ends there not because the next one is fixed,
++    // but because Vulkan lets it read the input elsewhere in the pixel. It grows as a version's
++    // reads are measured: the device tests `tests::center_reads` print, for a driver without the
++    // row, whether the input read as it is is the centre's.
++    DriverBug {
++        bug: DriverBug::OffsetInterpolationCost,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0x8032_0040..0x8032_0041,
++        repro: "crates/metal2vulkan-runtime/src/driver_bugs.rs",
++        dies: "each_row_applies_to_its_own_driver_alone",
++    },
+     // A minute scrolling Settings on a Pixel 8 (r54p3) grew the mapping count
+     // from 6,600 to 60,800, approaching the process limit.
+     DriverBug {
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 90dbcf1910ef116501dcdcbd5aef8e3a906e2473..8cadd1e3e64c40d3060417aabadae6e398d7c3ab 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1762,6 +1762,14 @@ pub enum DriverBug {
+     /// ([`RenderPassDescriptor::prefer_own_inputs`](crate::RenderPassDescriptor::prefer_own_inputs))
+     /// renders the pooled fallback of its transient colours there from its start.
+     TransientInputMemory,
++    /// Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`) at 0x80320040: a draw whose
++    /// fragments read an input through `InterpolateAtOffset`, at offset 0 as at any other, costs
++    /// up to thirty times one that reads it as it is, which there is the same value: the driver
++    /// reads an undecorated input at the pixel's centre in every invocation. Measured on an Adreno
++    /// 830; no other version is, and the row holds none. A fragment function of a pipeline of more than one sample reads its
++    /// centre varyings as they are there
++    /// (`metal2vulkan::device::DeviceDescription::inputs_read_at_center`).
++    OffsetInterpolationCost,
+     /// On Arm's driver the command pool retains mappings for distinct renderings until the
+     /// process runs out of mappings. Release pool memory after a bounded number of renderings.
+     RenderingPoolGrowth,
+diff --git a/crates/metal2vulkan-runtime/src/tests/center_reads.rs b/crates/metal2vulkan-runtime/src/tests/center_reads.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39692960c47887b182ee4d01192b7880cc09d617
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/center_reads.rs
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Where a fragment function of a pipeline of four samples reads a centre varying: at the pixel's
++//! centre in every invocation, as Metal does, whatever of the pixel the primitive covers and
++//! whatever sample the invocation shades. Under a device cfg, on every device of the cfg's kind,
++//! `colored_vertex` (the owned fixture `examples/runtime_examples.ll`) draws a triangle whose three
++//! sides cross pixels and whose vertices have three colours, and a function written here returns
++//! the colour, once run at pixel rate and once per sample. The target is cleared to zero and each
++//! covered sample holds alpha 1, so the resolved alpha is the pixel's coverage and the colour over
++//! it the covered samples' mean, which is the colour at the centre where each read it there.
++//!
++//! A device of the driver-bug row `DriverBug::OffsetInterpolationCost` reads the varying as it is,
++//! and any other through `InterpolateAtOffset` at offset 0. The first test holds what the row
++//! states. The second opens each device with the row stated, so any driver reads the varying as it
++//! is, and prints whether that is the centre's colour: a driver version the row does not hold may
++//! join it where it is, and Vulkan does not ask it of one.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::floor::DriverBug;
++    use crate::tests::command::on_device::{each_device, each_device_with, ran};
++    use crate::tests::draw::on_device::{descriptor, examples, floats, pass, texels_of, Buffers};
++    use crate::tests::interpolation::on_device::made;
++    use crate::{
++        ClearColor, CullMode, Device, DeviceOptions, FunctionDescriptor, Library, PixelFormat,
++        PrimitiveType, StageSource, StorageMode, StoreAction, TextureDescriptor, TextureType,
++        TextureUsage,
++    };
++    use metal2vulkan_devtools::llvm_assemble_text;
++
++    const FRAGMENTS: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define <4 x float> @once_a_pixel(<4 x float> %0, <4 x float> %1) local_unnamed_addr #0 {
++  ret <4 x float> %1
++}
++
++define <4 x float> @once_a_sample(<4 x float> %0, <4 x float> %1, i32 %2) local_unnamed_addr #0 {
++  %none = icmp ugt i32 %2, 3
++  %out = select i1 %none, <4 x float> zeroinitializer, <4 x float> %1
++  ret <4 x float> %out
++}
++
++attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memory(none) }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!air.fragment = !{!9, !14}
++!air.compile_options = !{!21, !22}
++!air.version = !{!18}
++!air.language_version = !{!19}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 26, i32 5]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!9 = !{ptr @once_a_pixel, !10, !11}
++!10 = !{!20}
++!11 = !{!12, !13}
++!12 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!13 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!14 = !{ptr @once_a_sample, !10, !15}
++!15 = !{!12, !13, !16}
++!16 = !{i32 2, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}
++!18 = !{i32 2, i32 8, i32 0}
++!19 = !{!"Metal", i32 4, i32 0, i32 0}
++!20 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!21 = !{!"air.compile.denorms_disable"}
++!22 = !{!"air.compile.fast_math_enable"}
++"#;
++
++    const SIDE: u32 = 48;
++    /// The triangle, none of whose sides is a row or a column.
++    const CORNERS: [[f32; 2]; 3] = [[-0.93, -0.81], [0.95, -0.27], [-0.21, 0.9]];
++    /// How far from the centre's colour a read may be. A pixel is at least a hundredth of a
++    /// channel's range wide, and a sample lies at least an eighth of one from the centre.
++    const FAR: f32 = 4e-4;
++
++    /// The colour at the centre of pixel `(x, y)`: channel `i` is 1 at corner `i` and 0 at the
++    /// others.
++    fn at_center(x: u32, y: u32) -> [f32; 3] {
++        let at = |v: u32| (v as f32 + 0.5) / SIDE as f32 * 2.0 - 1.0;
++        let p = [at(x), -at(y)];
++        let twice = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
++            (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
++        };
++        let [a, b, c] = CORNERS;
++        [twice(p, b, c), twice(a, p, c), twice(a, b, p)].map(|part| part / twice(a, b, c))
++    }
++
++    /// The resolved texels of the triangle drawn by `function` at four samples.
++    fn drawn(name: &str, device: &Device, fragments: &Library, function: &str) -> Vec<f32> {
++        let mut d = descriptor(&examples(), "colored_fragment", PixelFormat::RGBA32Float);
++        d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++            fragments.function(function).expect("the function"),
++        )));
++        d.raster_sample_count = 4;
++        let state = made(&format!("{name}: {function}"), device, &d);
++        let mut buffers = Buffers::new(device);
++        let positions = buffers.of(device, &floats(&CORNERS.concat()));
++        let colors = buffers.of(
++            device,
++            &floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
++        );
++        let target = |samples: u32| {
++            let kind = match samples {
++                1 => TextureType::Type2D,
++                _ => TextureType::Type2DMultisample,
++            };
++            let mut td = TextureDescriptor::new(kind, PixelFormat::RGBA32Float, SIDE, SIDE);
++            td.sample_count = samples;
++            td.usage = TextureUsage::RENDER_TARGET;
++            td.storage_mode = match samples {
++                1 => StorageMode::Shared,
++                _ => StorageMode::Private,
++            };
++            device.new_texture_for_views(&td).expect("a target")
++        };
++        let [resolved, multisampled] = [target(1), target(4)];
++        let mut p = pass(&multisampled, None);
++        p.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
++        p.color_attachments[0].store_action = StoreAction::MultisampleResolve;
++        p.color_attachments[0].resolve_texture = Some(resolved.clone());
++        let queue = device.new_command_queue(4).expect("a queue");
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        let mut encoder = command_buffer.render_command_encoder(&p).expect("a pass");
++        encoder
++            .set_render_pipeline_state(&state)
++            .expect("the state");
++        encoder.set_cull_mode(CullMode::None);
++        encoder
++            .set_vertex_buffer(Some(&positions), 0, 0)
++            .expect("positions");
++        encoder
++            .set_vertex_buffer(Some(&colors), 0, 1)
++            .expect("colours");
++        encoder
++            .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .expect("the draw");
++        encoder.end_encoding();
++        ran(name, &command_buffer);
++        let bytes = texels_of(&resolved, 0, 0, 16 * (SIDE * SIDE) as usize);
++        (bytes.as_chunks::<4>().0.iter())
++            .map(|b| f32::from_le_bytes(*b))
++            .collect()
++    }
++
++    /// The functions, run once a pixel and once a sample.
++    const FUNCTIONS: [&str; 2] = ["once_a_pixel", "once_a_sample"];
++
++    fn fragments() -> Library {
++        Library::from_air(&llvm_assemble_text(FRAGMENTS)).expect("the fragment library")
++    }
++
++    /// How far the farthest colour `function` drew is from its pixel centre's. Prints it.
++    fn farthest(name: &str, device: &Device, fragments: &Library, function: &str) -> f32 {
++        let as_it_is = (device.core()).has_bug(DriverBug::OffsetInterpolationCost);
++        let texels = drawn(name, device, fragments, function);
++        let (mut whole, mut part, mut worst) = (0, 0, 0f32);
++        for y in 0..SIDE {
++            for x in 0..SIDE {
++                let at = (y * SIDE + x) as usize * 4;
++                let [r, g, b, covered] = texels[at..at + 4] else {
++                    unreachable!()
++                };
++                if covered == 0.0 {
++                    continue;
++                }
++                whole += u32::from(covered == 1.0);
++                part += u32::from(covered < 1.0);
++                for (got, want) in [r, g, b].into_iter().zip(at_center(x, y)) {
++                    worst = worst.max((got / covered - want).abs());
++                }
++            }
++        }
++        assert!(
++            whole > 400 && part > 60,
++            "{name}: {whole} and {part} pixels"
++        );
++        println!(
++            "centre reads: {name}: {function}: {whole} whole and {part} part covered pixels, \
++             at most {worst} from the centre's colour, read as it is: {as_it_is}"
++        );
++        worst
++    }
++
++    #[test]
++    fn a_center_varying_is_the_pixel_centers_at_every_coverage_and_rate() {
++        let fragments = fragments();
++        each_device(|name, _, device| {
++            for function in FUNCTIONS {
++                let worst = farthest(name, &device, &fragments, function);
++                assert!(
++                    worst < FAR,
++                    "{name}: {function}: a colour {worst} from the centre's"
++                );
++            }
++        });
++    }
++
++    /// Holds nothing of where a driver reads the varying, which Vulkan leaves to it: what this
++    /// prints is what the row's range grows by.
++    #[test]
++    fn a_center_varying_read_as_it_is_prints_whether_it_is_the_pixel_centers() {
++        let fragments = fragments();
++        let stated = || DeviceOptions {
++            driver_bugs: &[DriverBug::OffsetInterpolationCost],
++            ..DeviceOptions::default()
++        };
++        each_device_with(stated, |name, _, device| {
++            assert!((device.core()).has_bug(DriverBug::OffsetInterpolationCost));
++            let there = FUNCTIONS
++                .map(|function| farthest(name, &device, &fragments, function))
++                .into_iter()
++                .all(|worst| worst < FAR);
++            println!("centre reads: {name}: the varying as it is, is the pixel centre's: {there}");
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..61a50a73ac67a935e197d447c1836282eca41d13 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -95,6 +95,10 @@ const INTEL_LEGACY: std::ops::Range<u32> = (101 << 14) | 2111..(101 << 14) | 300
+ /// measured on, on an Adreno 750.
+ const QUALCOMM_512_762_44: u32 = (512 << 22) | (762 << 12) | 44;
+ 
++/// Qualcomm's driver 512.800.64, 0x80320040, the one version the offset interpolation row holds and
++/// was measured on, on an Adreno 830.
++const QUALCOMM_512_800_64: u32 = (512 << 22) | (800 << 12) | 64;
++
+ /// Qualcomm's driver 512.842.3, where the raster-order writes and drawless resolve rows
+ /// were measured, 0x8034a003 (`VK_MAKE_VERSION(512, 842, 3)`).
+ const QUALCOMM_512_842_3: u32 = (512 << 22) | (842 << 12) | 3;
+@@ -127,8 +131,8 @@ const NVIDIA_580: u32 = nvidia(580, 0, 0);
+ /// writes, capture-replay and transient input memory rows on Qualcomm's and the indirect patch instances row on
+ /// KosmicKrisp, each at every
+ /// version, and the input attachment reads and drawless resolve rows on Qualcomm's
+-/// at every version; the layered input reads row on lavapipe at
+-/// every version; and the shader tile-image colour read row on ARM's proprietary driver at every
++/// at every version, and its offset interpolation row at [`QUALCOMM_512_800_64`] alone; the layered
++/// input reads row on lavapipe at every version; and the shader tile-image colour read row on ARM's proprietary driver at every
+ /// version.
+ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverBug] {
+     match driver {
+@@ -179,6 +183,16 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
+         vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
+         vk::DriverId::AMD_PROPRIETARY => &[DriverBug::PipelineLibraries, DriverBug::CaptureReplay],
+         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
++        vk::DriverId::QUALCOMM_PROPRIETARY if version == QUALCOMM_512_800_64 => &[
++            DriverBug::RasterOrderWrites,
++            DriverBug::InputAttachmentReads,
++            DriverBug::DrawlessResolve,
++            DriverBug::CaptureReplay,
++            DriverBug::StaleArrayBindings,
++            DriverBug::ComputeBufferVisibility,
++            DriverBug::TransientInputMemory,
++            DriverBug::OffsetInterpolationCost,
++        ],
+         vk::DriverId::QUALCOMM_PROPRIETARY => &[
+             DriverBug::RasterOrderWrites,
+             DriverBug::InputAttachmentReads,
+@@ -259,6 +273,9 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
+ /// The shader tile-image colour read row applies to ARM's proprietary driver at v1.r49p1
+ /// (`0x0c401000`), where cross-format tile reads corrupted output, and at every version below and
+ /// past it, and not to PanVK's ID, which drives the same GPUs.
++/// The offset interpolation row applies to Qualcomm's driver at 512.800.64, where the plain read was
++/// measured at the pixel's centre, and at no version below or past it, 512.842.3 among them, which
++/// are not measured, and not to Turnip's ID, which drives the same GPUs.
+ #[test]
+ fn each_row_applies_to_its_own_driver_alone() {
+     let versions = [
+@@ -307,6 +324,9 @@ fn each_row_applies_to_its_own_driver_alone() {
+         QUALCOMM_512_762_44 - 1,
+         QUALCOMM_512_762_44,
+         QUALCOMM_512_762_44 + 1,
++        QUALCOMM_512_800_64 - 1,
++        QUALCOMM_512_800_64,
++        QUALCOMM_512_800_64 + 1,
+         QUALCOMM_512_842_3 - 1,
+         QUALCOMM_512_842_3,
+         QUALCOMM_512_842_3 + 1,
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 23bdd42b719e0e99188b269ff498193d99ea96ce..0a75fb5e3b598517b42f056bb5f9f568c81b6134 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -35,6 +35,7 @@ mod buffer_blocks;
+ mod buffer_makes;
+ mod cache;
+ mod capture_replay;
++mod center_reads;
+ mod choice;
+ mod chosen_handles;
+ mod chroma_makes;
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 13446ea056f04e3f45cde19c355968b57e4d4e61..65ee450ae14856910687c3157ff9d3c588e97283 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-fbe0b454b5f9f5691da12271d99b12115593d05a835e599632234d25b8e43692
++7dbc88b370312f0febd05d650cd348a7421fc0d11162740c7659091069a47b82
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs b/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs
+index 0efd70b3d0d489e1cbbca40cb7a2589eb78795ab..8b0bdbdae9c00b2b8eb3e299422172e9e1d0a439 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs
++++ b/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs
+@@ -843,6 +843,9 @@ fn bound(path: &[String]) -> Option<Bound> {
+         ["float_controls", "f16" | "f32" | "f64", _] => Bound::Implies,
+         ["float_controls", "denorm_independence" | "rounding_independence"] => Bound::Independence,
+         ["khr_format_feature_flags2"] => Bound::Implies,
++        // Where a device reads an undecorated input: a profile that states the pixel center reads
++        // elsewhere on a device that does not.
++        ["inputs_read_at_center"] => Bound::Implies,
+         _ => return None,
+     })
+ }
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/profiles/tests.rs b/crates/metal2vulkan-validation/src/candidate/platform/profiles/tests.rs
+index a64e0f6dd2d23b7bf9af030e80cb78d688122809..b253931afa22a03df43fb63c98735a81cda6d166 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/profiles/tests.rs
++++ b/crates/metal2vulkan-validation/src/candidate/platform/profiles/tests.rs
+@@ -213,6 +213,8 @@ fn each_kind_of_member_is_bounded_in_its_direction() {
+         },
+         "limits.max_sampler_anisotropy_bits",
+     );
++    // Stated of a device whose description does not, it is a read elsewhere in the pixel.
++    one(&|p| p.inputs_read_at_center = true, "inputs_read_at_center");
+     // A stride rule a device without one does not have is stricter, so within it; a profile
+     // without the rule on a device with one states more.
+     assert!(gaps(&|p| p.limits.min_vertex_input_binding_stride_alignment = Some(4)).is_empty());
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..bbbeb9be2c642eacf033e3acf9351cd6ab41eea0 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index 6b3a64a40d9112ec7999773690672c3146112fb3..44e44082ce0e6d95f9f8b91491f0e7bcc0de1d8f 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -13,7 +13,7 @@ use crate::device::function_storage;
+ use crate::device::metal::MetalDeviceProperties;
+ use crate::device::profile::{
+     DescriptorCaps, DeviceProfile, EnabledCaps, FormatTable, FragmentCaps, ImageCaps, Independence,
+-    LeafCaps, ProfileFields,
++    LeafCaps, ProfileFields, Stated,
+ };
+ use crate::device::requirements::{
+     ApiVersion, FloatControl, FloatWidth, FormatUsage, SubgroupOp, VkExtension, VkFeature, VkLimit,
+@@ -61,7 +61,8 @@ impl Device {
+     ///
+     /// No identity decides anything: the description's `driver_id`, `driver_version`,
+     /// `vendor_id`, `device_id` and `device_name` are not read; a fault the consumer knows its
+-    /// driver to have it states as one ([`DeviceDescription::quantize_to_f16_unusable`]). The
++    /// driver to have it states as one ([`DeviceDescription::quantize_to_f16_unusable`],
++    /// [`DeviceDescription::inputs_read_at_center`]). The
+     /// rasterizer splits clipped coverage and the tessellator orders triangles as the device does
+     /// (each module records its static note, `PrecisionNote::ClippedCoverageSplit` and
+     /// `PrecisionNote::TessellationTriangleOrder`), `InterpolateAtOffset` reads from the pixel's center as GLSL.std.450 states, and a thread's
+@@ -89,7 +90,11 @@ impl Device {
+         }
+         crate::device::enables::check_invariants(&desc)?;
+         identity_domains(&desc)?;
+-        let profile = DeviceProfile::of(derive_fields(&desc), desc.quantize_to_f16_unusable);
++        let stated = Stated {
++            quantize_to_f16_unusable: desc.quantize_to_f16_unusable,
++            inputs_read_at_center: desc.inputs_read_at_center,
++        };
++        let profile = DeviceProfile::of(derive_fields(&desc), stated);
+         let metal = MetalDeviceProperties::derive(&profile, &desc.allocation);
+         Ok(Device(Arc::new(DeviceInner {
+             fingerprint: profile.fingerprint(),
+diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
+index 4a04a96876953764d1ef0b880d88534c9fd1cd0b..4dda16f108b3d0a803f3cf9ac25f7b6292126184 100644
+--- a/crates/metal2vulkan/src/device/description.rs
++++ b/crates/metal2vulkan/src/device/description.rs
+@@ -66,6 +66,17 @@ pub struct DeviceDescription {
+     /// It is part of the profile's fingerprint where it is true alone.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub quantize_to_f16_unusable: bool,
++    /// The device reads a fragment input decorated neither `Centroid` nor `Sample` at the pixel
++    /// center in every invocation, whatever samples the pixel's coverage holds and whatever sample
++    /// the invocation shades. Vulkan lets a device read it anywhere in the pixel, and no Vulkan
++    /// query says where, so [`DeviceDescription::query`] and
++    /// [`DeviceDescription::from_khronos_json`] leave it false, and a consumer that measured its
++    /// driver sets it (the runtime does by its driver-bug table, for a driver on which the other
++    /// form costs most of a draw). A function compiled for a pipeline of more than one sample then
++    /// reads its center varyings as they are, not through `InterpolateAtOffset` at offset 0. It is
++    /// part of the profile's fingerprint where it is true alone.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub inputs_read_at_center: bool,
+     /// The consumer takes a fragment function's raster order groups unordered where the device
+     /// has no `fragmentShaderPixelInterlock`: the function compiles without the interlock, and
+     /// notes [`PrecisionNote::UnorderedRasterOrderGroup`](crate::PrecisionNote). False (the
+@@ -122,6 +133,7 @@ impl DeviceDescription {
+             unordered_raster_order_groups: false,
+             allocation: AllocationLimits::default(),
+             quantize_to_f16_unusable: false,
++            inputs_read_at_center: false,
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index c7586ee3dcba0fae3d7265e837096fb9fb0bb61f..4f3dc34c77eae360534bc277088ea24b21e815c5 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -50,10 +50,10 @@ const SPIRV_VAL_RELAXATIONS: [(VkFeature, &str); 4] = [
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct DeviceProfile {
+     fields: ProfileFields,
+-    /// [`DeviceProfile::quantize_to_f16_unusable`]. Beside the fields and not among them: the
+-    /// fingerprint of a profile where it is false is that of its fields alone, which stored
++    /// What the consumer stated of its driver. Beside the fields and not among them: the
++    /// fingerprint of a profile where nothing is stated is that of its fields alone, which stored
+     /// observations name.
+-    quantize_to_f16_unusable: bool,
++    stated: Stated,
+     /// [`DeviceProfile::fingerprint`], derived once here, where the fields are fixed.
+     ///
+     /// Deriving it renders every field of the profile -- a format table alone is tens of
+@@ -66,16 +66,26 @@ pub struct DeviceProfile {
+     fingerprint: Hash256,
+ }
+ 
++/// What a description states of its driver that no Vulkan query reports, each false where nothing
++/// is stated.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Stated {
++    /// [`DeviceProfile::quantize_to_f16_unusable`].
++    pub(crate) quantize_to_f16_unusable: bool,
++    /// [`DeviceProfile::inputs_read_at_center`].
++    pub(crate) inputs_read_at_center: bool,
++}
++
+ impl DeviceProfile {
+-    /// The profile of `fields`, whose device's `OpQuantizeToF16` is unusable where
+-    /// `quantize_to_f16_unusable`, with its fingerprint derived (the only way to build one): the
++    /// The profile of `fields`, of whose device the consumer stated `stated`, with its fingerprint
++    /// derived (the only way to build one): the
+     /// fingerprint is a function of the fields, so holding them together is what keeps it true of
+     /// them. A test's edit goes through `edit`, which only the crate's tests build.
+-    pub(crate) fn of(fields: ProfileFields, quantize_to_f16_unusable: bool) -> DeviceProfile {
+-        let fingerprint = fingerprint_of(&fields, quantize_to_f16_unusable);
++    pub(crate) fn of(fields: ProfileFields, stated: Stated) -> DeviceProfile {
++        let fingerprint = fingerprint_of(&fields, stated);
+         DeviceProfile {
+             fields,
+-            quantize_to_f16_unusable,
++            stated,
+             fingerprint,
+         }
+     }
+@@ -86,7 +96,7 @@ impl DeviceProfile {
+     #[cfg(test)]
+     pub(crate) fn edit<T>(&mut self, change: impl FnOnce(&mut ProfileFields) -> T) -> T {
+         let answer = change(&mut self.fields);
+-        self.fingerprint = fingerprint_of(&self.fields, self.quantize_to_f16_unusable);
++        self.fingerprint = fingerprint_of(&self.fields, self.stated);
+         answer
+     }
+ 
+@@ -100,7 +110,15 @@ impl DeviceProfile {
+     /// ([`DeviceDescription::quantize_to_f16_unusable`](crate::device::DeviceDescription::quantize_to_f16_unusable)):
+     /// no module compiled for the profile holds one.
+     pub(crate) fn quantize_to_f16_unusable(&self) -> bool {
+-        self.quantize_to_f16_unusable
++        self.stated.quantize_to_f16_unusable
++    }
++
++    /// Whether the device reads an undecorated fragment input at the pixel center in every
++    /// invocation, as its description says
++    /// ([`DeviceDescription::inputs_read_at_center`](crate::device::DeviceDescription::inputs_read_at_center)):
++    /// a function compiled for a pipeline of more than one sample reads its center varyings so.
++    pub(crate) fn inputs_read_at_center(&self) -> bool {
++        self.stated.inputs_read_at_center
+     }
+ 
+     /// What the consumer enabled on the device, as the capability vocabulary
+@@ -415,7 +433,7 @@ impl DeviceProfile {
+     /// A SHA-256 over **every** field.
+     ///
+     /// The encoding is the derived `Debug` rendering of the profile's fields under a versioned
+-    /// domain tag, and past it a second tag where `OpQuantizeToF16` is stated unusable: it
++    /// domain tag, and past it a tag of each thing the consumer stated of its driver: it
+     /// is total by construction (a new field is hashed without further code) and unambiguous for
+     /// these types (no free-form strings). Formatting changes across toolchains can only change
+     /// fingerprints, which costs cache misses, never a false hit.
+@@ -454,11 +472,11 @@ pub(crate) fn fingerprints_derived() -> u64 {
+     FINGERPRINTS_DERIVED.with(std::cell::Cell::get)
+ }
+ 
+-/// The fingerprint of `fields`, and of `quantize_to_f16_unusable` where it is true
++/// The fingerprint of `fields`, and of each of `stated` where it is true
+ /// ([`DeviceProfile::fingerprint`]): the rendering streams into the
+ /// hash, because a materialized rendering of a profile with a format table is tens of kilobytes
+ /// that no input-scaled ledger charge accounts for.
+-fn fingerprint_of(fields: &ProfileFields, quantize_to_f16_unusable: bool) -> Hash256 {
++fn fingerprint_of(fields: &ProfileFields, stated: Stated) -> Hash256 {
+     use sha2::{Digest, Sha256};
+     use std::fmt::Write as _;
+     struct Hashing(Sha256);
+@@ -474,9 +492,12 @@ fn fingerprint_of(fields: &ProfileFields, quantize_to_f16_unusable: bool) -> Has
+     // `Hashing` never fails, and `Debug` of these plain-data types only fails when the
+     // writer does.
+     let _ = write!(h, "{:?}", fields);
+-    if quantize_to_f16_unusable {
++    if stated.quantize_to_f16_unusable {
+         h.0.update(b"\0quantize-to-f16-unusable");
+     }
++    if stated.inputs_read_at_center {
++        h.0.update(b"\0inputs-read-at-center");
++    }
+     h.0.finalize().into()
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 7892cc27117eb33318c6c9117546b3712f2b9f99..27dc29831be94bb8c4e0ab47ebb62d5545b40aab 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -435,6 +435,18 @@ fn interpolation_functions(cx: &SelectCx<'_>) -> bool {
+             .contains(&VkProperty::InterpolateAtOffsetCentered)
+ }
+ 
++/// How a center-sampled varying is read for a pipeline of more than one sample, `center` where the
++/// function has one there: whether through its pixel form, `InterpolateAtOffset` at offset 0, and
++/// whether at the pixel center either way. A device that reads an undecorated input at the center
++/// ([`DeviceProfile::inputs_read_at_center`](crate::device::DeviceProfile)) has it read as it is.
++fn center_read(cx: &SelectCx<'_>, center: bool) -> (bool, bool) {
++    if center && cx.profile.inputs_read_at_center() {
++        return (false, true);
++    }
++    let through = center && interpolation_functions(cx);
++    (through, through)
++}
++
+ /// Plan interpolant parameter `b` (Metal's pull-model interpolation): a float varying of the
+ /// interpolant's form and perspective, declared without `Centroid` or `Sample`, which only its
+ /// interpolation functions read (`lower::fragment`'s `Interpolate`), each where it says.
+@@ -504,9 +516,9 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
+     }
+     // The center read's pixel form, as a center varying's.
+     let at_center = center && !flat && cx.inputs.multisampled;
+-    let at_pixel = at_center && interpolation_functions(cx);
++    let (at_pixel, read_there) = center_read(cx, at_center);
+     let sp = &mut cx.families.stage_io;
+-    sp.interface.varyings_at_pixel |= at_pixel;
++    sp.interface.varyings_at_pixel |= read_there;
+     let object = user(sp, key.clone(), IoDir::Input, io_type(f), deco)?;
+     push_var(
+         &mut sp.interface.inputs,
+@@ -617,7 +629,7 @@ fn reads_depth_lanes(cx: &SelectCx<'_>, param: u32) -> bool {
+ /// y, and a center-sampled float varying where the profile has interpolation functions whose
+ /// `InterpolateAtOffset` reads from the center ([`Source::PixelCenter`]). That holds for a
+ /// pixel-rate function too: Vulkan evaluates its undecorated input at an implementation-defined
+-/// position in the pixel.
++/// position in the pixel. A device stated to evaluate it at the center reads it as it is.
+ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
+     let ty = param_ty(cx, b)?;
+     let frag = cx.profile.fields().fragment;
+@@ -732,10 +744,11 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
+                     }
+                 );
+             // A center varying's pixel form is `InterpolateAtOffset` at offset 0 where that reads
+-            // from the center.
+-            at_pixel = center && interpolation_functions(cx);
++            // from the center, and the read as it is where the device reads it there itself.
++            let read_there;
++            (at_pixel, read_there) = center_read(cx, center);
+             let sp = &mut cx.families.stage_io;
+-            sp.interface.varyings_at_pixel |= at_pixel;
++            sp.interface.varyings_at_pixel |= read_there;
+             let object = user(sp, key.clone(), IoDir::Input, io_type(f), deco)?;
+             push_var(
+                 &mut sp.interface.inputs,
+diff --git a/crates/metal2vulkan/src/tests/engine_multisample.rs b/crates/metal2vulkan/src/tests/engine_multisample.rs
+index 6969b265adbbf86d7b5a15cdd45003e1938b77c6..d33f2638dfe01cc17e773b2c49583fba47628090 100644
+--- a/crates/metal2vulkan/src/tests/engine_multisample.rs
++++ b/crates/metal2vulkan/src/tests/engine_multisample.rs
+@@ -519,6 +519,83 @@ fn the_interface_states_the_pixel_reads() {
+     }
+ }
+ 
++/// Where the description says the device reads an undecorated input at the pixel center, every
++/// center varying is that input as it is: on every committed profile each function that compiles at
++/// four samples holds no `InterpolateAtOffset` and requires nothing of one, at pixel rate and at
++/// sample rate, still states its varyings read at the pixel, passes L3, and at one sample is the
++/// same module as without the statement. `[[position]]` keeps its own form. The profile has a
++/// fingerprint of its own, so no artifact of the other form is taken for it. A portability-subset
++/// device without the interpolation functions then compiles what it refuses otherwise.
++#[test]
++fn a_device_that_reads_inputs_at_the_center_reads_them_as_they_are() {
++    let lib = fixture();
++    let feature = VkFeature::ShaderSampleRateInterpolationFunctions;
++    let mut plain = 0usize;
++    let mut otherwise_refused = 0usize;
++    for (stem, withheld) in
++        (stems().into_iter().map(|stem| (stem, false))).chain([("moltenvk-m3".to_string(), true)])
++    {
++        let mut desc = description(&stem).expect("description");
++        assert!(!desc.inputs_read_at_center, "{stem}");
++        if withheld {
++            assert!(desc.features.remove(&feature));
++        }
++        let mut centered = desc.clone();
++        centered.inputs_read_at_center = true;
++        let [unstated, stated] = [desc, centered].map(|d| Device::from_queries(d).expect("device"));
++        assert_eq!(
++            unstated.profile().fields(),
++            stated.profile().fields(),
++            "{stem}"
++        );
++        assert_ne!(
++            unstated.profile_fingerprint(),
++            stated.profile_fingerprint(),
++            "{stem}"
++        );
++        for fragment in [CENTER, SAMPLED, COUNTER] {
++            let what = format!("{stem} {fragment} withheld={withheld}");
++            let [one, one_stated] = [&unstated, &stated].map(|dev| {
++                dev.compile_render_pipeline(&render(&lib, fragment, 1), &Budget::standard())
++            });
++            // What the profile does not compile at any sample count, it still does not.
++            let (Ok(one), Ok(one_stated)) = (&one, &one_stated) else {
++                assert_eq!(one.is_ok(), one_stated.is_ok(), "{what} at 1");
++                continue;
++            };
++            assert_eq!(
++                fragment_words(one),
++                fragment_words(one_stated),
++                "{what} at 1"
++            );
++            let [four, p] = [&unstated, &stated].map(|dev| {
++                dev.compile_render_pipeline(&render(&lib, fragment, 4), &Budget::standard())
++            });
++            let p = match p {
++                Err(Error::Unsupported(u)) if u.feature == Feature::RasterSampleCount => continue,
++                p => p.unwrap_or_else(|e| panic!("{what} at 4: {e}")),
++            };
++            check_stages(&p, &stated, &what);
++            let ext = ext_insts(fragment_words(&p));
++            assert!(!ext.contains(&INTERPOLATE_AT_OFFSET), "{what}: {ext:?}");
++            assert_eq!(ext.contains(&FLOOR), fragment != SAMPLED, "{what}: {ext:?}");
++            assert!(!p.requirements.features.contains(&feature), "{what}");
++            assert!(
++                !(p.requirements.properties).contains(&VkProperty::InterpolateAtOffsetCentered),
++                "{what}"
++            );
++            assert!(!noted(&p), "{what}");
++            plain += 1;
++            otherwise_refused += usize::from(four.is_err());
++        }
++    }
++    assert!(plain > 0, "no profile compiled a multisampled center read");
++    assert!(
++        otherwise_refused > 0,
++        "the withheld interpolation functions refused nothing"
++    );
++}
++
+ /// On `moltenvk-m3`, a portability-subset device, a per-sample function's center varying has a
+ /// pixel form only where the portability member allows it, and is refused naming the member: with
+ /// it the pipeline compiles, requires the member and the centered offset, and converts to MSL that
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 9851f2185b5bb67684fa74ab1f581392b4fa6b6e..96aedbb4c2a7a8715b00134a5aefefaa26203df8 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1966,6 +1966,7 @@ field	metal2vulkan::device::DeviceDescription.extensions	pub extensions: BTreeSe
+ field	metal2vulkan::device::DeviceDescription.features	pub features: BTreeSet<VkFeature>
+ field	metal2vulkan::device::DeviceDescription.float_controls	pub float_controls: FloatControls
+ field	metal2vulkan::device::DeviceDescription.formats	pub formats: FormatSupport
++field	metal2vulkan::device::DeviceDescription.inputs_read_at_center	pub inputs_read_at_center: bool
+ field	metal2vulkan::device::DeviceDescription.khr_format_feature_flags2	pub khr_format_feature_flags2: bool
+ field	metal2vulkan::device::DeviceDescription.limits	pub limits: Limits
+ field	metal2vulkan::device::DeviceDescription.quantize_to_f16_unusable	pub quantize_to_f16_unusable: bool
+@@ -9827,6 +9828,7 @@ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitc
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleFormatCopy	MultisampleFormatCopy
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleStencilCopy	MultisampleStencilCopy
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
++variant	metal2vulkan-runtime::floor::DriverBug::OffsetInterpolationCost	OffsetInterpolationCost
+ variant	metal2vulkan-runtime::floor::DriverBug::OpaqueSurfaceCompression	OpaqueSurfaceCompression
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
+diff --git a/docs/API.md b/docs/API.md
+index 3647c7dff9b93bef2d61cab8fb2737fd78e171a6..92d48edbc0e6def75d4e48f7c8bef93a70fac5e1 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -79,6 +79,12 @@ NVIDIA's 528.24 and 536.25 on a Tesla P4, [issue
+ 154](https://github.com/steelbrain/metal2vulkan/issues/154)). A device without `shaderFloat16` then
+ rounds a `half` by integer arithmetic. The runtime sets it by its driver-bug table.
+ 
++Nor does a query state where in the pixel a device reads a fragment input decorated neither
++`Centroid` nor `Sample`. `inputs_read_at_center`, false unless set, says that it reads it at the
++pixel center in every invocation: a function compiled for more than one sample then reads its
++center varyings as they are, not through `InterpolateAtOffset` at offset 0. The runtime sets it by
++its driver-bug table, for a driver on which that instruction costs most of a draw.
++
+ ```rust
+ let description = DeviceDescription::from_khronos_json(&json, None)?;
+ let device = Device::from_queries(description)?;
+@@ -636,8 +642,8 @@ println!("  Metal properties: {:?}", device.metal_properties());
+ - `metal_properties()`: the answers to the guest's device queries (thread execution width,
+   threadgroup limits, argument-buffer and read-write texture tiers, ...).
+ - `profile().fingerprint()`: a hash of every profile field. Every cache key
+-  includes it, so an artifact never serves another device; `quantize_to_f16_unusable` moves it where
+-  it is true. Facts that follow the machine's memory
++  includes it, so an artifact never serves another device; `quantize_to_f16_unusable` and
++  `inputs_read_at_center` each move it where they are true. Facts that follow the machine's memory
+   (`DeviceDescription::allocation`: `maxMemoryAllocationSize`, `maxBufferSize`) are not profile
+   fields, so two machines that differ only there share artifacts.
+ - `profile().spirv_validation()`: the `spirv-val` environments and relaxations every module for
