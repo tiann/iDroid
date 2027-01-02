@@ -7,6 +7,11 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Fish Tycoon's black screen: interpolated output attributes](fish-tycoon-black-screen.md) — why
+  the OpenGL ES title stays black while its process lives (metal2vulkan refuses its pipeline with
+  `Abi(UnknownKey)` on the interpolation key of output attributes), the one-patch fix in
+  `gpu/patches/metal2vulkan`, and how to check the host log.
+
 - [Compiling iOS pipelines ahead of first use](pipeline-precompile.md) — how gpu-host keeps
   each pipeline create across GPU cache wipes and compiles them again in the background after
   a wipe, the narrower cache key, and how to measure
