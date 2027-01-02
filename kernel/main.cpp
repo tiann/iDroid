@@ -400,7 +400,10 @@ int main(int argc, char** argv) {
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
-  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
+  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) {
+    diskimage::boot();
+    if (!fold_volume) trap::mount_casefold_projects();
+  }
   // Likewise only by iOS's own boot: the mark of an lsd ended while it loaded its database.
   if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd") &&
       launch_services::forget_interrupted_load(path::root()) > 0)

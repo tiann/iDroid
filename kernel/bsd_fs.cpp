@@ -2188,6 +2188,55 @@ bool set_casefold_volume(const char* guest) {
   return true;
 }
 
+// An opt-in available inside the Mac without access to Android's app data.
+// Only the fixed directory can request this. Walk it by descriptor, refusing
+// links and ambiguous mount prefixes before changing any filesystem flag.
+bool mount_casefold_projects() {
+  if (!d::g_macos_ssv || g_fold_len) return false;
+  constexpr char guest[] = "/Users/darwin/CaseInsensitive";
+  constexpr int mode = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  int fd = open(path::root(), mode);
+  if (fd < 0) return false;
+  int flags = 0;
+  for (const char* part : {"Users", "darwin", "CaseInsensitive"}) {
+    int next = -1;
+    if (!ioctl(fd, FS_IOC_GETFLAGS, &flags) && !(flags & FS_CASEFOLD_FL))
+      next = openat(fd, part, mode);
+    close(fd);
+    if (next < 0) return false;
+    fd = next;
+  }
+  char request;
+  if (fgetxattr(fd, "user.run.idroid.casefold", &request, 1) != 1 || request != '1') {
+    close(fd);
+    return false;
+  }
+  bool ready = !ioctl(fd, FS_IOC_GETFLAGS, &flags);
+  if (ready && !(flags & FS_CASEFOLD_FL)) {
+    // Never convert a populated tree. The filesystem also checks emptiness
+    // atomically at SETFLAGS. Keep all other flags and verify on mount.
+    DIR* dir = fdopendir(fd);
+    if (!dir) {
+      close(fd);
+      return false;
+    }
+    errno = 0;
+    while (dirent* entry = readdir(dir)) {
+      if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+      ready = false;
+      break;
+    }
+    flags |= FS_CASEFOLD_FL;
+    ready = ready && !errno && !ioctl(dirfd(dir), FS_IOC_SETFLAGS, &flags);
+    closedir(dir);
+  } else {
+    close(fd);
+  }
+  if (ready && set_casefold_volume(guest)) return true;
+  logf("ikernel: cannot mount %s, need an empty directory on a casefold-capable filesystem", guest);
+  return false;
+}
+
 void set_volume_uuid_resolver(VolumeUuidFn fn) {
   std::lock_guard<std::mutex> hold(g_vol_uuid_mu);
   g_volume_uuid_fn = fn;

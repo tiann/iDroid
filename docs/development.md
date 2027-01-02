@@ -137,6 +137,40 @@ reports the HTTPS handler without opening a page or changing the default browser
 `reference=` value and pass it as the second argument after restarting the guest to check that
 the old reference resolves before the new lookup. Use the value from the same installation.
 
+## A case-insensitive project directory on macOS
+
+Some editors, including Unity, require a case-insensitive project directory.
+To request a separate volume from Terminal in the Mac guest,
+start with a **new empty directory** and restart the guest after both commands succeed.
+
+```sh
+mkdir "$HOME/CaseInsensitive" && xattr -w run.idroid.casefold 1 "$HOME/CaseInsensitive"
+```
+
+On an ordinary macOS boot, iDroid checks this specific directory and marker.
+It asks the host filesystem to enable case folding only on an empty directory.
+An already folded directory can be remounted with its contents. Symlinks and
+folded ancestors are refused. An explicit `--casefold-volume` takes precedence.
+Scratch runs and standalone programs leave the directory alone.
+
+Check the result after restarting, before copying any projects.
+
+```sh
+(
+  cd "$HOME/CaseInsensitive" || exit 1
+  probe=$(mktemp -d ./probe.XXXXXXXX) || exit 1
+  trap 'rmdir "$probe"' EXIT
+  test "$probe" -ef "./Probe.${probe#./probe.}" && echo "case folding works"
+)
+```
+
+If the check succeeds, copy the project into the volume and open the copy.
+Check first for names differing only in case, which would collide. The same
+cross-volume restrictions as `--casefold-volume` apply. If the host lacks
+support or denies setting the flag, boot continues with the original lookup rules.
+Removing the marker with `xattr -d run.idroid.casefold "$HOME/CaseInsensitive"`
+disables the separate mount on the next boot. It leaves the host flag and files intact.
+
 ## `ikernel` CLI options
 
 Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`, or
