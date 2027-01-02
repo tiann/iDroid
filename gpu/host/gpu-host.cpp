@@ -5198,6 +5198,7 @@ class Host {
 
   void on_display_showing(bool showing, bool defers_color) {
     (void)defers_color;
+    if (g_frame_hint) frame_hint_.set_showing(showing);
     warm_.on_visibility(showing);
     std::lock_guard<std::mutex> hold(present_lock_);
     sync_display_color_locked();
