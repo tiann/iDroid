@@ -21,7 +21,7 @@ final class Mouse {
             if (d == null || !MouseState.isMouseDevice(d.isVirtual(),
                     Build.VERSION.SDK_INT < 27 || d.isEnabled(),
                     Build.VERSION.SDK_INT < 29 || d.isExternal(),
-                    d.getSources())) continue;
+                    d.getSources(), Build.VERSION.SDK_INT)) continue;
             int source = d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
                     ? InputDevice.SOURCE_MOUSE_RELATIVE : InputDevice.SOURCE_MOUSE;
             result.add(new MouseState.Device(id, d.getVendorId(), d.getProductId(), d.getDescriptor(), d.getName(),

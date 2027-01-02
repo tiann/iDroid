@@ -84,23 +84,36 @@ public final class MouseStateTest implements MouseState.Output {
         check(!MouseState.mouseSource(pen), "a pen tablet's mouse collection must not capture the stylus");
         check(MouseState.mouseSource(InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE), "the same device without the stylus is a mouse");
         int kbdMouse = InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE;
-        check(MouseState.isMouseDevice(false, true, true, InputDevice.SOURCE_MOUSE),
+        check(MouseState.isMouseDevice(false, true, true, InputDevice.SOURCE_MOUSE, 37),
                 "external mouse is admitted");
-        check(MouseState.isMouseDevice(false, true, true, InputDevice.SOURCE_MOUSE_RELATIVE),
+        check(MouseState.isMouseDevice(false, true, true, InputDevice.SOURCE_MOUSE_RELATIVE, 37),
                 "external captured mouse is admitted");
-        check(MouseState.isMouseDevice(false, true, true, kbdMouse),
+        check(MouseState.isMouseDevice(false, true, true, kbdMouse, 37),
                 "external composite keyboard+mouse is admitted");
-        check(!MouseState.isMouseDevice(false, true, false, kbdMouse),
+        check(!MouseState.isMouseDevice(false, true, false, kbdMouse, 37),
                 "built-in device advertising KEYBOARD|MOUSE must not claim pointer capture");
-        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE),
+        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE, 37),
                 "built-in device advertising SOURCE_MOUSE is excluded");
-        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE_RELATIVE),
+        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE_RELATIVE, 37),
                 "built-in device advertising SOURCE_MOUSE_RELATIVE is excluded");
-        check(!MouseState.isMouseDevice(false, true, true, pen),
+        int pad = InputDevice.SOURCE_TOUCHPAD | InputDevice.SOURCE_MOUSE;
+        check(!MouseState.isMouseDevice(false, true, false, pad, 36),
+                "旧版 Android 的触控板原始触点不应触发鼠标捕获");
+        check(MouseState.isMouseDevice(false, true, false, pad, 37),
+                "内置触控板应能在捕获前注册鼠标");
+        check(MouseState.isMouseDevice(false, true, false,
+                        InputDevice.SOURCE_TOUCHPAD | InputDevice.SOURCE_MOUSE_RELATIVE, 37),
+                "切换到相对指针时应保留内置触控板");
+        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_TOUCHPAD, 37)
+                        && !MouseState.isMouseDevice(false, true, false, pad | InputDevice.SOURCE_STYLUS, 37)
+                        && !MouseState.isMouseDevice(false, false, false, pad, 37)
+                        && !MouseState.isMouseDevice(true, true, false, pad, 37),
+                "不捕获纯触控面、手写笔、已禁用或虚拟设备");
+        check(!MouseState.isMouseDevice(false, true, true, pen, 37),
                 "external pen tablet is excluded from mouse inventory");
-        check(!MouseState.isMouseDevice(true, true, true, InputDevice.SOURCE_MOUSE),
+        check(!MouseState.isMouseDevice(true, true, true, InputDevice.SOURCE_MOUSE, 37),
                 "virtual mouse is excluded");
-        check(!MouseState.isMouseDevice(false, false, true, InputDevice.SOURCE_MOUSE),
+        check(!MouseState.isMouseDevice(false, false, true, InputDevice.SOURCE_MOUSE, 37),
                 "disabled external mouse is excluded");
         check(MouseState.mouseTool(MotionEvent.TOOL_TYPE_MOUSE), "a mouse tool stays on the mouse path");
         check(!MouseState.mouseTool(MotionEvent.TOOL_TYPE_STYLUS), "a stylus tool never rides the mouse path");

@@ -27,12 +27,11 @@ final class MouseState {
                 || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
     }
 
-    /** Whether an Android InputDevice belongs in the panel's mouse inventory.
-     * Built-in non-external devices (such as fingerprint or key drivers that also
-     * advertise SOURCE_MOUSE) are excluded, matching Keyboard.isKeyboard, so they
-     * cannot hold pointer capture and disable pen tablets. */
-    static boolean isMouseDevice(boolean virtual, boolean enabled, boolean external, int sources) {
-        return !virtual && enabled && external && mouseSource(sources);
+    // Android 17 起，相对捕获模式会把触控板手势转换为鼠标事件。
+    // 只声明鼠标能力的内置按键、指纹设备仍不能抢占手写笔的输入。
+    static boolean isMouseDevice(boolean virtual, boolean enabled, boolean external, int sources, int sdk) {
+        boolean touchpad = sdk >= 37 && (sources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD;
+        return !virtual && enabled && (external || touchpad) && mouseSource(sources);
     }
 
     // Unlike a device's combined capabilities, this is the source of one
