@@ -106,6 +106,7 @@ final class MacControls extends FrameLayout {
     private final MacKeyMap.HeldKeys pressedKeys = new MacKeyMap.HeldKeys();
     /** The device of KeyboardCapture's keys in pressedKeys: no InputDevice has this id. */
     private static final int RAW_KEYBOARD = Integer.MIN_VALUE;
+    private static final int SWIPE_KEYS = Integer.MIN_VALUE + 1;
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
@@ -785,6 +786,17 @@ final class MacControls extends FrameLayout {
             PanelLink link = linkSupplier.get();
             if (link != null) link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
         }
+    }
+
+    /**
+     * A touchpad's swipe as macOS's own keys for it: Control and an arrow. Held as by a keyboard
+     * of its own, so that a Control the user holds stays down after it.
+     */
+    void swipe(int arrow) {
+        keyboardUsage(SWIPE_KEYS, MacKeyMap.HID_LCTRL, true);
+        keyboardUsage(SWIPE_KEYS, arrow, true);
+        keyboardUsage(SWIPE_KEYS, arrow, false);
+        keyboardUsage(SWIPE_KEYS, MacKeyMap.HID_LCTRL, false);
     }
 
     private void keyboardUsage(int deviceId, int usage, boolean down) {

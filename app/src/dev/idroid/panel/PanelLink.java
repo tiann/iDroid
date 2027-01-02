@@ -285,11 +285,6 @@ final class PanelLink {
         send(chord(PAGE_CONSUMER, changes));
     }
 
-    /** Keyboard keys down (positive) and up (negative), in one outbox entry. */
-    void keyboardChord(int... changes) {
-        send(chord(PAGE_KEYBOARD, changes));
-    }
-
     // A soft key's down, up and any temporary Shift belong to one outbox entry.
     void keyboardTap(int usage, boolean shift) {
         if (shift) {

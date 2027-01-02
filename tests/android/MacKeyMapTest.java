@@ -162,5 +162,14 @@ public final class MacKeyMapTest {
         check(!MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(2)), "another keyboard still holds C");
         keys.press(3, MacKeyMap.HID_LSHIFT);
         check(MacKeyMap.HeldKeys.consumesLatch(keys.removeDevice(3)), "last C-up with Shift consumes Command");
+
+        // A touchpad's swipe presses Control and an arrow as a keyboard of its own (MacControls.swipe).
+        int swipe = Integer.MIN_VALUE + 1, ctrl = MacKeyMap.HID_LCTRL;
+        keys.clear();
+        check(keys.pressOrRepeat(2, ctrl), "Control goes down");
+        check(!keys.pressOrRepeat(swipe, ctrl), "a swipe does not press a held Control again");
+        check(keys.pressOrRepeat(swipe, MacKeyMap.HID_UP) && keys.release(swipe, MacKeyMap.HID_UP), "its arrow is pressed");
+        check(!keys.release(swipe, ctrl) && keys.get(ctrl), "nor let it go");
+        check(keys.release(2, ctrl), "its own release does");
     }
 }

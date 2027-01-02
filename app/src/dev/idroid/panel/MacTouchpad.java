@@ -114,6 +114,27 @@ final class MacTouchpad {
         }
     }
 
+    /**
+     * Where the fingers were as one lifts, which may be further than the last frame had them: a
+     * frame of its own, before the one without that finger. Nothing if none moved.
+     */
+    void lifting(long nanos, int n, int[] id, float[] px, float[] py, int buttons, float width) {
+        for (int i = 0; i < Math.min(n, FINGERS); i++) {
+            int old = find(id[i]);
+            if (old < 0 || px[i] != x[old] || py[i] != y[old]) {
+                frame(nanos, n, id, px, py, buttons, width);
+                return;
+            }
+        }
+    }
+
+    /** Android takes back a finger that lifts (a palm): what is left is no tap and no fling. */
+    void canceledLift() {
+        moved = true;
+        scrolling = tapped = false;
+        speedX = speedY = 0;
+    }
+
     /** Lets go of all: the capture ended, or Android took the gesture. */
     void cancel(long nanos) {
         if (held != 0) out.pointer(nanos, 0, 0, 0);

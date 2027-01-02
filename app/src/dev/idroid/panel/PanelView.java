@@ -1233,8 +1233,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mouseSplashPress = false;
         if (pointerTouchpad != null) pointerTouchpad.cancel();
         touchpadSwipe.reset();
+        if (mac) macTouchpad.cancel(now);
         if (pen.reset() | mouseButtons != 0) {  // a pen's right click lets go too
-            mouseButtons = 0;
+            mouseButtons = capturedMouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
         }
     }
@@ -2324,7 +2325,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         mouseHasLast = false;
-        mouseButtons = 0;
+        mouseButtons = capturedMouseButtons = 0;
         if (pointerTouchpad != null) pointerTouchpad.cancel();
         touchpadSwipe.reset();
         // A press that began on the splash stays suppressed when the connection opens.
@@ -3547,9 +3548,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private final MacTouchpad macTouchpad = new MacTouchpad(new MacTouchpad.Output() {
         @Override public void pointer(long nanos, int buttons, float dx, float dy) {
-            mouseHasLast = false;  // an uncaptured mouse's next position counts again
-            mouseButtons = buttons;
-            if (link != null) link.pointer(nanos, buttons, 0, dx, dy);
+            padButtons = buttons;
+            capturedPointer(nanos, dx, dy);
         }
 
         @Override public void wheel(float dy, float dx) {
@@ -3561,9 +3561,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             int arrow = direction == MacTouchpad.SWIPE_UP ? MacKeyMap.HID_UP
                     : direction == MacTouchpad.SWIPE_DOWN ? MacKeyMap.HID_DOWN
                     : direction == MacTouchpad.SWIPE_LEFT ? MacKeyMap.HID_RIGHT : MacKeyMap.HID_LEFT;
-            if (link != null) link.keyboardChord(MacKeyMap.HID_LCTRL, arrow, -arrow, -MacKeyMap.HID_LCTRL);
+            if (macSwipe != null) macSwipe.accept(arrow);
         }
     });
+    // The buttons the captured touchpad and a captured mouse hold, each its own: one that lets
+    // go leaves the other's held. mouseButtons is both.
+    private int padButtons, capturedMouseButtons;
+    /** The devices whose press the splash took: theirs until they let go (mouseSplashPress). */
+    private final java.util.Set<Integer> capturedSplash = new java.util.HashSet<>();
+    private java.util.function.IntConsumer macSwipe;
+
+    /** Who presses Control and an arrow for a swipe: the owner of the keys held in macOS. */
+    void setMacSwipe(java.util.function.IntConsumer swipe) { macSwipe = swipe; }
+
+    private void capturedPointer(long nanos, float dx, float dy) {
+        mouseHasLast = false;  // an uncaptured mouse's next position counts again
+        mouseButtons = padButtons | capturedMouseButtons;
+        if (link != null) link.pointer(nanos, mouseButtons, 0, dx, dy);
+    }
+
+    private void releaseCapturedMouse(long nanos) {
+        if (capturedMouseButtons == 0) return;
+        capturedMouseButtons = 0;
+        capturedPointer(nanos, 0, 0);
+    }
     private final Runnable macFling = new Runnable() {
         @Override public void run() {
             if (macTouchpad.fling(System.nanoTime())) postOnAnimation(this);
@@ -3600,8 +3621,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private boolean macCaptured(MotionEvent e) {
         int action = e.getActionMasked();
+        boolean pad = e.isFromSource(InputDevice.SOURCE_TOUCHPAD);
+        boolean over = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+        boolean holds = !over && (pad || mouseButtonMask(e) != 0);
         synchronized (lock) {
             if (splashStart != 0) {
+                if (holds) capturedSplash.add(e.getDeviceId());
+                else capturedSplash.remove(e.getDeviceId());
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0
                         && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)) {
                     splashFade = SystemClock.uptimeMillis();
@@ -3610,11 +3636,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 return true;
             }
         }
+        // A press the splash took is not the desktop's until it is let go; a touchpad's first
+        // finger is a new one.
+        if (capturedSplash.contains(e.getDeviceId())) {
+            boolean fresh = pad && action == MotionEvent.ACTION_DOWN;
+            if (fresh || !holds) capturedSplash.remove(e.getDeviceId());
+            if (!fresh) return true;
+        }
         if (action == MotionEvent.ACTION_CANCEL) {
-            macTouchpad.cancel(timeOf(e));
+            if (pad) macTouchpad.cancel(timeOf(e));
+            else releaseCapturedMouse(timeOf(e));
             return true;
         }
-        if (!e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+        if (!pad) {
             capturedMouse(e, action);
             return true;
         }
@@ -3626,6 +3660,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float[] x = new float[n], y = new float[n];
         float width, scale = pixelScale;
         synchronized (lock) { width = scale > 0 ? screen.width() / scale : getWidth(); }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            if ((e.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
+                macTouchpad.canceledLift();
+            } else {
+                int all = e.getPointerCount();
+                int[] id = new int[all];
+                float[] lx = new float[all], ly = new float[all];
+                for (int i = 0; i < all; i++) {
+                    id[i] = e.getPointerId(i);
+                    lx[i] = kx * e.getX(i);
+                    ly[i] = ky * e.getY(i);
+                }
+                macTouchpad.lifting(timeOf(e), all, id, lx, ly, mouseButtonMask(e), width);
+            }
+        }
         int history = action == MotionEvent.ACTION_MOVE ? e.getHistorySize() : 0;
         for (int h = 0; h <= history; h++) {
             for (int i = 0, k = 0; k < n; i++) {
@@ -3667,10 +3716,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int buttons = mouseButtonMask(e);
         boolean moves = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE;
         if (!moves) dx = dy = 0;
-        if (dx == 0 && dy == 0 && buttons == mouseButtons) return;
-        mouseHasLast = false;
-        mouseButtons = buttons;
-        link.pointer(timeOf(e), buttons, 0, dx, dy);
+        if (dx == 0 && dy == 0 && buttons == capturedMouseButtons) return;
+        capturedMouseButtons = buttons;
+        capturedPointer(timeOf(e), dx, dy);
     }
 
     private boolean mouseEvent(MotionEvent e, boolean captured) {
@@ -3736,6 +3784,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void updateMouseCapture() {
+        if (mac) return;  // captureMacTouchpad's
         if (!mice.shouldCapture() || iosDesktop()) {
             if (hasPointerCapture()) releasePointerCapture();
         } else if (!hasPointerCapture() && hasWindowFocus()) {
@@ -3748,7 +3797,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onPointerCaptureChange(captured);
         if (mac) {
             android.util.Log.i("iDroid", "touchpad " + (captured ? "captured for macOS" : "left to Android"));
-            if (!captured) macTouchpad.cancel(System.nanoTime());
+            if (!captured) {
+                long now = System.nanoTime();
+                macTouchpad.cancel(now);
+                releaseCapturedMouse(now);
+                capturedSplash.clear();
+            }
             return;
         }
         if (captured) updateMouseCapture();

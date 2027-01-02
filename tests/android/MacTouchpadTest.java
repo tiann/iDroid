@@ -112,6 +112,38 @@ public final class MacTouchpadTest implements MacTouchpad.Output {
         t.lift();
         check(t.buttons.isEmpty(), "without a click");
 
+        t = new MacTouchpadTest();
+        t.frame(1, 30, 30, 0);
+        t.now += 8_000_000L;
+        t.pad.lifting(t.now, 1, new int[]{0}, new float[]{36}, new float[]{30}, 0, 2000f);
+        t.pad.frame(t.now, 0, new int[0], new float[0], new float[0], 0, 2000f);
+        check(t.buttons.isEmpty() && t.moveX > 0, "a finger that moved only as it lifted is no tap");
+        t = new MacTouchpadTest();
+        t.frame(1, 30, 30, 0);
+        t.pad.lifting(t.now, 1, new int[]{0}, new float[]{30}, new float[]{30}, 0, 2000f);
+        t.lift();
+        check(t.buttons.equals(Arrays.asList(1, 0)), "one that did not is");
+        for (int n = 1; n <= 2; n++) {
+            t = new MacTouchpadTest();
+            t.frame(n, 30, 30, 0);
+            t.pad.canceledLift();
+            t.lift();
+            check(t.buttons.isEmpty(), "a canceled contact of " + n + " is no click");
+            t.frame(1, 30, 30, 0);
+            t.lift();
+            check(t.buttons.equals(Arrays.asList(1, 0)), "and the next tap is one");
+        }
+        t = new MacTouchpadTest();
+        t.drag(2, 0, -20, 0);
+        t.pad.canceledLift();
+        t.lift();
+        check(!t.pad.fling(t.now + 8_000_000L), "a canceled scroll does not run on");
+        t = new MacTouchpadTest();
+        t.drag(1, 20, 0, 1);
+        t.pad.canceledLift();
+        t.lift();
+        check(t.buttons.equals(Arrays.asList(1, 0)), "a canceled press lets go");
+
         float[][] ways = {{-20, 1}, {20, 1}, {1, -20}, {1, 20}};
         for (int n = 3; n <= 4; n++) for (int way = 0; way < 4; way++) {
             t = new MacTouchpadTest();

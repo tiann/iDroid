@@ -337,6 +337,9 @@ public class MainActivity extends Activity {
         });
         macControls = newMacControls();
         all.addView(macControls);
+        panel.setMacSwipe(arrow -> {
+            if (macControls != null) macControls.swipe(arrow);
+        });
         keyCapture = new KeyboardCapture(this, (code, down) -> {
             if (macControls != null) macControls.handleRawKey(code, down);
         });
@@ -1527,6 +1530,7 @@ public class MainActivity extends Activity {
         super.onMultiWindowModeChanged(multi, config);
         desktopArrived();
         if (panel != null) panel.windowModeChanged();
+        syncMacTouchpad();
     }
 
     @Override
@@ -1570,6 +1574,7 @@ public class MainActivity extends Activity {
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
         if (panel != null) panel.windowModeChanged();
+        syncMacTouchpad();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
