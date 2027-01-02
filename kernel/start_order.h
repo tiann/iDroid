@@ -135,6 +135,71 @@ inline bool release_thread(const cpu_topo::Info& topo, const cpu_set_t& few, pid
   return move_thread(few, topo.all_mask, tid, sys);
 }
 
+// A daemon descheduled on the two startup CPUs can hold up every IPC client.
+// Give just the calling thread the other efficiency CPUs for that operation.
+// Host helpers survive exec, so a restore belongs only to the image that
+// widened the mask. Ending serializes enable/disable. Never wait for IPC
+// itself here, only for reads and writes of CPU affinity outside its lock.
+class IpcCpus {
+  cpu_set_t few_{}, efficiency_{};
+  uint64_t next_ = 0;
+  std::atomic<uint64_t> active_{0};
+  std::atomic<unsigned> moving_{0};
+
+  // The count and the second check pair with disable(). Either it sees
+  // this move and drains it, or we see the closed gate and skip the move.
+  // The sequence also rules out closing and reopening around an old call.
+  bool move(uint64_t image, bool widen, const Affinity& sys) {
+    moving_.fetch_add(1);
+    bool changed = false;
+    if (active_.load() == image) {
+      const int saved = errno;
+      if (widen) {
+        cpu_set_t now;
+        changed = !sys.get(0, sizeof now, &now) && CPU_EQUAL(&now, &few_) &&
+                  !sys.set(0, sizeof efficiency_, &efficiency_);
+      } else {
+        changed = move_thread(efficiency_, few_, 0, sys);
+      }
+      errno = saved;
+    }
+    moving_.fetch_sub(1);
+    return changed;
+  }
+
+ public:
+  void enable(const cpu_set_t& few, const cpu_set_t& efficiency) {
+    disable();
+    if (CPU_EQUAL(&few, &efficiency)) return;
+    few_ = few;
+    efficiency_ = efficiency;
+    active_.store(++next_);
+  }
+
+  void disable() {
+    if (!active_.exchange(0)) return;
+    while (moving_.load()) {
+      const struct timespec ts = {0, 100000};
+      nanosleep(&ts, nullptr);
+    }
+  }
+
+  void after_fork() {
+    active_.store(0);
+    moving_.store(0);  // no moving thread of the parent exists here
+  }
+
+  uint64_t enter(const Affinity& sys = {}) {
+    const uint64_t image = active_.load(std::memory_order_relaxed);
+    return image && move(image, true, sys) ? image : 0;
+  }
+  void leave(uint64_t image, const Affinity& sys = {}) {
+    if (image) move(image, false, sys);
+  }
+};
+
+inline IpcCpus ipc_cpus;
+
 // Every thread of the process. A confined one may start another meanwhile: again until none is.
 inline void move_all(const cpu_set_t& few, const cpu_set_t& to) {
   if (CPU_EQUAL(&few, &to)) return;

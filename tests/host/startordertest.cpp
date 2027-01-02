@@ -63,6 +63,52 @@ static bool mask_is(std::initializer_list<int> want) {
   return CPU_EQUAL(&g_mask, &w);
 }
 
+static void ipc_test() {
+  start_order::IpcCpus window;
+  const auto topo = phone();
+  const auto few = cpus({0, 1});
+  g_cpuset = topo.all_mask;
+  g_mask = few;
+  g_sets = 0;
+  check(!window.enter(kFake) && !g_sets, "no change outside the two-CPU phase");
+  window.enable(few, topo.e_mask);
+  const auto denied = [](pid_t, size_t, const cpu_set_t*) {
+    errno = EPERM;
+    return -1;
+  };
+  errno = EINVAL;
+  check(!window.enter({fake_get, denied}) && errno == EINVAL && !g_sets,
+        "host refusal does not change placement or errno");
+  auto image = window.enter(kFake);
+  check(image && mask_is({0, 1, 2, 3}), "IPC can use all efficiency CPUs");
+  window.leave(image, kFake);
+  check(mask_is({0, 1}), "background work still runs on two CPUs");
+  image = window.enter(kFake);
+  window.disable();
+  window.leave(image, kFake);
+  check(mask_is({0, 1, 2, 3}), "no restore after expiry");
+  window.enable(cpus({2, 3}), topo.e_mask);
+  window.leave(image, kFake);
+  check(mask_is({0, 1, 2, 3}), "a later confined image ignores the old restore");
+  window.disable();
+  window.enable(few, topo.e_mask);
+  g_mask = topo.p_mask;
+  check(!window.enter(kFake) && CPU_EQUAL(&g_mask, &topo.p_mask), "explicit placement stays");
+  g_cpuset = cpus({0, 1, 2});
+  g_mask = few;
+  image = window.enter(kFake);
+  check(image && mask_is({0, 1, 2}), "IPC respects the Android cpuset");
+  window.leave(image, kFake);
+  check(mask_is({0, 1}), "back from the allowed efficiency CPUs");
+  image = window.enter(kFake);
+  window.after_fork();
+  window.leave(image, kFake);
+  check(mask_is({0, 1, 2}) && !window.enter(kFake), "child has no pending parent moves");
+  window.enable(few, few);
+  g_mask = few;
+  check(!window.enter(kFake), "nothing to do with just two efficiency CPUs");
+}
+
 int main() {
   check(start_order::part_of("/usr/sbin/notifyd") == Part::kFirst, "a server SpringBoard waits for goes first");
   check(start_order::part_of("/usr/libexec/localizationswitcherd") == Part::kFirst,
@@ -134,6 +180,7 @@ int main() {
   one.e_mask = cpus({0});
   check(!start_order::confine(one, &few, kFake) && CPU_COUNT(&g_mask) == 9, "a single efficiency CPU: nothing changes");
 
+  ipc_test();
   printf(failures ? "%d failed\n" : "all ok\n", failures);
   return failures != 0;
 }
