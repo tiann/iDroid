@@ -67,12 +67,12 @@ NSDictionary *packagePreview(NSString *path, BOOL *ambiguous) {
       // Match the Android extractor on both passes, including the icon.
       while (raw[0] == '.' && raw[1] == '/') raw += 2;
       NSString *name = [NSString stringWithUTF8String:raw];
+      if (![name hasPrefix:@"Payload/"]) continue;
+      name = [[@"/" stringByAppendingString:name] stringByStandardizingPath];
+      if (![name hasPrefix:@"/Payload/"]) continue;
+      name = [name substringFromIndex:1];
       if (!pass) {
-        if (![name hasPrefix:@"Payload/"]) continue;
-        name = [[@"/" stringByAppendingString:name] stringByStandardizingPath];
-        if (![name hasPrefix:@"/Payload/"] || ![name hasSuffix:@".app/Info.plist"] ||
-            name.pathComponents.count != 4) continue;
-        name = [name substringFromIndex:1];
+        if (![name hasSuffix:@".app/Info.plist"] || name.pathComponents.count != 3) continue;
         // Finish scanning even if the first member is unreadable. Extraction
         // also rejects a second top-level application's metadata.
         if (found) {
@@ -91,10 +91,9 @@ NSDictionary *packagePreview(NSString *path, BOOL *ambiguous) {
       }
       if (![name hasSuffix:@".png"] || ![name.stringByDeletingLastPathComponent isEqual:folder]) continue;
       NSUInteger index = [names indexOfObject:name.lastPathComponent];
-      if (index >= best) continue;
+      if (index == NSNotFound || index > best) continue;
       NSData *data = readMember(a, entry, 4 << 20);
       if (data) { icon = data; best = index; }
-      if (best == 0) break;
     }
     archive_read_free(a);
     if (!info) break;
