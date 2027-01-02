@@ -1733,6 +1733,39 @@ final class Kernel {
     }
 
     /**
+     * SIGUSR1 to the GPU's host, which has it write where every client's rings stand and ask the
+     * library for its counts in the same pass (gpu-host.cpp, Host::dump). The pid comes from /proc
+     * the way killAll finds it, so a pid that outlived the host cannot be signaled by mistake, and
+     * -1 where no host runs: a device that draws on the processor still shares its logs.
+     */
+    static int askGpuHost() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return -1;
+        int self = android.os.Process.myPid();
+        int uid = android.os.Process.myUid();
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            // The owner of the directory is the process's uid: one stat, which never looks at the
+            // exe, tells whose it is (killAll says why the readlink is kept behind it).
+            try {
+                if (Os.stat(e.getPath()).st_uid != uid) continue;
+                if (!exePath(Os.readlink("/proc/" + pid + "/exe")).endsWith("/" + Gpu.HOST)) continue;
+                Os.kill(pid, android.system.OsConstants.SIGUSR1);
+                return pid;
+            } catch (ErrnoException x) {
+                continue;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * How long the GPU's host may take to write its caches and end (killAll): past its own quiesce
      * deadline (2.5 s, gpu-host.cpp's exit_on_sigterm), so that a quiesce that takes its whole
      * time still reaches the last write.

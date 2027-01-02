@@ -158,6 +158,7 @@ import java.io.File;
 class Kernel {
     static File home(Context c) { return new File("."); }
     static boolean hasFirmware(Context c) { return false; }
+    static int askGpuHost() { return -1; }
 }
 """,
     "dev/idroid/panel/Setup.java": """

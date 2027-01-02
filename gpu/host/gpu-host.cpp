@@ -1139,6 +1139,14 @@ class Host {
 
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
   void dump() {
+    // The library writes its counts on its own clock (write_changed_counts, once a minute) and
+    // they are cumulative, so a log read between two of them has no window to compare. A dump is
+    // asked for at a moment that matters, so ask for the counts here too: the library's log
+    // thread writes the lines just after this dump's, and the caller waits for no disk. A build
+    // whose library predates the ask dumps the rings alone.
+    static void (*const ask_counts)() =
+        reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "rvg_write_counts"));
+    if (ask_counts) ask_counts();
     uint64_t raised = 0;
     {
       std::lock_guard<std::mutex> irq(irq_lock_);

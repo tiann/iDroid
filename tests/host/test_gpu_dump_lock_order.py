@@ -26,6 +26,7 @@ PREAMBLE = r"""
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <dlfcn.h>
 #include <map>
 #include <mutex>
 #include <string>

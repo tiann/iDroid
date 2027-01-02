@@ -37,6 +37,8 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final long LOGCAT_REAP_MS = 2000L;
+    /** The gap between the two asks for the library's counts (see collect). */
+    private static final long ASK_GAP_NS = 1_000_000_000L;
     private static final int CRASH_REPORTS = 30;
     static final String LOST_GPU = "gpu-host.lost.log";
     private static final String[] LOGS = {"ikernel.log", "gpu-host.log", LOST_GPU,
@@ -53,12 +55,22 @@ final class LogShare {
         return archive(LogProvider.dir(c), out -> {
             Device guest = Device.current(c);
             File home = guest.home(c);
+            // The library writes its counts once a minute and they are cumulative, so a log shared
+            // between two writes shows neither side of a short event: in #6437 a 0.36 s flicker fell
+            // between them. Ask for a dump now and again a second later: the second ask makes the
+            // library write what its passes cost over that second (write_pass_line), which is the
+            // window a report needs, and nothing here reads it back. The line lands in gpu-host.log,
+            // which the archive tails below.
+            long asked = System.nanoTime();
+            int gpuHost = Kernel.askGpuHost();
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + device(c)
                     + ThermalSnapshot.describe(new File("/sys"), thermalStatus(c)) + "\n"
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
+            waitUntil(asked + ASK_GAP_NS);
+            if (gpuHost >= 0) Kernel.askGpuHost();
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
@@ -217,6 +229,17 @@ final class LogShare {
             s.append("  ").append(f.getName()).append(f.isDirectory() ? "/"
                     : "  " + f.length() + " bytes  " + time.format(new Date(f.lastModified()))).append('\n');
         return s.toString();
+    }
+
+    /** Waits on the share thread until {@code deadline}, a System.nanoTime() reading. */
+    private static void waitUntil(long deadline) {
+        long left = deadline - System.nanoTime();
+        if (left <= 0) return;
+        try {
+            TimeUnit.NANOSECONDS.sleep(left);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void text(ZipOutputStream out, String name, String text) throws IOException {
