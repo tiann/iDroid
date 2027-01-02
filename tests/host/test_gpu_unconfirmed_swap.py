@@ -329,6 +329,51 @@ class UnconfirmedSwap(unittest.TestCase):
     def test_host_hides_and_rejects_pre_hide_requests(self):
         self.run_fixture(host_program(HOST))
 
+    def test_only_a_lost_present_ends_the_display_host(self):
+        self.run_fixture(r"""
+#include <cassert>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <sys/wait.h>
+#include <unistd.h>
+struct Host {
+ std::mutex present_lock_;
+ uint32_t refused_surface_=0;
+ enum { RGFX_STATUS_OK=0, RGFX_STATUS_INVALID_ARGUMENT=3, RGFX_STATUS_LOST=7 };
+ enum class CopyState { kPending, kDrawn, kRefused };
+ std::map<uint64_t, CopyState> copies_;
+ std::map<uint64_t, uint32_t> presents_;
+ std::condition_variable copy_changed_;
+ uint64_t shown_seqno_=0, shown_block_=0;
+ unsigned presents_refused_=0;
+ void say(const char*, ...) {}
+""" + function(HOST, '  bool present_answered(') + r"""
+};
+int main(){
+ Host h;
+ uint64_t seq=1;
+ h.presents_[seq]=7;
+ h.copies_[seq]=Host::CopyState::kPending;
+ // Block releases can also report loss on this ring. They keep their own reply.
+ assert(!h.present_answered(seq+1,Host::RGFX_STATUS_LOST));
+ assert(h.present_answered(seq,Host::RGFX_STATUS_INVALID_ARGUMENT));
+ assert(h.copies_.at(seq)==Host::CopyState::kRefused && h.refused_surface_==7);
+ ++seq;
+ h.presents_[seq]=8;
+ pid_t child=fork();
+ assert(child>=0);
+ if(!child){
+  h.present_answered(seq,Host::RGFX_STATUS_LOST);
+  _exit(0);
+ }
+ int status;
+ assert(waitpid(child,&status,0)==child);
+ assert(WIFEXITED(status) && WEXITSTATUS(status)!=0);
+}
+""")
+
     def test_missing_epoch_check_re_shows_the_old_source(self):
         needle = 'epoch != hide_epoch_.load(std::memory_order_relaxed) || '
         self.assertEqual(HOST.count(needle), 1)

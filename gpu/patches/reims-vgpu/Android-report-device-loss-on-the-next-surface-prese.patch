@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 01:11:27 +0800
+Subject: [PATCH] Android: report device loss on the next surface present
+
+A device can be lost while the app has no surface. The window then
+keeps its last frame and the first new present can look like a missing
+texture. Waiting for a block release or context close to report the
+loss can leave the device unusable for a minute or longer.
+
+Answer PRESENT_SURFACE with the existing RGFX_STATUS_LOST on Android
+once the platform knows the device is lost. This lets gpu-host hand
+recovery to the app as soon as the display is needed again.
+
+Upstream-Status: Inappropriate [iDroid's Android display host]
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ crates/reims-vgpu-graphics/src/device.rs | 5 +++--
+ crates/reims-vgpu/src/graphics.rs        | 8 ++++++++
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index e41a7b225825b154c5519fe228b9709ac50b105a..1980d4536120cdec11a35a8e736a5651d50bc872 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -998,8 +998,9 @@ pub trait Host: Send + Sync + 'static {
+     /// order, once the lanes have carried out the messages before it that change the textures over
+     /// the surface ([`Host::surface_textures`]), and gives `answer`
+     /// once the display shows it: [`RGFX_STATUS_OK`], or [`RGFX_STATUS_INVALID_ARGUMENT`], with
+-    /// nothing changed, where the host holds no texture over that surface. The guest's display
+-    /// pipe completes its transaction on that answer, so it is given when the surface is shown,
++    /// nothing changed, where the host holds no texture over that surface. On Android the host
++    /// answers [`RGFX_STATUS_LOST`] if the GPU is already lost when the present arrives.
++    /// The guest's display pipe completes its transaction on that answer, so it is given when shown,
+     /// not before. `generation`, where the present carries one, is the CPU's generation of the
+     /// surface ([`RgfxPresentSurfaceGen`]): a surface with a device cache shows its pages as of
+     /// it. `wait`, where the present carries one, is the shared event value its frame signals
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index d444ac6274b09c2652c90afaf43954f89c6f5c13..22b47018006aef1f609dc089ec96fb81638203a8 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -7566,6 +7566,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             answer.answer(RGFX_STATUS_INVALID_ARGUMENT);
+             return;
+         };
++        // Android's gpu-host owns the display. A lost device never draws again,
++        // and the next block release or context close may be far off. Tell it
++        // on the first present after the loss, before looking up the texture.
++        #[cfg(target_os = "android")]
++        if self.device.is_lost() {
++            answer.answer(RGFX_STATUS_LOST);
++            return;
++        }
+         // The pool keeps its empty pieces while the guest draws (`pool`, "While the guest draws").
+         if let Some(pool) = &self.shared_pool {
+             pool.presented();

@@ -610,6 +610,14 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
 
 ## Finding out what happens
 
+- If Vulkan loses the device while iOS is in the background, the next surface
+  present can be the first sign on screen. On Android, reims-vgpu answers that
+  present with `RGFX_STATUS_LOST` and the display host exits. On a normal GPU
+  boot the app saves the tail of its log in `files/gpu-host.lost.log` and
+  restarts the guest once. A second loss on the same device within three
+  minutes stops the guest and shows the failure. Look for the original Vulkan
+  error in the saved log. A refused surface or a late frame alone leaves the
+  host running.
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's
   rings, queues, each buffer's operations, the display's events and the surfaces, into
   `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
