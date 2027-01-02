@@ -17,6 +17,7 @@ import android.system.OsConstants;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -135,6 +136,34 @@ final class NetworkCheck {
         else unseen = message;
     }
 
+    interface ReportReader {
+        int read(byte[] buf, int off, int len) throws ErrnoException, InterruptedIOException;
+    }
+
+    static String readReport(ReportReader reader, java.util.function.LongSupplier clockMs,
+                             java.util.function.LongConsumer sleepMs,
+                             java.util.function.BooleanSupplier sameDevice) throws ErrnoException {
+        long deadline = clockMs.getAsLong() + 22000;
+        byte[] codes = new byte[3];
+        int n = 0;
+        while (clockMs.getAsLong() < deadline) {
+            if (!sameDevice.getAsBoolean()) return null;
+            int bytes;
+            try {
+                bytes = reader.read(codes, n, codes.length - n);
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EINTR) continue;
+                throw e;
+            } catch (InterruptedIOException e) {
+                continue;
+            }
+            if (bytes > 0) n += bytes;
+            if (NetworkReport.complete(codes, n)) break;
+            sleepMs.accept(150);
+        }
+        return new String(codes, 0, n, StandardCharsets.US_ASCII);
+    }
+
     private static String check(Context c, Device device) throws IOException, ErrnoException {
         if (Device.current(c) != device || !device.ios() || !device.installed(c))
             return c.getString(R.string.net_not_running);
@@ -145,17 +174,11 @@ final class NetworkCheck {
                 | OsConstants.O_RDONLY | OsConstants.O_CLOEXEC, 0600);
         try {
             if (!Installer.checkNetwork(c, device)) return c.getString(R.string.net_not_running);
-            long deadline = SystemClock.elapsedRealtime() + 22000;
-            byte[] codes = new byte[3];
-            int n = 0;
-            while (SystemClock.elapsedRealtime() < deadline) {
-                if (Device.current(c) != device) return c.getString(R.string.net_unavailable);
-                int bytes = Os.read(fd, codes, n, codes.length - n);
-                if (bytes > 0) n += bytes;
-                if (NetworkReport.complete(codes, n)) break;
-                SystemClock.sleep(150);
-            }
-            return report(c, device.system, new String(codes, 0, n, StandardCharsets.US_ASCII));
+            String raw = readReport((buf, off, len) -> Os.read(fd, buf, off, len),
+                    SystemClock::elapsedRealtime, SystemClock::sleep,
+                    () -> Device.current(c) == device);
+            if (raw == null) return c.getString(R.string.net_unavailable);
+            return report(c, device.system, raw);
         } finally {
             try { Os.close(fd); } finally { Files.deleteIfExists(file.toPath()); }
         }
