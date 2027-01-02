@@ -1013,7 +1013,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents", "necp-proxy"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -1108,6 +1108,7 @@ void init_first(int32_t pid) {
   shared_slot("loopback", sizeof(shm::Lock));
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
+  shared_slot("necp-proxy", 4 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;

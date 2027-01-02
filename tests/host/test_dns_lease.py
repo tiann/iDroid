@@ -350,7 +350,7 @@ int main(void) {
     def test_publish_sets_router_and_primary_dns_for_direct_links(self):
         source = DNS_SOURCE.read_text()
         structs = source[source.index("struct Lease {"):source.index("static void read_host_dns4(")]
-        chunk = source[source.index("static CFArrayRef one_address("):source.index("#if !defined(IDROID_DNS_MAC)")]
+        chunk = source[source.index("static CFArrayRef one_address("):source.index("static bool cf_truthy(")]
         code = r"""
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
@@ -359,7 +359,8 @@ int main(void) {
 #include <stdio.h>
 #include <string.h>
 
-#define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
+#define DEFAULT_SERVICE_ID "dev.idroid.en0"
+#define SERVICE_KEY "State:/Network/Service/" DEFAULT_SERVICE_ID "/"
 typedef const struct __SCDynamicStore* SCDynamicStoreRef;
 """ + structs + r"""
 
@@ -397,7 +398,7 @@ int main(void) {
 
   // Direct cellular lease (router == addr): Router present, no SupplementalMatchDomains.
   struct Lease direct = {.addr = {ip4("10.20.30.40")}, .mask = {ip4("255.255.255.255")}, .router = {ip4("10.20.30.40")}};
-  assert(publish(NULL, &direct, &dns) == 1 && g_last_set != NULL);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &direct, &dns) == 1 && g_last_set != NULL);
   CFDictionaryRef ipv4 = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4"));
   CFDictionaryRef dns_dict = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "DNS"));
   assert(ipv4 && dns_dict);
@@ -407,7 +408,7 @@ int main(void) {
 
   // Unrouted lease (router == 0): Router omitted, SupplementalMatchDomains retained.
   struct Lease unrouted = {.addr = {ip4("10.20.30.40")}, .mask = {ip4("255.255.255.0")}, .router = {0}};
-  assert(publish(NULL, &unrouted, &dns) == 1 && g_last_set != NULL);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &unrouted, &dns) == 1 && g_last_set != NULL);
   ipv4 = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4"));
   dns_dict = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "DNS"));
   assert(CFDictionaryGetValue(ipv4, CFSTR("Router")) == NULL);
@@ -417,7 +418,7 @@ int main(void) {
   // dnslookup 6-only checks the resulting election.
   struct Lease v6 = {.prefix6 = 67};
   assert(inet_pton(AF_INET6, "2001:db8::1234", &v6.addr6) == 1);
-  assert(publish(NULL, &v6, &dns) == 1 && g_last_set && g_last_remove);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &v6, &dns) == 1 && g_last_set && g_last_remove);
   assert(!CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4")));
   assert(CFArrayGetCount(g_last_remove) == 1 &&
          CFEqual(CFArrayGetValueAtIndex(g_last_remove, 0), CFSTR(SERVICE_KEY "IPv4")));
@@ -436,19 +437,34 @@ int main(void) {
   assert(servers && CFArrayGetCount(servers) == 1 && CFEqual(CFArrayGetValueAtIndex(servers, 0), CFSTR("127.0.0.1")));
 
   const int writes = g_writes;
-  assert(publish(NULL, &v6, &dns) == 1 && g_writes == writes);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &v6, &dns) == 1 && g_writes == writes);
   g_lose_ipv6 = true;
-  assert(publish(NULL, &v6, &dns) == 1 && g_writes == writes + 1);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &v6, &dns) == 1 && g_writes == writes + 1);
   g_lose_ipv6 = false;
   v6.prefix6 = 64;
-  assert(publish(NULL, &v6, &dns) == 1 && g_writes == writes + 2);
-  assert(publish(NULL, &direct, &dns) == 1 && g_writes == writes + 3);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &v6, &dns) == 1 && g_writes == writes + 2);
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), &direct, &dns) == 1 && g_writes == writes + 3);
   assert(!CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv6")));
   assert(CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4")));
   assert(CFArrayGetCount(g_last_remove) == 1 &&
          CFEqual(CFArrayGetValueAtIndex(g_last_remove, 0), CFSTR(SERVICE_KEY "IPv6")));
 
-  assert(publish(NULL, NULL, NULL) == 1 && !g_last_set && CFArrayGetCount(g_last_remove) == 3);
+  // Another service ID (the real one's, once macOS has it) takes over in one change.
+  const int before = g_writes;
+  CFStringRef own = CFSTR("E7D79B97"), old = CFSTR(DEFAULT_SERVICE_ID);
+  assert(publish(NULL, own, old, &direct, &dns) == 1 && g_writes == before + 1);
+  assert(CFDictionaryGetValue(g_last_set, CFSTR("State:/Network/Service/E7D79B97/IPv4")));
+  assert(CFDictionaryGetValue(g_last_set, CFSTR("State:/Network/Service/E7D79B97/DNS")));
+  assert(!CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4")));
+  const void* removed[] = {CFSTR("State:/Network/Service/E7D79B97/IPv6"), CFSTR(SERVICE_KEY "IPv4"),
+                           CFSTR(SERVICE_KEY "IPv6"), CFSTR(SERVICE_KEY "DNS")};
+  CFArrayRef expected = CFArrayCreate(NULL, removed, 4, &kCFTypeArrayCallBacks);
+  assert(CFEqual(g_last_remove, expected));
+  CFRelease(expected);
+  assert(publish(NULL, own, own, &direct, &dns) == 1 && g_writes == before + 1);
+  assert(publish(NULL, own, old, NULL, NULL) == 1 && CFArrayGetCount(g_last_remove) == 6);
+
+  assert(publish(NULL, CFSTR(DEFAULT_SERVICE_ID), CFSTR(DEFAULT_SERVICE_ID), NULL, NULL) == 1 && !g_last_set && CFArrayGetCount(g_last_remove) == 3);
   CFRelease(g_last_remove);
   return 0;
 }
