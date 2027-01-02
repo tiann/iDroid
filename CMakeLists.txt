@@ -50,6 +50,7 @@ add_executable(ikernel
   kernel/fileport.cpp
   kernel/fsevents.cpp
   kernel/codesign.cpp
+  kernel/settled_heap.cpp
   kernel/mach.cpp
   kernel/mig.cpp
   kernel/ipc.cpp

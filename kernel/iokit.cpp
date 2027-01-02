@@ -60,6 +60,7 @@
 #include "path.h"
 #include "proc.h"
 #include "scaler.h"
+#include "settled_heap.h"
 #include "shm.h"
 #include "signals.h"
 #include "trap.h"
@@ -1757,12 +1758,7 @@ void configure_platform() {
   }
 }
 
-void load() {
-  if (g_loaded.load(std::memory_order_acquire)) return;
-  Hold hold(g_load_lock);
-  if (g_loaded.load(std::memory_order_relaxed)) return;
-  // Another thread goes by g_loaded alone, so it is set when every node is there.
-  struct Done { ~Done() { g_loaded.store(true, std::memory_order_release); } } done;
+void read_registry() {
   char hp[path::kMax];
   path::resolve("/System/Library/Caches/idroid/registry.bin", true, hp);
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
@@ -1883,6 +1879,17 @@ void load() {
   }
   add_package_services();  // last: a class of the system's own is never a package's
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
+}
+
+void load() {
+  if (g_loaded.load(std::memory_order_acquire)) return;
+  Hold hold(g_load_lock);
+  if (g_loaded.load(std::memory_order_relaxed)) return;
+  read_registry();
+  // launchd loads it, and every process of the system is a fork of launchd.
+  settled::settle(g_nodes, 64 << 20);
+  // Another thread goes by g_loaded alone, so it is set when every node is there.
+  g_loaded.store(true, std::memory_order_release);
 }
 
 // One of the battery's properties a reading changes: registry.go makes every one.

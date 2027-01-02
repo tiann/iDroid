@@ -29,6 +29,7 @@ PREBUILT_TESTS="
   displaygeometrytest
   displayreleasetest
   displayrelaytest
+  settledtest
   statusmemtest
   fsynctest
   gpuperftest
@@ -152,6 +153,7 @@ HOST_TESTS="
   vulkanshimtest
   gpuperftest
   memwarmtest
+  settledtest
   readaheadtest
   cputopotest
   startordertest
@@ -290,7 +292,7 @@ if [ -x "$CXX" ]; then
            identity iokit iosurface ipc kcdata kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals start_order \
            sysv_msg sysv_sem sysv_shm torch vm wifi \
            avc battery bluetooth bluetooth_audio bsd bsd_if bsd_misc bsd_sysctl codesign gpu isa_compat loader mach \
-           pacga threads trap; do
+           pacga threads trap settled_heap; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
@@ -363,7 +365,7 @@ if [ -x "$CXX" ]; then
   link_syscall_test protectedreadtest -Wl,--wrap=read,--wrap=readv,--wrap=pread,--wrap=preadv
   link_test identitytest   tests/host/identitytest.cpp "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o"
   link_test deviceidtest   tests/host/deviceidtest.cpp "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o"
-  link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/settled_heap.o" "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
   link_test sigpendingtest tests/host/sigpendingtest.cpp
@@ -394,6 +396,7 @@ if [ -x "$CXX" ]; then
     tests/host/vulkanshimtest.c -o build/host/vulkanshimtest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test memwarmtest    tests/host/memwarmtest.cpp
+  link_test settledtest    tests/host/settledtest.cpp kernel/settled_heap.cpp
   link_test readaheadtest  tests/host/readaheadtest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test startordertest tests/host/startordertest.cpp
