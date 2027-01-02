@@ -17,6 +17,10 @@
 #include "../../kernel/ipc.cpp"
 #include "../../kernel/mig.cpp"
 
+namespace idroid::loader {
+int ro_cache_ranges(const vm::Range**) { return 0; }  // no shared cache here
+}  // namespace idroid::loader
+
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
 bool thread_ending() { return false; }

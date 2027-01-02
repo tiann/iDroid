@@ -5,6 +5,8 @@
 #pragma once
 #include <cstdint>
 
+#include "vm.h"
+
 namespace idroid::loader {
 
 struct SharedCache {
@@ -77,6 +79,8 @@ int map_executable(const char* guest_path, Image* out);
 // Spawns a detached background E-core helper to mincore()-filter and MADV_WILLNEED
 // cold shared-cache framework segments referenced by the just-mapped executable.
 void start_cache_prefetch();
+// The cache's ranges no program writes, sorted: how many (0 while the cache cannot be kept).
+int ro_cache_ranges(const vm::Range** ranges);
 // Cancels and waits for any in-flight cache prefetch helper (before fork/exec).
 void stop_cache_prefetch();
 

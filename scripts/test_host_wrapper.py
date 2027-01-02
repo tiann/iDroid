@@ -97,6 +97,7 @@ EXPECTED_HOST_ORDER = [
     "vulkanshimtest",
     "gpuperftest",
     "memwarmtest",
+    "cachewarmtest",
     "readaheadtest",
     "cputopotest",
     "startordertest",

@@ -2061,6 +2061,11 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
 int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
+int ro_cache_ranges(const vm::Range** ranges) {
+  *ranges = g_ro_ranges;
+  return g_cache_ready ? g_nro_ranges : 0;
+}
+
 void start_cache_prefetch() {
   if (!g_cache_ready || g_prefetch.count == 0) return;
   uint32_t expected = CachePrefetchState::kIdle;

@@ -6,6 +6,7 @@
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
 #include "bsd_aio.h"
+#include "cache_warm.h"
 #include "fileport.h"
 #include "fsevents.h"
 #include "gpu.h"
@@ -94,6 +95,7 @@ namespace {
 namespace d = idroid::darwin;
 enum : uint32_t { kIdle, kStarting, kStarted };
 std::atomic<uint32_t> g_reaper{kIdle};
+std::atomic<pid_t> g_newborn{0};  // the last fork's child, for the observer (cache_warm.h)
 bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
@@ -162,6 +164,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     path::fork_child();
     readahead::reset_launch_window();
     g_reaper.store(kIdle, std::memory_order_relaxed);
+    g_newborn.store(0, std::memory_order_relaxed);
     g_frame_thread_sent = false;
     start_order::after_fork();
   }
@@ -179,7 +182,10 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   mig::after_fork(child == 0);
-  if (child > 0) start_boost::begin(start_boost::kForkNs, start_boost::kFast);  // the fastest is the child's
+  if (child > 0) {
+    g_newborn.store(child, std::memory_order_release);
+    start_boost::begin(start_boost::kForkNs, start_boost::kFast);  // the fastest is the child's
+  }
   errno = saved_errno;
   return child;
 }
@@ -294,6 +300,8 @@ struct Table {
   bool subreaper;
   ExitWatch* watches;
   shm::Lock cleanup_lock;
+  shm::Lock warm_lock;
+  cache_warm::Pages warm;
   Transfers transfers;
   shm::Lock lock;
   // Bumped and futex-woken on every process event (exec, fork, exit, a watched signal, a
@@ -2315,6 +2323,26 @@ static void add_usage(struct rusage& t, const struct rusage& ru) {
   t.ru_nvcsw += ru.ru_nvcsw; t.ru_nivcsw += ru.ru_nivcsw;
 }
 
+// The parent has the status by now, so this delays no one.
+static void learn_warm_pages() {
+  if (g->warm.programs.load(std::memory_order_relaxed) >= cache_warm::kPrograms) return;
+  const vm::Range* ranges;
+  const int n = loader::ro_cache_ranges(&ranges);
+  if (!n) return;
+  const int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  {
+    shm::Hold h(g->warm_lock);
+    const uint64_t host_page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    cache_warm::learn(g->warm, ranges, n, host_page, [=](uint64_t at, size_t count, uint64_t* out) {
+      const size_t len = count * sizeof *out;
+      return pread(fd, out, len, static_cast<off_t>(at / host_page * sizeof *out)) ==
+             static_cast<ssize_t>(len);
+    });
+  }
+  close(fd);
+}
+
 // After on_exit, right before the host's exit. The host then takes this process's memory apart,
 // 5 ms for a shell on a Snapdragon 888, and only at the end closes its files and lets the parent
 // have the status. Nothing of the guest is in that: with no other thread left to run its code,
@@ -2345,16 +2373,21 @@ void leave(int32_t pid) {
   if (dir < 0) return;  // no descriptor to be had: the surfaces need one too, and are the reaper's
   iosurface::process_gone(pid);
   if (!trap::close_all_files(dir)) return;
-  shm::Hold h(g->lock);
-  if (!ours()) return;
-  // Again, for a lock taken since: either this sees it, or wait_for_leaving sees this process.
-  if (trap::may_hold_mapped_lock()) return;
-  Proc& p = self();
-  p.leaving = true;
-  wake_parent(p);
-  // A thread that waits for this very process is in the host's waitid, not at the parent's word.
-  // One about to enter it misses this and has the status when the host is done.
-  if (p.waiter_tid) syscall(SYS_tgkill, g->procs[p.parent_slot].host_pid, p.waiter_tid, kTerminateSignal);
+  bool ran_program;
+  {
+    shm::Hold h(g->lock);
+    if (!ours()) return;
+    // Again, for a lock taken since: either this sees it, or wait_for_leaving sees this process.
+    if (trap::may_hold_mapped_lock()) return;
+    Proc& p = self();
+    p.leaving = true;
+    wake_parent(p);
+    // A thread that waits for this very process is in the host's waitid, not at the parent's word.
+    // One about to enter it misses this and has the status when the host is done.
+    if (p.waiter_tid) syscall(SYS_tgkill, g->procs[p.parent_slot].host_pid, p.waiter_tid, kTerminateSignal);
+    ran_program = p.spawn_state.load(std::memory_order_relaxed) == 1;  // spawned, or a fork that called exec
+  }
+  if (ran_program) learn_warm_pages();
 }
 
 // Until the host has dropped the mappings of the processes that have left (leave) by now.
@@ -3809,13 +3842,29 @@ void* reap_children(void*) {
   auto* word = &self().child_events;
   constexpr int64_t kIdleNs = 1000000000;
   int64_t retry = 1000000;
+  // Mapping a new child's pages has to be ahead of the child: on a slow core this thread is not, and
+  // holds it up. It asks for a fast one, also while it sleeps, for as long as children are born.
+  const long clamp = start_boost::g_clamped();
+  bool fast = false, may_warm = clamp >= 0;
   for (;;) {
     uint32_t seq = word->load(std::memory_order_acquire);
     bool exiting = false;
+    const pid_t newborn = g_newborn.exchange(0, std::memory_order_acquire);
+    if (newborn && may_warm && cache_warm::ready(g->warm)) {
+      if (!fast) {
+        fast = may_warm = start_boost::g_clamp(start_boost::kFast) == 0;
+        ILOG(kLoad, "shared cache: %d pages mapped in each new child", g->warm.count);
+      }
+      if (may_warm) may_warm = cache_warm::warm(g->warm, newborn);
+    }
     bool children = poll_children(&exiting);
     // on_exit may run just before waitid can see the status. Retry briefly
     // then back off to the normal one-second check for silent host deaths.
-    shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
+    shm::wait(word, seq, children && exiting ? retry : children || fast ? kIdleNs : -1);
+    if (fast && !(children && exiting) && word->load(std::memory_order_relaxed) == seq) {  // a quiet second
+      start_boost::g_clamp(static_cast<uint32_t>(clamp));
+      fast = false;
+    }
     retry = exiting && children ? std::min(retry * 2, kIdleNs) : 1000000;
   }
   return nullptr;
