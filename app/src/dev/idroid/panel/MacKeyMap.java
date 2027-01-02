@@ -51,6 +51,7 @@ final class MacKeyMap {
     static final int HID_JIS_MUHENKAN = 0x8B;
     static final int HID_LANG1_KANA = 0x90;
     static final int HID_LANG2_EISU = 0x91;
+    static final int HID_LANG5 = 0x94;       // Zenkaku/Hankaku on a JIS layout
     static final int HID_LCTRL = 0xE0;
     static final int HID_LSHIFT = 0xE1;
     static final int HID_LALT = 0xE2;
@@ -281,7 +282,7 @@ final class MacKeyMap {
             case 218: return HID_LANG1_KANA;     // KEYCODE_HENKAN / KEYCODE_KANA
             case 213:
             case 212: return HID_LANG2_EISU;     // KEYCODE_MUHENKAN / KEYCODE_EISU
-            case 211: return 0x35;               // KEYCODE_ZENKAKU_HANKAKU
+            case 211: return HID_LANG5;          // KEYCODE_ZENKAKU_HANKAKU
             default: return 0;
         }
     }

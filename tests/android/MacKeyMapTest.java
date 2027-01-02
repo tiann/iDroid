@@ -58,6 +58,7 @@ public final class MacKeyMapTest {
         checkEq(MacKeyMap.androidKeyCodeToHid(216), MacKeyMap.HID_JIS_YEN, "KEYCODE_YEN");
         checkEq(MacKeyMap.androidKeyCodeToHid(214), MacKeyMap.HID_LANG1_KANA, "KEYCODE_HENKAN");
         checkEq(MacKeyMap.androidKeyCodeToHid(218), MacKeyMap.HID_LANG1_KANA, "KEYCODE_KANA");
+        checkEq(MacKeyMap.androidKeyCodeToHid(211), 0x94, "KEYCODE_ZENKAKU_HANKAKU");
         checkEq(MacKeyMap.androidKeyCodeToHid(213), MacKeyMap.HID_LANG2_EISU, "KEYCODE_MUHENKAN");
         checkEq(MacKeyMap.androidKeyCodeToHid(212), MacKeyMap.HID_LANG2_EISU, "KEYCODE_EISU");
 
