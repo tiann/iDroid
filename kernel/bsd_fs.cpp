@@ -256,10 +256,13 @@ bool fixed_volume_uuid(const Mount& mnt, uint8_t out[16]) {
 }
 
 const Mount& mount_of(const char* guest) {
-  if (firmlink_mount(guest)) return kMacData;
+  // A firmlink such as /private is on Data unless a more specific mount
+  // wins, e.g. a disk image mounted in /private/tmp.
+  const bool linked = d::g_macos_ssv && path::firmlink_root(guest);
+  if (linked && !g_fold_len && !volumes_attached()) return kMacData;
   int n_mounts = 0;
   const Mount* ms = active_mounts(&n_mounts);
-  const Mount* best = &ms[0];
+  const Mount* best = linked ? &kMacData : &ms[0];
   size_t best_len = 1;
   for (int i = 0; i < n_mounts; ++i) {
     const auto& m = ms[i];
@@ -1028,8 +1031,7 @@ uint32_t user_access(const char* host_path, const char* guest_path, const struct
     bool read_only = (mount_read_only || cryptex || d::is_macos_sealed_host_path(host_path)) &&
                      (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode));
     // The mount snapshot can miss an image whose reservation is being published.
-    read_only = read_only || diskimage::in_hidden_folder(guest_path) ||
-                (!strncmp(guest_path, "/Volumes/", 9) && on_attached_volume(host_path));
+    read_only = read_only || diskimage::in_hidden_folder(guest_path) || on_attached_volume(host_path);
     if (read_only || sandbox::host_path_denied(host_path, true)) granted &= ~W_OK;
   }
   return static_cast<uint32_t>(granted);
@@ -1458,10 +1460,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       }
     }
   }
+  const bool firmlink = (ext & (kCmnExtRelPath | kCmnExtNoFirmlinkPath)) &&
+                        d::g_macos_ssv && mnt.fsid == kMacData.fsid && path::firmlink_root(guest_path);
   if (ext & kCmnExtRelPath) {
     // revisiond uses the leading slash even on a non-root volume. Object 2
     // names the mount itself, whose relative path is always "/".
-    const bool strip = mnt.on[1] && !firmlink_mount(guest_path);
+    const bool strip = mnt.on[1] && !firmlink;
     const char* rel = vol_root ? "/" : guest_path + (strip ? strlen(mnt.on) : 0);
     size_t len = strlen(rel) + 1;
     if (len > path::kMax) return Sys::fail(d::ENAMETOOLONG_);
@@ -1469,10 +1473,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   if (ext & kCmnExtLinkId) o.put64(st.st_ino);
   if (ext & kCmnExtNoFirmlinkPath) {
-    const char* prefix = firmlink_mount(guest_path);
+    const char* prefix = firmlink ? kMacData.on : "";
     // A valid guest path can grow past MAXPATHLEN when expanded.
     char full[path::kMax + sizeof "/System/Volumes/Data"];
-    int n = snprintf(full, sizeof full, "%s%s", prefix ? prefix : "", guest_path);
+    int n = snprintf(full, sizeof full, "%s%s", prefix, guest_path);
     if (n < 0 || static_cast<size_t>(n) >= sizeof full) return Sys::fail(d::ENAMETOOLONG_);
     o.ref(full, n + 1);
   }
@@ -1681,17 +1685,25 @@ Sys unlink_file(const char* name, EventFile* gone) {
   return r;
 }
 
-// The configured mount is tied to its pathname. Keep that name and its
-// parents stable until shutdown, including both sides of an exchange.
-bool holds_fold_mount(const char* host) {
-  if (!g_fold_len) return false;
+// A directory mount is tied to its pathname. Moving a parent of a temporary
+// mount would lose its read-only checks and leave its contents behind on eject.
+bool holds_mount(const char* host) {
+  if (!g_fold_len && !volumes_attached()) return false;
   const size_t root = path::root_len();
   if (strncmp(host, path::root(), root)) return false;
   const char* guest = host + root;
   size_t n = strlen(guest);
   while (n && guest[n - 1] == '/') --n;
-  return n <= g_fold_len && !strncmp(guest, g_fold_mount, n) &&
-         (n == g_fold_len || g_fold_mount[n] == '/');
+  auto holds = [&](const char* on) {
+    return !strncmp(guest, on, n) && (!on[n] || on[n] == '/');
+  };
+  if (g_fold_len && holds(g_fold_mount)) return true;
+  if (!volumes_attached()) return false;
+  if (g_volumes->pending.load(std::memory_order_acquire)) settle_stale_locked();
+  shm::Hold h(g_volumes->lock);
+  for (const Volume& v : g_volumes->v)
+    if (v.used && holds(v.on)) return true;
+  return false;
 }
 
 bool crosses_fold_mount(const char* from, const char* to) {
@@ -1789,7 +1801,7 @@ void event_created(const char* host) {
 // the contents behind an existing name: NSData uses rename, NSFileVersion
 // swaps a temporary file with the document. Keep the ID at that name.
 Sys rename_files(const char* from, const char* to, unsigned flags, EventFile* before, EventFile* after) {
-  if (holds_fold_mount(from) || holds_fold_mount(to)) return Sys::fail(d::EBUSY_);
+  if (holds_mount(from) || holds_mount(to)) return Sys::fail(d::EBUSY_);
   if (crosses_fold_mount(from, to)) return Sys::fail(d::EXDEV_);
   auto perform = [&] {
     struct stat over;
@@ -2375,7 +2387,11 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
       v.generation = ++g_volumes->next_generation;
       snprintf(v.on, sizeof v.on, "%s", on);
       snprintf(v.from, sizeof v.from, "%s", from);
-      snprintf(v.name, sizeof v.name, "%s", name);
+      // An explicit mount point can be shorter than the volume name.
+      // Keep the name valid UTF-8 for getattrlist and diskutil's plist.
+      size_t len = strnlen(name, sizeof v.name - 1);
+      while (len && (static_cast<unsigned char>(name[len]) & 0xc0) == 0x80) --len;
+      memcpy(v.name, name, len);  // the slot was zeroed above
       snprintf(v.image, sizeof v.image, "%s", image);
       v.size = size;
       v.free = free;
@@ -2438,8 +2454,9 @@ bool under_volumes(const char* host_path) {
   if (!host_path) return false;
   size_t rl = path::root_len();
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
-  return strncmp(host_path, path::root(), rl) == 0 && strncmp(host_path + rl, "/Volumes/", 9) == 0 &&
-         host_path[rl + 9] != 0;
+  if (strncmp(host_path, path::root(), rl) != 0) return false;
+  if (strncmp(host_path + rl, "/Volumes/", 9) == 0 && host_path[rl + 9] != 0) return true;
+  return volumes_attached() && on_attached_volume(host_path);
 }
 
 // Taken once per thread: an attach started inside a call that holds it (DiskImageMounter's
@@ -2574,27 +2591,29 @@ VolumeAccess::~VolumeAccess() {
   if (v.used && v.generation == generation_) v.access_tid[slot_] = 0;
 }
 
-bool is_volume(const char* on) {
+bool is_volume(const char* on, uint64_t generation) {
   if (!g_volumes) return false;
   shm::Hold h(g_volumes->lock);
   settle_stale();
   for (const Volume& v : g_volumes->v)
-    if (v.used && !v.pending && strcmp(v.on, on) == 0) return true;
+    if (v.used && !v.pending && (!generation || v.generation == generation) && !strcmp(v.on, on)) return true;
   return false;
 }
 
-int list_volumes(AttachedVolume* out, int cap) {
+int list_volumes(AttachedVolume* out, int cap, bool settle_pending) {
   if (!g_volumes) return 0;
   int n = 0;
   shm::Hold h(g_volumes->lock);
-  settle_stale();
+  if (settle_pending) settle_stale();
   for (const Volume& v : g_volumes->v) {
     if (!v.used || v.pending || n >= cap) continue;
     AttachedVolume& a = out[n++];
     snprintf(a.on, sizeof a.on, "%s", v.on);
     snprintf(a.image, sizeof a.image, "%s", v.image);
+    snprintf(a.name, sizeof a.name, "%s", v.name);
     a.fsid = v.fsid;
     a.size = v.size;
+    a.generation = v.generation;
   }
   return n;
 }
@@ -3062,10 +3081,8 @@ const char* mount_point(int32_t fsid) {
 }
 
 const char* firmlink_mount(const char* guest) {
-  if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
-  if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
-      (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;
-  return path::firmlink_root(guest) ? kMacData.on : nullptr;
+  if (!d::g_macos_ssv || !guest || !path::firmlink_root(guest)) return nullptr;
+  return mount_of(guest).fsid == kMacData.fsid ? kMacData.on : nullptr;
 }
 
 static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
@@ -3578,7 +3595,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       {
         const EventFile gone(fsevents::kDelete, hp);
-        *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+        *out = holds_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
         if (!out->err) {
           path::maybe_invalidate_sys_cache_host(hp);
           gone.post();
@@ -3597,7 +3614,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
+      if (holds_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       EventFile gone(fsevents::kDelete);
       if (rmd) gone.look(hp);
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp, &gone);

@@ -182,13 +182,14 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
                const char* token = nullptr);
 bool publish_volume(int32_t fsid);
 bool cancel_volume(int32_t fsid);
-// The attached volumes (hdiutil info): at most cap of them, and how many.
+// The attached volumes (hdiutil info): at most cap of them, and how many. At
+// exec planning time only read published entries, without probing stale owners.
 struct AttachedVolume {
-  char on[256], image[1024];
+  char on[256], image[1024], name[256];
   int32_t fsid;
-  uint64_t size;
+  uint64_t size, generation;
 };
-int list_volumes(AttachedVolume* out, int cap);
+int list_volumes(AttachedVolume* out, int cap, bool settle_pending = true);
 bool remove_volume(const char* on);
 // An attach or eject is about to make (or move a volume into) a hidden folder of /Volumes
 // (diskimage::in_hidden_folder), and it is gone again: while one may be there, a descriptor's
@@ -252,7 +253,7 @@ class VolumeAccess {
   bool allowed_ = true;
 };
 
-bool is_volume(const char* on);
+bool is_volume(const char* on, uint64_t generation = 0);
 // Whether any volume is attached; whether there may be any read-only folder of /Volumes (a
 // volume attached or reserved, or an attach's or eject's hidden folder); and whether a host
 // path is in one (diskimage.h: they are read-only, and darwin::is_read_only_host_path says so).

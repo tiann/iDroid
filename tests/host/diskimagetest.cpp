@@ -1405,6 +1405,260 @@ static void test_unpack_long_output(const std::string& top) {
   diskimage::g_fwprep = nullptr;
 }
 
+// A string value in the command's plist, still XML-escaped.
+static std::string plist_string(const std::string& xml, const std::string& key) {
+  const std::string tag = "<key>" + key + "</key>";
+  auto pos = xml.find(tag);
+  if (pos == std::string::npos) return {};
+  pos = xml.find_first_not_of(" \t\r\n", pos + tag.size());
+  if (pos == std::string::npos || xml.compare(pos, 8, "<string>")) return {};
+  const auto end = xml.find("</string>", pos + 8);
+  return end == std::string::npos ? "" : xml.substr(pos + 8, end - pos - 8);
+}
+
+static std::string run_disk_command(const diskimage::ExecRequest& req, bool success, const char* notice) {
+  char** r = diskimage::run_exec(req);
+  const std::string out = r[4];
+  check(!strcmp(r[6], success ? "0" : "1") && !strcmp(r[7], notice) &&
+            (success ? !r[5][0] : r[5][0] && out.empty()), "disk command status and notification");
+  for (int i = 0; r[i]; ++i) free(r[i]);
+  free(r);
+  return out;
+}
+
+// diskutil must leave real disks to macOS. Neither the saved DeviceNode nor
+// a suspended eject by path should detach a new image in the same slot.
+static void test_diskutil(const std::string& top) {
+  const char* exe = "/usr/sbin/diskutil";
+  const char* on = "/Volumes/dmg.A&B";
+  const std::string host = top + "/root" + on;
+  const bool was_mac = darwin::g_macos_ssv;
+  auto mount = [&] {
+    make_tree(host);
+    if (trap::add_volume(on, "idroid-dmg:App", "App <1> & Co", 1, "/Users/u/App.dmg", 1, 9, 4096, 0) != 0x1000010)
+      fatal("reserve first image slot");
+  };
+  mount();
+  diskimage::ExecRequest req;
+  const char* info[] = {"diskutil", "info", "-plist", on, nullptr};
+  const char* eject[] = {"diskutil", "eject", on, nullptr};
+  const char* force[] = {"diskutil", "unmount", "force", on, nullptr};
+  const char* extra[] = {"diskutil", "eject", on, "other", nullptr};
+  const char* list[] = {"diskutil", "list", on, nullptr};
+  darwin::g_macos_ssv = false;
+  check(!diskimage::plan_exec(exe, info, req), "diskutil is untouched on iOS");
+  darwin::g_macos_ssv = true;
+  check(!diskimage::plan_exec("/other/diskutil", info, req) && !diskimage::plan_exec(exe, extra, req) &&
+            !diskimage::plan_exec(exe, list, req), "only intercept supported diskutil invocations");
+
+  if (!diskimage::plan_exec(exe, info, req)) fatal("plan diskutil info");
+  const std::string out = run_disk_command(req, true, "");
+  const std::string disk = plist_string(out, "ParentWholeDisk"), node = plist_string(out, "DeviceNode");
+  check(plist_string(out, "VolumeName") == "App &lt;1&gt; &amp; Co" &&
+            plist_string(out, "MountPoint") == "/Volumes/dmg.A&amp;B" && disk.starts_with("disk") &&
+            node == "/dev/" + disk + "s1" && plist_string(out, "DeviceIdentifier") == disk + "s1",
+        "diskutil info gives the device and escapes the volume name and mount point separately");
+  for (const std::string& target : std::vector<std::string>{
+           "/", "/dev/disk1s2", "/Volumes/dmg.A&B/readme", "/Volumes/dmg.A", disk + "s2", disk + "s10",
+           disk + "x", disk + "0", "disk-4", node + "/other"}) {
+    const char* args[] = {"diskutil", "eject", target.c_str(), nullptr};
+    check(!diskimage::plan_exec(exe, args, req), ("diskutil leaves " + target + " alone").c_str());
+  }
+  for (const auto& target : {disk, disk + "s1", "/dev/" + disk, node}) {
+    const char* args[] = {"diskutil", "eject", target.c_str(), nullptr};
+    check(diskimage::plan_exec(exe, args, req) && trap::is_volume(on), ("plan eject of " + target).c_str());
+  }
+  const std::string other = disk + "s2";
+  const char* wrong[] = {"hdiutil", "detach", other.c_str(), nullptr};
+  if (!diskimage::plan_exec("/usr/bin/hdiutil", wrong, req)) fatal("plan hdiutil detach");
+  run_disk_command(req, false, "");
+  check(trap::is_volume(on), "hdiutil cannot detach an image by a different slice");
+
+  if (!diskimage::plan_exec(exe, eject, req)) fatal("plan diskutil eject");
+  check(!diskimage::detach(on, true), "umount during suspended diskutil");
+  mount();
+  run_disk_command(req, false, "");
+  const char* stale[] = {"diskutil", "eject", node.c_str(), nullptr};
+  check(!diskimage::plan_exec(exe, stale, req) && trap::is_volume(on) && exists(host + "/readme"),
+        "the suspended eject and a later eject of the old device leave a replacement alone");
+  int fd = open((host + "/readme").c_str(), O_RDONLY);
+  if (fd < 0 || !diskimage::plan_exec(exe, eject, req)) fatal("plan busy diskutil eject");
+  run_disk_command(req, false, "");
+  check(trap::is_volume(on), "ordinary diskutil eject respects open files");
+  if (!diskimage::plan_exec(exe, force, req)) fatal("plan diskutil unmount force");
+  run_disk_command(req, true, "com.apple.system.kernel.unmount");
+  close(fd);
+  check(!trap::is_volume(on) && !exists(host) && !diskimage::plan_exec(exe, eject, req),
+        "forced unmount removes the image and relinquishes its mount point");
+  const std::string long_name = std::string(254, 'a') + "\xe4\xb8\xad";
+  int slot = trap::add_volume(on, "idroid-dmg:Long", long_name.c_str(), 1, "/Long.dmg", 1, 10, 4096, 0, true);
+  check(slot >= 0 && !diskimage::plan_exec(exe, info, req), "diskutil ignores pending attachments");
+  if (!trap::publish_volume(slot) || !diskimage::plan_exec(exe, info, req)) fatal("plan long name query");
+  check(plist_string(run_disk_command(req, true, ""), "VolumeName") == std::string(254, 'a'),
+        "a long UTF-8 name is cut at a whole character in diskutil's plist");
+  trap::remove_volume(on);
+  darwin::g_macos_ssv = was_mac;
+}
+
+// -mountrandom, -mountroot, and -mountpoint outside /Volumes (e.g. Homebrew cask DMG installs
+// under /private/tmp). Also checks sealed/root-level rejections, read-only enforcement, nesting
+// refusal, detach staging in /Volumes, and boot cleanup of token-marked volumes outside /Volumes.
+static void test_mount_outside_volumes(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes";
+  std::string ptmp = root + "/private/tmp", mrand = ptmp + "/homebrew-dmgXXX";
+  mkdir((root + "/private").c_str(), 0755);
+  mkdir(ptmp.c_str(), 0755);
+  mkdir(mrand.c_str(), 0755);
+  symlink("private/tmp", (root + "/tmp").c_str());
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  put_file(ptmp + "/Warp.dmg", 4096);
+  put_file(ptmp + "/notadir", 8);
+
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  auto free_reply = [](char** r) {
+    for (int i = 0; r[i]; ++i) free(r[i]);
+    free(r);
+  };
+
+  // Exact Homebrew invocation: -mountrandom creates dmg.<hex> under /private/tmp/homebrew-dmgXXX.
+  // Occupy the first slot so a fallback to the first device cannot pass.
+  if (trap::add_volume("/Volumes/First", "idroid-dmg:First", "First", 1, "/First.dmg", 1, 85, 4096, 0) != 0x1000010)
+    fatal("reserve first volume");
+  const char* args[] = {"hdiutil", "attach", "-plist", "-nobrowse", "-readonly",
+                        "-mountrandom", "/private/tmp/homebrew-dmgXXX", "/private/tmp/Warp.dmg", nullptr};
+  diskimage::ExecRequest req;
+  check(diskimage::plan_exec("/usr/bin/hdiutil", args, req) && req.mount_random &&
+            strcmp(req.target, "/private/tmp/Warp.dmg") == 0 &&
+            strcmp(req.mount_root, "/private/tmp/homebrew-dmgXXX") == 0,
+        "plan_exec parses -mountrandom without consuming the image path");
+  char** r = diskimage::run_exec(req);
+  std::string out = r[4], err = r[5], code = r[6];
+  free_reply(r);
+  const std::string mp = plist_string(out, "mount-point");
+  const std::string node = plist_string(out, "dev-entry");
+  const std::string prefix = "/private/tmp/homebrew-dmgXXX/dmg.";
+  check(code == "0" && err.empty() && mp.compare(0, prefix.size(), prefix) == 0 && mp.size() == prefix.size() + 6,
+        "-mountrandom mounts under a random dmg.<hex> directory");
+  if (!mp.empty()) {
+    std::string host_mp = root + mp;
+    check(trap::is_volume(mp.c_str()) && exists(host_mp + "/App.app/file") &&
+              darwin::is_read_only_host_path((host_mp + "/App.app/file").c_str()) &&
+              trap::on_attached_volume((host_mp + "/new").c_str()),
+          "volume mounted outside /Volumes is listed and read-only");
+    const std::string moved = ptmp + "/moved";
+    check(trap::rename_files(mrand.c_str(), moved.c_str(), 0).err == darwin::EBUSY_ &&
+              trap::rename_files(moved.c_str(), mrand.c_str(), 2).err == darwin::EBUSY_ && exists(host_mp),
+          "a rename or exchange cannot move a mounted volume's parent");
+    char on[path::kMax] = {}, msg[1024] = {};
+    // Another image at a path inside the attached read-only volume is refused before unpacking.
+    put_file(ptmp + "/Inner.dmg", 4096);
+    int inner = diskimage::attach("/private/tmp/Inner.dmg", (mp + "/inner").c_str(), false, on, sizeof on, msg, sizeof msg);
+    check(inner == darwin::EROFS_, "attaching inside an attached volume outside /Volumes is refused");
+    check(trap::volume_dev(mrand.c_str()) == 0x1000002 && trap::volume_dev(host_mp.c_str()) == 0x1000011 &&
+              trap::volume_dev((host_mp + "/App.app/file").c_str()) == 0x1000011 &&
+              !trap::firmlink_mount(mp.c_str()) && trap::firmlink_mount("/private/tmp/homebrew-dmgXXX"),
+          "a mount under /private has its own device, including its files");
+    const char* info[] = {"diskutil", "info", "-plist", mp.c_str(), nullptr};
+    if (!diskimage::plan_exec("/usr/sbin/diskutil", info, req)) fatal("plan diskutil info");
+    const auto details = run_disk_command(req, true, "");
+    const std::string device = plist_string(details, "DeviceNode");
+    check(device == node && device.starts_with("/dev/disk") && plist_string(details, "VolumeName") == "Fake" &&
+              plist_string(details, "MountPoint") == mp,
+          "diskutil info gives Homebrew the same device as hdiutil and the original volume name");
+    const char* eject[] = {"diskutil", "eject", device.c_str(), nullptr};
+    if (!diskimage::plan_exec("/usr/sbin/diskutil", eject, req)) fatal("plan diskutil eject");
+    run_disk_command(req, true, "com.apple.system.kernel.unmount");
+    check(trap::is_volume("/Volumes/First"), "diskutil eject leaves the first volume attached");
+    check(!trap::is_volume(mp.c_str()) && !exists(host_mp) &&
+              count_prefixed(volumes, ".idroid-detach-") == 0,
+          "volume mounted outside /Volumes detaches cleanly via /Volumes");
+  }
+  trap::remove_volume("/Volumes/First");
+  const std::string moved = ptmp + "/moved";
+  check(!trap::rename_files(mrand.c_str(), moved.c_str(), 0).err &&
+            !trap::rename_files(moved.c_str(), mrand.c_str(), 0).err, "the parent can move after eject");
+
+  // Nonexistent and non-directory -mountrandom fail before unpacking.
+  const char* bad_missing[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/no-such-dir",
+                               "/private/tmp/Warp.dmg", nullptr};
+  req = {};
+  check(diskimage::plan_exec("/usr/bin/hdiutil", bad_missing, req), "plan_exec accepts missing -mountrandom");
+  r = diskimage::run_exec(req);
+  check(strcmp(r[6], "1") == 0 && strstr(r[5], "no-such-dir") != nullptr,
+        "-mountrandom fails cleanly for missing directory");
+  free_reply(r);
+
+  const char* bad_file[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/notadir",
+                            "/private/tmp/Warp.dmg", nullptr};
+  req = {};
+  check(diskimage::plan_exec("/usr/bin/hdiutil", bad_file, req), "plan_exec accepts file -mountrandom");
+  r = diskimage::run_exec(req);
+  check(strcmp(r[6], "1") == 0 && strstr(r[5], "notadir") != nullptr,
+        "-mountrandom fails cleanly for non-directory");
+  free_reply(r);
+
+  // -mountroot with trailing slash and -mountpoint via symlinked /tmp.
+  const char* mroot_args[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/homebrew-dmgXXX",
+                              "-mountroot", "/private/tmp/", "/private/tmp/Warp.dmg", nullptr};
+  req = {};
+  check(diskimage::plan_exec("/usr/bin/hdiutil", mroot_args, req) && !req.mount_random &&
+            strcmp(req.mount_root, "/private/tmp/") == 0,
+        "later -mountroot overrides earlier -mountrandom");
+  r = diskimage::run_exec(req);
+  check(strcmp(r[6], "0") == 0 && trap::is_volume("/private/tmp/Warp"),
+        "-mountroot with trailing slash attaches outside /Volumes");
+  free_reply(r);
+  check(diskimage::detach("/private/tmp/Warp", true) == 0, "-mountroot volume detaches");
+
+  char on[path::kMax] = {}, msg[1024] = {};
+  int e = diskimage::attach("/private/tmp/Warp.dmg", "/tmp/warpmnt", false, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/private/tmp/warpmnt") == 0 && trap::is_volume("/private/tmp/warpmnt"),
+        "-mountpoint through symlinked /tmp canonicalizes to /private/tmp/warpmnt");
+  // Simulate a reboot leaving the volume listed with its token beside an unmarked sibling dir.
+  std::string keep = ptmp + "/keep-dir";
+  mkdir(keep.c_str(), 0755);
+  put_file(keep + "/file", 5);
+  diskimage::boot();
+  check(!exists(ptmp + "/warpmnt") && exists(keep + "/file"),
+        "boot removes token-marked volume outside /Volumes and preserves unmarked sibling");
+  trap::remove_volume("/private/tmp/warpmnt");
+  unlink((keep + "/file").c_str());
+  rmdir(keep.c_str());
+
+  // Rejected mount points: root, /Volumes, hidden/nested /Volumes, single-segment, sealed.
+  for (const char* bad : {"/", "/Volumes", "/Volumes/.hidden", "/Volumes/a/b", "/tmp", "/System/Library/Test",
+                          "/dev/test", "/private/tmp/line\nbreak"}) {
+    msg[0] = 0;
+    e = diskimage::attach("/private/tmp/Warp.dmg", bad, false, on, sizeof on, msg, sizeof msg);
+    check(e == darwin::EINVAL_ && strstr(msg, "not allowed") != nullptr,
+          (std::string("rejected mount point ") + bad).c_str());
+  }
+
+  // Non-empty directory outside /Volumes is preserved across attach and boot.
+  std::string busy = ptmp + "/busy-mnt";
+  mkdir(busy.c_str(), 0755);
+  put_file(busy + "/mine", 7);
+  e = diskimage::attach("/private/tmp/Warp.dmg", "/private/tmp/busy-mnt", false, on, sizeof on, msg, sizeof msg);
+  diskimage::boot();
+  check(e == darwin::EBUSY_ && exists(busy + "/mine") && !exists(busy + "/App.app"),
+        "non-empty mount point outside /Volumes is untouched");
+  unlink((busy + "/mine").c_str());
+  rmdir(busy.c_str());
+  unlink((root + "/tmp").c_str());
+  unlink((ptmp + "/Warp.dmg").c_str());
+  unlink((ptmp + "/Inner.dmg").c_str());
+  unlink((ptmp + "/notadir").c_str());
+  rmdir(mrand.c_str());
+  rmdir(ptmp.c_str());
+  rmdir((root + "/private").c_str());
+
+  darwin::g_macos_ssv = was_mac;
+  diskimage::g_fwprep = nullptr;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1434,6 +1688,8 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_unpack_long_output(top);
+  test_mount_outside_volumes(top);
+  test_diskutil(top);
   test_quarantine_container(top);
   test_fsopt_return_realdev_and_data_flags(top);
   std::string rm = std::string("rm -rf '") + top + "'";
