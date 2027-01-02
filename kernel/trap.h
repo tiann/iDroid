@@ -150,6 +150,8 @@ void init_ino_cache();
 void init_locked_files();  // note_description_lock's, before the first fork
 // Optional Mac volume backed by an existing casefold directory. Set once at boot.
 bool set_casefold_volume(const char* guest);
+// Optional guest request for a separate, case-insensitive project directory.
+bool mount_casefold_projects();
 // Set kern.bootsessionuuid and kern.boottime once before any guest forks.
 void init_boot_session();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
