@@ -204,11 +204,15 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         }
         dismissPresentation();
         ExternalPresentation next = new ExternalPresentation(activity, picked);
+        // Publish before show() so synchronous surface/dismiss callbacks match `this`
+        // and catch-block cleanup actually resets state when show() fails.
+        presentation = next;
+        activeDisplayId = picked.getDisplayId();
         try {
             next.show();
-            presentation = next;
-            activeDisplayId = picked.getDisplayId();
-            notifyListener(true, true, label);
+            if (presentation == next) {
+                notifyListener(true, true, label);
+            }
         } catch (WindowManager.InvalidDisplayException e) {
             dismissPresentation();
             notifyListener(false, false, "");
