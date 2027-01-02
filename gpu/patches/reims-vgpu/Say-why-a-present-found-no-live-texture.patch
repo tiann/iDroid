@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:22:00 +0200
+Subject: [PATCH] Say why a present found no live texture
+
+A present over an IOSurface the decoder holds no live texture for is answered
+RGFX_STATUS_INVALID_ARGUMENT, and the display keeps what it showed. The counted warning says
+nothing of the surface or of what the display shows, so a log cannot tell a refusal the user saw
+from one they did not.
+
+Say the surface presented, the current count of plane-zero texture IDs the decoder has registered
+over it (0 once the last is destroyed as well as when none was made) and the surface the display
+shows at that moment.
+
+Upstream-Status: Pending
+Signed-off-by: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics.rs | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index d444ac6274b09c2652c90afaf43954f89c6f5c13..509dedc230ea0935c9da37840753992f63e3961b 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -7639,6 +7639,20 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 }
+             }
+             None => {
++                // Said with the time, the surface the display shows and the textures the decoder
++                // has registered over the presented one: the current count of plane-zero texture
++                // IDs for it, which is 0 once the last is destroyed as well as when none was
++                // made. A refusal the user sees is one of the surface the display shows.
++                eprintln!(
++                    "reims-vgpu: present of IOSurface {iosurface_id} on display {display} at {} ms: \
++                     no live texture, {} registered over it, display shows IOSurface {}",
++                    std::time::SystemTime::now()
++                        .duration_since(std::time::UNIX_EPOCH)
++                        .map(|since| since.as_millis())
++                        .unwrap_or(0),
++                    decoder.surface_textures(iosurface_id).len(),
++                    presented.surface_id.load(std::sync::atomic::Ordering::Relaxed)
++                );
+                 present_without_texture(display, iosurface_id);
+                 answer.answer(RGFX_STATUS_INVALID_ARGUMENT);
+             }

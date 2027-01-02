@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:22:00 +0200
+Subject: [PATCH] Print whether lazily allocated memory exists at start
+
+The transient backing a Memoryless render target may take needs a lazily allocated memory
+type, and nothing in a log says whether the device has one. Say the count of lazily allocated and
+of device local memory types once, at the device's start.
+
+Upstream-Status: Pending
+Signed-off-by: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b14acdbf225315b31dc0291f999a2784af7a5698..11e8f2ce45eb16d7a25b20e060bea25b923b00db 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1195,6 +1195,12 @@ impl Device {
+                 (kind.property_flags).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+             });
+         let lazily_allocated = crate::texture::lazily_allocated_memory_types(&capabilities.memory);
++        // Said once at start so a log shows whether transient (lazily allocated) backing exists.
++        eprintln!(
++            "metal2vulkan: device: lazily_allocated_memory_types={} device_local_memory_types={}",
++            lazily_allocated.count_ones(),
++            device_local.count_ones()
++        );
+ 
+         let buffer_memory = floor::uncompressed(&capabilities, memory_types);
+ 
