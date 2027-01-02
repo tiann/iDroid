@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yk5fp2w9bf-commits
+ <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:26:37 +0800
+Subject: [PATCH] bundle: cache heap texture size refusals and keep IPC
+ failures uncached
+
+Guest RgfxSerializer cached only successful heap texture size answers, so
+shapes that always fail on the device repeated a synchronous IPC on every
+retry. Cache confirmed RGFX_STATUS_REFUSED answers (with valid reply header,
+type and length), keeping IPC failures and INVALID_ARGUMENT uncached. On the
+host decoder answer RGFX_STATUS_INVALID_ARGUMENT (not REFUSED) for transient
+Vulkan requirements failures (rt-refused-vulkan:), so neither gpu-host nor the
+guest negative cache persists a temporary failure.
+
+Guest wire sizing in rt_platform/device.rs now queries rt's
+logical_heap_texture_size_and_align so Private shapes that need HeapOwn
+separate backing report their real image requirements for MTLHeap capacity
+accounting. This depends on metal2vulkan's new logical query method, so the
+m2v and rvg patches must land together (upstream's test-gpu-patches.sh builds
+rvg against metal2vulkan's full series beside it). m2v's strict
+heap_texture_size_and_align and rt_platform/texture.rs (placed_image_for_views)
+are untouched: internal placed images still refuse before take_block and fall
+back to ordinary images. In the test-only sized_shapes sweep helper in
+rt_platform/heap.rs the strict query is retained, so needs-own shapes count as
+unsized in that sweep.
+
+Upstream-Status: Pending
+Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+---
+ .../src/rt_platform/device.rs                 | 19 ++++---
+ crates/reims-vgpu/src/graphics/decode/mod.rs  | 30 +++++++++--
+ guest/bundle/src/RgfxSerializer.cpp           | 16 ++++--
+ guest/bundle/src/RgfxSerializer.hpp           |  4 +-
+ guest/bundle/tests/resource_tests.mm          | 52 +++++++++++++++++++
+ guest/bundle/tests/serializer_tests.cpp       | 35 ++++++++++---
+ 6 files changed, 132 insertions(+), 24 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index bb734ab074acd72877e60a82220a7cd2a9db670c..7211249e9564dee11f3294f16515ef901603cb9f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2135,13 +2135,16 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         argument::function_layout(function, buffer_index)
+     }
+ 
+-    /// rt's answer: the device's image's own memory requirements, rounded to its buffer-image
+-    /// granularity, at an alignment of at least the device's `nonCoherentAtomSize`, so that no two
+-    /// resources of a heap share a line of memory, which the guest lays its heaps out by, not
+-    /// Metal's. Where rt refuses (a texture it makes none of, or `Gap::HeapTexture`, an image that takes an allocation of its
+-    /// own), the refusal is counted under its kind and raised ([`refused_raise`]), which the
+-    /// decoder answers the guest as refused, and the guest then lays the texture out by a bound
+-    /// of its own: never 0 bytes at 0, which places the texture at its neighbours' offset. A
++    /// Guest `MTLHeap` logical size and alignment: for a Private image that takes separate
++    /// (`HeapOwn`) backing, its image's own requirements (m2v's
++    /// `logical_heap_texture_size_and_align`); otherwise rt's rounded `heap_fit` answer, at an
++    /// alignment of at least the device's `nonCoherentAtomSize`. Strict placement inside a
++    /// block's own bytes stays on m2v's `heap_texture_size_and_align` (used by
++    /// `placed_image_for_views`), so internal placed images fall back to ordinary images rather
++    /// than retaining an unused Private block. Where rt refuses (a texture it makes none of, or
++    /// `Gap::HeapTexture` another heap image it cannot fit), the refusal is counted under its kind
++    /// and raised ([`refused_raise`]), which the decoder answers the guest as refused, and the
++    /// guest then lays the texture out by a bound of its own: never 0 bytes at 0. A
+     /// value rt's descriptor has no value of ([`super::descriptor::rt_texture_descriptor`]) is
+     /// counted as Metal's refusal (`rt-refused-metal`) and raised alike. A texture buffer
+     /// (`MTLTextureTypeTextureBuffer`), which rt sizes none of as it makes one only over a buffer,
+@@ -2171,7 +2174,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+                 size: row.length,
+                 align: row.alignment.max(super::heap::PLACEMENT_ALIGNMENT),
+             }),
+-            false => self.rt.heap_texture_size_and_align(&d),
++            false => self.rt.logical_heap_texture_size_and_align(&d),
+         };
+         match sized {
+             Ok(rt::SizeAndAlign { size, align }) => Ok(SizeAndAlign { size, align }),
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 0f84f1e8dc1ad3432e118a15cf8047a38806713c..8ee3cd7fed1530d0e9233b5a3de628dcecd206c9 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5346,9 +5346,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+ 
+     /// A `HEAP_TEXTURE_SIZE_AND_ALIGN`'s answer: `device`'s size and alignment for a texture of
+     /// the message's shape (`heapTextureSizeAndAlignWithDescriptor:`), or, where the platform
+-    /// raises or refuses the shape, [`RGFX_STATUS_REFUSED`] with both 0, which the guest answers
+-    /// by a bound of its own. `None` for a message too short to carry its seqno, which no one can
+-    /// be answered by; a shorter body is answered [`RGFX_STATUS_INVALID_ARGUMENT`].
++    /// refuses the shape, [`RGFX_STATUS_REFUSED`] with both 0, which the guest answers by a bound
++    /// of its own. A transient runtime/Vulkan query failure (`rt-refused-vulkan:` raise, such as
++    /// zeroed adapter requirements) answers [`RGFX_STATUS_INVALID_ARGUMENT`] with 0 instead, so
++    /// the guest does not negative-cache a temporary failure as a shape refusal. `None` for a
++    /// message too short to carry its seqno; a shorter body is answered `RGFX_STATUS_INVALID_ARGUMENT`.
+     pub(crate) fn heap_texture_size_and_align(
+         &self,
+         device: &P::Device,
+@@ -5393,7 +5395,14 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     m.desc.height,
+                     m.desc.depth
+                 );
+-                answer(RGFX_STATUS_REFUSED, 0, 0)
++                // A transient runtime/Vulkan query failure (e.g. an adapter's temporary image
++                // failing and yielding zeroed requirements) is not a shape refusal: answer an
++                // uncached INVALID_ARGUMENT rather than REFUSED so a later retry asks again.
++                if raise.detail().is_some_and(|d| d.contains("rt-refused-vulkan:")) {
++                    answer(RGFX_STATUS_INVALID_ARGUMENT, 0, 0)
++                } else {
++                    answer(RGFX_STATUS_REFUSED, 0, 0)
++                }
+             }
+         })
+     }
+@@ -10370,6 +10379,19 @@ mod tests {
+             (7, RGFX_STATUS_REFUSED, 0, 0)
+         );
+ 
++        // A transient Vulkan requirements-query failure is answered INVALID_ARGUMENT (uncached), not REFUSED.
++        p.script().push(
++            "heapTextureSizeAndAlignWithDescriptor:",
++            Step::raise("VK_ERROR_UNKNOWN", "rt-refused-vulkan: transient image memory requirements query failed"),
++        );
++        let transient = dec
++            .heap_texture_size_and_align(&device, query.as_bytes())
++            .unwrap();
++        assert_eq!(
++            (transient.header.seqno, transient.status, transient.size, transient.align),
++            (7, RGFX_STATUS_INVALID_ARGUMENT, 0, 0)
++        );
++
+         let short = &query.as_bytes()[..size_of::<RgfxMsgHeader>() + 8];
+         let invalid = dec.heap_texture_size_and_align(&device, short).unwrap();
+         assert_eq!(
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index 69ee3d7556e0774faacc43b25ad0e4089685a0f9..ca9539392a33c31f4dacdb3f299c3bb6a5ab6c9c 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -301,6 +301,8 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+ 		std::lock_guard<std::mutex> guard(m_sizesLock);
+ 		auto it = m_sizes.find(key);
+ 		if (it != m_sizes.end()) {
++			if (it->second.refused)
++				return false;
+ 			*size = it->second.size;
+ 			*align = it->second.align;
+ 			return true;
+@@ -313,16 +315,22 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+ 	msg.desc = desc;
+ 	RgfxSizeAndAlign answer = {};
+ 	uint32_t length = 0;
++	// An IPC or protocol failure says nothing of the host's device: do not cache it. Only a
++	// confirmed shape refusal (RGFX_STATUS_REFUSED) is kept; other statuses are asked again.
+ 	if (!m_ask(m_askContext, &msg, sizeof(msg), &answer, sizeof(answer), &length) ||
+ 	    length < sizeof(answer) || answer.header.type != RGFX_EVT_SIZE_AND_ALIGN ||
+-	    answer.status != RGFX_STATUS_OK)
++	    (answer.status != RGFX_STATUS_OK && answer.status != RGFX_STATUS_REFUSED))
+ 		return false;
+-	*size = answer.size;
+-	*align = answer.align;
+ 	std::lock_guard<std::mutex> guard(m_sizesLock);
+ 	if (m_sizes.size() >= kKeptSizes)
+ 		m_sizes.clear();
+-	m_sizes[key] = {answer.size, answer.align};
++	if (answer.status == RGFX_STATUS_REFUSED) {
++		m_sizes[key] = {0, 0, true};
++		return false;
++	}
++	*size = answer.size;
++	*align = answer.align;
++	m_sizes[key] = {answer.size, answer.align, false};
+ 	return true;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 57330a4e89abc15ef884ca38402007223e1239c4..abe1ecaeb364938652fd4a2561ecbfb80c63ea50 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -459,7 +459,8 @@ public:
+ 	/// (HEAP_TEXTURE_SIZE_AND_ALIGN, under a new id that names nothing): true with them in
+ 	/// `*size` and `*align` where the device answered, false where no answer came back or the
+ 	/// device refused the shape. The host's device answers a shape alike each time, so each
+-	/// answered shape is asked once and its answer kept; a refused one is asked again.
++	/// answered shape is asked once and its answer kept, including a confirmed host refusal
++	/// (`RGFX_STATUS_REFUSED`); an IPC failure or another non-OK status is not kept and is asked again.
+ 	bool heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc, uint64_t *size,
+ 	                             uint64_t *align);
+ 
+@@ -1137,6 +1138,7 @@ private:
+ 	struct SizeAnswer {
+ 		uint64_t size;
+ 		uint64_t align;
++		bool refused;
+ 	};
+ 	std::mutex m_sizesLock;
+ 	std::unordered_map<SizeKey, SizeAnswer, SizeKeyHash> m_sizes;
+diff --git a/guest/bundle/tests/resource_tests.mm b/guest/bundle/tests/resource_tests.mm
+index c2734f0f0903a6e0a0f6409f6bc1498890b25480..53d121c75232b137ea14765df7267296523a7b79 100644
+--- a/guest/bundle/tests/resource_tests.mm
++++ b/guest/bundle/tests/resource_tests.mm
+@@ -1785,9 +1785,61 @@ void test_device_counts_its_resources()
+ 	drainRing(fx.ring);
+ }
+ 
++
++// An Automatic heap's textures keep their heap membership, capacity and range reclamation:
++// the heap fills until a new texture answers nil, and makeAliasable gives its range back.
++void test_automatic_texture_heap_capacity_and_reclaim()
++{
++	Fixture fx;
++	@autoreleasepool {
++		MTLHeapDescriptor *hd = heapDescriptor(MTLStorageModePrivate, MTLHeapTypeAutomatic);
++		hd.size = 0x400000;
++		RgfxHeap *heap = [RgfxHeap heapWithDescriptor:hd device:nil serializer:&fx.ser];
++		expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
++		drainRing(fx.ring);
++		CHECK(heap.type == MTLHeapTypeAutomatic && heap.usedSize == 0);
++
++		MTLTextureDescriptor *desc = texture2D(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageShaderRead);
++		id<MTLTexture> first = [heap newTextureWithDescriptor:desc];
++		CHECK(first != nil && first.heap == heap && first.heapOffset == 0);
++		const NSUInteger rangeSize = heap.usedSize;
++		CHECK(rangeSize > 0);
++		drainRing(fx.ring);
++
++		NSMutableArray<id<MTLTexture>> *made = [NSMutableArray arrayWithObject:first];
++		BOOL hitFull = NO;
++		for (NSUInteger i = 0; i < 4096; i++) {
++			id<MTLTexture> t = [heap newTextureWithDescriptor:desc];
++			if (t == nil) {
++				hitFull = YES;
++				break;
++			}
++			[made addObject:t];
++		}
++		CHECK(hitFull && made.count > 1);
++		drainRing(fx.ring);
++
++		const NSUInteger usedFull = heap.usedSize;
++		CHECK(usedFull > rangeSize && usedFull <= heap.size);
++		for (id<MTLTexture> t in made)
++			CHECK(t.heap == heap && t.heapOffset < heap.size);
++
++		// makeAliasable returns the texture's range to the Automatic heap at once.
++		[first makeAliasable];
++		CHECK(first.isAliasable && heap.usedSize == usedFull - rangeSize);
++
++		// The freed range lets one more texture be placed in the same heap.
++		id<MTLTexture> again = [heap newTextureWithDescriptor:desc];
++		CHECK(again != nil && again.heap == heap && heap.usedSize == usedFull);
++		drainRing(fx.ring);
++	}
++	drainRing(fx.ring);
++}
++
+ void rgfxResourceTests()
+ {
+ 	test_heap_answers();
++	test_automatic_texture_heap_capacity_and_reclaim();
+ 	test_heap_buffer_descriptors();
+ 	test_buffer_answers();
+ 	test_heap_buffers_answer_their_heap();
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index 9a8dae3692070863c78a7c154eff2c70093ee6c0..a8fd152f77ff693584fce2cd2a4ee463f99d86a4 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -6672,21 +6672,42 @@ void test_heap_texture_size_query()
+ 	CHECK(ser.heapTextureSizeAndAlign(same, &size, &align));
+ 	CHECK(size == 264192 && align == 128 && asker.calls == 1);
+ 
+-	// Another shape is asked; a refusal answers nothing and is asked again.
++	// Another shape is asked; a host refusal answers nothing and is kept, not asked again.
+ 	RgfxTextureDescriptor other = desc;
+ 	other.width = 512;
+ 	size = align = 1;
++	asker.status = RGFX_STATUS_REFUSED;
+ 	CHECK(!ser.heapTextureSizeAndAlign(other, &size, &align) && size == 1 && align == 1);
+ 	CHECK(asker.asked.obj_id != first && asker.calls == 2);
+ 	CHECK(asker.asked.desc.width == 512);
+-	asker.answers = false;
+-	CHECK(!ser.heapTextureSizeAndAlign(other, &size, &align) && asker.calls == 3);
++	asker.status = RGFX_STATUS_OK;
+ 	asker.answers = true;
++	CHECK(!ser.heapTextureSizeAndAlign(other, &size, &align) && size == 1 && align == 1);
++	CHECK(asker.calls == 2); // a cached refusal, no second IPC ask
++
++	// An INVALID_ARGUMENT (or other non-refusal non-OK) status is not kept: a later call asks again.
++	RgfxTextureDescriptor invalid = desc;
++	invalid.depth = 512;
++	asker.status = RGFX_STATUS_INVALID_ARGUMENT;
++	CHECK(!ser.heapTextureSizeAndAlign(invalid, &size, &align) && size == 1 && align == 1);
++	CHECK(asker.calls == 3);
+ 	asker.status = RGFX_STATUS_OK;
+-	CHECK(ser.heapTextureSizeAndAlign(other, &size, &align) && asker.calls == 4);
+-	CHECK(ser.heapTextureSizeAndAlign(other, &size, &align) && asker.calls == 4);
+-	other.usage = 1;
+-	CHECK(ser.heapTextureSizeAndAlign(other, &size, &align) && asker.calls == 5);
++	CHECK(ser.heapTextureSizeAndAlign(invalid, &size, &align) && size == 264192 && align == 128);
++	CHECK(asker.calls == 4);
++
++	size = align = 1; // reset outputs from the successful retry above
++	// An IPC failure is not kept: later calls ask again until an answer comes back.
++	RgfxTextureDescriptor flaky = desc;
++	flaky.height = 512;
++	asker.answers = false;
++	CHECK(!ser.heapTextureSizeAndAlign(flaky, &size, &align) && size == 1 && align == 1);
++	CHECK(!ser.heapTextureSizeAndAlign(flaky, &size, &align) && asker.calls == 6);
++	asker.answers = true;
++	CHECK(ser.heapTextureSizeAndAlign(flaky, &size, &align) && size == 264192 && align == 128);
++	CHECK(asker.calls == 7);
++	CHECK(ser.heapTextureSizeAndAlign(flaky, &size, &align) && asker.calls == 7);
++	flaky.usage = 1;
++	CHECK(ser.heapTextureSizeAndAlign(flaky, &size, &align) && asker.calls == 8);
+ }
+ 
+ // The device's answers to the rate map messages, and what it was last asked.
