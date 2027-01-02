@@ -239,9 +239,13 @@ STUBS = {
         public boolean isEnabled() { return enabled; }
         public int getScanMode() { return scanMode; }
         public boolean isDiscovering() { return false; }
+        public final java.util.concurrent.ConcurrentHashMap<java.util.UUID, BluetoothServerSocket> serversByUuid =
+                new java.util.concurrent.ConcurrentHashMap<>();
         public BluetoothDevice getRemoteDevice(byte[] addr) { return new BluetoothDevice(); }
         public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
-            return new BluetoothServerSocket();
+            BluetoothServerSocket server = new BluetoothServerSocket();
+            serversByUuid.put(uuid, server);
+            return server;
         }
     """,
     "dev.idroid.panel.Kernel": """
@@ -321,9 +325,24 @@ public final class PairingReplay {
     }
 
     private static BluetoothServerSocket awaitServer() throws Exception {
-        BluetoothServerSocket srv = BluetoothServerSocket.ready.poll(3, java.util.concurrent.TimeUnit.SECONDS);
-        if (srv == null) throw new AssertionError("server did not enter accept()");
-        return srv;
+        long until = System.currentTimeMillis() + 3000;
+        while (true) {
+            long left = until - System.currentTimeMillis();
+            if (left <= 0) throw new AssertionError("server did not enter accept()");
+            BluetoothServerSocket srv = BluetoothServerSocket.ready.poll(left,
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (srv == null) throw new AssertionError("server did not enter accept()");
+            if (!srv.closed) return srv;
+        }
+    }
+
+    private static void checkBothUuids(String what) {
+        check(BluetoothLink.adapter.serversByUuid.containsKey(
+                java.util.UUID.fromString("00000000-deca-fade-deca-deafdecacafe")),
+                what + " registers the device Wireless iAP service");
+        check(BluetoothLink.adapter.serversByUuid.containsKey(
+                java.util.UUID.fromString("00000000-deca-fade-deca-deafdecacaff")),
+                what + " registers the accessory Wireless iAP service");
     }
 
     private static void awaitCondition(java.util.function.BooleanSupplier cond, String msg) throws Exception {
@@ -343,6 +362,7 @@ public final class PairingReplay {
         pairing.startCarInquiry(ctrl1);
         BluetoothServerSocket srv1 = awaitServer();
         check(!ctrl1.closed && !srv1.closed, "listener should be open");
+        checkBothUuids("inquiry listener");
         act.windowFocus = false;
         pairing.focus(false);
         check(ctrl1.closed && srv1.closed, "plain blur must close carInquiry immediately");

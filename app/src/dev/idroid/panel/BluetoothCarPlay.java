@@ -34,9 +34,12 @@ import java.util.function.BooleanSupplier;
 /** One foreground Classic inquiry, with an optional secure inbound Wireless iAP connection. */
 final class BluetoothCarPlay extends BroadcastReceiver {
     private static final String TAG = "iDroidCarPlay";
-    // Device role of the Wireless iAP service observed on 24B156. The
-    // guest-facing accessory end uses the complementary UUID in BluetoothSink.
+    // The device role observed on 24B156 and the accessory service class a head
+    // unit may search for. Real hardware publishes both; BluetoothSink uses the
+    // accessory UUID for the guest-facing end.
     private static final UUID DEVICE = UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
+    private static final UUID ACCESSORY = UUID.fromString("00000000-deca-fade-deca-deafdecacaff");
+    private static final UUID[] SERVICE_UUIDS = { DEVICE, ACCESSORY };
     private static final long REATTACH_WINDOW_MS = 90_000L;
     private static final long PENDING_RETIRE_MS = 1_500L;
     private static volatile Session activeSession;
@@ -48,7 +51,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     private final HashMap<BluetoothDevice, Integer> sizes = new HashMap<>();
     private final int generation = Kernel.generation();
     private final long deadline = SystemClock.elapsedRealtime() + BluetoothDiscovery.BondWindow.VISIBLE_SECONDS * 1000L;
-    private volatile BluetoothServerSocket server;
+    private volatile BluetoothServerSocket[] servers = new BluetoothServerSocket[0];
     private final BluetoothDiscovery.Incoming<BluetoothSocket> incoming = new BluetoothDiscovery.Incoming<>();
     private volatile boolean closed;
     private boolean registered;
@@ -111,10 +114,32 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     }
 
     private void accept(BluetoothAdapter adapter) {
-        try (BluetoothServerSocket listener = adapter.listenUsingRfcommWithServiceRecord("Wireless iAP", DEVICE)) {
-            server = listener;
+        BluetoothServerSocket[] listeners = new BluetoothServerSocket[SERVICE_UUIDS.length];
+        try {
+            for (int i = 0; i < SERVICE_UUIDS.length; i++) {
+                listeners[i] = adapter.listenUsingRfcommWithServiceRecord("Wireless iAP", SERVICE_UUIDS[i]);
+            }
+            servers = listeners;
             Log.i(TAG, "Wireless iAP RFCOMM listening");
             if (!active()) return;
+            for (int i = 1; i < listeners.length; i++) {
+                BluetoothServerSocket listener = listeners[i];
+                new Thread(() -> acceptLoop(listener), "bt-carplay-listen-" + i).start();
+            }
+            acceptLoop(listeners[0]);
+        } catch (IOException | RuntimeException unavailable) {
+            releaseAll(listeners);
+            if (active()) {
+                Log.w(TAG, "Wireless iAP RFCOMM listener failed", unavailable);
+                main.post(this::close);
+            }
+        } finally {
+            if (!active()) releaseAll(listeners);
+        }
+    }
+
+    private void acceptLoop(BluetoothServerSocket listener) {
+        try {
             while (active()) {
                 BluetoothSocket incoming = listener.accept();
                 if (incoming == null) break;
@@ -261,7 +286,9 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         release(controller);
         main.removeCallbacks(timeout);
         if (registered) activity.unregisterReceiver(this);
-        release(server);
+        BluetoothServerSocket[] listeners = servers;
+        servers = new BluetoothServerSocket[0];
+        releaseAll(listeners);
         release(incoming.replace(null));
         sizes.clear();
         Session live = activeSession;
@@ -270,6 +297,10 @@ final class BluetoothCarPlay extends BroadcastReceiver {
 
     private static void release(Closeable socket) {
         if (socket != null) try { socket.close(); } catch (IOException ignored) { }
+    }
+
+    private static void releaseAll(BluetoothServerSocket[] sockets) {
+        if (sockets != null) for (BluetoothServerSocket socket : sockets) release(socket);
     }
 
     // One selected car session. Keeps the virtual ACL alive while Wi-Fi CarPlay is
@@ -295,7 +326,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         private boolean reattachNeeded;
         private BluetoothRfcomm.Reader reader;
         private int openCount;
-        private BluetoothServerSocket reconnectServer;
+        private BluetoothServerSocket[] reconnectServers = new BluetoothServerSocket[0];
         private long reconnectGeneration;
         private volatile boolean reconnectPaused;
         private boolean reconnectStarting;
@@ -356,7 +387,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             if (!reconnectEligible()) return;
             final long myGen;
             synchronized (listenerLock) {
-                if (reconnectServer != null || reconnectStarting) return;
+                if (reconnectServers.length != 0 || reconnectStarting) return;
                 myGen = ++reconnectGeneration;
                 reconnectStarting = true;
             }
@@ -408,13 +439,35 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         }
 
         private void acceptReconnect(BluetoothAdapter adapter, long myGen) {
-            BluetoothServerSocket listener = null;
+            BluetoothServerSocket[] listeners = new BluetoothServerSocket[SERVICE_UUIDS.length];
             try {
-                listener = adapter.listenUsingRfcommWithServiceRecord("Wireless iAP", DEVICE);
+                for (int i = 0; i < SERVICE_UUIDS.length; i++) {
+                    listeners[i] = adapter.listenUsingRfcommWithServiceRecord("Wireless iAP", SERVICE_UUIDS[i]);
+                }
                 synchronized (listenerLock) {
                     if (reconnectGeneration != myGen || !reconnectEligible()) return;
-                    reconnectServer = listener;
+                    reconnectServers = listeners;
                 }
+                for (int i = 1; i < listeners.length; i++) {
+                    BluetoothServerSocket listener = listeners[i];
+                    new Thread(() -> acceptReconnectLoop(listener, myGen), "bt-carplay-reattach-" + i).start();
+                }
+                acceptReconnectLoop(listeners[0], myGen);
+            } catch (IOException | RuntimeException unavailable) {
+                // Listener closed or adapter toggled; next disconnect/inquiry may rearm if eligible.
+            } finally {
+                releaseAll(listeners);
+                synchronized (listenerLock) {
+                    if (reconnectGeneration == myGen) {
+                        if (reconnectServers == listeners) reconnectServers = new BluetoothServerSocket[0];
+                        reconnectStarting = false;
+                    }
+                }
+            }
+        }
+
+        private void acceptReconnectLoop(BluetoothServerSocket listener, long myGen) {
+            try {
                 while (true) {
                     synchronized (listenerLock) {
                         if (reconnectGeneration != myGen || !reconnectEligible()) return;
@@ -427,12 +480,6 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 // Listener closed or adapter toggled; next disconnect/inquiry may rearm if eligible.
             } finally {
                 release(listener);
-                synchronized (listenerLock) {
-                    if (reconnectGeneration == myGen) {
-                        if (reconnectServer == listener) reconnectServer = null;
-                        reconnectStarting = false;
-                    }
-                }
             }
         }
 
@@ -444,14 +491,14 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         }
 
         private void stopReconnectListenerLocked() {
-            BluetoothServerSocket srv;
+            BluetoothServerSocket[] servers;
             synchronized (listenerLock) {
                 ++reconnectGeneration;
                 reconnectStarting = false;
-                srv = reconnectServer;
-                reconnectServer = null;
+                servers = reconnectServers;
+                reconnectServers = new BluetoothServerSocket[0];
             }
-            release(srv);
+            releaseAll(servers);
             BroadcastReceiver rx = reconnectReceiver;
             reconnectReceiver = null;
             if (rx != null && activity != null) {

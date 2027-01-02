@@ -152,12 +152,16 @@ STUBS = {
         public static final int STATE_OFF = 10, STATE_ON = 12;
         public boolean enabled = true;
         public volatile BluetoothServerSocket lastServer;
+        public final java.util.concurrent.ConcurrentHashMap<java.util.UUID, BluetoothServerSocket> serversByUuid =
+                new java.util.concurrent.ConcurrentHashMap<>();
         public volatile int listenCount;
         public boolean isEnabled() { return enabled; }
         public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
             ++listenCount;
-            lastServer = new BluetoothServerSocket();
-            return lastServer;
+            BluetoothServerSocket server = new BluetoothServerSocket();
+            serversByUuid.put(uuid, server);
+            lastServer = server;
+            return server;
         }
     """,
     "android.net.LocalSocket": """
@@ -331,6 +335,15 @@ public class BluetoothCarPlaySessionTest {
         if (!ok) throw new AssertionError(msg);
     }
 
+    private static void checkBothUuids(String what) {
+        check(BluetoothLink.adapter.serversByUuid.containsKey(
+                java.util.UUID.fromString("00000000-deca-fade-deca-deafdecacafe")),
+                what + " registers the device Wireless iAP service");
+        check(BluetoothLink.adapter.serversByUuid.containsKey(
+                java.util.UUID.fromString("00000000-deca-fade-deca-deafdecacaff")),
+                what + " registers the accessory Wireless iAP service");
+    }
+
     /** Deterministic stream that signals when read() has started, blocks until released or closed,
      *  then optionally emits one payload chunk before EOF. */
     private static final class GatedInputStream extends InputStream {
@@ -400,6 +413,7 @@ public class BluetoothCarPlaySessionTest {
         session.attachOwner();
         for (int i = 0; i < 200 && BluetoothLink.adapter.lastServer == null; ++i) Thread.sleep(5);
         check(BluetoothLink.adapter.lastServer != null, "reconnect listener starts after attachOwner");
+        checkBothUuids("reconnect listener");
 
         // Open first RFCOMM port and consume the one-shot Wi-Fi handoff target (pendingSession=1).
         int[] disconnects = {0};
@@ -429,9 +443,11 @@ public class BluetoothCarPlaySessionTest {
         }
         check(threwIo, "open() during reconnect wait throws IOException instead of NPE");
 
-        // 3. Reconnect listener rejects unrelated peer, and tryReattach rejects invalid encryption metadata.
+        // 3. Reconnect listener rejects unrelated peer (on the device service), and tryReattach
+        // rejects invalid encryption metadata; the accessory service accepts the valid replacement.
         BluetoothSocket strangerSock = new BluetoothSocket(stranger);
-        BluetoothLink.adapter.lastServer.queue.offer(strangerSock);
+        BluetoothLink.adapter.serversByUuid.get(
+                java.util.UUID.fromString("00000000-deca-fade-deca-deafdecacafe")).queue.offer(strangerSock);
         for (int i = 0; i < 200 && !strangerSock.closed; ++i) Thread.sleep(5);
         check(strangerSock.closed && !session.hasAttachedSocket(), "stranger socket must be rejected");
         BluetoothSocket badMeta = new BluetoothSocket(car);
@@ -732,7 +748,9 @@ public class BluetoothCarPlaySessionTest {
         activeInquiry.listen();
         Handler.drain();
         for (int i = 0; i < 200 && BluetoothLink.adapter.lastServer == null; ++i) Thread.sleep(2);
-        BluetoothServerSocket activeInqSrv = BluetoothLink.adapter.lastServer;
+        checkBothUuids("inquiry listener");
+        BluetoothServerSocket activeInqSrv = BluetoothLink.adapter.serversByUuid.get(
+                java.util.UUID.fromString("00000000-deca-fade-deca-deafdecacafe"));
         BluetoothSocket hotSock = new BluetoothSocket(car);
         hotSock.in = new ByteArrayInputStream(new byte[]{0x01});
         activeInqSrv.queue.offer(hotSock);
@@ -792,6 +810,7 @@ public class BluetoothCarPlaySessionTest {
         check(lingeringSpent.keySize() == -1 && lingeringSock.closed && !lingeringSpent.hasAttachedSocket(),
                 "fresh inquiry must retire spent session with open RFCOMM socket before any socket is offered");
         for (int i = 0; i < 200 && BluetoothLink.adapter.lastServer == null; ++i) Thread.sleep(2);
+        checkBothUuids("fresh inquiry listener");
         BluetoothServerSocket freshSrv = BluetoothLink.adapter.lastServer;
         BluetoothSocket freshSock = new BluetoothSocket(car);
         freshSock.in = new ByteArrayInputStream(new byte[]{0x7f});
