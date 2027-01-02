@@ -25,6 +25,7 @@
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
 
@@ -46,6 +47,12 @@ void logf(const char* fmt, ...) {
   fputc('\n', stderr);
   abort();
 }
+namespace proc {
+Cred& cred() {  // proc.cpp's, which this test is built without: trap::ignores_owners asks
+  static Cred c{};
+  return c;
+}
+}  // namespace proc
 }  // namespace idroid
 
 using namespace idroid;

@@ -20,6 +20,7 @@
 namespace idroid {
 struct ThreadHost;
 namespace darwin {
+struct Owner;
 struct stat64_;
 }
 namespace proc {
@@ -259,6 +260,11 @@ bool is_volume(const char* on);
 bool volumes_attached();
 bool read_only_folders();
 bool on_attached_volume(const char* host_path);
+// Whether a file (by host path or descriptor) is on a volume mounted with MNT_IGNORE_OWNERSHIP,
+// as disk images are, and the caller is not root: *owner is then the caller. mount(8), noowners:
+// every object is user 99's, which stands for the current effective user. Root, whom no mode
+// stops, sees the owner it otherwise would.
+bool ignores_owners(const char* host_path, int fd, darwin::Owner* owner);
 
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per

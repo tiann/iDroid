@@ -221,6 +221,9 @@ bool is_read_only_fd(int fd);
 // trap::init_ino_cache where the mount table is (bsd_fs.cpp); null in a program without it.
 extern bool (*g_read_only_folders)();
 extern bool (*g_on_attached_volume)(const char* host_path);
+// Whether the file (a host path, or a descriptor) is on a volume mounted with its owners ignored
+// (trap::ignores_owners), and then whose it is to the caller. Set with the two above.
+extern bool (*g_ignores_owners)(const char* host_path, int fd, Owner* owner);
 // Symlink POSIX permission bits (07777): Linux fixes lstat() of a symlink at 0777 and denies
 // user.* xattrs on symlinks (EPERM), whereas XNU/APFS keeps a symlink's own mode (e.g. 0755
 // on framework symlinks verified by AppleArchive). Wired to a shared-memory (dev, ino) table
