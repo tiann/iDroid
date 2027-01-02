@@ -26,8 +26,18 @@ public final class DesktopShapeTest {
         // A wide device on a narrow monitor: at most 85% of its width.
         r = DesktopShape.shaped(new int[] {0, 0, 300, 1000}, 0, WIDE, new int[] {0, 0, 1000, 1000});
         if (r[2] - r[0] != 850 || r[3] - r[1] != 478) throw new AssertionError("narrow monitor " + (r[2] - r[0]) + "x" + (r[3] - r[1]));
-        // Left as it opened: kept, whatever window opened since (here a Mac's, 1902x1110, before
-        // this iPhone one stopped): each window compares with its own opening size.
+        // A first iPhone window, at least as wide as the caption's controls need, taller to keep
+        // the shape as far as the monitor allows.
+        r = DesktopShape.shaped(new int[] {388, 199, 1772, 1134}, 40, IPHONE, MONITOR, 600);
+        if (r[2] - r[0] != 600 || r[3] - r[1] != 1224) throw new AssertionError("caption width " + (r[2] - r[0]) + "x" + (r[3] - r[1]));
+        r = DesktopShape.shaped(new int[] {388, 199, 1772, 1134}, 40, IPHONE, MONITOR, 300);
+        if (r[2] - r[0] != 414) throw new AssertionError("narrower minimum widened " + (r[2] - r[0]));
+        // Near the shape but too narrow for the caption's controls: widened.
+        r = DesktopShape.shaped(new int[] {0, 0, 420, 940}, 40, IPHONE, MONITOR, 600);
+        if (r == null || r[2] - r[0] != 600) throw new AssertionError("narrow near shape kept");
+        // Left as it opened: kept, whatever window opened since. A switch opens the next system's
+        // window (here a Mac's, 1902x1110) before this iPhone one stops, after the iPhone was
+        // its own opening size: each window compares with its own.
         int[][] iphoneShapes = {{530, 1110}, {1224, 592}};
         int[] monitor = {2560, 1440};
         int[] iphoneOpened = {1224, 592}, macOpened = {1902, 1110};

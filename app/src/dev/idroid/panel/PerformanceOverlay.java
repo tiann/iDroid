@@ -235,6 +235,16 @@ final class PerformanceOverlay extends TextView {
                 state.panelOn ? "on" : "off");
     }
 
+    /** What a desktop window's controls take at the top (DesktopControls.place), in pixels. */
+    private int reservedTop;
+
+    /** The readout starts below `px` from the top, or the status bar or cutout if lower. */
+    void reserveTop(int px) {
+        if (px == reservedTop) return;
+        reservedTop = px;
+        requestApplyInsets();
+    }
+
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         int top;
@@ -244,6 +254,7 @@ final class PerformanceOverlay extends TextView {
             if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null)
                 top = Math.max(top, insets.getDisplayCutout().getSafeInsetTop());
         }
+        top = Math.max(top, reservedTop);
         if (getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) getLayoutParams();
             top += dp(4);

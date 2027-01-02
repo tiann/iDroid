@@ -349,7 +349,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   Closing the keyboard restores the previous layout. A manual layout change or loss of
   focus cancels pending text. The regular keyboard remains available without the agent.
 - **Desktop windows (Samsung DeX, Android's desktop on a monitor; `DesktopWindow.java`,
-  `DesktopShape.java`, `DesktopReshape.java`).** A desktop window is any window, not
+  `DesktopShape.java`, `DesktopReshape.java`, `DesktopControls.java`).** A desktop window is
+  any window, not
   picture-in-picture, on a display not the device's own (DeX or Android's desktop on a
   monitor), split screen there included; on the device's own screen, split screen and a
   phone's pop-up windows are not. A free-form window on the device's own screen (a tablet's
@@ -367,7 +368,17 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   arrow is shown, and a press, its drag and release are a touch there. iOS's own pointer
   does not follow the cursor there, nor does the wheel scroll: an absolute pointer is placed
   as iOS's interface is turned, which an app may turn inside the window, and the panel does
-  not know that way yet.
+  not know that way yet. The caption holds Home and App Switcher buttons for the iPhone and
+  iPad (the bottom edge's swipes, which a mouse makes badly: a press dragged from the very
+  edge, where the window resizes; on Android 15 or later, where an app may draw in the
+  caption, a window shaped to the device is made at least wide enough for them beside the
+  caption's own buttons, `DesktopControls.captionWidth`, so a first one does not hide them
+  behind the handle) and a button that opens iDroid's settings for every system. Its buttons
+  take no keyboard focus, so no focus outline is drawn on them. A window filling the display
+  hides the caption, so the panel keeps the whole display: the iPhone's and iPad's buttons
+  are then behind a small handle at the top (pulled or clicked open, a screen reader's click
+  too, closing after 5 s unused). The performance readout starts below the caption and the
+  handle.
 - **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo
   and Save. **Full Screen** sends **⌃⌘F** to enter or leave full screen in supported apps.
   These use the foreground Mac app's keyboard shortcuts and its own clipboard.

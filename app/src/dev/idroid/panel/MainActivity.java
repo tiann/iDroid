@@ -98,6 +98,7 @@ public class MainActivity extends Activity {
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
+    private DesktopControls desktopControls;  // a desktop monitor's window's controls
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
@@ -621,8 +622,11 @@ public class MainActivity extends Activity {
                     android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
             overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
             root.addView(performance, overlayParams);
+            // The main window's desktop controls; the watch's window keeps its own (withControls).
+            desktopControls = new DesktopControls(this, device, root, content, performance);
         }
         setContentView(root);
+        if (desktopControls != null) desktopControls.attached();
         if (device.iphone() && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -750,6 +754,16 @@ public class MainActivity extends Activity {
     }
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
+    /** iOS's Home, from a desktop window's caption (DesktopControls). */
+    void iosHome() {
+        if (panel != null) panel.home();
+    }
+
+    /** iOS's app switcher, from a desktop window's caption (DesktopControls). */
+    void iosAppSwitcher() {
+        if (panel != null) panel.appSwitcher();
+    }
+
     private void backWithoutGesture() {
         if (visionKeyboard != null && visionKeyboard.close()) return;
         if (macControls != null && macControls.isBarOpen()) {
@@ -1253,7 +1267,15 @@ public class MainActivity extends Activity {
         if (c == null) return;
         c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         int hide = hiddenBars();
-        c.hide(hide);
+        // A desktop window's caption holds its controls (DesktopControls): it stays shown, or a
+        // desktop (Samsung DeX) still draws it but reports no room for it. Not on a window filling
+        // the display: there it goes with the other bars, and the controls are behind a handle, so
+        // the panel has the whole display.
+        int caption = desktopControls != null && !DesktopWindow.fillsDisplay(this)
+                ? WindowInsets.Type.captionBar() : 0;
+        c.hide(hide & ~caption);
+        if (caption != 0) c.show(caption);
+        else if (desktopControls != null && DesktopWindow.onDesktop(this)) c.hide(WindowInsets.Type.captionBar());
         if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
         boolean room = leavesRoomAtTop();
         boolean bottomRoom = leavesRoomAtBottom();
@@ -1509,6 +1531,7 @@ public class MainActivity extends Activity {
         super.onMultiWindowModeChanged(multi, config);
         desktopArrived();
         if (panel != null) panel.windowModeChanged();
+        if (desktopControls != null) desktopControls.windowChanged();
     }
 
     @Override
@@ -1551,10 +1574,15 @@ public class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
+        if (desktopControls != null) {
+            desktopControls.windowChanged();  // it may have moved display
+            applyImmersiveMode();  // or come to fill it, or stopped: the caption with it
+        }
         if (panel != null) panel.windowModeChanged();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
+            if (desktopControls != null) desktopControls.densityChanged();
             if (watchCase != null) watchCase.onDensityChanged();
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }

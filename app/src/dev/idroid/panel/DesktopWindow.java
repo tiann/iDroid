@@ -135,7 +135,8 @@ final class DesktopWindow {
             int t = Math.max(max.top, Math.min(bounds.top, max.bottom - h));
             return new Rect(l, t, l + w, t + h);
         }
-        Rect to = shaped(a, now, p, bounds, max, aspect(a, device));
+        Rect to = shaped(a, now, p, bounds, max, aspect(a, device),
+                DesktopControls.captionWidth(a, now, device));
         if (to != null)
             p.edit().putInt(SHAPED_WIDTH + way, to.width()).putInt(SHAPED_HEIGHT + way, to.height()).apply();
         return to;
@@ -215,10 +216,11 @@ final class DesktopWindow {
     }
 
     /** The window shaped like the device below the caption, about where it is; null: as it is. */
-    private static Rect shaped(Activity a, WindowMetrics now, SharedPreferences p, Rect bounds, Rect max, float aspect) {
+    private static Rect shaped(Activity a, WindowMetrics now, SharedPreferences p, Rect bounds, Rect max, float aspect,
+                               int minWidth) {
         int caption = caption(a, now, p);
         int[] r = DesktopShape.shaped(new int[] {bounds.left, bounds.top, bounds.right, bounds.bottom}, caption,
-                aspect, new int[] {max.left, max.top, max.right, max.bottom});
+                aspect, new int[] {max.left, max.top, max.right, max.bottom}, minWidth);
         return r == null ? null : new Rect(r[0], r[1], r[2], r[3]);
     }
 

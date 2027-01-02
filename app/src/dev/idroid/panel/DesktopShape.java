@@ -16,16 +16,30 @@ final class DesktopShape {
      * monitor; null when the window is near that shape already. Plain Java, tested on the host.
      */
     static int[] shaped(int[] window, int caption, float aspect, int[] monitor) {
+        return shaped(window, caption, aspect, monitor, 0);
+    }
+
+    /**
+     * As shaped above, at least minWidth wide (the caption's controls fit: DesktopControls.
+     * captionWidth), taller to keep the shape, as far as the monitor allows: past MAX_HEIGHT of
+     * its height the width still holds, and the picture is narrower than the window.
+     */
+    static int[] shaped(int[] window, int caption, float aspect, int[] monitor, int minWidth) {
         int ww = window[2] - window[0], wh = window[3] - window[1];
         int mw = monitor[2] - monitor[0], mh = monitor[3] - monitor[1];
         if (aspect <= 0 || ww <= 0 || wh <= caption || mw <= 0 || mh <= 0) return null;
         float has = (float) ww / (wh - caption);
-        if (has < aspect * NEAR && has * NEAR > aspect) return null;
+        if (has < aspect * NEAR && has * NEAR > aspect && ww >= Math.min(minWidth, Math.round(mw * MAX_HEIGHT)))
+            return null;
         int height = Math.min(wh, Math.round(mh * MAX_HEIGHT));
         int width = Math.round((height - caption) * aspect);
         if (width > mw * MAX_HEIGHT) {  // a wide device on a narrow monitor
             width = Math.round(mw * MAX_HEIGHT);
             height = Math.round(width / aspect) + caption;
+        }
+        if (width < minWidth) {  // a narrow device: wide enough for the caption's controls
+            width = Math.min(minWidth, Math.round(mw * MAX_HEIGHT));
+            height = Math.min(Math.round(mh * MAX_HEIGHT), Math.round(width / aspect) + caption);
         }
         int left = (window[0] + window[2]) / 2 - width / 2, top = (window[1] + window[3]) / 2 - height / 2;
         left = Math.max(monitor[0], Math.min(left, monitor[2] - width));

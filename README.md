@@ -185,6 +185,8 @@ iPad's mouse is not captured, so it moves on across the desktop like any other w
 and reaches the window's caption. Over iOS, a click or a drag is a touch where Android's
 cursor is, and Android's arrow is shown over iOS; iOS's own pointer and the wheel are not
 used there yet.
+The caption has Home and App Switcher buttons in place of iOS's swipes up from the bottom
+edge.
 
 For the iPhone system pointer, enable **Settings → Accessibility → Touch → AssistiveTouch**
 in iOS. **Pointer Style** controls automatic hiding. **Always Show Menu** controls the

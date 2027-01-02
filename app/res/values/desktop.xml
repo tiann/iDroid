@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- iOS's Home, in an iPhone's or iPad's desktop window caption (with nav_switcher beside it):
+         a mouse cannot easily make the swipe up from the bottom edge, where the window resizes. -->
+    <string name="desktop_home">Home</string>
+    <!-- The window's caption bar on a desktop monitor opens iDroid's settings. -->
+    <string name="desktop_settings">iDroid settings</string>
+    <!-- The pull-down handle over a full-screen iPhone or iPad window, for the controls above. -->
+    <string name="desktop_controls_handle">Window controls</string>
+</resources>
