@@ -5154,6 +5154,14 @@ class Host {
     if (!device_ready_) return state;
     const bool can_apply = (taken_ & RGFX_FEATURE_DISPLAY_COLOR) != 0 &&
                            display_out_ != nullptr && display_out_->defers_color();
+    // Work around incorrect raw/sRGB input views on some Android devices.
+    // With no other input curves, the plane slot applies the same decode before
+    // the matrix and keeps reims-vgpu on the general display shader. Choose once
+    // per host so cleanup clears exactly the slot populated during activation.
+    static const uint32_t input_stage = []() -> uint32_t {
+      const char* lut = getenv("IDROID_DISPLAY_LUT");
+      return lut && strcmp(lut, "1") == 0 ? RGFX_COLOR_PLANE_GAMMA : RGFX_COLOR_PRE_GAMMA;
+    }();
     const bool gpu_owns = can_apply && color_have_;
     const bool want_active = gpu_owns && !is_neutral_matrix(color_matrix_);
     state.applied = gpu_owns;
@@ -5161,7 +5169,7 @@ class Host {
     if (!want_active) {
       if (color_pushed_active_) {
         static const std::vector<RgfxColorEntry> kEmpty;
-        post_display_color_stage_locked(RGFX_COLOR_PRE_GAMMA, kEmpty);
+        post_display_color_stage_locked(input_stage, kEmpty);
         post_display_color_stage_locked(RGFX_COLOR_MATRIX, kEmpty);
         post_display_color_stage_locked(RGFX_COLOR_POST_GAMMA, kEmpty);
         color_pushed_active_ = false;
@@ -5170,7 +5178,7 @@ class Host {
     } else if (!color_pushed_active_ ||
                memcmp(color_pushed_matrix_, color_matrix_, sizeof color_matrix_) != 0) {
       if (!color_luts_loaded_) {
-        post_display_color_stage_locked(RGFX_COLOR_PRE_GAMMA, srgb_to_linear_lut());
+        post_display_color_stage_locked(input_stage, srgb_to_linear_lut());
         post_display_color_stage_locked(RGFX_COLOR_POST_GAMMA, linear_to_srgb_lut());
         color_luts_loaded_ = true;
       }

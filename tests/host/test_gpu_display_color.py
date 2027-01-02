@@ -32,6 +32,7 @@ HOST_SETUP = r"""
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -42,6 +43,7 @@ constexpr int32_t kIOReturnSuccess = 0;
 constexpr int32_t kIOReturnUnsupported = -1;
 constexpr uint64_t RGFX_FEATURE_DISPLAY_COLOR = 1ull << 0;
 constexpr uint32_t RGFX_CMD_DISPLAY_COLOR = 1;
+constexpr uint32_t RGFX_COLOR_PLANE_GAMMA = 0;
 constexpr uint32_t RGFX_COLOR_PRE_GAMMA = 1;
 constexpr uint32_t RGFX_COLOR_MATRIX = 2;
 constexpr uint32_t RGFX_COLOR_POST_GAMMA = 3;
@@ -116,7 +118,9 @@ static bool same_mat(const float a[9], const float b[9]) {
   return memcmp(a, b, sizeof(float) * 9) == 0;
 }
 
-int main() {
+int main(int argc, char** argv) {
+  const bool plane = argc == 2 && strcmp(argv[1], "plane") == 0;
+  const uint32_t expected_input = plane ? RGFX_COLOR_PLANE_GAMMA : RGFX_COLOR_PRE_GAMMA;
   const float kWarm[9] = {1.0f, 0, 0, 0, 0.9f, 0, 0, 0, 0.7f};
   const float kWarm2[9] = {1.0f, 0, 0, 0, 0.85f, 0, 0, 0, 0.6f};
   const float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -156,6 +160,15 @@ int main() {
     assert(h.set_display_color(kWarm) == kIOReturnSuccess);
     assert(h.color_pushed_active_);
     for (uint32_t t : h.posted_types) assert(t == RGFX_CMD_DISPLAY_COLOR);
+    assert(!h.posted_stages.empty());
+    assert(h.posted_stages.front() == std::make_pair(expected_input, 256u));
+    assert(h.posted_stages.back() == std::make_pair(RGFX_COLOR_MATRIX, 3u));
+    bool encode = false;
+    for (auto [stage, count] : h.posted_stages) {
+      if (stage == RGFX_COLOR_POST_GAMMA && count == 1024) encode = true;
+      assert(stage == expected_input || stage == RGFX_COLOR_MATRIX || stage == RGFX_COLOR_POST_GAMMA);
+    }
+    assert(encode);
     const size_t after_first = h.posted_types.size();
     assert(h.set_display_color(kWarm) == kIOReturnSuccess);
     assert(h.posted_types.size() == after_first);
@@ -200,6 +213,9 @@ int main() {
     assert(h.set_display_color(kIdentity) == kIOReturnSuccess);
     assert(!h.color_pushed_active_);
     assert(h.posted_stages.size() == 3);
+    assert(h.posted_stages[0].first == expected_input);
+    assert(h.posted_stages[1].first == RGFX_COLOR_MATRIX);
+    assert(h.posted_stages[2].first == RGFX_COLOR_POST_GAMMA);
     for (auto [stage, count] : h.posted_stages) assert(count == 0);
   }
 
@@ -431,7 +447,7 @@ int main() {
 """
 
 
-def run_cpp_test(code: str, name: str) -> None:
+def run_cpp_test(code: str, name: str, *, check_lut=False) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         binary = str(Path(tmp) / name)
         subprocess.run(
@@ -447,7 +463,16 @@ def run_cpp_test(code: str, name: str) -> None:
             check=True,
             timeout=90,
         )
-        subprocess.run([binary], check=True, timeout=15)
+        if not check_lut:
+            subprocess.run([binary], check=True, timeout=15)
+            return
+        # The host selects the input slot once per process.
+        for value, expected in [(None, 'pre'), ('0', 'pre'), ('1', 'plane')]:
+            env = os.environ.copy()
+            env.pop('IDROID_DISPLAY_LUT', None)
+            if value is not None:
+                env['IDROID_DISPLAY_LUT'] = value
+            subprocess.run([binary, expected], env=env, check=True, timeout=15)
 
 
 class GpuDisplayColor(unittest.TestCase):
@@ -469,7 +494,7 @@ class GpuDisplayColor(unittest.TestCase):
                 '  void on_display_showing(',
             )
         )
-        run_cpp_test(HOST_SETUP + methods + HOST_TESTS, 'display-color-test')
+        run_cpp_test(HOST_SETUP + methods + HOST_TESTS, 'display-color-test', check_lut=True)
 
     def test_kernel_color_matrix_ordering(self):
         fn = extract_method(GPU_CPP, 'bool color_matrix(const float m[9], uint64_t generation)')

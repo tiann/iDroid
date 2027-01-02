@@ -102,6 +102,14 @@ after an app restart, as do development boots. The display protocol and Vulkan d
 selection are unchanged.
 Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
+To diagnose raised shadows when True Tone or Night Shift is active, add two lines to
+the guest's `gpu-host.args` (for iPad, `files/pad/gpu-host.args`): `--env` followed by
+`IDROID_DISPLAY_LUT=1`. Restart the GPU host. This keeps the sRGB input lookup in
+the general display shader and applies the same guest colour matrix. Neutral frames
+still use the plain shader. Check dark tones with the effect both on and off: other
+surface formats may behave differently, and the lookup can cost more per frame.
+Remove the two lines and restart the host to restore the default path.
+
 Each app launch of a GPU host uses a fresh abstract socket. The host's readiness line
 and ikernel's `--gpu` argument carry the same name. A setup check also gets its own
 socket. A host left running by a development boot can keep its address without
